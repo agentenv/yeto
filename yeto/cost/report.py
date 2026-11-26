@@ -16,10 +16,12 @@ utilization samples (``gpu_util_pct``), when present, are reported next to it.
 from __future__ import annotations
 
 import json
+import sys
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from yeto.names import name_arg
 from .billing import CostSummary, ModalBilling, Rates, resource_costs
 from .egress import EgressMeter
 from .guard import TapeTail, record_time
@@ -127,8 +129,14 @@ def cmd_cost(args) -> int:
 
 
 def cmd_cleanup(args) -> int:
+    from yeto.names import placeholder_problem
+
     from .cleanup import cleanup_run
 
+    held = None if args.dry_run else placeholder_problem(args.run, "--run", "cleanup")
+    if held:  # a dry run reads a template's placeholder; a cleanup releases nothing by it
+        print(f"[yeto] {held}", file=sys.stderr)
+        return 2
     return 0 if cleanup_run(args.run, dry_run=args.dry_run, include_pools=getattr(args, "include_pools", False)) \
         else 1
 
@@ -136,7 +144,7 @@ def cmd_cleanup(args) -> int:
 def add_parsers(sub) -> None:
     cost = sub.add_parser("cost", help="cost of a run per resource and per hour, and GPU effective "
                           "utilization (Modal billing API + estimates)")
-    cost.add_argument("--run", required=True, help="run name (its --cluster-prefix)")
+    cost.add_argument("--run", required=True, type=name_arg("--run"), help="run name (its --cluster-prefix)")
     cost.add_argument("--json", action="store_true")
     cost.add_argument("--no-billing", action="store_true",
                       help="do not call the Modal billing API (estimates only)")
@@ -146,7 +154,7 @@ def add_parsers(sub) -> None:
                       help="progress events further apart than this are not productive time")
     clean = sub.add_parser("cleanup", help="release exactly the resources in a run's resource ledger "
                            "(by id; never by name pattern, never --all)")
-    clean.add_argument("--run", required=True, help="run name (its --cluster-prefix)")
+    clean.add_argument("--run", required=True, type=name_arg("--run", template=True), help="run name (its --cluster-prefix)")
     clean.add_argument("--dry-run", action="store_true", help="list what would be released")
     clean.add_argument("--include-pools", action="store_true", dest="include_pools",
                        help="also release the sampler pools' machines of the run (NC leases, Daytona "

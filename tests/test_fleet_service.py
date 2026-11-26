@@ -2144,7 +2144,8 @@ def test_a_run_name_that_is_an_option_or_a_dot_path_is_refused(tmp_path, monkeyp
     doc["run"] = name
     path = tmp_path / "bad.json"
     path.write_text(json.dumps(doc))
-    with pytest.raises(fs.ServiceError, match="letters, digits"):
+    # the config's load refuses it first (yeto.names); the service's own check stays behind it
+    with pytest.raises(ValueError, match=r"run config: run .*not a name"):
         fs.Onsite.open(str(path), "syncer", objects=DirectoryObjectStore(tmp_path / "s"))
     assert not fs._SAFE_RUN.fullmatch("-r") and fs._SAFE_RUN.fullmatch("r-1.a_b")
 

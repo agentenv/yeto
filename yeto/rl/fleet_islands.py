@@ -115,8 +115,8 @@ def compile_island(cfg: dict[str, Any], plan: Any, *, k: int, name: str, gpu: st
     """The trainer member and the sampler pool members of a new island k, compiled as
     :func:`yeto.rl.fleet.compile_fleet` compiles island k of the run config. ``inventory``:
     the node inventory of an ``ssh:`` island (its launch's ``--rl-node-inventory``)."""
-    if not fleet_mod.NAME.fullmatch(str(name)):
-        raise IslandChangeError(f"island name must be a word of letters, digits, '.', '_' or '-' (got {name!r})")
+    if (problem := fleet_mod.name_problem(name, "island name")) is not None:
+        raise IslandChangeError(problem)
     where = f"island {name}"
     gpu = fleet_mod._gpu(gpu, f"{where} --gpu")  # noqa: SLF001
     price = fleet_mod._price(usd_per_h, f"{where} --usd-per-h")  # noqa: SLF001
@@ -376,12 +376,21 @@ def session_check(run: Any, doc: dict[str, Any], member: dict[str, Any],
 
 # -- the command --------------------------------------------------------------------------------
 
+def _island_name(value: str) -> str:
+    """``--name``: an island name (``fleet.name_problem``); a bad one is argparse's error (exit 2)."""
+    import argparse  # noqa: PLC0415
+
+    if (problem := fleet_mod.name_problem(value, "--name")) is not None:
+        raise argparse.ArgumentTypeError(problem)
+    return value
+
+
 def add_parser(fsub: Any) -> None:
     p = fsub.add_parser("island", help="add, remove or move a trainer island of a fleet launched island by island")
     isub = p.add_subparsers(dest="island_command", metavar="{add,remove,move}")
     isub.required = True
     a = isub.add_parser("add", help="a new island with its own sampler pools")
-    a.add_argument("--name", required=True)
+    a.add_argument("--name", required=True, type=_island_name)
     a.add_argument("--gpu", required=True, help="its trainer cluster (yeto launch --gpu, one cluster)")
     a.add_argument("--usd-per-h", type=float, default=None, help="its trainer's price (spend view)")
     a.add_argument("--samplers", required=True, help="a JSON file: the island's samplers list (pool entries)")
@@ -392,9 +401,9 @@ def add_parser(fsub: Any) -> None:
                    help="its own trainer flag (--rl-release-every / --rl-max-policy-age / --rl-sample-wait-s), "
                    "repeatable: --trainer-arg=--rl-release-every --trainer-arg=2")
     r = isub.add_parser("remove", help="the island leaves: its launch stops, its pools drain")
-    r.add_argument("--name", required=True)
+    r.add_argument("--name", required=True, type=_island_name)
     m = isub.add_parser("move", help="the island moves to other machines under its learner id")
-    m.add_argument("--name", required=True)
+    m.add_argument("--name", required=True, type=_island_name)
     m.add_argument("--gpu", required=True)
     m.add_argument("--usd-per-h", type=float, default=None)
     m.add_argument("--inventory", default=None, metavar="PATH",

@@ -7,6 +7,8 @@ import json
 import sys
 from pathlib import Path
 
+from yeto.names import name_arg
+
 
 def add_parser(sub) -> None:
     d = sub.add_parser("dashboard", help="read-only RL fleet dashboard (serve over SSH tunnel / export HTML)")
@@ -14,7 +16,8 @@ def add_parser(sub) -> None:
     dsub.required = True
 
     def common(p: argparse.ArgumentParser) -> None:
-        p.add_argument("--run", default=None, help="run name: follow ~/.yeto/runs/<run>/{events,fleet.jsonl} "
+        p.add_argument("--run", default=None, type=name_arg("--run"),
+                       help="run name: follow ~/.yeto/runs/<run>/{events,fleet.jsonl} "
                        "and the head's syncer tape if present")
         p.add_argument("--tapes", nargs="*", default=[], metavar="PATH",
                        help="extra tape files or directories (*.jsonl up to 2 levels deep): learner tapes, "

@@ -61,6 +61,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..names import check_name
 from .pool.store_lock import DEFAULT_TTL_S as _LOCK_TTL_S, LockLost, StoreLock, StoreLockError, _TOKEN
 
 DEFAULT_TTL_S = 600.0
@@ -253,8 +254,7 @@ def still_runs_script(run: str, *, sudo: bool = False) -> str:
     daemon answers the user's and the ``sudo -n`` view alike; a labelled ``yeto-<run>-``
     container matches the label and the name). Every finding refuses a takeover; the
     caller treats a missing ``done`` line the same."""
-    if not re.fullmatch(r"[A-Za-z0-9_.:+-]+", str(run)):
-        raise NodeLeaseError(f"run {run!r}: not a plain word")
+    check_name(run, "run", error=NodeLeaseError)  # the run name every entry takes (yeto.names)
     prefix = re.sub(r"[^A-Za-z0-9_.-]", "-", f"yeto-{run}-")
     head, tail = SAMPLER_MARKER[:5], SAMPLER_MARKER[5:]
     say = "say \""

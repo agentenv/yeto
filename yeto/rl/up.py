@@ -352,6 +352,10 @@ def load_config(path: str, *, strict_breakers: bool = True) -> dict[str, Any]:
     for key in ("run", "store") if fleet else ("run", "store", "trainer"):
         if key not in cfg:
             raise ValueError(f"run config: missing {key!r}")
+    from yeto.names import check_name  # noqa: PLC0415
+
+    # its state directory, its clusters' and launches' names; a placeholder: placeholder_refusal
+    check_name(cfg["run"], "run config: run", template=True)
     if not fleet and "pool" not in cfg and "samplers" not in cfg:
         raise ValueError("run config: missing 'samplers' (the rollout pools) or 'pool' (one pool config)")
     known = {"run", "store", "env", "preflight", "sandbox", "pool", "samplers", "trainer", "first_group",
@@ -5266,8 +5270,36 @@ def ack_forced_stop(run: Run) -> None:
         run.mark("nc_forced_stop_ack", of=forced.get("at"))
 
 
+def placeholder_refusal(cfg: dict[str, Any], command: str) -> str | None:
+    """Why ``command`` (a real run: not a dry run) refuses the run config ``cfg``: a template's
+    placeholder (``<run>``) left in its run name, a launch's ``--cluster-prefix`` or a
+    ``cluster_prefix``; None when it holds none. A dry run and the config's load take them."""
+    from yeto.names import placeholder_problem  # noqa: PLC0415
+
+    def names(node: Any) -> Any:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key == "cluster_prefix":
+                    yield "cluster_prefix", value
+                yield from names(value)
+        elif isinstance(node, list):
+            for i, item in enumerate(node):
+                if item == "--cluster-prefix" and i + 1 < len(node):
+                    yield "--cluster-prefix", node[i + 1]
+                elif isinstance(item, str) and item.startswith("--cluster-prefix="):
+                    yield "--cluster-prefix", item.split("=", 1)[1]
+                yield from names(item)
+
+    for what, value in (("run name", cfg.get("run")), *names(cfg)):
+        problem = placeholder_problem(value, what, command)
+        if problem is not None:
+            return problem
+    return None
+
+
 def open_run(config: str, create: bool = True, missing: str | None = None, *,
-             strict_breakers: bool = True, adjust: Callable[[dict[str, Any]], None] | None = None) -> Run:
+             strict_breakers: bool = True, adjust: Callable[[dict[str, Any]], None] | None = None,
+             real: str | None = None) -> Run:
     """``Run(load_config(config))``; a config or state directory that cannot be used raises
     :class:`RunConfigError` naming the file (the CLI prints it, without a traceback).
     ``create=False`` (read-only commands) refuses a run whose state directory does not exist
@@ -5276,7 +5308,9 @@ def open_run(config: str, create: bool = True, missing: str | None = None, *,
     state directory, so the stop steps the config drives (trainer down, pool-stop, sandbox
     teardown) still run on a control host that lost (or never had) the run's state.
     ``adjust(cfg)``: changes the compiled config before the run opens on it (the on-site
-    control unit's ``rollout.drain_on_exit``, :mod:`yeto.rl.fleet_service`)."""
+    control unit's ``rollout.drain_on_exit``, :mod:`yeto.rl.fleet_service`). ``real``: the
+    command of a real run (``run up``), which refuses a template's placeholder
+    (:func:`placeholder_refusal`) before the state directory is made."""
     try:
         cfg = load_config(config) if strict_breakers else load_config(config, strict_breakers=False)
         if adjust is not None:
@@ -5285,6 +5319,9 @@ def open_run(config: str, create: bool = True, missing: str | None = None, *,
         raise
     except ValueError as error:  # a check of the config's content
         raise RunConfigError(f"run config {Path(config).expanduser()}: {error}") from None
+    refusal = placeholder_refusal(cfg, real) if real else None
+    if refusal is not None:
+        raise RunConfigError(f"run config {Path(config).expanduser()}: {refusal}")
     state_dir = STATE_ROOT / str(cfg.get("run"))
     if missing == "temp" and "run" in cfg and not state_dir.is_dir():
         tmp = Path(tempfile.mkdtemp(prefix=f"yeto-run-down-{cfg.get('run')}-"))
@@ -5310,9 +5347,11 @@ def open_run(config: str, create: bool = True, missing: str | None = None, *,
 
 def main(args: Any) -> int:
     try:
+        real = None if args.rl_command == "status" or getattr(args, "dry_run", False) else f"run {args.rl_command}"
         run = open_run(args.config, create=args.rl_command != "status",
                        missing="temp" if args.rl_command == "down" else None,
-                       strict_breakers=breakers_strict(args), adjust=getattr(args, "config_adjust", None))
+                       strict_breakers=breakers_strict(args), adjust=getattr(args, "config_adjust", None),
+                       real=real)
     except RunConfigError as error:
         print(f"{_now()} [rl up] {error}", file=sys.stderr, flush=True)
         args.config_refused = str(error)  # the on-site control unit tells it from the other refusals

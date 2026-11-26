@@ -137,7 +137,7 @@ def test_an_island_without_a_trainer_is_named(files):
      "!= the run config's store"),
     (lambda c: c.update(islands=[]), "non-empty list"),
     (lambda c: c["islands"][1].update(name="east"), "island names repeat"),
-    (lambda c: c["islands"][0].update(name="east side"), "name must be a word"),
+    (lambda c: c["islands"][0].update(name="east side"), r"name 'east side': character\(s\) ' ' not allowed"),
     (lambda c: c["islands"][0].update(pools=[]), r"unknown islands\[0\] \(east\) keys \['pools'\]"),
     (lambda c: c["islands"][0]["trainer"].update(argv=["--inner-lr", "1e-5"]), "not an island trainer flag"),
     (lambda c: c["islands"][0]["trainer"].update(argv=["--rl-release-every", "0"]), "whole number >= 1"),

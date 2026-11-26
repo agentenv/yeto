@@ -46,6 +46,7 @@ from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
+from yeto.names import name_arg
 from yeto.exact_argparse import ExactArgumentParser
 
 EVENT_PREFIX = "YETO_RL_EVENT "
@@ -498,7 +499,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--stop-on", type=lambda s: frozenset(x for x in s.split(",") if x),
                    default=STOP_KEYS, help=f"alerts that stop the run (default {','.join(sorted(STOP_KEYS))})")
     p.add_argument("--act", action="store_true", help="run the stop-loss (default: report only)")
-    p.add_argument("--run", help="trainer run id for the kill script")
+    p.add_argument("--run", type=name_arg("--run"), help="trainer run id for the kill script")
     p.add_argument("--trainer-host", default=os.environ.get("TRAINER_HOST"),
                    help="ssh host of the trainer (default: $TRAINER_HOST); no stop of the trainer without it")
     p.add_argument("--kill-script", help="local kill script, run on the trainer host over ssh (bash -s -- RUN)")

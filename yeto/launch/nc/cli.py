@@ -667,10 +667,18 @@ def nc_provider(cfg: dict[str, Any], run: str) -> NCProvider:
 
 def run_id(cfg: dict[str, Any]) -> str:
     """The run tag of a pool (ledger rows, events): ``run``, else ``shard_base``."""
-    value = str(cfg.get("run") or cfg["shard_base"])
-    if not value or any(c.isspace() for c in value):
-        raise ValueError(f"pool run tag {value!r} must be a non-empty word")
-    return value
+    from yeto.names import check_name  # noqa: PLC0415
+
+    # a template's placeholder (<run>) passes: a real pool command refuses it (pool_placeholder_refusal)
+    return check_name(str(cfg.get("run") or cfg["shard_base"]), "pool run tag", template=True)
+
+
+def pool_placeholder_refusal(cfg: dict[str, Any], command: str) -> str | None:
+    """Why the real pool command ``command`` (not a dry run) refuses ``cfg``: its run tag still
+    holds a template's placeholder (``<run>``); None otherwise."""
+    from yeto.names import placeholder_problem  # noqa: PLC0415
+
+    return placeholder_problem(cfg.get("run") or cfg.get("shard_base"), "pool run tag", command)
 
 
 POOL_KEYS = frozenset({"shard_limit", "target", "accounts", "slots", "shard_base", "run", "route", "replace_lead_s", "end_margin_s",
@@ -1667,6 +1675,11 @@ def main(argv: list[str] | None = None, *, prog: str = "python -m yeto.launch.nc
 
         try:
             cfg = json.loads(Path(args.config).read_text())
+            held = None if args.cmd == "pool-status" or getattr(args, "dry_run", False) else (
+                pool_placeholder_refusal(cfg, args.cmd) if isinstance(cfg, dict) else None)
+            if held:  # before the state file, the ledger or any order
+                print(f"{args.cmd}: refused, nothing changed: {held}", file=sys.stderr)
+                return 2
             pool_run.check_state_file(cfg)
             if args.cmd not in ("pool", "pool-status"):  # `pool` archives or refuses it itself; status reads
                 pool_run.check_state_owner(cfg)
