@@ -882,6 +882,19 @@ to adopt the image. The steps, in order:
      its reload mode. A failing step is named, for example
      `smoke failed: engine: reload failed: ...`.
 
+     With `--pool-config` the engine starts in the pool's own container instead:
+     the same `run` the pool issues for a sampler (its device flags, `security_opt`,
+     `shm_size`, `container.args`, its workdir and the inventory's and
+     `container.mounts` at their paths, the pool's `env` and `container.python`),
+     in the foreground with `--rm`, so a site need such as `seccomp=unconfined` on
+     an Ascend podman node is part of what the smoke checks. The yeto tree and the
+     spec go under the pool's workdir. The path the reload loads (`--release`, else
+     the spec's `base_dir`) must be under one of the container's mounts, as for the
+     pool's samplers; one that is not exits 2. The dry run shows the pool's `env`
+     keys, not their values. Every host path of the node's family is mounted (the
+     pool mounts only those its preflight finds), so a node missing one can fail
+     the smoke (podman refuses a missing mount source).
+
    Whatever the smoke's outcome, a failure or a timeout, its containers are
    removed and its run stopped (`yeto down`), and its artifacts are deleted: the
    cut on the node, the checkpoint under `--smoke-store`, the launcher's files.

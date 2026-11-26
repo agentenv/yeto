@@ -74,7 +74,7 @@ class AdoptError(RuntimeError):
     """An adoption step failed; ``step`` is one of :data:`STEPS`."""
 
     def __init__(self, step: str, reason: str, *, holding: Sequence[str] = ()):
-        super().__init__(f"image adopt: step {step} failed: {reason}")
+        super().__init__(f"step {step} failed: {reason}")  # the CLI prefixes "yeto image adopt: "
         self.step = step
         self.reason = reason
         self.holding = tuple(holding)
@@ -921,9 +921,10 @@ def _model_config(args: Any) -> dict[str, Any]:
         return json.load(handle)
 
 
-def _plan(args: Any, request: AdoptRequest, run_id: str) -> Any:
+def _plan(args: Any, request: AdoptRequest, run_id: str, *, pool: PoolView | None = None) -> Any:
     """The smoke plan, with the image as :data:`.image_smoke.REF` (the trainer's backend:
-    the registry's, which has a smoke only for the default backend)."""
+    the registry's, which has a smoke only for the default backend; a sampler adopted
+    for ``pool`` runs its engine step in the pool's own container start)."""
     from . import image_smoke  # noqa: PLC0415
     from .node_inventory import profile_of  # noqa: PLC0415
 
@@ -946,7 +947,8 @@ def _plan(args: Any, request: AdoptRequest, run_id: str) -> Any:
         return plan
     spec = _sampler_spec(args)
     return image_smoke.sampler_plan(request.probe_node, spec=spec, run_id=run_id, release=args.release,
-                                    keep=args.keep_smoke_artifacts, sudo=request.container_sudo)
+                                    keep=args.keep_smoke_artifacts, sudo=request.container_sudo,
+                                    pool=pool.conf if pool else None)
 
 
 def smoke_training_attention(plan: Any, attention: str, *, from_flag: bool) -> tuple[str, str, bool]:
@@ -988,6 +990,7 @@ class PoolView:
     pull: str
     inventory: str | None = None
     site_images: str | None = None
+    conf: Any = field(default=None, compare=False, repr=False)  # the parsed SshPoolConf (the smoke's engine step)
 
 
 def pool_document(path: str) -> Mapping[str, Any]:
@@ -1034,7 +1037,7 @@ def pool_view(path: str, profiles: Sequence[Node]) -> PoolView:
                          "the host, not from an image: there is no image to adopt for it")
     return PoolView(str(path), tuple(ssh_sampler_pool.pool_profile(n, conf) for n in conf.nodes),
                     bool(conf.container.sudo), str(conf.container.pull), inventory=pool_inventory(path),
-                    site_images=conf.site_images)
+                    site_images=conf.site_images, conf=conf)
 
 
 def container_sudo(args: Any, pool: PoolView | None = None) -> bool:
@@ -1153,7 +1156,7 @@ def main(args: Any, *, ops: Any = None, out: Any = None) -> int:
         stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d%H%M%S")
         slug = re.sub(r"[^a-z0-9]+", "-", args.model.rsplit("/", 1)[-1].lower()).strip("-")[:24] or "model"
         run_id = f"adopt-{slug}-{args.role}-{stamp}"
-        plan = _plan(args, request, run_id)
+        plan = _plan(args, request, run_id, pool=pool)
         if args.role == "trainer":  # the fit checks the backend the smoke's launch resolves (auto: the recipe's)
             backend, source, flash_only = smoke_training_attention(plan, attention,
                                                                    from_flag=args.attention_backend != "auto")
