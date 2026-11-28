@@ -272,18 +272,34 @@ def test_fast_probe_falls_back_to_the_exact_probe_for_odd_placements(tmp_path, s
     assert [t["param"] for t in fast["tensors"]["model.layers.0.b"]] == ["model.layers.0.inter"]
 
 
-def test_fast_probe_scales_with_the_expert_count(tmp_path):
+def test_fast_probe_scales_with_the_expert_count(tmp_path, monkeypatch):
     """A regression guard for the probe cost: 128 experts in well under the
-    exact probe's time, and the time per element does not grow with the experts."""
-    seconds = {}
+    exact probe's time, and the work per element does not grow with the experts.
+
+    The work is counted, not timed: the probe loads every checkpoint element twice
+    (its two passes) in the same number of loads for 16 and 128 experts. Timing the
+    two sizes against each other failed on a loaded host (the larger run alone got
+    descheduled)."""
+    loads: list[int] = []
+    load_probes = loader._load_probes
+
+    def counted(model, tensors, names, shapes, *args, **kwargs):
+        loads.append(sum(int(np.prod(shapes[name])) for name in names))
+        return load_probes(model, tensors, names, shapes, *args, **kwargs)
+
+    monkeypatch.setattr(loader, "_load_probes", counted)
+    seconds, work = {}, {}
     for experts in (16, 128):
         c = MoeConfig(layers=2, hidden=128, heads=4, kv_heads=2, head_dim=32, experts=experts,
                       moe_inter=64, shared_inter=256, vocab=1000)
         shapes = checkpoint_shapes(c)
         elements = sum(int(np.prod(s)) for s in shapes.values())
+        loads.clear()
         began = time.monotonic()
         mapping = _probe(MoeRank(c), shapes, tmp_path, "fast")
         seconds[experts] = (time.monotonic() - began) / elements
         assert not mapping["unmapped"]
-    assert seconds[128] < 4 * seconds[16] + 1e-7, seconds
+        work[experts] = (len(loads), sum(loads))
+        assert sum(loads) == 2 * elements, (experts, work[experts], elements)  # two passes, nothing more
+    assert work[128][0] == work[16][0], work  # one pair of loads per group, whatever the experts
     assert seconds[128] * elements < 20, seconds

@@ -20,9 +20,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from free_ports import free_port
+from free_ports import free_port  # noqa: F401 - imported from here by other real-syncer tests
 from process_groups import group_popen
 from syncer_build import build_syncer
+from syncer_port import bound_port
 from yeto import recovery_protocol as rp
 from yeto.fragments import MERGE_AVG, Fragment, FragmentLayout
 from yeto.protocol import DTYPE_F32, BcastFragment, SyncerClient, encode_hello, layout_fingerprint
@@ -196,15 +197,21 @@ class FakeIsland(threading.Thread):
             time.sleep(0.004)
 
 
-def start_syncer(binary: Path, port: int, learners: int, quorum: int, tape: Path, *extra: str,
-                 total_steps: int = 80) -> subprocess.Popen:
-    return group_popen(
-        [str(binary), "--port", str(port), "--learners", str(learners), "--quorum", str(quorum),
+def start_syncer(binary: Path, learners: int, quorum: int, tape: Path, *extra: str,
+                 total_steps: int = 80) -> tuple[subprocess.Popen, int]:
+    """The syncer on the port it bound itself (``--port 0``, tests/syncer_port.py) and that port."""
+    proc = group_popen(
+        [str(binary), "--port", "0", "--learners", str(learners), "--quorum", str(quorum),
          "--grace-ms", "50", "--total-steps", str(total_steps), "--outer-lr", "0.7", "--outer-momentum", "0.0",
          "--min-round-interval-ms", "40", "--quorum-timeout-s", "30", "--event-tape", str(tape),
          "--recovery-bound-steps", str(BOUND_H), *extra],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
+    try:
+        return proc, bound_port(proc)
+    except BaseException:
+        proc.kill()
+        raise
 
 
 def wait_until(predicate, timeout: float, what: str) -> None:
@@ -261,6 +268,20 @@ class SlowStore(RecordingStore):
         return super().fetch(locator, sha256, into)
 
 
+class HeldStore(RecordingStore):
+    """A snapshot read lasts until ``until()`` holds: a transfer that ends after an
+    event of the run (for example the final cut), whatever the host's load."""
+
+    def __init__(self, root, until, what: str, puts=None) -> None:
+        super().__init__(root, puts)
+        self.until = until
+        self.what = what
+
+    def fetch(self, locator, sha256, into):
+        wait_until(self.until, 120, self.what)
+        return super().fetch(locator, sha256, into)
+
+
 class SteppedStore(RecordingStore):
     """A snapshot read lasts until the syncer committed ``steps`` rounds past
     the snapshot: a transfer measured in syncer steps, whatever the host's load.
@@ -308,12 +329,11 @@ class SlowCommitStore(RecordingStore):
 @pytest.mark.parametrize("transfer_steps, expect_missed", [(FRAGMENTS, False), (BOUND_H + 1, True)])
 def test_killed_island_recovers_from_a_peer_within_bound(tmp_path, transfer_steps, expect_missed):
     binary = build_syncer()
-    port = free_port()
     tape = tmp_path / "tape.jsonl"
     store = RecordingStore(tmp_path / "store")
     rng = np.random.default_rng(0)
     targets = [rng.standard_normal(FRAGMENTS * NUMEL).astype(np.float32) for _ in range(3)]
-    proc = start_syncer(binary, port, 3, 2, tape)
+    proc, port = start_syncer(binary, 3, 2, tape)
     out = ""
     try:
         islands = [FakeIsland(i, port, targets[i], store) for i in range(3)]
@@ -380,13 +400,12 @@ def test_island_pool_slot_filled_by_peer_recovery(tmp_path):
     pool; it has weight 0 (no pushes) until RECOVERY_DONE."""
     lease_s = 1.5
     binary = build_syncer()
-    port = free_port()
     tape = tmp_path / "tape.jsonl"
     store = RecordingStore(tmp_path / "store")
     rng = np.random.default_rng(1)
     targets = [rng.standard_normal(FRAGMENTS * NUMEL).astype(np.float32) for _ in range(3)]
-    proc = start_syncer(binary, port, 3, 2, tape, "--island-lease-s", str(lease_s), "--syncer-epoch", "5",
-                        "--max-base-lag", "2", total_steps=120)
+    proc, port = start_syncer(binary, 3, 2, tape, "--island-lease-s", str(lease_s), "--syncer-epoch", "5",
+                              "--max-base-lag", "2", total_steps=120)
     pool = {"syncer_epoch": 5, "lease_s": lease_s}
     try:
         islands = [FakeIsland(i, port, targets[i], store, **pool) for i in range(3)]
@@ -435,12 +454,11 @@ def test_donor_keeps_training_while_a_slow_snapshot_commit_runs(tmp_path):
     bitwise."""
     commit_s = 1.5
     binary = build_syncer()
-    port = free_port()
     tape = tmp_path / "tape.jsonl"
     store = SlowCommitStore(tmp_path / "store", commit_s)
     rng = np.random.default_rng(2)
     targets = [rng.standard_normal(FRAGMENTS * NUMEL).astype(np.float32) for _ in range(2)]
-    proc = start_syncer(binary, port, 2, 1, tape, "--recovery-donor-timeout-s", "60", total_steps=120)
+    proc, port = start_syncer(binary, 2, 1, tape, "--recovery-donor-timeout-s", "60", total_steps=120)
     try:
         donor = FakeIsland(0, port, targets[0], store, background_donor=True)
         store.donor_island = donor
@@ -484,13 +502,12 @@ def test_a_relaunch_without_recover_rejoins_a_recovery_pool_by_catch_up(tmp_path
     takes the final cut. No recovery record is written for it."""
     lease_s = 1.5
     binary = build_syncer()
-    port = free_port()
     tape = tmp_path / "tape.jsonl"
     store = RecordingStore(tmp_path / "store")
     rng = np.random.default_rng(3)
     targets = [rng.standard_normal(FRAGMENTS * NUMEL).astype(np.float32) for _ in range(2)]
-    proc = start_syncer(binary, port, 2, 1, tape, "--island-lease-s", str(lease_s), "--syncer-epoch", "5",
-                        "--max-base-lag", "2", total_steps=120)
+    proc, port = start_syncer(binary, 2, 1, tape, "--island-lease-s", str(lease_s), "--syncer-epoch", "5",
+                              "--max-base-lag", "2", total_steps=120)
     pool = {"syncer_epoch": 5, "lease_s": lease_s}
     try:
         islands = [FakeIsland(i, port, targets[i], store, **pool) for i in range(2)]
@@ -525,11 +542,10 @@ def test_a_relaunch_without_recover_rejoins_a_recovery_pool_by_catch_up(tmp_path
 @pytest.mark.timeout(240)
 def test_recovery_still_in_transfer_at_the_end_of_training_takes_the_final_cut(tmp_path):
     binary = build_syncer()
-    port = free_port()
     tape = tmp_path / "tape.jsonl"
     store = DirectorySnapshotStore(tmp_path / "store")
     target = np.ones(FRAGMENTS * NUMEL, np.float32)
-    proc = start_syncer(binary, port, 2, 1, tape)
+    proc, port = start_syncer(binary, 2, 1, tape)
     try:
         islands = [FakeIsland(i, port, target, store) for i in range(2)]
         for island in islands:
@@ -537,7 +553,9 @@ def test_recovery_still_in_transfer_at_the_end_of_training_takes_the_final_cut(t
         wait_until(lambda: min(islands[0].versions) >= 60, 60, "training did not get near its end")
         islands[1].kill()
         islands[1].join(timeout=10)
-        back = FakeIsland(1, port, target, SlowStore(store.root, 6.0), recover_on_start=True)
+        # the snapshot transfer is still running when the syncer cuts the end of training
+        held = HeldStore(store.root, islands[0].client.finalizing.is_set, "the final cut did not come")
+        back = FakeIsland(1, port, target, held, recover_on_start=True)
         back.start()
         finish(proc, [islands[0], back])
     except BaseException:
@@ -552,12 +570,11 @@ def test_recovery_still_in_transfer_at_the_end_of_training_takes_the_final_cut(t
 @pytest.mark.timeout(240)
 def test_killed_island_without_peer_takes_the_degraded_path(tmp_path):
     binary = build_syncer()
-    port = free_port()
     tape = tmp_path / "tape.jsonl"
     store = DirectorySnapshotStore(tmp_path / "store")
     target = np.ones(FRAGMENTS * NUMEL, np.float32)
     # The only island is killed: no peer is left to donate a snapshot.
-    proc = start_syncer(binary, port, 1, 1, tape)
+    proc, port = start_syncer(binary, 1, 1, tape)
     try:
         first = FakeIsland(0, port, target, store)
         first.start()
@@ -588,13 +605,13 @@ def test_killed_island_without_peer_takes_the_degraded_path(tmp_path):
 @pytest.mark.timeout(120)
 def test_sharded_hello_syncer_epoch_fence(tmp_path):
     binary = build_syncer()
-    port = free_port()
     proc = group_popen(
-        [str(binary), "--port", str(port), "--learners", "1", "--quorum", "1", "--total-steps", "1000000",
+        [str(binary), "--port", "0", "--learners", "1", "--quorum", "1", "--total-steps", "1000000",
          "--syncer-epoch", "5", "--checkpoint-path", str(tmp_path / "syncer.ckpt")],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
     try:
+        port = bound_port(proc)
         layout = make_layout()
         stale = SyncerClient(("127.0.0.1", port), 0, layout, DTYPE_F32, num_streams=0, syncer_epoch=4)
         stale.start()
