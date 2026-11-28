@@ -319,7 +319,13 @@ def node_check(node: Node, ops: Any, *, multi: bool, timeout: float = 120.0,
         return False, f"unreachable ({type(error).__name__})"
     if done.returncode == SSH_FAILED:
         return False, f"unreachable (rc {done.returncode})"  # 255: ssh itself failed, no output to judge
-    result = checker.parse(getattr(done, "stdout", "") or "", hcas, None)
+    # no previous check of this node here: every hardware XID of this boot counts, as at an
+    # island join (``node_health.NO_PREV_CHECK``). With no previous check the parse took the XIDs
+    # already in the log for history, so a node with a live XID 79 passed the pick and the
+    # island's own health watch judged it lost two checks later (rehearsal N5).
+    from yeto.hw.node_health import NO_PREV_CHECK  # noqa: PLC0415
+
+    result = checker.parse(getattr(done, "stdout", "") or "", hcas, dict(NO_PREV_CHECK))
     if not getattr(result, "checked", False):
         return False, f"health not checked (rc {done.returncode})"
     ok = result.ok_multi if multi else result.ok_single

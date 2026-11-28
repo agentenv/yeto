@@ -619,10 +619,41 @@ case "$1" in
 esac
 """
 
+# N4: ``docker run --rm`` -- once TERM ended the container the daemon removes it itself; a
+# ``docker rm -f`` racing that removal fails ("removal already in progress") and inspect still
+# finds it for a few seconds (REMOVING_FOR inspects), then it is gone.
+FAKE_DOCKER_AUTOREMOVE = """#!/bin/bash
+echo "$*" >> "$DOCKER_LOG"
+n=$(cat "$DOCKER_N" 2>/dev/null || echo 0)
+case "$1" in
+  container) n=$((n + 1)); echo $n > "$DOCKER_N"; [ $n -le "$REMOVING_FOR" ] ;;
+  exec) exit 0 ;;
+  inspect) echo false ;;
+  rm) echo "Error response from daemon: removal of container is already in progress" >&2; exit 1 ;;
+esac
+"""
+
+
+def test_kill_script_waits_for_the_daemons_own_removal_of_a_rm_container(tmp_path):
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    (bindir / "docker").write_text(FAKE_DOCKER_AUTOREMOVE)
+    (bindir / "docker").chmod(0o755)
+    env = {**os.environ, "HOME": str(tmp_path), "PATH": f"{bindir}:{os.environ['PATH']}",
+           "DOCKER_LOG": str(tmp_path / "log"), "DOCKER_N": str(tmp_path / "n"), "REMOVING_FOR": "3"}
+    script = kill_script(remote_paths("r", "t", 0), 1, container="yeto-r-t-i0-n0")
+    done = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    assert "still exists" not in done.stderr
+
 
 @pytest.mark.parametrize("initial,stop_on_term,rc", [("running", "1", 0), ("running", "0", 0),
                                                     ("stuck", "0", 4), ("absent", "0", 0)])
-def test_kill_script_stops_the_container_gracefully_and_verifies_it_is_gone(tmp_path, initial, stop_on_term, rc):
+def test_kill_script_stops_the_container_gracefully_and_verifies_it_is_gone(tmp_path, initial, stop_on_term, rc,
+                                                                           monkeypatch):
+    import yeto.launch.ssh_trainer_island as sti
+
+    monkeypatch.setattr(sti, "RM_WAIT_S", 2)  # a container rm -f never removes: exit 4 after the wait
     bindir = tmp_path / "bin"
     bindir.mkdir()
     (bindir / "docker").write_text(FAKE_DOCKER)

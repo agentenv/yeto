@@ -48,13 +48,15 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from yeto.hw.node_health import NO_PREV_CHECK
+
 INVENTORY_FLAG = "--rl-node-inventory"
 ISLAND_ENV_FLAG = "--island-env"
 CHECKPOINT_STORE_FLAG = "--rl-checkpoint-store"
 HEALTH_TIMEOUT_S = 120.0  # the SSH call of one check (the check bounds itself at node_health.HEALTH_LIMIT_S)
 # the previous check of a node that has none: an XID cursor of no boot, so every hardware
 # XID of this boot is new (``CudaChecker`` counts the XIDs after a reboot the same way)
-JOIN_PREV: Mapping[str, Any] = {"xid": {"boot": None}}
+JOIN_PREV: Mapping[str, Any] = NO_PREV_CHECK
 RATE_FRACTION = 0.5  # a job port below this fraction of the island's fastest one is refused
 XID_UNREAD = ("the kernel log does not read (dmesg restricted, no journalctl -k): add the SSH user to the adm or "
               "systemd-journal group, or let it run dmesg with sudo")

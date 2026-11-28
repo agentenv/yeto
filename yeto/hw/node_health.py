@@ -125,6 +125,9 @@ IB_UNREAD = "IB tools unread (ibstat / ibv_devinfo)"
 # failure (64), NVLink (74), fallen off the bus (79), uncontained ECC (95), GSP (119, 120),
 # unrecovered ECC (140). XIDs of the application (13, 31, 43, 45, ...) are kept as facts only.
 HARDWARE_XIDS = frozenset({48, 61, 62, 64, 74, 79, 95, 119, 120, 140})
+# The previous check of a node that has none (an island join, a spare pick): an XID cursor of
+# no boot, so every hardware XID of this boot is new (as after a reboot).
+NO_PREV_CHECK: Mapping[str, Any] = {"xid": {"boot": None}}
 VERDICTS = ("ok", "read_failed", "bad_once", "lost")
 EVENT_LOST = "node_health"
 EVENT_READ_FAILED = "node_health_read_failed"

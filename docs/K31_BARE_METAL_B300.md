@@ -626,3 +626,39 @@ First step (rehearsal and formal run):
 | Launch refused: `slot_order was built for ep_size 8, the run uses 16` | Selection built for another EP size | Re-derive with `--input <file> --ep-size 16` (section 7). |
 | Preflight: store credentials missing | No `YETO_RL_STORE_S3_PROFILE` or key pair on the control host | Set it in the run config `env` (section 10.2). |
 | Preflight: `uname -m reports ...` or a card mismatch | The inventory does not match the node | Fix the inventory entry; the preflight compares `cpu_arch`, `card`, `cards_per_node` and `hbm_gib` with the node. |
+
+### 12.1 A node judged lost by its health check
+
+The six nodes of this layout are all island nodes: the inventory has no `trainer-spare`
+node. When a node's health check is bad in two checks in a row (for example a hardware
+GPU Xid such as 79, a GPU gone, an IB port down), the node is judged **lost**
+(`node_health verdict=lost` and the incarnation fails). The island is then **not** started
+on that node again while its health stays bad:
+
+- At each relaunch attempt the lost node's health check runs again. Still bad: the island
+  enters `waiting_spare` (dashboard: waiting for a spare; `island_waiting_spare` in
+  `fleet.jsonl` with the node and the reason). It checks again after 60 s, then 120 s,
+  240 s, ... at most every 15 min, and writes the event again when the reason changes and
+  every hour.
+- While it waits, the fleet does not give the island up at its recover timeout.
+- The wait lasts at most **24 hours**. After that the relaunch is refused and the island
+  stops (`island_waiting_spare` with `given_up: true`).
+- A trainer crash with healthy nodes (a Python traceback, an OOM) is not affected: it is
+  relaunched in place on the same nodes as before.
+
+What to do:
+
+1. **Fix the node** (for a hardware Xid, fix the GPU and reboot the node: the check counts
+   every hardware Xid of the current boot, so a GPU reset alone does not clear it; for a
+   port down, replace the cable or optic). Check it with `yeto preflight` of section 9.1 on that
+   node. Nothing else is needed: the next check (within 15 min) finds the node healthy and
+   relaunches the island on the same six nodes, continuing from the newest release.
+2. **Or add a spare node.** Add a seventh node with `roles: [trainer-spare]` to the
+   inventory (same card, `cards_per_node`, fabric group and image as the others) and restart
+   the run (`yeto run down`, then `yeto run up`): spare nodes are read when the island
+   launch starts. A lost node is then quarantined and the spare takes its place; see
+   `docs/OWN_CLUSTERS.md`, "Spare nodes".
+3. **Release a quarantined node** (only with spare nodes, after you fixed it):
+   `yeto cluster release-node <name> --inventory inventory.yaml --store s3://RUN-STORE`
+   (run it with `--dry-run` first). It runs the stop the node still owes and gives the
+   node back to the pool.
