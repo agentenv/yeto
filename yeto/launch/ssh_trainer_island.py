@@ -745,6 +745,9 @@ def _write_files(files: Sequence[tuple[int, str, str]], paths: Mapping[str, str]
     return out
 
 
+# A container ``docker rm -f`` did not remove at once (the daemon's own ``--rm`` removal of the
+# exited container in progress): seconds the stop waits for it to go before it exits 4.
+RM_WAIT_S = 30
 # In an incarnation's state dir: its owed stop went through and removed the pid file.
 STOPPED_MARKER = "stopped"
 
@@ -772,6 +775,11 @@ def kill_script(paths: Mapping[str, str], grace_s: int = KILL_GRACE_S, *, contai
             f"  for _ in $(seq {int(grace_s)}); do "
             f"[ \"$(docker inspect -f '{{{{.State.Running}}}}' {c} 2>/dev/null)\" = true ] || break; sleep 1; done\n"
             f"  docker rm -f {c} >/dev/null 2>&1 || true\n"
+            # ``docker run --rm``: the daemon removes the container itself once it exited, and
+            # a ``docker rm -f`` racing that removal fails ("removal ... already in progress")
+            # while inspect still finds it for a moment: wait for the removal (and ask again)
+            f"  for _ in $(seq {RM_WAIT_S}); do docker container inspect {c} >/dev/null 2>&1 || break; "
+            f"sleep 1; docker rm -f {c} >/dev/null 2>&1 || true; done\n"
             "fi\n"
             f"if docker container inspect {c} >/dev/null 2>&1; then\n"
             f"  echo \"[yeto] kill: container {container} still exists after docker rm -f\" >&2; exit 4\n"

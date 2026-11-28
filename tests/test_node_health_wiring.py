@@ -931,3 +931,24 @@ def test_a_declared_min_ib_gbps_does_not_hide_a_port_that_slowed_down():
     again = high.parse(node_text(), node_health.hcas_of(HCA), high.parse(node_text(), node_health.hcas_of(HCA),
                                                                          None).facts)
     assert again.ok_multi is False and "mlx5_0 rate 400 < 500 Gb/s" in again.reasons
+
+
+def test_a_spare_pick_check_sees_a_hardware_xid_already_in_the_log():
+    """N5: the pick's one-shot check (``island_spares.node_check``) has no previous check of
+    the node. It took the XIDs already in the kernel log for history and passed a node with
+    a live XID 79, which the island's health watch judged lost two checks later. Every
+    hardware XID of this boot counts there now, as at an island join."""
+    from yeto.launch import island_spares as isp
+
+    node = b300(3, env={"NCCL_IB_HCA": HCA})
+
+    class Ops:
+        def __init__(self, text):
+            self.text = text
+
+        def run(self, node, script, *, timeout=300.0):
+            return subprocess.CompletedProcess([], 0, stdout=self.text, stderr="")
+
+    ok, why = isp.node_check(node, Ops(XID_79), multi=False)
+    assert ok is False and "XID 79" in why
+    assert isp.node_check(node, Ops(node_text()), multi=False) == (True, "healthy")
