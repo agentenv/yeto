@@ -1136,7 +1136,7 @@ def test_real_fixed_roster_quorum_timeout_keeps_the_pushes_and_the_attempt(synce
     monkeypatch.setattr(launch_syncer, "SYNCER_DEFAULT_QUORUM_TIMEOUT_S", 1)  # profile hash of the 1 s syncer
     rounds: dict[int, dict] = {}
     held: list = []
-    started = time.monotonic()
+    syncer_log = tmp_path / "syncer.log"  # _drive's
 
     def push(learner, permit):
         assert permit.round_attempt == 1
@@ -1149,7 +1149,9 @@ def test_real_fixed_roster_quorum_timeout_keeps_the_pushes_and_the_attempt(synce
         return answer
 
     def late(_versions):
-        if held and time.monotonic() - started > 3.5:
+        # Learner 1 answers only once the syncer's quorum timeout fired for a round it held
+        # (not after a fixed time from the test's start: a slow start used it up).
+        if held and syncer_log.exists() and "fixed roster incomplete" in syncer_log.read_text():
             out = list(held)
             held.clear()
             return out

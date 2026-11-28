@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from pathlib import Path
 
 import pytest
@@ -28,11 +29,15 @@ def _cards(r, now):
 def ended(tmp_path):
     """The real tapes of a stopped run (sanitized): a Modal trainer island known only
     from fleet.jsonl, one NC sampler mirrored by hand (its mirror lost the ssh
-    follow), the NC pool tape. The launcher's teardown.json closes the run dir."""
+    follow), the NC pool tape. The launcher's teardown.json closes the run dir.
+    A copy: the teardown time is the file's mtime, and the repository's fixture keeps
+    its own."""
+    root = tmp_path / FX.name
+    shutil.copytree(FX, root)
     # after the trainer's last island_ready (T0+3134): a teardown before it would be an older launch's
-    os.utime(FX / "run" / "teardown.json", (T0 + 3200, T0 + 3200))
+    os.utime(root / "run" / "teardown.json", (T0 + 3200, T0 + 3200))
     r = Reducer(run="run")
-    load_all(r, [str(FX / "run"), str(FX / "mirror"), str(FX / "pool")])
+    load_all(r, [str(root / "run"), str(root / "mirror"), str(root / "pool")])
     return r
 
 
