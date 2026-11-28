@@ -356,6 +356,9 @@ class HealthCluster(FakeCluster):
             self.status_scripts.append(script)
             printed = done.stdout.encode() if self.stuck[node.name] else None
             raise subprocess.TimeoutExpired(["ssh"], timeout, output=printed)
+        if NODE_STATE_MARK not in script and "nvidia-smi --query-gpu" in script:  # a health check alone (N1)
+            queue = self.health[node.name]
+            return subprocess.CompletedProcess([], 0, stdout=queue.pop(0) if queue else node_text(), stderr="")
         done = super().run(node, script, timeout=timeout)
         if NODE_STATE_MARK in script:
             self.status_scripts.append(script)
@@ -552,6 +555,7 @@ def test_a_relaunch_on_the_same_nodes_starts_a_new_streak_and_keeps_the_record(t
     for want in ("RUNNING", "RUNNING", "FAILED"):
         assert _tick(ops, clock) == want
     assert ops.island_decision("isl", 0).cause == "lost"
+    cluster.health["b300-1"] = [node_text()]  # healthy again: the relaunch's check passes (N1)
     assert ops.relaunch(None, "isl") == 1
     rec = ops.islands["isl"]
     kept = ops.island_health("isl")["nodes"]["b300-1"]
@@ -566,6 +570,22 @@ def test_a_relaunch_on_the_same_nodes_starts_a_new_streak_and_keeps_the_record(t
     assert _wait(lambda: rec.job.procs[2].poll() is not None)
     assert str(ops.job_status("isl", 1)) == "FAILED"
     assert ops.island_decision("isl", 1).cause != "lost" and rec.health_lost == {}
+
+
+def test_a_node_still_unhealthy_is_not_started_on_again_without_a_spare(tmp_path):
+    """N1 with the real checker: the lost node's port is still down at the relaunch, so the
+    island waits for a spare (no incarnation 1 on it); once the port is up it relaunches."""
+    cluster = HealthCluster(NAMES)
+    ops, clock, _ = _island(tmp_path, cluster)
+    cluster.health["b300-1"] = [node_text(), PORT_DOWN, PORT_DOWN, PORT_DOWN]
+    for want in ("RUNNING", "RUNNING", "FAILED"):
+        assert _tick(ops, clock) == want
+    assert ops.relaunch(None, "isl") is None and ops.waiting_spare("isl")
+    (event,) = ops.island_events("isl")
+    assert event["kind"] == "island_waiting_spare" and event["lost"] == ["b300-1"]
+    assert cluster.count("start", 1) == 0
+    clock.t += 61
+    assert ops.relaunch(None, "isl") == 1 and not ops.waiting_spare("isl")  # the queue is empty: healthy
 
 
 def test_a_single_node_island_does_not_judge_its_ports(tmp_path):

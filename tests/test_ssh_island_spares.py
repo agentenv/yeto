@@ -340,16 +340,63 @@ def test_health_bad_twice_in_a_row_is_a_lost_node(tmp_path):
     assert [c[1] for c in cluster.calls if c[0] == "start" and c[2] == 1] == ["b300-0", "b300-1", "b300-3"]
 
 
-def test_without_spares_a_health_loss_relaunches_on_the_same_nodes(tmp_path):
+def test_without_spares_a_health_loss_waits_instead_of_relaunching_in_place(tmp_path):
+    """N1: no spare node and a node its health check judged lost (XID 79): the island is not
+    started on that node again while its health stays bad; it waits for a spare node
+    (``waiting_spare``, ``island_waiting_spare``) and the fleet does not give it up on its
+    recover timeout. Once the node's health passes again it is relaunched on the same nodes."""
+    cluster, clock = Cluster(NAMES), Clock()
+    ops = make_ops(tmp_path, cluster, clock=clock, health_every_s=0)
+    ops.add("isl", islands_spec())
+    ops.start("isl")
+    cluster.sick.add("b300-2")
+    ops._node_health_lost(ops.islands["isl"], 2, ["XID 79 on GPU 3"], READING)
+    assert str(ops.job_status("isl", 0)) == "FAILED"
+    assert ops.relaunch(None, "isl") is None and cluster.count("start", 1) == 0
+    assert ops.waiting_spare("isl")
+    (event,) = ops.island_events("isl")
+    assert event["kind"] == isp.WAITING_SPARE and event["lost"] == ["b300-2"] and "XID 79" in event["reason"]
+    assert event["next_check_s"] == 60.0
+    assert ops.relaunch(None, "isl") is None  # within the backoff: not even checked
+    clock.t += 61
+    assert ops.relaunch(None, "isl") is None and ops.island_events("isl") == []  # same reason: no new event
+    assert ops.islands["isl"].health_wait["wait_s"] == 120.0
+    assert cluster.count("start", 1) == 0
+    cluster.sick.discard("b300-2")  # the fault is gone
+    clock.t += 121
+    assert ops.relaunch(None, "isl") == 1
+    assert [c[1] for c in cluster.calls if c[0] == "start" and c[2] == 1] == NAMES
+    assert not ops.waiting_spare("isl")
+
+
+def test_without_spares_a_plain_crash_still_relaunches_in_place(tmp_path):
     cluster = Cluster(NAMES)
     ops = make_ops(tmp_path, cluster, health_every_s=0)
     ops.add("isl", islands_spec())
     ops.start("isl")
-    ops._node_health_lost(ops.islands["isl"], 2, ["XID 79 on GPU 3"], READING)
-    assert str(ops.job_status("isl", 0)) == "FAILED"
-    assert ops.island_events("isl") == [] and ops.spares_view("isl") is None
+    ops._fail(ops.islands["isl"], "rank 1 exited 1")  # a process crash, the nodes healthy
     assert ops.relaunch(None, "isl") == 1
     assert [c[1] for c in cluster.calls if c[0] == "start" and c[2] == 1] == NAMES
+    assert not ops.waiting_spare("isl") and ops.island_events("isl") == []
+    assert not [c for c in cluster.calls if c[0] == "health"]
+
+
+def test_without_spares_the_health_wait_keeps_the_fleet_from_giving_up(tmp_path):
+    cluster, clock = Cluster(NAMES), Clock()
+    ops = make_ops(tmp_path, cluster, clock=clock, health_every_s=0)
+    ops.add("isl", islands_spec())
+    ops.start("isl")
+    cluster.sick.add("b300-2")
+    ops._node_health_lost(ops.islands["isl"], 2, ["XID 79 on GPU 3"], READING)
+    log = FleetLog()
+    ctl = _controller(ops, recover_timeout=600.0, fleet_log=log)
+    ctl.ops.now = lambda: clock.t
+    rec = ctl.learners["isl"]
+    for _ in range(40):
+        clock.t += 30
+        ctl._poll_recorded(rec)
+    assert rec["state"] == RECOVERING and cluster.count("start", 1) == 0
+    assert [k for k, _, _ in log.rows if k == isp.WAITING_SPARE]
 
 
 # ------------------------------------------------------------------ the replacement

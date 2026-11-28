@@ -438,3 +438,62 @@ def test_the_initialization_reason_is_the_syncers_own_text():
     template = 'format!("syncer is in {phase}, not training")'
     assert template in server and '"initialization").await' in server
     assert rp.INITIALIZATION_REASON == template[len('format!("'):-len('")')].replace("{phase}", "initialization")
+
+
+# -- N3: a single-island fleet replaced before its first merge (no donor island) --------------
+
+
+def _no_donor_events(reason="no healthy donor island"):
+    return [rp.RecoverySource(rp.SOURCE_DEGRADED, None, (0, 0), b"\0" * 32, reason),
+            rp.RecoveryDone(0, 0, 0, (0, 0))]
+
+
+@pytest.mark.parametrize("reason", ["no healthy donor island",
+                                    "no donor left after 2 tries; last: donor 1 snapshot refused"])
+def test_a_replaced_island_without_a_donor_joins_from_its_loaded_weights_with_a_warn_event(
+        tmp_path, stubs, monkeypatch, capsys, reason):
+    """Rehearsal F1: one island, peer recovery on, replaced before the first merge; the syncer
+    had no donor and resent nothing, and the island stopped for good (RecoveryIncomplete, exit
+    11). It joins as on a first launch from the weights its trainer loaded (its launch's
+    checkpoint / release, else the initial weights) and says so in a warn event."""
+    adapter = InitAdapter()
+
+    async def initialize(cls, group, **_kwargs):
+        return adapter, SimpleNamespace(policy_version=0, policy_hash="p0")
+
+    from yeto.rl.adapters.miles.models.chunked_full_parameter import MilesChunkedFullParameterAdapter
+
+    monkeypatch.setattr(MilesChunkedFullParameterAdapter, "initialize", classmethod(initialize))
+    recovering, joining = FakeClient(events=_no_donor_events(reason)), InitClient()
+    stubs.clients.extend([recovering, joining])
+    stream = MilesFullParameterRoleStream(config(tmp_path / "store", recover=True))
+    version_zero = (stored(0, 0, "v0"), stored(1, 0, "v1"))
+    monkeypatch.setattr(stream, "_wait_for_initial_fragments", lambda client, adapter, parts, local: version_zero)
+    asyncio.run(stream.initialize(FakeGroup()))
+
+    assert [kw["recover"] for kw in stubs.kwargs] == [True, False]
+    assert recovering.closed and not recovering.marked
+    assert stream.client is joining and stream.fragment_versions == (0, 0)
+    out = capsys.readouterr()
+    event_line = next(line for line in out.out.splitlines() if "rl_peer_recovery_no_donor" in line)
+    import json
+
+    event = json.loads(event_line.split("YETO_RL_EVENT ", 1)[1])
+    assert event["level"] == "warn" and event["fallback"] == "first_launch" and event["reason"] == reason
+    assert "peer recovery found no donor" in out.err
+
+
+def test_only_nothing_resent_for_want_of_a_donor_falls_back():
+    """A partial resend, or a syncer that is not training, stays a deterministic stop."""
+    from yeto.rl.engine import full_parameter_stream as fps
+
+    def check(reason, replayed=0, resent=()):
+        return fps._no_donor_nothing_resent(SimpleNamespace(path="degraded", replayed=replayed, reason=reason),
+                                            SimpleNamespace(resent=dict.fromkeys(resent)))
+
+    assert check("no healthy donor island")
+    assert not check("no healthy donor island", replayed=1, resent=[0])
+    assert not check("syncer is in finalization, not training")
+    assert not check(rp.INITIALIZATION_REASON)  # its own fallback, before this one
+    assert not fps._no_donor_nothing_resent(SimpleNamespace(path="peer", replayed=0, reason=""),
+                                            SimpleNamespace(resent={}))

@@ -1151,6 +1151,14 @@ class FullParameterRoleStream:
                       "first launch: the inner optimizer state starts fresh (not restored from a donor)",
                       file=sys.stderr, flush=True)
                 return False
+            if _no_donor_nothing_resent(outcome, island):
+                if heartbeat is not None:
+                    heartbeat.stop()
+                island.release()
+                client.close()
+                sink.release_all()
+                self._warn_no_donor(outcome)
+                return False
             client.mark_initial_cut_received()
             if sorted(island.resent) != list(range(count)):
                 raise RecoveryIncomplete(
@@ -1189,6 +1197,23 @@ class FullParameterRoleStream:
               f"{outcome.seconds:.1f}s; fragment versions {list(self.fragment_versions)}",
               file=sys.stderr, flush=True)
         return True
+
+    def _warn_no_donor(self, outcome) -> None:
+        """The recovery found no donor island and the syncer resent nothing (a single-island
+        fleet, or every other island gone, before the syncer holds a fragment to resend): the
+        island joins as on a first launch from the weights its trainer loaded (the checkpoint
+        or release its launch resumes from; none: the initial weights) with a fresh inner
+        optimizer state. Said once as a warn event (``rl_peer_recovery_no_donor``)."""
+        from yeto.breakers.events import print_event
+
+        detail = (f"{self.config.role} learner {self.config.learner_id}: peer recovery found no donor "
+                  f"({outcome.reason}) and the syncer resent no fragment; joining as on a first launch from the "
+                  "weights this trainer loaded (its launch's checkpoint / release, else the initial weights); the "
+                  "inner optimizer state starts fresh")
+        print(f"[yeto-peer-recovery] WARNING: {detail}", file=sys.stderr, flush=True)
+        print_event({"event": "rl_peer_recovery_no_donor", "level": "warn", "role": self.config.role,
+                     "learner_id": self.config.learner_id, "reason": str(outcome.reason)[:300],
+                     "fallback": "first_launch", "detail": detail, "time_unix": time.time()})
 
     async def serve_peer_snapshots(self) -> int:
         """Donor side, at a safe point (no optimizer step running): answer the
@@ -2482,3 +2507,14 @@ class FullParameterRoleStream:
                 continue
             self.adapter.release(cut)
             released.add(id(cut))
+
+
+def _no_donor_nothing_resent(outcome: Any, island: Any) -> bool:
+    """A degraded recovery for want of a donor (the syncer's "no healthy donor island" /
+    "no donor left ...") that resent no fragment: nothing to recover from the syncer, so the
+    island joins as on a first launch (``_warn_no_donor``) instead of stopping for good with
+    RecoveryIncomplete. A syncer that is not training ("syncer is in <phase>, not training",
+    finalization or the budget cutoff) or a partial resend still raises RecoveryIncomplete."""
+    reason = str(getattr(outcome, "reason", "") or "")
+    return (getattr(outcome, "path", None) == "degraded" and not island.resent
+            and (reason == "no healthy donor island" or reason.startswith("no donor left")))
