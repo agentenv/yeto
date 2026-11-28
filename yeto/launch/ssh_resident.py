@@ -204,6 +204,10 @@ class _Island:
     health_stamps: dict[int, tuple[str, int]] = field(default_factory=dict)
     owed_retries: dict[str, Any] = field(default_factory=dict)  # node -> its owed-stop retry thread
     on_line: Any = None  # node 0's line sink of every incarnation
+    # no spare nodes: a node whose health turned lost is not started on again until its health
+    # check passes; meanwhile the island waits (``waiting_spare``) with the spares' backoff
+    health_wait: dict[str, Any] = field(default_factory=dict)  # since (wall), next_check, wait_s, reason
+    wait_events: list[dict[str, Any]] = field(default_factory=list)  # island_waiting_spare for the fleet
 
 
 _RECHECK = object()  # _replace: a candidate is not health checked yet (check it outside the lock)
@@ -613,6 +617,8 @@ class SshIslandOps:
                 self.log(f"[launcher] {name}: incarnation {rec.incarnation} not confirmed stopped; "
                          "no new start this poll")
                 return None
+            if (rec.health_lost or rec.health_wait) and not self._health_cleared(rec):
+                return None  # a node judged lost by its health: never started on again in place
             nxt = 0 if rec.incarnation is None else rec.incarnation + 1
             try:
                 return self._launch(rec, nxt)
@@ -620,6 +626,70 @@ class SshIslandOps:
                 self.log(f"[launcher] {name}: start of incarnation {nxt} failed: {error}")
                 self._release(rec, nxt)
                 return None
+
+    def _health_cleared(self, rec: _Island) -> bool:
+        """An island without spare nodes whose failed incarnation lost a node to its health
+        check (``health_lost``): True once every such node's health check passes again now (the
+        relaunch then runs on the same nodes); else the island waits for a spare node
+        (``waiting_spare``, the spares' backoff 60 s .. 900 s, ``island_waiting_spare`` when the
+        wait starts or its reason changes and every hour), and past the longest wait
+        (:data:`~.island_spares.MAX_WAIT_S`) the relaunch is refused (RelaunchBlocked). A
+        plain crash (no health loss) never comes here: it is relaunched in place as before."""
+        from . import island_spares as isp  # noqa: PLC0415
+        from .fleet import RelaunchBlocked  # noqa: PLC0415
+
+        now, wall, w = self.clock(), self.wall(), rec.health_wait
+        if not rec.health_lost and w.get("ranks"):
+            rec.health_lost = {int(r): list(why) for r, why in w["ranks"].items()}
+        if w and now < float(w.get("next_check", 0.0)):
+            if wall - float(w.get("reported_at", wall)) >= isp.WAIT_REPORT_S:
+                w["reported_at"] = wall
+                self._wait_event(rec, w, wall)
+            return False
+        multi = len(rec.spec.nodes) > 1
+        env = dict(getattr(rec.spec, "env", None) or {})
+        bad = {}
+        for rank in sorted(rec.health_lost):
+            node = rec.spec.nodes[rank]
+            ok, why = isp.node_check(node, self.ops, multi=multi, env=env)
+            if not ok:
+                bad[node.name] = why
+        if not bad:
+            if w:
+                self.log(f"[launcher] {rec.name}: node health passes again on "
+                         f"{sorted(rec.spec.nodes[r].name for r in rec.health_lost)}: relaunched on the same nodes")
+            rec.health_wait = {}
+            return True
+        reason = "no spare node in the inventory; node health still bad: " + "; ".join(
+            f"{n}: {why}" for n, why in sorted(bad.items()))
+        since = float(w.get("since", wall))
+        waited = wall - since
+        if waited >= isp.MAX_WAIT_S:
+            why = (f"waited {waited:.0f} s for a spare node or the health of {sorted(bad)} (max "
+                   f"{isp.MAX_WAIT_S:.0f} s): {reason}; the island stops")
+            if not w.get("given_up"):
+                w["given_up"] = True
+                rec.wait_events.append({"kind": isp.WAITING_SPARE, "lost": sorted(bad), "reason": why[:500],
+                                        "elapsed_s": round(waited), "max_wait_s": isp.MAX_WAIT_S, "given_up": True})
+            raise RelaunchBlocked(why)
+        wait_s = isp.WAIT_FIRST_S if not w else min(isp.WAIT_MAX_S, max(float(w.get("wait_s", 1.0)), 1.0) * 2)
+        fresh = not w or reason != w.get("reason")
+        rec.health_wait = w = {"since": since, "next_check": now + wait_s, "wait_s": wait_s, "reason": reason,
+                               "lost": sorted(bad), "reported_at": wall if fresh else w.get("reported_at", wall),
+                               "ranks": {str(r): list(v) for r, v in rec.health_lost.items()}}
+        if fresh:
+            self._wait_event(rec, w, wall)
+        self.log(f"[launcher] {rec.name}: not relaunched on a node its health check judged lost ({reason}); "
+                 f"waiting for a spare node or the node's health, next check in {wait_s:.0f} s")
+        return False
+
+    @staticmethod
+    def _wait_event(rec: _Island, w: dict[str, Any], wall: float) -> None:
+        from . import island_spares as isp  # noqa: PLC0415
+
+        rec.wait_events.append({"kind": isp.WAITING_SPARE, "lost": list(w["lost"]), "reason": str(w["reason"])[:500],
+                                "elapsed_s": round(wall - float(w["since"])), "next_check_s": float(w["wait_s"]),
+                                "max_wait_s": isp.MAX_WAIT_S})
 
     def down(self, name: str) -> bool:
         """Release the island's current incarnation, and any earlier one not confirmed stopped
@@ -1354,14 +1424,17 @@ class SshIslandOps:
         """The island waits for a spare node (the controller does not give it up on its
         recover timeout meanwhile)."""
         rec = self.islands.get(name)
-        return bool(rec is not None and rec.spares is not None and rec.spares.waiting)
+        return bool(rec is not None and ((rec.spares is not None and rec.spares.waiting) or rec.health_wait))
 
     def island_events(self, name: str) -> list[dict[str, Any]]:
         """The island's spare-node events since the last call (``island_node_lost``, ...)."""
         rec = self.islands.get(name)
-        if rec is None or rec.spares is None:
+        if rec is None:
             return []
-        return rec.spares.take_events()  # its own lock: never waits for a relaunch in flight
+        waits, rec.wait_events = rec.wait_events, []  # no spare nodes: the health waits (_health_cleared)
+        if rec.spares is None:
+            return waits
+        return waits + rec.spares.take_events()  # its own lock: never waits for a relaunch in flight
 
     def spares_view(self, name: str) -> dict[str, Any] | None:
         """The island record's ``spares`` (None: an island without spare nodes)."""
