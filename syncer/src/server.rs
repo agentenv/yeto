@@ -1577,8 +1577,12 @@ fn round_grace(
     (grace, floor)
 }
 
-/// Upper bound of the carry-only window, as a fraction of the quorum timeout.
+/// Bound of the carry-only window without a step-time estimate, as a
+/// fraction of the quorum timeout.
 const CARRY_WINDOW_TIMEOUT_DIVISOR: u32 = 8;
+/// With a step-time estimate, the window is bounded by this many steps (and
+/// by half the quorum timeout).
+const CARRY_WINDOW_STEPS: f64 = 2.0;
 
 /// Window of a round whose quorum only the carried deltas of islands refused
 /// for their spent anchor reach while other expected islands may still
@@ -1587,19 +1591,25 @@ const CARRY_WINDOW_TIMEOUT_DIVISOR: u32 = 8;
 /// fragment's next round on every round of a lasting slow downlink. An
 /// on-time island answers a pull within about one of its steps, so the window
 /// is the larger of the round's grace, the learners' step time and the
-/// arrival-gap quantile. Without a step-time estimate there is no telling how
-/// long an on-time island takes (arrival gaps alone measure only the spread
-/// between pushes), so the window is the bound. The bound is an eighth of the
-/// quorum timeout: a round no one else answers still commits long before it
-/// would time out.
+/// arrival-gap quantile.
+///
+/// Its bound follows the step time: two steps (or the grace, if larger), and
+/// never more than half the quorum timeout, so a round no one else answers
+/// still commits well before it would time out. A fixed fraction of the
+/// timeout would not cover a step of several hundred seconds (K3.1). Without
+/// a step-time estimate there is no telling how long an on-time island takes
+/// (arrival gaps alone measure only the spread between pushes), so the window
+/// is an eighth of the quorum timeout.
 fn carry_only_window(
     cfg: &Config,
     grace: Duration,
     step_secs: Option<f64>,
     gaps: &ArrivalGaps,
 ) -> Duration {
-    let cap = Duration::from_secs(cfg.quorum_timeout_s) / CARRY_WINDOW_TIMEOUT_DIVISOR;
-    let Some(step) = step_secs else { return cap };
+    let timeout = Duration::from_secs(cfg.quorum_timeout_s);
+    let Some(step) = step_secs else { return timeout / CARRY_WINDOW_TIMEOUT_DIVISOR };
+    let step = step.max(0.0);
+    let cap = Duration::from_secs_f64(step * CARRY_WINDOW_STEPS).max(grace).min(timeout / 2);
     let quantile = if cfg.grace_arrival_quantile > 0.0 { cfg.grace_arrival_quantile } else { 0.9 };
     [Some(step), gaps.quantile(quantile)]
         .into_iter()
@@ -6109,10 +6119,18 @@ struct Round {
     /// again, so a quorum reached only through `carry_refused` need not wait
     /// for them (see `Round::others_settled`).
     refused_other: Vec<Member>,
-    /// Reconnects rebound in this round (`rebind_current_unanswered_rounds`):
-    /// (old generation, its replacement). A delta carried for the old
-    /// generation answers for the replacement once the replacement is refused
-    /// for the spent anchor, as it would have for the old generation.
+    /// Generations replaced in this round: (old generation, the generation
+    /// this round expects instead). Set when a reconnect rebinds the round
+    /// (`rebind_current_unanswered_rounds`) and when a delta of an older
+    /// generation is carried into a round that already expects a newer one
+    /// (`attach_carry`). A delta carried for the old generation counts for the
+    /// newer one only once the newer one is refused for the spent anchor, with
+    /// or without `carry_answers` (which makes a carry answer at once only for
+    /// the generation that pushed it: a newer generation may still answer from
+    /// a fresh anchor of its own).
+    /// It is kept across attempts, like `carried`: the carried deltas stay in
+    /// the round, and so does whom they answer for (a new attempt recaptures
+    /// current members, which are the newer generations).
     carry_heirs: Vec<(Member, Member)>,
     /// The armed grace window is the carry-only window (see
     /// `carry_only_window`): once the round reaches its quorum with own
@@ -6158,10 +6176,15 @@ impl Round {
     /// because their island was refused for the spent anchor.
     fn responders_with(&self, refused_carries: bool) -> Vec<&Member> {
         let mut responders: Vec<&Member> = self.pushes.keys().collect();
-        for (member, _push) in &self.carried {
-            let member = self.carry_heir(member);
-            let answers =
-                self.carry_answers || (refused_carries && self.carry_refused.contains(member));
+        for (carried, _push) in &self.carried {
+            let member = self.carry_heir(carried);
+            // `carry_answers` lets a carry answer for the generation that pushed
+            // it. For a newer generation it answers only once that generation is
+            // refused for the spent anchor: the newer generation may still
+            // answer from a fresh anchor of its own.
+            let inherited = member != carried;
+            let answers = (self.carry_answers && !inherited)
+                || (refused_carries && self.carry_refused.contains(member));
             if answers && self.expected_members.contains(member) && !responders.contains(&member) {
                 responders.push(member);
             }
@@ -7104,6 +7127,19 @@ fn attach_carry(
     }
     let mut push = push;
     push.release_wire();
+    // A delta of an older generation carried into a round that expects a newer
+    // one (it reconnected after the round's launch or rebind): the carry
+    // answers for the newer generation, as a rebind would have arranged.
+    let newer = round
+        .expected_members
+        .iter()
+        .find(|expected| expected.learner_id == member.learner_id && expected.generation > member.generation)
+        .copied();
+    if let Some(newer) = newer {
+        if !round.carry_heirs.iter().any(|(old, _new)| *old == member) {
+            round.carry_heirs.push((member, newer));
+        }
+    }
     round.carried.push((member, push));
     Ok(lag)
 }
@@ -14121,7 +14157,6 @@ mod tests {
             registry.groups.remove(&new);
             registry.register_group(test_group(newest), Instant::now()).unwrap();
         }
-        rounds[0].carry_refused.clear();
         assert_eq!(rebind_current_unanswered_rounds(&registry, &mut rounds, newest).len(), 1);
         assert!(!rounds[0].quorum_reached());
         assert!(!note_carry_refused(&mut rounds, old, &push)); // not expected any more
@@ -14129,6 +14164,62 @@ mod tests {
         assert!(rounds[0].quorum_reached() && rounds[0].responders() == vec![&newest]);
         // The carried delta itself keeps the generation that pushed it.
         assert_eq!(rounds[0].carried[0].0, old);
+    }
+
+    #[test]
+    fn a_carry_of_an_older_generation_attached_after_a_reconnect_answers_for_the_expected_generation() {
+        let (old, new) = (member(1, 1), member(1, 2));
+        // The round was launched (or rebound) for the new generation before the
+        // old generation's queued late delta was attached to it.
+        let mut round = test_round(vec![member(0, 1), new]);
+        round.quorum_size = 1;
+        assert_eq!(attach_carry(&mut round, old, test_push_for(1, 4), 1), Ok(1));
+        assert_eq!(round.carry_heirs, vec![(old, new)]);
+        assert!(!round.quorum_reached()); // nothing answers before the refusal
+        let mut push = test_push_for(1, 4);
+        push.global_step = round.t;
+        push.fragment_id = round.p as u32;
+        push.round_attempt = round.attempt;
+        let mut rounds = vec![round];
+        assert!(note_carry_refused(&mut rounds, new, &push));
+        assert!(rounds[0].quorum_reached() && rounds[0].responders() == vec![&new]);
+        // A second delta of the old generation does not map it twice.
+        assert_eq!(attach_carry(&mut rounds[0], old, test_push_for(1, 3), 2), Ok(2));
+        assert_eq!(rounds[0].carry_heirs, vec![(old, new)]);
+        // Its own expected generation, an unknown island, or a newer generation
+        // than the expected one: no mapping.
+        let mut round = test_round(vec![member(0, 1), old]);
+        assert_eq!(attach_carry(&mut round, old, test_push_for(1, 4), 1), Ok(1));
+        assert_eq!(attach_carry(&mut round, member(2, 1), test_push_for(2, 4), 1), Ok(1));
+        assert_eq!(attach_carry(&mut round, new, test_push_for(1, 4), 1), Ok(1));
+        assert!(round.carry_heirs.is_empty());
+    }
+
+    #[test]
+    fn with_carry_answers_round_a_newer_generation_is_answered_by_the_old_carry_only_once_refused() {
+        let (old, new) = (member(1, 1), member(1, 2));
+        let registry = Arc::new(Mutex::new(RegistryState::default()));
+        registry.lock().unwrap().register_group(test_group(new), Instant::now()).unwrap();
+        let mut rounds = vec![round_with_a_carry(old)];
+        rounds[0].carry_answers = true;
+        assert!(rounds[0].quorum_reached() && rounds[0].responders() == vec![&old]);
+        assert_eq!(rebind_current_unanswered_rounds(&registry, &mut rounds, new).len(), 1);
+        // The new generation may still answer from a fresh anchor: the old
+        // carry does not answer for it yet, flag or not ...
+        assert!(!rounds[0].quorum_reached());
+        // ... until it is refused for the spent anchor.
+        let mut push = test_push_for(1, 4);
+        push.global_step = 7;
+        assert!(note_carry_refused(&mut rounds, new, &push));
+        assert!(rounds[0].quorum_reached() && rounds[0].responders() == vec![&new]);
+        // The same for a carry attached after the reconnect.
+        let mut round = test_round(vec![member(0, 1), new]);
+        round.carry_answers = true;
+        round.quorum_size = 1;
+        assert_eq!(attach_carry(&mut round, old, test_push_for(1, 4), 1), Ok(1));
+        assert!(!round.quorum_reached());
+        assert!(round.answer_with_carry(new));
+        assert!(round.quorum_reached() && round.responders() == vec![&new]);
     }
 
     #[test]
@@ -14219,7 +14310,7 @@ mod tests {
     }
 
     #[test]
-    fn the_carry_window_is_the_others_expected_arrival_bounded_well_below_the_quorum_timeout() {
+    fn the_carry_window_is_the_others_expected_arrival_bounded_by_the_step_time_and_half_the_quorum_timeout() {
         let mut config = round_test_config(4);
         config.quorum_timeout_s = 80;
         let cap = Duration::from_secs(10);
@@ -14233,8 +14324,18 @@ mod tests {
         gaps.note(Duration::from_secs(3));
         assert_eq!(carry_only_window(&config, Duration::ZERO, Some(2.0), &gaps), Duration::from_secs(3));
         assert_eq!(carry_only_window(&config, Duration::from_secs(4), Some(2.0), &gaps), Duration::from_secs(4));
-        // Never past the bound.
-        assert_eq!(carry_only_window(&config, Duration::ZERO, Some(30.0), &gaps), cap);
+        // Bounded by two steps (or the grace) ...
+        assert_eq!(carry_only_window(&config, Duration::ZERO, Some(1.0), &gaps), Duration::from_secs(2));
+        assert_eq!(carry_only_window(&config, Duration::from_secs(3), Some(1.0), &gaps), Duration::from_secs(3));
+        // ... not by the no-estimate bound: a step longer than an eighth of the timeout is waited for ...
+        assert_eq!(carry_only_window(&config, Duration::ZERO, Some(30.0), &gaps), Duration::from_secs(30));
+        // ... up to half the quorum timeout.
+        assert_eq!(carry_only_window(&config, Duration::ZERO, Some(50.0), &gaps), Duration::from_secs(40));
+        assert_eq!(carry_only_window(&config, Duration::from_secs(70), Some(1.0), &gaps), Duration::from_secs(40));
+        // A K3.1-like step of 300 s at the default 900 s timeout.
+        config.quorum_timeout_s = 900;
+        assert_eq!(carry_only_window(&config, Duration::ZERO, Some(300.0), &gaps), Duration::from_secs(300));
+        config.quorum_timeout_s = 80;
         config.grace_arrival_quantile = 0.5;
         assert_eq!(carry_only_window(&config, Duration::ZERO, Some(0.5), &gaps), Duration::from_secs(1));
     }
@@ -15151,6 +15252,10 @@ mod tests {
         /// It stays silent: the round commits with the carry alone once the
         /// carry-only window (an eighth of the quorum timeout) has passed.
         Silent,
+        /// The islands take a step (4 s) longer than an eighth of the quorum
+        /// timeout (1 s of 8 s). The fast island answers 2 s after the slow one
+        /// was refused, within its step: the window waits for it.
+        AnswersWithinALongStep,
     }
 
     /// A late delta carried into a round spends its island's anchor, so the
@@ -15180,7 +15285,8 @@ mod tests {
         cfg.grace_ms = 0;
         cfg.grace_min_ms = 0;
         // The carry-only window is an eighth of it: 450 s, or 1 s when silent.
-        cfg.quorum_timeout_s = if other == OtherIsland::Silent { 8 } else { 3600 };
+        let short_timeout = matches!(other, OtherIsland::Silent | OtherIsland::AnswersWithinALongStep);
+        cfg.quorum_timeout_s = if short_timeout { 8 } else { 3600 };
         cfg.event_tape = Some(tape.clone());
         cfg.membership = crate::membership::MembershipConfig { max_learners: Some(2), ..Default::default() };
         let registry: Registry =
@@ -15237,6 +15343,18 @@ mod tests {
             }
         }
         let driver = async {
+            if other == OtherIsland::AnswersWithinALongStep {
+                // Both islands report one local step in 4 s (the step-time estimate). The
+                // pushes below report local step 10 again, which leaves it as it is.
+                for local_step in [9, 10] {
+                    if local_step == 10 {
+                        tokio::time::sleep(Duration::from_secs(4)).await;
+                    }
+                    for member in [fast, slow] {
+                        events.send(Event::Heartbeat { member, local_step }).await.unwrap();
+                    }
+                }
+            }
             // Step 1: the fast island answers and the round commits (version 1).
             tokio::time::timeout(Duration::from_secs(10), pulled(&mut fast_frames, 1)).await.unwrap();
             events.send(Event::Push { member: fast, push: push_of(0, 1, 0) }).await.unwrap();
@@ -15267,9 +15385,11 @@ mod tests {
                         }
                         record
                     }
-                    OtherIsland::AnswersOnTime => {
-                        // The round waits for the fast island (grace is zero, the window 450 s).
-                        tokio::time::sleep(Duration::from_millis(300)).await;
+                    OtherIsland::AnswersOnTime | OtherIsland::AnswersWithinALongStep => {
+                        // The round waits for the fast island (grace is zero; the window is
+                        // 450 s, or one 4 s step).
+                        let answer_after = if other == OtherIsland::AnswersOnTime { 300 } else { 2000 };
+                        tokio::time::sleep(Duration::from_millis(answer_after)).await;
                         assert_eq!(find_record(step), None, "step {step} did not wait for the fast island");
                         events.send(Event::Push { member: fast, push: push_of(0, step, step - 1) }).await.unwrap();
                         tokio::time::timeout(Duration::from_secs(10), record_of(step)).await.unwrap()
@@ -15277,7 +15397,8 @@ mod tests {
                 };
                 // The record lists own pushes as `responded` and the carried delta under
                 // `carried`, as with --carry-answers-round.
-                let responded = if other == OtherIsland::AnswersOnTime { "\"responded\":[0]," } else { "\"responded\":[]," };
+                let answered = matches!(other, OtherIsland::AnswersOnTime | OtherIsland::AnswersWithinALongStep);
+                let responded = if answered { "\"responded\":[0]," } else { "\"responded\":[]," };
                 for field in ["\"attempt\":1,", "\"expected\":[0,1],", responded, "\"carried\":[{\"id\":1,"] {
                     assert!(record.contains(field), "step {step}: {field} missing from {record}");
                 }
@@ -15302,6 +15423,11 @@ mod tests {
     #[tokio::test]
     async fn with_grace_at_zero_an_on_time_island_is_merged_by_its_own_round_on_every_round_of_a_slow_downlink() {
         carried_anchor_round(OtherIsland::AnswersOnTime).await;
+    }
+
+    #[tokio::test]
+    async fn the_carry_window_waits_for_an_on_time_island_whose_step_is_longer_than_an_eighth_of_the_quorum_timeout() {
+        carried_anchor_round(OtherIsland::AnswersWithinALongStep).await;
     }
 
     #[tokio::test]
