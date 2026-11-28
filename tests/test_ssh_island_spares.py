@@ -369,6 +369,31 @@ def test_without_spares_a_health_loss_waits_instead_of_relaunching_in_place(tmp_
     assert not ops.waiting_spare("isl")
 
 
+@pytest.mark.parametrize("max_wait,stops_after", [(300.0, True), (None, False)])
+def test_without_spares_the_health_wait_is_bounded_by_spare_max_wait_s(tmp_path, max_wait, stops_after):
+    """--spare-max-wait-s bounds the no-spare health wait as it bounds the wait for a spare;
+    unset, the default stays 24 h."""
+    cluster, clock = Cluster(NAMES), Clock()
+    ops = make_ops(tmp_path, cluster, clock=clock, wall=clock, health_every_s=0, spare_max_wait_s=max_wait)
+    ops.add("isl", islands_spec())
+    ops.start("isl")
+    cluster.sick.add("b300-2")
+    ops._node_health_lost(ops.islands["isl"], 2, ["XID 79 on GPU 3"], READING)
+    ops.job_status("isl", 0)
+    assert ops.relaunch(None, "isl") is None
+    (first,) = ops.island_events("isl")
+    assert first["max_wait_s"] == (max_wait or isp.MAX_WAIT_S)
+    clock.t += 1000  # past 300 s, far below 24 h
+    if stops_after:
+        with pytest.raises(RelaunchBlocked, match="--spare-max-wait-s"):
+            ops.relaunch(None, "isl")
+        (given_up,) = ops.island_events("isl")
+        assert given_up["given_up"] is True and given_up["max_wait_s"] == 300.0
+    else:
+        assert ops.relaunch(None, "isl") is None and ops.waiting_spare("isl")
+    assert cluster.count("start", 1) == 0
+
+
 def test_without_spares_a_plain_crash_still_relaunches_in_place(tmp_path):
     cluster = Cluster(NAMES)
     ops = make_ops(tmp_path, cluster, health_every_s=0)
@@ -982,3 +1007,18 @@ def test_yeto_cluster_release_node_runs_from_the_cluster_command(tmp_path, capsy
     with pytest.raises(SystemExit):
         usage.parse_args(["cluster", "--help"])
     assert "{probe,check,release-node}" in capsys.readouterr().out
+
+
+def test_the_launch_hands_spare_max_wait_s_to_the_island_ops(tmp_path, monkeypatch):
+    from yeto.launch import ssh_resident, trainer_provision
+
+    seen = {}
+
+    class Ops:
+        def __init__(self, **kw):
+            seen.update(kw)
+
+    monkeypatch.setattr(ssh_resident, "SshIslandOps", Ops)
+    args = SimpleNamespace(cluster_prefix="run1", spare_max_wait_s=600.0)
+    trainer_provision.start_resident_ssh(args, {}, [], {}, {}, None, {})
+    assert seen["spare_max_wait_s"] == 600.0

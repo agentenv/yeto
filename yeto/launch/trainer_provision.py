@@ -453,7 +453,8 @@ def start_resident_ssh(args, tasks, names, results, errors, events_dir, collecto
     ops = SshIslandOps(run_id=args.cluster_prefix, journal_dir=runs.run_dir(args.cluster_prefix) / RESIDENT_DIR,
                        events_dir=events_dir, sink_for=sink_for,
                        reattach_only=frozenset(getattr(args, "_reattach_only", ()) or ()),
-                       taken_over=frozenset(getattr(args, "_taken_over", ()) or ()))
+                       taken_over=frozenset(getattr(args, "_taken_over", ()) or ()),
+                       spare_max_wait_s=getattr(args, "spare_max_wait_s", None))
     for name in sorted(names):
         # an inventory with trainer-spare nodes: a lost node is replaced (island_spares); else None
         spares = spares_from_args(args, tasks[name], island_index=(island_index or {}).get(name),

@@ -228,8 +228,13 @@ class SshIslandOps:
                  unreachable_polls: int = UNREACHABLE_POLLS, max_refollows: int = MAX_REFOLLOWS,
                  log: Callable[[str], None] | None = None, wall: Callable[[], float] = time.time,
                  reattach_only: frozenset[str] | set[str] = frozenset(),
-                 taken_over: frozenset[str] | set[str] = frozenset()) -> None:
+                 taken_over: frozenset[str] | set[str] = frozenset(),
+                 spare_max_wait_s: float | None = None) -> None:
         self.run_id = str(run_id)
+        # --spare-max-wait-s: the longest wait of an island without spare nodes whose node its
+        # health check judged lost (None: island_spares.MAX_WAIT_S, 24 h; with spare nodes the
+        # island's IslandSpares.max_wait_s, from the same flag)
+        self.spare_max_wait_s = spare_max_wait_s
         # islands this launch may only reattach to (an on-site control plane took a moving or
         # stopping island over: its journal came from the store, its STOP is set): a start
         # that would release or launch an incarnation is refused (TAKEOVER_BLOCKED_MARKER)
@@ -633,12 +638,14 @@ class SshIslandOps:
         relaunch then runs on the same nodes); else the island waits for a spare node
         (``waiting_spare``, the spares' backoff 60 s .. 900 s, ``island_waiting_spare`` when the
         wait starts or its reason changes and every hour), and past the longest wait
-        (:data:`~.island_spares.MAX_WAIT_S`) the relaunch is refused (RelaunchBlocked). A
+        (``--spare-max-wait-s``, default :data:`~.island_spares.MAX_WAIT_S`) the relaunch is
+        refused (RelaunchBlocked). A
         plain crash (no health loss) never comes here: it is relaunched in place as before."""
         from . import island_spares as isp  # noqa: PLC0415
         from .fleet import RelaunchBlocked  # noqa: PLC0415
 
         now, wall, w = self.clock(), self.wall(), rec.health_wait
+        max_wait = float(isp.MAX_WAIT_S if self.spare_max_wait_s is None else self.spare_max_wait_s)
         if not rec.health_lost and w.get("ranks"):
             rec.health_lost = {int(r): list(why) for r, why in w["ranks"].items()}
         if w and now < float(w.get("next_check", 0.0)):
@@ -664,19 +671,19 @@ class SshIslandOps:
             f"{n}: {why}" for n, why in sorted(bad.items()))
         since = float(w.get("since", wall))
         waited = wall - since
-        if waited >= isp.MAX_WAIT_S:
+        if waited >= max_wait:
             why = (f"waited {waited:.0f} s for a spare node or the health of {sorted(bad)} (max "
-                   f"{isp.MAX_WAIT_S:.0f} s): {reason}; the island stops")
+                   f"{max_wait:.0f} s, --spare-max-wait-s): {reason}; the island stops")
             if not w.get("given_up"):
                 w["given_up"] = True
                 rec.wait_events.append({"kind": isp.WAITING_SPARE, "lost": sorted(bad), "reason": why[:500],
-                                        "elapsed_s": round(waited), "max_wait_s": isp.MAX_WAIT_S, "given_up": True})
+                                        "elapsed_s": round(waited), "max_wait_s": max_wait, "given_up": True})
             raise RelaunchBlocked(why)
         wait_s = isp.WAIT_FIRST_S if not w else min(isp.WAIT_MAX_S, max(float(w.get("wait_s", 1.0)), 1.0) * 2)
         fresh = not w or reason != w.get("reason")
         rec.health_wait = w = {"since": since, "next_check": now + wait_s, "wait_s": wait_s, "reason": reason,
                                "lost": sorted(bad), "reported_at": wall if fresh else w.get("reported_at", wall),
-                               "ranks": {str(r): list(v) for r, v in rec.health_lost.items()}}
+                               "ranks": {str(r): list(v) for r, v in rec.health_lost.items()}, "max_wait_s": max_wait}
         if fresh:
             self._wait_event(rec, w, wall)
         self.log(f"[launcher] {rec.name}: not relaunched on a node its health check judged lost ({reason}); "
@@ -689,7 +696,7 @@ class SshIslandOps:
 
         rec.wait_events.append({"kind": isp.WAITING_SPARE, "lost": list(w["lost"]), "reason": str(w["reason"])[:500],
                                 "elapsed_s": round(wall - float(w["since"])), "next_check_s": float(w["wait_s"]),
-                                "max_wait_s": isp.MAX_WAIT_S})
+                                "max_wait_s": float(w.get("max_wait_s", isp.MAX_WAIT_S))})
 
     def down(self, name: str) -> bool:
         """Release the island's current incarnation, and any earlier one not confirmed stopped
