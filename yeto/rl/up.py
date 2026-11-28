@@ -1402,7 +1402,16 @@ class Run:
             _log("preflight: an earlier trainer launch of this run exists: a start from the base would hit "
                  "the rounds its ledger recorded on the island volume (LedgerError); the trainer starts "
                  "with --rl-ledger-set-aside-before, which sets that ledger aside (ledger.before-<ts>)")
-        ok &= self._cmd(self.yeto("launch", *self.trainer_argv(), "--dry-run"), log="preflight.log") == 0
+        adopted = self.adoptable_trainer_launch()
+        if adopted is not None:
+            # this run up holds up.lock, so the earlier run up of this run on this host is gone
+            # (a control unit restarted with KillMode=process): its trainer launch still runs and
+            # is adopted (``_spawn``); its dry run would refuse the launch for that live worker
+            _log(f"preflight: the trainer launch of an earlier run up of this run still runs (PID {adopted}, "
+                 f"workers {', '.join(map(str, self._launch_workers()))}): adopted, its launch dry run skipped")
+            self.mark("trainer_launch_adopted", pid=adopted)
+        else:
+            ok &= self._cmd(self.yeto("launch", *self.trainer_argv(), "--dry-run"), log="preflight.log") == 0
         for argv in (self.cfg.get("preflight") or {}).get("commands") or ():
             ok &= self._cmd([os.path.expanduser(a) for a in argv], log="preflight.log") == 0
         self.write_breakers_resolved()
@@ -4109,6 +4118,35 @@ class Run:
         self._starvation_trip = (verdict.starved_s, cfg.stop_s)  # what a stop reports
         return verdict.reason if verdict.state == STOP else None
 
+    def _launch_workers(self) -> list[int]:
+        from yeto import runs  # noqa: PLC0415
+
+        return sorted(runs.worker_pids(self.trainer_launch_name()))
+
+    def adoptable_trainer_launch(self) -> int | None:
+        """The PID of the trainer launch an earlier ``run up`` of this run started on this host
+        (``state.json``'s ``procs.trainer``) when it still runs and every live ``yeto launch``
+        worker of the trainer's run name is its own (a child of it, or the worker its run record
+        names): a same-host continuation (a restarted control unit, ``KillMode=process``) that
+        :meth:`_spawn` adopts. Called under ``up.lock`` (no other run up of this run is alive on
+        this host; another host is fenced by the run store's control lock). None: nothing to
+        adopt, or a worker that is not this launch's (another run's ``yeto launch`` with the same
+        ``--cluster-prefix``): the launch dry run refuses that as before."""
+        from yeto import runs  # noqa: PLC0415
+
+        old = (self.state.get("procs") or {}).get("trainer")
+        if not isinstance(old, dict) or not old.get("pid") or not _alive(old["pid"]):
+            return None
+        pid = int(old["pid"])
+        workers = self._launch_workers()
+        if not workers:
+            return None
+        meta = runs.load_run(self.trainer_launch_name()) or {}
+        own = {int(meta["pid"])} if str(meta.get("pid") or "").isdigit() else set()
+        if all(w in own or _ppid(w) == pid for w in workers):
+            return pid
+        return None
+
     def trainer_launch_name(self) -> str:
         """The trainer launch's run name: its ``--cluster-prefix`` (``yeto launch`` names the
         run ``yeto`` without one). ``yeto down`` / the STOP flag / the worker check use it."""
@@ -4890,6 +4928,16 @@ def _parse_lock_holder(text: str) -> dict[str, Any]:
         return {"role": str(doc.get("role") or "up"), "pid": pid if isinstance(pid, int) else 0,
                 "start": doc.get("start")}
     return {"role": "up", "pid": int(text) if text.isdigit() else 0, "start": None}
+
+
+def _ppid(pid: int) -> int | None:
+    """The parent PID of ``pid`` (``ps``; None: unknown, e.g. it exited)."""
+    try:
+        out = subprocess.run(["ps", "-o", "ppid=", "-p", str(int(pid))], capture_output=True, text=True,
+                             timeout=10).stdout.strip()
+        return int(out) if out.isdigit() else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
 
 
 def _proc_start(pid: int) -> str | None:
