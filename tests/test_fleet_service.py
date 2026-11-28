@@ -28,14 +28,16 @@ SECRETS = {"YETO_ISLAND_HMAC_KEY": KEY, "YETO_RL_STORE_S3_ACCESS_KEY_ID": "onsit
 
 @pytest.fixture(autouse=True)
 def _env(monkeypatch, tmp_path):
+    import os
+
     from yeto import runs
 
+    # taken before the test's own variables: restored at the end as it was, also when a test
+    # called monkeypatch.undo() itself (the secrets set below would else outlive it)
+    before = dict(os.environ)
     for name, value in SECRETS.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setattr(runs, "RUNS_DIR", tmp_path / "runs")  # the run's STOP flag, if any
-    import os
-
-    before = dict(os.environ)
     yield
     os.environ.clear()  # the syncer service adds the run config's env to its own: not to the next test's
     os.environ.update(before)
