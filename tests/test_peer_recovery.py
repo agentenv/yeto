@@ -20,6 +20,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from free_ports import free_port  # noqa: F401 - imported from here by other real-syncer tests
 from process_groups import group_popen
 from syncer_build import build_syncer
 from syncer_port import bound_port
