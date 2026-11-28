@@ -71,6 +71,11 @@ def _weight(c_steps, c_tokens):
 
 
 def test_late_push_is_merged_once_into_the_next_round_of_its_fragment(make_rig):
+    """With no grace (0 ms, as an adaptive grace shrunk to zero), round 3's quorum is
+    reached only by the refused island's carried delta while island 0 may still answer:
+    the round waits for island 0 (the carry-only window) and merges its on-time answer
+    with the carried delta, the merge of main. Island 0's delta is not pushed into the
+    fragment's next round."""
     rig = make_rig(2, *ASYNC_K1, "--rl-sync-grace-ms", "0", total_steps=6)
     assert "--quorum 1" in rig.command and "--max-base-lag 2" in rig.command
     initial = _initial(rig.layout)
@@ -88,27 +93,25 @@ def test_late_push_is_merged_once_into_the_next_round_of_its_fragment(make_rig):
     _check(rig.bcast(0, 1, 2), ref.step(1, [d1[0]], [1.0]))
 
     # Round 3 (fragment 0, base 1). Island 1 answers from its old anchor 0
-    # again: that anchor already gave the carried delta, so it is refused. The
-    # carried delta is then island 1's answer, and with no grace (0 ms) round 3
-    # commits with it at once (before this change it waited for island 0).
+    # again: that anchor already gave the carried delta, so it is refused, and
+    # the carried delta answers for island 1. Island 0 has not answered yet, so
+    # the round waits for it (no step-time estimate: the window is an eighth of
+    # the 900 s quorum timeout).
     rig.push(1, 3, d[2], base=0, c_steps=3, c_tokens=9)
-    _check(rig.bcast(0, 0, 3), ref.step(0, [d[1]], [_weight(2, 6)]))
-    # Island 0's answer to round 3 is now late: carried into round 5, the
-    # fragment's next round, with island 0's own push for it.
+    with pytest.raises(TimeoutError):
+        rig.bcast(0, 0, 3, timeout=0.5)
     rig.push(0, 3, d[3], base=1, c_steps=1, c_tokens=4)
+    _check(rig.bcast(0, 0, 3), ref.step(0, [d[3], d[1]], [_weight(1, 4), _weight(2, 6)]))
     rig.push(0, 4, d1[1], base=1)
     _check(rig.bcast(0, 1, 4), ref.step(1, [d1[1]], [1.0]))
-    rig.push(0, 5, d[4], base=2, c_steps=1, c_tokens=4)
+    rig.push(0, 5, d[4], base=3, c_steps=1, c_tokens=4)
+    _check(rig.bcast(0, 0, 5), ref.step(0, [d[4]], [1.0]))
     records = _records_through(rig, 5)
-    (late,) = records[5]["carried"]
-    assert (late["id"], late["missed_step"], late["base_version"], late["lag"]) == (0, 3, 1, 2)
-    (own,) = records[5]["responders"]
-    _check(rig.bcast(0, 0, 5), ref.step(0, [d[4], d[3]], [own["weight"], late["weight"]]))
 
-    assert records[3]["responders"] == [] and records[3]["attempt"] == 1
+    assert [r["id"] for r in records[3]["responders"]] == [0] and records[3]["attempt"] == 1
     (carried,) = records[3]["carried"]
     assert (carried["id"], carried["missed_step"], carried["base_version"], carried["lag"]) == (1, 1, 0, 1)
-    assert "carried" not in records[1] and "carried" not in records[2] and "carried" not in records[4]
+    assert all("carried" not in records[t] for t in (1, 2, 4, 5))
     assert not [r for r in _tape(rig) if r.get("kind") == "round_attempt_timeout"]
 
 
@@ -147,9 +150,12 @@ def test_within_the_grace_window_a_refused_islands_round_still_takes_the_others_
 def test_a_round_only_a_refused_island_can_answer_commits_with_its_carried_delta(make_rig, roles):
     """The slow-downlink stall, on the launcher-built syncer of the decoupled preset and of
     a follow-trainer launch (whose trainers push): island 1's late delta is carried into
-    round 3, its answer from the spent anchor is refused, and island 0 does not answer
-    round 3 at all. Round 3 commits with the carried delta in attempt 1; before this change
-    it waited for island 0 or the quorum timeout, and every later round behind it."""
+    round 3, and its answer from the spent anchor is refused. Island 0's push for round 3
+    was refused too (a base ahead of the round's). Nobody else can answer, so round 3
+    commits with the carried delta at once, in attempt 1 (the carry-only window would be
+    an eighth of the 900 s quorum timeout). Before #936 it waited for the quorum timeout,
+    and every later round behind it. (A silent island 0, which the round waits for until
+    the window ends, is covered by the scheduler tests.)"""
     rig = make_rig(2, *ASYNC_K1, "--rl-sync-grace-ms", "0", *roles, total_steps=4)
     initial = _initial(rig.layout)
     rig.start(initial)
@@ -161,6 +167,7 @@ def test_a_round_only_a_refused_island_can_answer_commits_with_its_carried_delta
     d1 = _deltas(rig.layout, 1, 8, 1)[0]
     rig.push(0, 2, d1, base=0)
     _check(rig.bcast(0, 1, 2), ref.step(1, [d1], [1.0]))
+    rig.push(0, 3, d[2], base=2)  # refused: a base ahead of round 3's
     rig.push(1, 3, d[2], base=0, c_steps=3, c_tokens=9)  # refused: anchor 0 is spent
     _check(rig.bcast(1, 0, 3), ref.step(0, [d[1]], [_weight(2, 6)]))  # island 1 gets version 3 too
     records = _records_through(rig, 3)

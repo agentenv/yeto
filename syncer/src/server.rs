@@ -1577,6 +1577,38 @@ fn round_grace(
     (grace, floor)
 }
 
+/// Upper bound of the carry-only window, as a fraction of the quorum timeout.
+const CARRY_WINDOW_TIMEOUT_DIVISOR: u32 = 8;
+
+/// Window of a round whose quorum only the carried deltas of islands refused
+/// for their spent anchor reach while other expected islands may still
+/// answer (`Round::carry_only_quorum`). With an adaptive grace shrunk to zero,
+/// committing at once would push the other islands' on-time deltas into the
+/// fragment's next round on every round of a lasting slow downlink. An
+/// on-time island answers a pull within about one of its steps, so the window
+/// is the larger of the round's grace, the learners' step time and the
+/// arrival-gap quantile. Without a step-time estimate there is no telling how
+/// long an on-time island takes (arrival gaps alone measure only the spread
+/// between pushes), so the window is the bound. The bound is an eighth of the
+/// quorum timeout: a round no one else answers still commits long before it
+/// would time out.
+fn carry_only_window(
+    cfg: &Config,
+    grace: Duration,
+    step_secs: Option<f64>,
+    gaps: &ArrivalGaps,
+) -> Duration {
+    let cap = Duration::from_secs(cfg.quorum_timeout_s) / CARRY_WINDOW_TIMEOUT_DIVISOR;
+    let Some(step) = step_secs else { return cap };
+    let quantile = if cfg.grace_arrival_quantile > 0.0 { cfg.grace_arrival_quantile } else { 0.9 };
+    [Some(step), gaps.quantile(quantile)]
+        .into_iter()
+        .flatten()
+        .map(|secs| Duration::from_secs_f64(secs.max(0.0)))
+        .fold(grace, Duration::max)
+        .min(cap)
+}
+
 /// `--checkpoint-on-start`: write the checkpoint before the first round.
 /// Without it the first rounds (16 at ~860 s per write on the 120B run) have
 /// no checkpoint, and a restart then loses the INIT and every merge so far.
@@ -4704,6 +4736,9 @@ async fn scheduler(
                 carry_answers: cfg.carry_answers_round,
                 refused_ahead: Vec::new(),
                 carry_refused: Vec::new(),
+                refused_other: Vec::new(),
+                carry_heirs: Vec::new(),
+                carry_window: false,
                 deadline_merge: dynamic && !fixed_roster,
                 excused,
             });
@@ -4717,12 +4752,22 @@ async fn scheduler(
 
         // Arm the grace window of any round that just reached quorum.
         for r in inflight.iter_mut() {
-            if r.grace_deadline.is_none() && r.quorum_reached() {
+            if r.grace_to_arm() {
                 let step_secs = step_rates.max_step_secs_for(&r.expected_members);
                 let quorum_secs = r.started.elapsed().as_secs_f64();
                 let terminal = is_terminal_round(&schedule, r.t, cfg.total_steps);
-                let (grace, floor) =
+                let (mut grace, floor) =
                     round_grace(&cfg, terminal, step_secs, quorum_secs, last_sync_secs, &arrival_gaps);
+                r.carry_window = r.carry_only_quorum();
+                if r.carry_window {
+                    grace = carry_only_window(&cfg, grace, step_secs, &arrival_gaps);
+                    info!(
+                        step = r.t,
+                        fragment = r.p,
+                        window_ms = grace.as_millis() as u64,
+                        "quorum reached only by a refused island's carried delta; waiting for the others"
+                    );
+                }
                 if r.pushes.len() < r.expected_members.len() {
                     info!(
                         step = r.t,
@@ -6058,6 +6103,21 @@ struct Round {
     /// `carry_answers`): otherwise a round only they can answer would wait
     /// for the quorum timeout, and its new attempt would refuse them again.
     carry_refused: Vec<Member>,
+    /// Expected islands whose own push for this attempt was refused for any
+    /// other reason (a stale base, a spent anchor with no carry in this
+    /// round). They answered this attempt's pull and will not push for it
+    /// again, so a quorum reached only through `carry_refused` need not wait
+    /// for them (see `Round::others_settled`).
+    refused_other: Vec<Member>,
+    /// Reconnects rebound in this round (`rebind_current_unanswered_rounds`):
+    /// (old generation, its replacement). A delta carried for the old
+    /// generation answers for the replacement once the replacement is refused
+    /// for the spent anchor, as it would have for the old generation.
+    carry_heirs: Vec<(Member, Member)>,
+    /// The armed grace window is the carry-only window (see
+    /// `carry_only_window`): once the round reaches its quorum with own
+    /// pushes, the window is armed again as an ordinary grace window.
+    carry_window: bool,
     /// Expected islands whose push for this attempt was refused as
     /// `FutureBase`: its base is ahead of this round's, which happens only
     /// after the syncer resumed from a checkpoint older than the islands'
@@ -6082,14 +6142,66 @@ impl Round {
     /// `carry_answers`, expected islands whose late delta of an earlier
     /// round was carried into it (see `Config::carry_answers_round`).
     fn responders(&self) -> Vec<&Member> {
+        self.responders_with(true)
+    }
+
+    /// The island a delta carried for `member` answers for: `member`, or the
+    /// generation that replaced it in this round.
+    fn carry_heir<'a>(&'a self, member: &'a Member) -> &'a Member {
+        self.carry_heirs
+            .iter()
+            .find(|(old, _new)| old == member)
+            .map_or(member, |(_old, new)| new)
+    }
+
+    /// `responders()`, with or without the carried deltas that answer only
+    /// because their island was refused for the spent anchor.
+    fn responders_with(&self, refused_carries: bool) -> Vec<&Member> {
         let mut responders: Vec<&Member> = self.pushes.keys().collect();
         for (member, _push) in &self.carried {
-            let answers = self.carry_answers || self.carry_refused.contains(member);
+            let member = self.carry_heir(member);
+            let answers =
+                self.carry_answers || (refused_carries && self.carry_refused.contains(member));
             if answers && self.expected_members.contains(member) && !responders.contains(&member) {
                 responders.push(member);
             }
         }
         responders
+    }
+
+    /// The quorum is reached, but only through deltas that answer for islands
+    /// refused for their spent anchor (`carry_refused`).
+    fn carry_only_quorum(&self) -> bool {
+        self.quorum_reached() && !self.quorum_reached_by(self.responders_with(false))
+    }
+
+    /// Every other expected island has already settled this attempt: it
+    /// pushed, was refused, or is excused. (An island that left is no longer
+    /// expected.) Nobody else can still answer, so waiting is pointless.
+    fn others_settled(&self) -> bool {
+        self.expected_members.iter().all(|member| {
+            self.carry_refused.contains(member)
+                || self.pushes.contains_key(member)
+                || self.refused_other.contains(member)
+                || self.refused_ahead.contains(member)
+                || self.excused.contains(member)
+        })
+    }
+
+    /// The round reached its quorum and its grace window is to be armed: it
+    /// has none yet, or it has the carry-only window and own pushes now reach
+    /// the quorum (that window then gives way to an ordinary grace window).
+    fn grace_to_arm(&self) -> bool {
+        let rearm = self.carry_window && !self.carry_only_quorum();
+        (self.grace_deadline.is_none() || rearm) && self.quorum_reached()
+    }
+
+    /// `member`'s own push for this attempt was refused (not for the spent
+    /// anchor of a delta carried here).
+    fn note_refused(&mut self, member: Member) {
+        if self.expected_members.contains(&member) && !self.refused_other.contains(&member) {
+            self.refused_other.push(member);
+        }
     }
 
     /// A new attempt: the answers of the last one are dropped (own pushes, the
@@ -6099,13 +6211,15 @@ impl Round {
         self.pushes.clear();
         self.refused_ahead.clear();
         self.carry_refused.clear();
+        self.refused_other.clear();
+        self.carry_window = false;
     }
 
     /// `member`'s push for this round was refused as `anchor_reused`: when a
     /// delta of this member (this generation) is carried into this round, it
     /// answers for them (`carry_refused`). Returns true when it does.
     fn answer_with_carry(&mut self, member: Member) -> bool {
-        if !self.carried.iter().any(|(carried, _push)| *carried == member) {
+        if !self.carried.iter().any(|(carried, _push)| *self.carry_heir(carried) == member) {
             return false;
         }
         if !self.carry_refused.contains(&member) {
@@ -6115,7 +6229,10 @@ impl Round {
     }
 
     fn quorum_reached(&self) -> bool {
-        let responders = self.responders();
+        self.quorum_reached_by(self.responders())
+    }
+
+    fn quorum_reached_by(&self, responders: Vec<&Member>) -> bool {
         if self.excused.is_empty() {
             return match &self.capacity_quorum {
                 Some(quorum) => quorum.reached(&self.expected_members, responders),
@@ -6287,6 +6404,12 @@ fn round_action(round: &Round, now: Instant) -> RoundAction {
             .all(|member| round.refused_ahead.contains(member))
     {
         return RoundAction::Restart;
+    }
+    // A quorum only refused islands' carried deltas reach: when every other
+    // expected island has settled this attempt, nobody else can answer, so
+    // the round commits now (no grace, no carry window).
+    if round.carry_only_quorum() && round.others_settled() {
+        return RoundAction::Complete;
     }
     if round.quorum_reached() {
         return match round.grace_deadline {
@@ -6485,6 +6608,12 @@ fn rebind_current_unanswered_rounds(
 
         let old_generation = expected.generation;
         round.expected_members[expected_index] = replacement;
+        for (_old, heir) in round.carry_heirs.iter_mut().filter(|(_old, heir)| *heir == expected) {
+            *heir = replacement;
+        }
+        if round.carried.iter().any(|(carried, _push)| *carried == expected) {
+            round.carry_heirs.push((expected, replacement));
+        }
         round.expected_members.sort_unstable();
         repulls.push(ReboundPull {
             t: round.t,
@@ -6707,8 +6836,11 @@ fn route_push(
         // the slot; so does a round with an exact fold, whose order and
         // weights were fixed for the full expected roster. A streaming fold
         // normalises over whatever it folded, so it may close without it.
-        if !fixed_roster && !matches!(round.fold, Some(RoundFold::Exact(_))) {
-            round.forget_unanswered(member);
+        if !fixed_roster {
+            round.note_refused(member);
+            if !matches!(round.fold, Some(RoundFold::Exact(_))) {
+                round.forget_unanswered(member);
+            }
         }
         return PushDisposition::StaleBase;
     }
@@ -6898,7 +7030,13 @@ fn note_carry_refused(rounds: &mut [Round], member: Member, push: &Push) -> bool
         .find(|round| {
             round.t == push.global_step && round.p == push.fragment_id as usize && round.attempt == push.round_attempt
         })
-        .is_some_and(|round| round.answer_with_carry(member))
+        .is_some_and(|round| {
+            let answered = round.answer_with_carry(member);
+            if !answered {
+                round.note_refused(member);
+            }
+            answered
+        })
 }
 
 /// Log (and with dynamic membership, tape) the outcome of a late push.
@@ -11270,6 +11408,9 @@ mod tests {
             carry_answers: false,
             refused_ahead: Vec::new(),
             carry_refused: Vec::new(),
+            refused_other: Vec::new(),
+            carry_heirs: Vec::new(),
+            carry_window: false,
             deadline_merge: false,
             excused: Vec::new(),
             pushes: HashMap::from([(
@@ -11359,6 +11500,9 @@ mod tests {
             carry_answers: false,
             refused_ahead: Vec::new(),
             carry_refused: Vec::new(),
+            refused_other: Vec::new(),
+            carry_heirs: Vec::new(),
+            carry_window: false,
             deadline_merge: false,
             excused: Vec::new(),
             pushes: HashMap::from([(
@@ -11429,6 +11573,9 @@ mod tests {
             carry_answers: false,
             refused_ahead: Vec::new(),
             carry_refused: Vec::new(),
+            refused_other: Vec::new(),
+            carry_heirs: Vec::new(),
+            carry_window: false,
             deadline_merge: false,
             excused: Vec::new(),
             pushes,
@@ -13933,6 +14080,166 @@ mod tests {
     }
 
     #[test]
+    fn a_carry_answer_stops_counting_once_its_island_is_no_longer_expected() {
+        // Forgotten (lease, LEAVE) after it was refused for the spent anchor.
+        let slow = member(1, 1);
+        let mut round = round_with_a_carry(slow);
+        assert!(round.answer_with_carry(slow) && round.quorum_reached());
+        assert!(round.forget_unanswered(slow));
+        assert!(!round.quorum_reached() && round.responders().is_empty());
+        // Rebound to a new generation: the old generation's answer does not
+        // count for the new one, which has not been refused yet.
+        let old = member(1, 1);
+        let new = member(1, 2);
+        let registry = Arc::new(Mutex::new(RegistryState::default()));
+        registry.lock().unwrap().register_group(test_group(new), Instant::now()).unwrap();
+        let mut rounds = vec![round_with_a_carry(old)];
+        assert!(rounds[0].answer_with_carry(old) && rounds[0].quorum_reached());
+        assert_eq!(rebind_current_unanswered_rounds(&registry, &mut rounds, new).len(), 1);
+        assert!(!rounds[0].quorum_reached() && rounds[0].responders().is_empty());
+    }
+
+    #[test]
+    fn a_rebound_generation_refused_for_the_spent_anchor_answers_with_the_old_generations_carry() {
+        let old = member(1, 1);
+        let new = member(1, 2);
+        let newest = member(1, 3);
+        let registry = Arc::new(Mutex::new(RegistryState::default()));
+        registry.lock().unwrap().register_group(test_group(new), Instant::now()).unwrap();
+        let mut rounds = vec![round_with_a_carry(old)];
+        assert_eq!(rebind_current_unanswered_rounds(&registry, &mut rounds, new).len(), 1);
+        assert_eq!(rounds[0].expected_members, vec![member(0, 1), new]);
+        assert!(!rounds[0].quorum_reached()); // nothing answers before the refusal
+        let mut push = test_push_for(1, 4);
+        push.global_step = 7;
+        assert!(note_carry_refused(&mut rounds, new, &push));
+        assert!(rounds[0].quorum_reached() && rounds[0].responders() == vec![&new]);
+        // A second reconnect hands the carry on again; the refusal of the
+        // generation before does not answer for the newest one.
+        {
+            let mut registry = registry.lock().unwrap();
+            registry.groups.remove(&new);
+            registry.register_group(test_group(newest), Instant::now()).unwrap();
+        }
+        rounds[0].carry_refused.clear();
+        assert_eq!(rebind_current_unanswered_rounds(&registry, &mut rounds, newest).len(), 1);
+        assert!(!rounds[0].quorum_reached());
+        assert!(!note_carry_refused(&mut rounds, old, &push)); // not expected any more
+        assert!(note_carry_refused(&mut rounds, newest, &push));
+        assert!(rounds[0].quorum_reached() && rounds[0].responders() == vec![&newest]);
+        // The carried delta itself keeps the generation that pushed it.
+        assert_eq!(rounds[0].carried[0].0, old);
+    }
+
+    #[test]
+    fn a_carry_only_quorum_commits_at_once_only_when_every_other_island_settled_the_attempt() {
+        let (fast, slow, third) = (member(0, 1), member(1, 1), member(2, 1));
+        let waiting = |members: Vec<Member>| {
+            let mut round = test_round(members);
+            round.quorum_size = 1;
+            round.quorum_deadline = Instant::now() + Duration::from_secs(3600);
+            round.grace_deadline = Some(Instant::now() + Duration::from_secs(3600)); // the carry window
+            assert_eq!(attach_carry(&mut round, slow, test_push_for(1, 4), 1), Ok(1));
+            assert!(round.answer_with_carry(slow));
+            assert!(round.carry_only_quorum());
+            round
+        };
+        // The fast island may still answer: wait (for the carry window).
+        let round = waiting(vec![fast, slow]);
+        assert!(!round.others_settled());
+        assert_eq!(round_action(&round, Instant::now()), RoundAction::Wait);
+        // It was refused, refused as ahead, or excused: commit now.
+        let mut refused = waiting(vec![fast, slow]);
+        refused.note_refused(fast);
+        let mut ahead = waiting(vec![fast, slow]);
+        ahead.refused_ahead.push(fast);
+        let mut excused = waiting(vec![fast, slow]);
+        excused.excused.push(fast);
+        for round in [&refused, &ahead, &excused] {
+            assert!(round.others_settled());
+            assert_eq!(round_action(round, Instant::now()), RoundAction::Complete);
+        }
+        // A third island still unsettled keeps it waiting.
+        let mut three = waiting(vec![fast, slow, third]);
+        three.note_refused(fast);
+        assert!(!three.others_settled());
+        assert_eq!(round_action(&three, Instant::now()), RoundAction::Wait);
+        // A refusal of an island the round does not expect settles nothing.
+        let mut stranger = waiting(vec![fast, slow]);
+        stranger.note_refused(third);
+        assert!(stranger.refused_other.is_empty() && !stranger.others_settled());
+        // An own push reaches the quorum: not carry-only, ordinary grace applies.
+        let mut own = waiting(vec![fast, slow, third]);
+        own.pushes.insert(fast, test_push_for(0, 5));
+        assert!(!own.carry_only_quorum());
+        assert_eq!(round_action(&own, Instant::now()), RoundAction::Wait);
+        // A new attempt drops the refusals.
+        refused.clear_attempt_answers();
+        assert!(refused.refused_other.is_empty());
+    }
+
+    #[test]
+    fn a_refused_push_without_a_carry_in_its_round_settles_its_island_for_that_attempt() {
+        let (fast, slow) = (member(0, 1), member(1, 1));
+        let mut rounds = vec![round_with_a_carry(slow)];
+        let mut push = test_push_for(0, 4);
+        push.global_step = 7;
+        assert!(!note_carry_refused(&mut rounds, fast, &push));
+        assert_eq!(rounds[0].refused_other, vec![fast]);
+        assert!(rounds[0].carry_refused.is_empty() && !rounds[0].quorum_reached());
+        // A stale base is a refusal too (its slot is released as well).
+        let mut round = test_round(vec![fast, slow]);
+        round.base_version = 9;
+        let mut rounds = vec![round];
+        let mut stale = test_push_for(0, 4);
+        stale.global_step = rounds[0].t;
+        stale.fragment_id = rounds[0].p as u32;
+        stale.round_attempt = rounds[0].attempt;
+        assert_eq!(route_push(&mut rounds, fast, stale, Some(2), false), PushDisposition::StaleBase);
+        assert_eq!(rounds[0].refused_other, vec![fast]);
+    }
+
+    #[test]
+    fn the_carry_window_gives_way_to_an_ordinary_grace_window_once_own_pushes_reach_the_quorum() {
+        let (fast, slow, third) = (member(0, 1), member(1, 1), member(2, 1));
+        let mut round = test_round(vec![fast, slow, third]);
+        round.quorum_size = 1;
+        assert_eq!(attach_carry(&mut round, slow, test_push_for(1, 4), 1), Ok(1));
+        assert!(!round.grace_to_arm()); // no quorum yet
+        assert!(round.answer_with_carry(slow));
+        assert!(round.grace_to_arm());
+        round.grace_deadline = Some(Instant::now() + Duration::from_secs(450));
+        round.carry_window = true;
+        assert!(!round.grace_to_arm()); // still carry-only: the window stands
+        round.pushes.insert(fast, test_push_for(0, 5));
+        assert!(round.grace_to_arm());
+        // An ordinary grace window is not armed twice.
+        round.carry_window = false;
+        assert!(!round.grace_to_arm());
+    }
+
+    #[test]
+    fn the_carry_window_is_the_others_expected_arrival_bounded_well_below_the_quorum_timeout() {
+        let mut config = round_test_config(4);
+        config.quorum_timeout_s = 80;
+        let cap = Duration::from_secs(10);
+        let mut gaps = ArrivalGaps::default();
+        // No step-time estimate: the bound, whatever the gaps or the grace.
+        assert_eq!(carry_only_window(&config, Duration::ZERO, None, &gaps), cap);
+        gaps.note(Duration::from_secs(1));
+        assert_eq!(carry_only_window(&config, Duration::ZERO, None, &gaps), cap);
+        // The largest of the grace, the step time and the gap quantile.
+        assert_eq!(carry_only_window(&config, Duration::ZERO, Some(2.0), &gaps), Duration::from_secs(2));
+        gaps.note(Duration::from_secs(3));
+        assert_eq!(carry_only_window(&config, Duration::ZERO, Some(2.0), &gaps), Duration::from_secs(3));
+        assert_eq!(carry_only_window(&config, Duration::from_secs(4), Some(2.0), &gaps), Duration::from_secs(4));
+        // Never past the bound.
+        assert_eq!(carry_only_window(&config, Duration::ZERO, Some(30.0), &gaps), cap);
+        config.grace_arrival_quantile = 0.5;
+        assert_eq!(carry_only_window(&config, Duration::ZERO, Some(0.5), &gaps), Duration::from_secs(1));
+    }
+
+    #[test]
     fn a_new_attempt_drops_the_carry_answers_of_the_last_one() {
         let slow = member(1, 1);
         let mut round = round_with_a_carry(slow);
@@ -14130,6 +14437,9 @@ mod tests {
             carry_answers: false,
             refused_ahead: Vec::new(),
             carry_refused: Vec::new(),
+            refused_other: Vec::new(),
+            carry_heirs: Vec::new(),
+            carry_window: false,
             deadline_merge: false,
             excused: Vec::new(),
             pushes: HashMap::new(),
@@ -14828,15 +15138,31 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
+    /// How the other island behaves in a round only the slow island's carried
+    /// delta answers (see `carried_anchor_round`).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum OtherIsland {
+        /// It already settled the attempt: its push was refused (a base ahead
+        /// of the round's). Nobody else can answer, so the round commits at once.
+        Refused,
+        /// It answers on time, after the slow island was refused, for several
+        /// rounds of a lasting slow downlink with the grace adapted to zero.
+        AnswersOnTime,
+        /// It stays silent: the round commits with the carry alone once the
+        /// carry-only window (an eighth of the quorum timeout) has passed.
+        Silent,
+    }
+
     /// A late delta carried into a round spends its island's anchor, so the
     /// island's own answer to that round, from the same anchor (it has not
     /// received the newer version yet), is refused as `anchor_reused`. The
-    /// carried delta is then that island's answer: the round commits with it
-    /// instead of waiting for another island or the quorum timeout (the
-    /// slow-downlink stall: the only island that could answer was the one
-    /// refused, and a new attempt is refused the same way).
-    #[tokio::test]
-    async fn a_carried_delta_answers_the_round_its_island_is_refused_in_for_a_spent_anchor() {
+    /// carried delta then answers for that island (the slow-downlink stall:
+    /// before, such a round waited for the quorum timeout and its new attempt
+    /// was refused the same way). Whether the round commits at once depends on
+    /// the other island (`OtherIsland`). The grace window is zero throughout
+    /// (`--grace-ms 0`, as an adaptive grace shrunk to zero), and no push
+    /// advances its local step, so no step-time estimate exists.
+    async fn carried_anchor_round(other: OtherIsland) {
         let layout = Layout {
             fragments: vec![crate::state::FragmentInfo {
                 merge_mode: crate::state::MERGE_AVG,
@@ -14844,14 +15170,17 @@ mod tests {
                 tensor_shapes: None,
             }],
         };
-        let directory = unique_test_directory("carried-anchor-answers");
+        let directory = unique_test_directory(&format!("carried-anchor-{other:?}"));
         let tape = directory.join("tape.jsonl");
-        let mut cfg = round_test_config(4);
+        let mut cfg = round_test_config(8);
         cfg.learners = 1;
         cfg.quorum = 1;
         cfg.max_base_lag = Some(1);
         cfg.carry_answers_round = false; // the async default: carries stay outside quorum
-        cfg.quorum_timeout_s = 3600;
+        cfg.grace_ms = 0;
+        cfg.grace_min_ms = 0;
+        // The carry-only window is an eighth of it: 450 s, or 1 s when silent.
+        cfg.quorum_timeout_s = if other == OtherIsland::Silent { 8 } else { 3600 };
         cfg.event_tape = Some(tape.clone());
         cfg.membership = crate::membership::MembershipConfig { max_learners: Some(2), ..Default::default() };
         let registry: Registry =
@@ -14860,7 +15189,7 @@ mod tests {
         let (events, events_rx) = mpsc::channel(64);
         let (fast, slow) = (member(0, 1), member(1, 1));
         let (fast_control, mut fast_frames) = mpsc::channel(1024);
-        let (slow_control, mut slow_frames) = mpsc::channel(1024);
+        let (slow_control, _slow_frames) = mpsc::channel(1024);
         let fast_group = scheduler_test_group(fast, &layout, fast_control);
         let slow_group = scheduler_test_group(slow, &layout, slow_control);
         for group in [&fast_group, &slow_group] {
@@ -14876,52 +15205,108 @@ mod tests {
             push.outer_gradient = vec![0.5; 4];
             push
         };
-        let record_of = |step: u64| {
-            let tape = tape.clone();
-            async move {
-                loop {
-                    let text = std::fs::read_to_string(&tape).unwrap_or_default();
-                    let needle = format!("\"step\":{step},");
-                    if let Some(line) = text.lines().find(|line| line.contains("\"sync/responders\"") && line.contains(&needle)) {
-                        return line.to_string();
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+        let tape_text = || std::fs::read_to_string(&tape).unwrap_or_default();
+        let find_record = |step: u64| {
+            let needle = format!("\"step\":{step},");
+            tape_text()
+                .lines()
+                .find(|line| line.contains("\"sync/responders\"") && line.contains(&needle))
+                .map(str::to_string)
+        };
+        let record_of = |step: u64| async move {
+            loop {
+                if let Some(line) = find_record(step) {
+                    return line;
                 }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
+        let refusals = || tape_text().matches("\"reason\":\"anchor_reused\"").count();
+        let refused = |count: usize| async move {
+            while refusals() < count {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        async fn pulled(frames: &mut mpsc::Receiver<OutFrame>, step: u64) {
+            loop {
+                let pull = next_pull(frames).await;
+                if pull.1 == step {
+                    assert_eq!(pull.2, 1, "step {step} was relaunched");
+                    return;
+                }
+            }
+        }
         let driver = async {
             // Step 1: the fast island answers and the round commits (version 1).
-            let pull = next_pull(&mut fast_frames).await;
-            assert_eq!((pull.1, pull.2), (1, 1));
+            tokio::time::timeout(Duration::from_secs(10), pulled(&mut fast_frames, 1)).await.unwrap();
             events.send(Event::Push { member: fast, push: push_of(0, 1, 0) }).await.unwrap();
             tokio::time::timeout(Duration::from_secs(10), record_of(1)).await.expect("step 1 did not commit");
-            // Step 2 is pulled from both islands. The slow island's answer to step 1
-            // arrives now: late, it is carried into step 2 and spends its anchor 0.
-            let pull = next_pull(&mut slow_frames).await;
-            assert_eq!((pull.1, pull.2), (1, 1));
-            let pull = next_pull(&mut slow_frames).await;
-            assert_eq!((pull.1, pull.2), (2, 1));
-            events.send(Event::Push { member: slow, push: push_of(1, 1, 0) }).await.unwrap();
-            // Its answer to step 2 comes from the same anchor (version 1 has not reached
-            // it): refused as anchor_reused. The fast island does not answer step 2.
-            events.send(Event::Push { member: slow, push: push_of(1, 2, 0) }).await.unwrap();
-            let record = tokio::time::timeout(Duration::from_secs(10), record_of(2))
-                .await
-                .expect("step 2 waited for another island although the slow island's carried delta answers it");
-            // The record lists own pushes as `responded` and the carried delta under
-            // `carried`, as with --carry-answers-round.
-            for field in ["\"attempt\":1,", "\"expected\":[0,1],", "\"responded\":[],", "\"carried\":[{\"id\":1,"] {
-                assert!(record.contains(field), "{field} missing from {record}");
+            let last = if other == OtherIsland::AnswersOnTime { 4 } else { 2 };
+            for step in 2..=last {
+                tokio::time::timeout(Duration::from_secs(10), pulled(&mut fast_frames, step)).await.unwrap();
+                // The slow island's delta of the step before arrives late: it is carried
+                // into this step and spends its anchor.
+                events.send(Event::Push { member: slow, push: push_of(1, step - 1, step - 2) }).await.unwrap();
+                if other == OtherIsland::Refused {
+                    // The fast island's push for this step is refused first.
+                    events.send(Event::Push { member: fast, push: push_of(0, step, step) }).await.unwrap();
+                }
+                // Its own answer to this step comes from that anchor (the newer version
+                // has not reached it): refused as anchor_reused.
+                events.send(Event::Push { member: slow, push: push_of(1, step, step - 2) }).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(10), refused((step - 1) as usize)).await.unwrap();
+                let record = match other {
+                    OtherIsland::Refused | OtherIsland::Silent => {
+                        let started = Instant::now();
+                        let record = tokio::time::timeout(Duration::from_secs(10), record_of(step))
+                            .await
+                            .expect("the carried delta did not answer the round");
+                        if other == OtherIsland::Silent {
+                            // Not before the carry-only window (1 s) ran out.
+                            assert!(started.elapsed() >= Duration::from_millis(500), "{:?}", started.elapsed());
+                        }
+                        record
+                    }
+                    OtherIsland::AnswersOnTime => {
+                        // The round waits for the fast island (grace is zero, the window 450 s).
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        assert_eq!(find_record(step), None, "step {step} did not wait for the fast island");
+                        events.send(Event::Push { member: fast, push: push_of(0, step, step - 1) }).await.unwrap();
+                        tokio::time::timeout(Duration::from_secs(10), record_of(step)).await.unwrap()
+                    }
+                };
+                // The record lists own pushes as `responded` and the carried delta under
+                // `carried`, as with --carry-answers-round.
+                let responded = if other == OtherIsland::AnswersOnTime { "\"responded\":[0]," } else { "\"responded\":[]," };
+                for field in ["\"attempt\":1,", "\"expected\":[0,1],", responded, "\"carried\":[{\"id\":1,"] {
+                    assert!(record.contains(field), "step {step}: {field} missing from {record}");
+                }
             }
-            let text = std::fs::read_to_string(&tape).unwrap();
-            assert!(text.contains("\"reason\":\"anchor_reused\""), "the second push was not refused: {text}");
+            let text = tape_text();
             assert!(!text.contains("\"kind\":\"round_attempt_timeout\""), "{text}");
+            // The fast island's on-time deltas were merged by their own rounds, never carried.
+            assert!(!text.contains("\"carried\":[{\"id\":0,"), "{text}");
         };
         tokio::select! {
             result = scheduler(cfg, events_rx, registry.clone(), budget_cutoff) => panic!("scheduler ended: {result:?}"),
             () = driver => {}
         }
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_round_only_a_refused_islands_carry_answers_commits_at_once_when_the_others_are_refused() {
+        carried_anchor_round(OtherIsland::Refused).await;
+    }
+
+    #[tokio::test]
+    async fn with_grace_at_zero_an_on_time_island_is_merged_by_its_own_round_on_every_round_of_a_slow_downlink() {
+        carried_anchor_round(OtherIsland::AnswersOnTime).await;
+    }
+
+    #[tokio::test]
+    async fn a_round_only_a_refused_islands_carry_answers_commits_after_the_carry_window_when_the_others_are_silent() {
+        carried_anchor_round(OtherIsland::Silent).await;
     }
 
     /// A moved island whose new machines come up at once: generation B of
