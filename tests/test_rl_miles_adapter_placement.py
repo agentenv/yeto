@@ -192,3 +192,15 @@ def test_trainer_only_description():
                                logical=True)
     d = placement.describe()
     assert (d.kind, len(d.trainer_gpus), d.rollout_gpus) == ("fixed-partition", 24, ())
+
+
+def test_colocated_rollout_replay_describes_rollout_on_trainer_bundles(monkeypatch):
+    # The image-adopt trainer smoke: colocated request, debug_train_only + a rollout-dump replay (no engine).
+    monkeypatch.setenv("YETO_TEST_MILES_LOAD_DEBUG_ROLLOUT_DATA", "/tmp/r/{rollout_id}.pt")
+    one = PlacementRequest("colocated", trainer_gpus=1, rollout_gpus=1, gpus_per_engine=1)
+    replay = args(actor_num_gpus_per_node=1, rollout_num_gpus=1, rollout_num_gpus_per_engine=1, debug_train_only=True)
+    d = MilesPlacement.from_parsed_args(one, replay).describe()
+    assert d.trainer_gpus == d.rollout_gpus == ("bundle0",)
+    monkeypatch.delenv("YETO_TEST_MILES_LOAD_DEBUG_ROLLOUT_DATA")
+    with pytest.raises(PlacementRewriteError, match="debug_train_only=True"):
+        MilesPlacement.from_parsed_args(one, replay)

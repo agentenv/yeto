@@ -282,10 +282,14 @@ def _parsed_layout(args: Any) -> tuple[int, int] | None:
     return trainer + rollout, trainer
 
 
-def check_placement_not_rewritten(request: PlacementRequest, args: Any) -> None:
+def _test_rollout_replay(args: Any) -> bool:
     import os
 
-    if os.environ.get("YETO_TEST_MILES_LOAD_DEBUG_ROLLOUT_DATA") and getattr(args, "debug_train_only", False):
+    return bool(os.environ.get("YETO_TEST_MILES_LOAD_DEBUG_ROLLOUT_DATA") and getattr(args, "debug_train_only", False))
+
+
+def check_placement_not_rewritten(request: PlacementRequest, args: Any) -> None:
+    if _test_rollout_replay(args):
         return  # test-only rollout-dump replay (config._apply_test_debug_rollout): no engines by design
     conflicts: list[str] = []
     for name in ("debug_rollout_only", "debug_train_only", "rollout_external"):
@@ -420,6 +424,8 @@ class MilesPlacement:
             return cls(request, {"actor": view["trainer"], "rollout": view["rollout"],
                                  "standby": view["standby"]}, logical=True)
         total, offset = _parsed_layout(args)
+        if request.kind == "colocated" and _test_rollout_replay(args):
+            offset = 0  # the replay builds no engine: describe the colocated rollout on the trainer bundles
         bundles = list(range(total))
         actor = (None, bundles, bundles)
         rollout = (None, bundles[offset:], bundles[offset:])
