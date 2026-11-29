@@ -162,7 +162,7 @@ def image_manifest_check(package: str, key: str, want: str, *, fallback: str,
 
 
 # What a trainer-only replay island (image adopt's trainer smoke: Miles
-# --debug-train-only, no rollout engine) imports from SGLang: Miles' argument parser
+# debug_train_only, no rollout engine) imports from SGLang: Miles' argument parser
 # (sglang ServerArgs) and the Megatron actor's sglang helpers. Pure Python from the
 # pinned checkout on the island's PYTHONPATH ($HOME/sglang/python).
 TRAINER_ONLY_SGLANG_IMPORTS = ("miles.backends.sglang_utils.arguments", "miles.backends.megatron_utils.sglang")
@@ -175,7 +175,7 @@ TEST_REPLAY_ENV = "YETO_TEST_MILES_LOAD_DEBUG_ROLLOUT_DATA"
 def trainer_only_replay(args) -> bool:
     """Whether the launch's islands replay rollout dumps instead of starting engines
     (``--island-env YETO_TEST_MILES_LOAD_DEBUG_ROLLOUT_DATA=...``: image adopt's
-    trainer smoke). The island's Miles parser turns it into ``--debug-train-only``."""
+    trainer smoke). The island's Miles parser turns it into debug_train_only."""
     from .modal_islands import parse_island_env
 
     return bool(parse_island_env(args).get(TEST_REPLAY_ENV))
