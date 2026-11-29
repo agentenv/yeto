@@ -119,11 +119,46 @@ def launch_rl_image(argv: Sequence[str], environ: Mapping[str, str] | None = Non
         return rl_image_choice(args)[0]
 
 
+def pooled_nodes(gpu: str | None, inventory: str | None) -> str | None:
+    """Why the ``ssh:`` islands of ``gpu`` take their nodes only at launch time from one
+    pool of ``inventory``'s trainer nodes (None: they do not): several ``ssh:NxMxCARD``
+    entries over the one inventory (each island's launch takes nodes the earlier ones left),
+    or an inventory ``lease_store`` (the leases pick the free nodes). Which node an island
+    gets is then not known before the launch, so ``yeto run up``'s preflight checks every
+    trainer node of the inventory (:func:`commands_for_launch_argv`), not the first ones.
+    An ``ssh:<inventory file>`` entry already names every trainer node of its file."""
+    from ..node_inventory import InventoryError, lease_store_of, load_inventory
+
+    entries = ssh_entries(gpu)
+    if not entries or not inventory or any(_inventory_entry(e) for e in entries):
+        return None
+    if len(entries) > 1:
+        return f"{len(entries)} ssh: islands take their nodes from the one inventory {inventory} at launch time"
+    try:
+        store = lease_store_of(load_inventory(inventory))
+    except (InventoryError, OSError, ValueError):
+        return None  # the per-island command names the inventory's problem
+    if store:
+        return f"the ssh: island leases its nodes in {store} at launch time (the free ones then)"
+    return None
+
+
+def _inventory_entry(entry: str) -> bool:
+    rest = entry[4:]
+    return rest.endswith((".yaml", ".yml", ".json")) or Path(rest).expanduser().is_file()
+
+
 def commands_for_launch_argv(argv: Sequence[str], environ: Mapping[str, str] | None = None) -> list[list[str]]:
     """The preflight commands of a ``yeto launch`` argv (``yeto run up``'s trainer, whose
     launch starts with ``environ``), with ``--image`` the image the launch runs
     (:func:`launch_rl_image`). A launch that refuses to fill in an image gets none: the
-    preflight FAILs (no trainer image resolved), and the launch names why."""
+    preflight FAILs (no trainer image resolved), and the launch names why.
+
+    Islands whose nodes come from a pool (:func:`pooled_nodes`): one command over every
+    trainer node of the inventory (``--gpu ssh:<inventory>``, ``--no-ports``: which nodes
+    form one island is not known yet), after each multi-node island's own command (its
+    cross-node TCP ports on the nodes it would take first). Otherwise one command per
+    ``ssh:`` entry, as the launch's own gate runs it."""
     gpu = argv_value(argv, "--gpu")
     if not ssh_entries(gpu):
         return []
@@ -131,8 +166,17 @@ def commands_for_launch_argv(argv: Sequence[str], environ: Mapping[str, str] | N
         image = launch_rl_image(argv, environ)
     except ValueError:
         image = argv_value(argv, "--rl-image")
-    return preflight_commands(gpu, argv_value(argv, "--rl-node-inventory"), argv_value(argv, "--cluster-prefix"),
-                              image)
+    inventory, prefix = argv_value(argv, "--rl-node-inventory"), argv_value(argv, "--cluster-prefix")
+    commands = preflight_commands(gpu, inventory, prefix, image)
+    if not pooled_nodes(gpu, inventory):
+        return commands
+    from ...gpu_spec import parse_gpu_spec
+
+    multi = [c for c, entry in zip(commands, ssh_entries(gpu))
+             if any(spec.num_nodes > 1 for spec in parse_gpu_spec(entry))]
+    every = ["preflight", "--gpu", f"ssh:{inventory}", *(["--image", str(image)] if image else []),
+             "--no-bench", "--no-ports", "--cluster-prefix", str(prefix or DEFAULT_PREFIX)]
+    return [*multi, every]
 
 
 DOCKER_HUB = "registry-1.docker.io"
