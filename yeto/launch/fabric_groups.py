@@ -54,6 +54,7 @@ NO_RDMA = "no RDMA fabric"
 NO_RDMA_NEXT = ("if the node has IB / RoCE HCAs, set its fabric to ib or roce in the inventory and probe "
                 "again; otherwise nothing to do (yeto preflight checks the node itself)")
 NO_RDMA_FAILED_NEXT = "fix the node (yeto preflight on it names the fix) and probe again"
+NO_RDMA_SKEW_NEXT = "sync the node's clock (NTP / chrony); yeto preflight on it checks the clock and names the fix"
 _log = logging.getLogger(__name__)
 
 
@@ -235,6 +236,9 @@ class ProbeResult:
     no_rdma: dict[str, str] = field(default_factory=dict)
     # such a node -> its failed node checks (image pull, container, ssh, ...): those are failures
     no_rdma_failed: dict[str, list[str]] = field(default_factory=dict)
+    # such a node, healthy otherwise -> its clock skew (the ssh check's FAIL of a reachable node):
+    # said with a pointer to yeto preflight, not a probe failure (as for an ib / roce node)
+    no_rdma_skew: dict[str, str] = field(default_factory=dict)
 
     @property
     def clean(self) -> bool:
@@ -256,14 +260,18 @@ class ProbeResult:
         for n, fabric in self.no_rdma.items():
             head = (f"{NO_RDMA}: {n}: fabric {fabric} in the inventory: no group, single-node islands only "
                     f"(fabric_group {FABRIC_UNAVAILABLE})")
-            failed = self.no_rdma_failed.get(n)
-            out.append(f"{head}; node checks FAILED: {'; '.join(failed)}; next: {NO_RDMA_FAILED_NEXT}" if failed
-                       else f"{head}; next: {NO_RDMA_NEXT}")
+            failed, skew = self.no_rdma_failed.get(n), self.no_rdma_skew.get(n)
+            if failed:
+                out.append(f"{head}; node checks FAILED: {'; '.join(failed)}; next: {NO_RDMA_FAILED_NEXT}")
+            elif skew:
+                out.append(f"{head}; clock skew: {skew}; next: {NO_RDMA_SKEW_NEXT}")
+            else:
+                out.append(f"{head}; next: {NO_RDMA_NEXT}")
         return out
 
     def record(self) -> dict[str, Any]:
         return {"groups": self.groups, "unavailable": self.unavailable, "no_rdma": self.no_rdma,
-                "no_rdma_failed": self.no_rdma_failed,
+                "no_rdma_failed": self.no_rdma_failed, "no_rdma_skew": self.no_rdma_skew,
                 "edges": [list(e) for e in self.edges], "pair_problems": self.pair_problems,
                 "bad_edges": [list(e) for e in self.bad_edges], "warnings": self.warnings}
 
@@ -577,6 +585,8 @@ def group_nodes(names: Sequence[str], checks: Sequence[Any], *, states: Sequence
     no_rdma_failed = {n: list(dict.fromkeys(
         f"{c.name}: {c.detail}" for c in checks if c.scope == n and c.status == "FAIL"
         and (c.name in _NO_RDMA_REASONS or (c.name == "ssh" and n in unreachable))))[:4] for n in no_rdma}
+    no_rdma_skew = {c.scope: c.detail for c in checks if c.scope in no_rdma and c.name == "ssh"
+                    and c.status == "FAIL" and c.scope not in unreachable and not no_rdma_failed.get(c.scope)}
     names = [n for n in names if n not in no_rdma]
     blocked = node_blocks(names, checks, states)
     edges, problems, warns = evaluate_pairs(names, checks, nccl_pairs=nccl_pairs, blocked=blocked)
@@ -593,7 +603,8 @@ def group_nodes(names: Sequence[str], checks: Sequence[Any], *, states: Sequence
     ids = assign_ids(multi, keys=keys, previous=previous, reserved=reserved)
     result = ProbeResult(groups=dict(sorted(zip(ids, multi))), edges=edges, pair_problems=problems,
                          bad_edges=bad, warnings=warns, no_rdma=dict(sorted(no_rdma.items())),
-                         no_rdma_failed={n: why for n, why in sorted(no_rdma_failed.items()) if why})
+                         no_rdma_failed={n: why for n, why in sorted(no_rdma_failed.items()) if why},
+                         no_rdma_skew=dict(sorted(no_rdma_skew.items())))
     for part in parts:
         if len(part) > 1:
             continue

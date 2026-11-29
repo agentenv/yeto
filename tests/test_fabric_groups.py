@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -67,6 +68,9 @@ class IdleCluster(FakeCluster):
         self.ps_rc, self.silent = ps_rc or {}, set(silent)  # silent: the idle check gets no answer
 
     def run(self, node, script, *, timeout=300.0):
+        if script == "date +%s.%N" and not self.b[node.name].ssh_rc:  # the probe's preflight: the head's real clock
+            self.scripts.append((node.name, script))
+            return self.done(0, f"{time.time() + self.b[node.name].skew:.6f}\n")
         if f"{cp.SECTION} compute_apps" not in script:
             return super().run(node, script, timeout=timeout)
         self.scripts.append((node.name, script))
@@ -391,6 +395,76 @@ def test_a_tcp_node_that_fails_its_node_checks_fails_the_probe_with_the_reason(t
     assert cluster_cli.main(_args(path, "--force"), ops=ops, log=lambda m: None) == 1  # past the idle check
     (tcp,) = [x for x in capsys.readouterr().out.splitlines() if "b300-2" in x]
     assert "node checks FAILED: ssh:" in tcp  # unreachable: a failure (a clock skew alone is not)
+
+
+class _SilentHost(IdleCluster):
+    """A fake cluster whose node ``mute`` prints nothing to the host probe."""
+
+    mute = "b300-2"
+
+    def run(self, node, script, *, timeout=300.0):
+        if (node.name == self.mute and cp.SECTION in script and "docker run" not in script
+                and f"{cp.SECTION} compute_apps" not in script):
+            self.scripts.append((node.name, script))
+            return self.done(0, "")
+        return super().run(node, script, timeout=timeout)
+
+
+def _tcp_line(capsys, name="b300-2"):
+    (line,) = [x for x in capsys.readouterr().out.splitlines() if name in x]
+    return line
+
+
+def test_a_tcp_node_whose_container_does_not_start_fails_the_probe(tmp_path, capsys):
+    path = _tcp_inventory(tmp_path, ["ib", "ib", "tcp"])
+    ops = _ops_for(path, behaviors={"b300-2": Behavior(container_rc=125)})
+    assert cluster_cli.main(_args(path), ops=ops, log=lambda m: None) == 1
+    line = _tcp_line(capsys)
+    assert "node checks FAILED: container:" in line and "nothing to do" not in line
+
+
+def test_a_tcp_node_whose_host_probe_prints_nothing_fails_the_probe(tmp_path, capsys):
+    path = _tcp_inventory(tmp_path, ["ib", "ib", "tcp"])
+    nodes = load_inventory(path)
+    ops = _SilentHost(nodes, **{n.name: Behavior() for n in nodes})
+    assert cluster_cli.main(_args(path), ops=ops, log=lambda m: None) == 1
+    assert "node checks FAILED: host_probe: the host probe printed nothing" in _tcp_line(capsys)
+
+
+def test_a_healthy_tcp_node_without_hcas_is_no_failure(tmp_path, capsys):
+    path = _tcp_inventory(tmp_path, ["ib", "ib", "tcp"])
+    no_hca = Behavior(host={"ibstat": (0, ""), "ibv_devinfo": (0, ""), "gids": (0, ""),
+                            "devib": (2, "ls: cannot access '/dev/infiniband': No such file or directory")},
+                      container={"ibstat": (0, ""), "ibv_devinfo": (0, ""),
+                                 "devib": (2, "ls: cannot access '/dev/infiniband': No such file or directory")})
+    ops = _ops_for(path, behaviors={"b300-2": no_hca})
+    assert cluster_cli.main(_args(path), ops=ops, log=lambda m: None) == 0
+    line = _tcp_line(capsys)
+    assert line.endswith(f"next: {fg.NO_RDMA_NEXT}") and "FAILED" not in line
+
+
+def test_a_tcp_node_with_only_a_clock_skew_says_so_and_points_to_preflight(tmp_path, capsys):
+    """REV: a tcp node whose only FAIL is its clock skew was told "nothing to do"."""
+    path = _tcp_inventory(tmp_path, ["ib", "ib", "tcp"])
+    ops = _ops_for(path, behaviors={"b300-2": Behavior(skew=120.0)})
+    assert cluster_cli.main(_args(path), ops=ops, log=lambda m: None) == 0  # a skew alone: no failure, as for ib
+    line = _tcp_line(capsys)
+    assert "clock skew: reachable; clock +120" in line and f"next: {fg.NO_RDMA_SKEW_NEXT}" in line
+    assert "nothing to do" not in line and "yeto preflight" in line
+
+
+def test_the_ib_checks_of_a_tcp_node_never_fail_it():
+    """The preflight skips the IB / RoCE checks of a tcp node; should a FAIL of one reach the
+    probe anyway (an HCA left on the node, ``dev_infiniband``), it is not the node's failure."""
+    names = ["t-0", "t-1"]
+    states = [SimpleNamespace(node=SimpleNamespace(name=n, fabric="tcp", env={}, cards_per_node=8), ports=None)
+              for n in names]
+    checks = [_check(n, name, "FAIL", "x") for n in names
+              for name in ("ib_ports", "ib_hca", "gid", "dev_infiniband", "dev_infiniband_container")]
+    result = fg.group_nodes(names, checks, states=states)
+    assert result.no_rdma_failed == {} and result.clean
+    assert fg.group_nodes(names, checks + [_check("t-0", "image_pull", "FAIL", "denied")],
+                          states=states).no_rdma_failed == {"t-0": ["image_pull: denied"]}
 
 
 def test_declared_roce_nodes_are_grouped_and_never_no_rdma():
