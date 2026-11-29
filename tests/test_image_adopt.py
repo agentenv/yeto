@@ -64,8 +64,9 @@ def probe_out(facts=None, **over):
 class FakeNodes(FakeCluster):
     """The preflight's fake B300 cluster plus the adoption probe."""
 
-    def __init__(self, nodes, *, probe=None, probe_rc=0, bare=None, busy=None, **per_node):
+    def __init__(self, nodes, *, probe=None, probe_rc=0, bare=None, busy=None, held=None, **per_node):
         super().__init__(nodes, **per_node)
+        self.held = held  # bytes `image inspect` reports on a node that holds the image (None: it fails)
         self.probe = probe_out() if probe is None else probe
         self.bare = bare  # the probe's output without cards (None: the same as with them)
         self.probe_rc = probe_rc
@@ -75,6 +76,9 @@ class FakeNodes(FakeCluster):
         if ia.BUSY_MARK in script:
             self.scripts.append((node.name, "busy"))
             return self.done(0, self.busy)
+        if " image inspect --format " in script:
+            self.scripts.append((node.name, script))
+            return self.done(1, "Error: No such image") if self.held is None else self.done(0, f"{self.held}\n")
         if script.startswith(("podman pull", "sudo -n podman pull")):
             self.scripts.append((node.name, script))
             return self.done(*self.b[node.name].pull)
@@ -797,3 +801,94 @@ def test_a_rootfs_probe_node_with_docker_has_its_image_root_checked_before_the_p
     with pytest.raises(ia.AdoptError, match=r"step probe failed: node b300-0: disk_images: /var/lib/containerd"):
         adopter(request([probe, b300(1)], tmp_path), ops, smoke=passing_smoke()).run()
     assert ops.kinds() == ["date", "host"]  # no probe ran
+
+
+# -- the pull's room on a node the probe already pulled the image on (phase C rehearsal) --
+
+
+def _disk(free, dev="/dev/nvme0n1p1"):
+    return Behavior(host={"disk": (0, "\n".join([disk_line("/", 80, 200, dev="/dev/sda2", mount="/"),
+                                                 disk_line("/var/lib/containerd", free, dev=dev, mount="/mnt/nvme"),
+                                                 disk_line("/mnt/nvme/docker", free, dev=dev, mount="/mnt/nvme")]))})
+
+
+class ProbeFills(FakeNodes):
+    """The probe node had ``before`` GiB free; the probe's pull leaves it ``after``."""
+
+    def __init__(self, nodes, *, before, after, **kw):
+        super().__init__(nodes, **{nodes[0].name: _disk(before)}, **kw)
+        self.after = after
+
+    def run(self, node, script, *, timeout=300.0):
+        if script.startswith("sudo -n docker pull "):
+            self.scripts.append((node.name, script))
+            return self.done(0)
+        done = super().run(node, script, timeout=timeout)
+        if ia.FACT in script:
+            self.b[node.name] = _disk(self.after)
+        return done
+
+
+GIB = 1 << 30
+
+
+def test_the_pull_does_not_count_the_image_the_probe_already_pulled(tmp_path):
+    """134 GiB free before the probe, 110 after its 24 GiB pull: the pull's 120 GiB check
+    takes the image off (110 + 24 >= 120) instead of refusing the node the image is on."""
+    nodes = [b300(0)]
+    ops = ProbeFills(nodes, before=134, after=110, held=24 * GIB)
+    logs = []
+    a = adopter(request(nodes, tmp_path), ops, smoke=passing_smoke())
+    a.log = logs.append
+    report = a.run()
+    assert report.ok
+    assert [s for _, s in ops.scripts if " image inspect " in s] == [f"docker image inspect --format '{{{{.Size}}}}' "
+                                                                     f"{PINNED}"]
+    assert any("node b300-0 already holds the image (24.0 GiB, pulled by the probe): its image root needs >= 96 "
+               "GiB free, not 120" in m for m in logs)
+    assert ops.kinds().count("docker pull") == 1
+
+
+def test_the_allowance_is_the_image_s_size_only(tmp_path):
+    nodes = [b300(0)]
+    ops = ProbeFills(nodes, before=134, after=90, held=24 * GIB)  # 90 + 24 < 120: the disk is short anyway
+    with pytest.raises(ia.AdoptError, match=r"step pull failed: node b300-0: disk_images: .* 90 GiB free"):
+        adopter(request(nodes, tmp_path), ops, smoke=passing_smoke()).run()
+    assert "docker pull" not in ops.kinds()
+
+
+def test_an_unreadable_image_size_keeps_the_full_room(tmp_path):
+    nodes = [b300(0)]
+    ops = ProbeFills(nodes, before=134, after=110, held=None)
+    with pytest.raises(ia.AdoptError, match=r"step pull failed: node b300-0: disk_images: .* 110 GiB free"):
+        adopter(request(nodes, tmp_path), ops, smoke=passing_smoke()).run()
+
+
+def test_only_the_node_that_holds_the_image_gets_the_allowance(tmp_path):
+    nodes = [b300(0), b300(1)]
+    ops = ProbeFills(nodes, before=134, after=110, held=24 * GIB, **{"b300-1": _disk(110)})
+    with pytest.raises(ia.AdoptError) as error:
+        adopter(request(nodes, tmp_path, node="b300-0"), ops, smoke=passing_smoke()).run()
+    assert "node b300-1: disk_images:" in error.value.reason and "node b300-0:" not in error.value.reason
+    assert [n for n, s in ops.scripts if " image inspect " in s] == ["b300-0"]  # never asked of b300-1
+
+
+def test_a_sudo_engine_reads_the_size_through_sudo(tmp_path):
+    nodes = [b300(0)]
+    ops = ProbeFills(nodes, before=134, after=110, held=24 * GIB)
+    report = adopter(request(nodes, tmp_path, container_sudo=True), ops, smoke=passing_smoke()).run()
+    assert report.ok
+    assert [s.split(" image inspect")[0] for _, s in ops.scripts if " image inspect " in s] == ["sudo -n docker"]
+
+
+@pytest.mark.parametrize("rc, out", [(0, "0"), (1, str(24 * GIB))])
+def test_a_size_that_is_zero_or_from_a_failed_inspect_gives_no_allowance(tmp_path, rc, out):
+    class Odd(ProbeFills):
+        def run(self, node, script, *, timeout=300.0):
+            if " image inspect " in script:
+                return self.done(rc, out + "\n")
+            return super().run(node, script, timeout=timeout)
+
+    nodes = [b300(0)]
+    with pytest.raises(ia.AdoptError, match=r"step pull failed: node b300-0: disk_images: .* 110 GiB free"):
+        adopter(request(nodes, tmp_path), Odd(nodes, before=134, after=110), smoke=passing_smoke()).run()

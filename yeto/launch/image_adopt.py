@@ -38,9 +38,11 @@ import json
 import os
 import re
 import shlex
+import signal
 import sys
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -68,6 +70,48 @@ MINOR_RULE_NOTE = "compatible by CUDA minor-version rule; the smoke test is the 
 PTX_RULE_NOTE = "compatible by PTX JIT; the smoke test is the final check"
 CUDA_RULE = ("CUDA binary compatibility: a cubin sm_XY runs on compute capability X.Z with Z >= Y, sm_XYa only "
              "on exactly X.Y; PTX compute_XY is JIT-compiled on any X.Y or newer card, compute_XYa only on X.Y")
+
+
+class Interrupted(BaseException):
+    """A SIGTERM / SIGHUP / SIGINT that stops ``yeto image adopt`` (:func:`stopped_by_signal`):
+    a BaseException, so a step's ``except Exception`` lets it through to the smoke's
+    ``finally`` (its cleanup)."""
+
+    def __init__(self, signum: int):
+        super().__init__(signum)
+        self.signum = signum
+
+
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+
+
+@contextmanager
+def stopped_by_signal(log: Callable[[str], None]) -> Iterator[None]:
+    """The first stop signal raises :class:`Interrupted` where the adopt is (the default
+    SIGTERM would end the process with no ``finally``: the smoke's containers, the cut and
+    its run's directories left on the node); the next ones only log while the cleanup runs.
+    Off the main thread (no handler can be installed) it does nothing."""
+    fired: list[int] = []
+
+    def handler(signum: int, frame: Any) -> None:  # noqa: ARG001
+        name = signal.Signals(signum).name
+        if fired:
+            log(f"[image adopt] {name} again: still cleaning up (SIGKILL leaves the smoke's containers and files)")
+            return
+        fired.append(signum)
+        log(f"[image adopt] {name}: stopping; removing what the smoke started first")
+        raise Interrupted(signum)
+
+    try:
+        old = {s: signal.signal(s, handler) for s in STOP_SIGNALS}
+    except ValueError:  # not the main thread
+        yield
+        return
+    try:
+        yield
+    finally:
+        for s, h in old.items():
+            signal.signal(s, h)
 
 
 class AdoptError(RuntimeError):
@@ -798,14 +842,31 @@ class Adopter:
         if not groups:
             raise AdoptError("pull", f"no {self.request.role} node runs a container engine (docker or podman): "
                                      f"{skipped}")
-        req = Requirements(min_image_root_free_gib=float(self.request.min_image_free_gib))
+        want = float(self.request.min_image_free_gib)
+        req = Requirements(min_image_root_free_gib=want)
         checks, pulled = [], True
         for engine, nodes in sorted(groups.items()):
-            pf = ClusterPreflight(nodes, image=ref, ops=self.ops, req=req, log=self.log, clock=self.clock,
-                                  engine=engine, sudo=self.request.container_sudo, by_engine=True)
-            found, ok = pf.pull()
-            checks += found
-            pulled = pulled and ok
+            # a node that already holds the image (the probe pulled it there): its image root has
+            # spent that room already, so it needs the room less the image (its pull adds nothing)
+            batches: list[tuple[list[Node], Requirements]] = []
+            rest = []
+            for n in nodes:
+                held = self.held_gib(n, ref, engine) if n.name in self.holding else None
+                if held is None:
+                    rest.append(n)
+                    continue
+                need = max(0.0, want - held)
+                self.log(f"[image adopt] node {n.name} already holds the image ({held:.1f} GiB, pulled by the "
+                         f"probe): its image root needs >= {need:g} GiB free, not {want:g}")
+                batches.append(([n], Requirements(min_image_root_free_gib=need)))
+            if rest:
+                batches.insert(0, (rest, req))
+            for batch, batch_req in batches:
+                pf = ClusterPreflight(batch, image=ref, ops=self.ops, req=batch_req, log=self.log, clock=self.clock,
+                                      engine=engine, sudo=self.request.container_sudo, by_engine=True)
+                found, ok = pf.pull()
+                checks += found
+                pulled = pulled and ok
         self._hold(*(c.scope for c in checks if c.name == "image_pull" and c.status == PASS))
         failed = [c for c in checks if c.status == FAIL and c.name in ("ssh", "host_probe", "disk_images",
                                                                        "image_pull")]
@@ -817,6 +878,22 @@ class Adopter:
         return (f"pulled on {len(took)} node(s)" + (f"; not pulled (no container engine): {skipped}" if skipped
                                                      else ""),
                 {"pulled": sorted(took)})
+
+    def held_gib(self, node: Node, ref: str, engine: str) -> float | None:
+        """GiB of ``ref`` in ``node``'s image store (``<engine> image inspect``); None when it
+        cannot be read (the pull is then held to the full room)."""
+        from .preflight.cluster import engine_command  # noqa: PLC0415
+
+        script = f"{engine_command(engine, self.request.container_sudo)} image inspect --format '{{{{.Size}}}}' " \
+                 f"{shlex.quote(ref)}"
+        try:
+            done = self.ops.run(node, script, timeout=60.0)
+            size = int(str(getattr(done, "stdout", "") or "").strip().splitlines()[-1])
+        except Exception:  # noqa: BLE001 - unreadable: no allowance
+            return None
+        if done.returncode != 0:
+            return None
+        return max(size, 0) / (1 << 30)
 
     def _record(self, ref: str, facts: ImageFacts, engine: str, smoke: StepResult) -> site_images.SiteImage:
         node = self.request.probe_node
@@ -1116,7 +1193,8 @@ def _sampler_spec(args: Any) -> dict[str, Any]:
 
 
 def main(args: Any, *, ops: Any = None, out: Any = None) -> int:
-    """``yeto image adopt``: 0 recorded (or a dry run), 1 a step failed, 2 a bad request."""
+    """``yeto image adopt``: 0 recorded (or a dry run), 1 a step failed, 2 a bad request, 128 + N
+    stopped by signal N (SIGTERM / SIGHUP / SIGINT) after the smoke's cleanup ran."""
     import yaml  # noqa: PLC0415
 
     from . import image_smoke  # noqa: PLC0415
@@ -1200,7 +1278,15 @@ def main(args: Any, *, ops: Any = None, out: Any = None) -> int:
 
     adopter = Adopter(request, ops=ops, smoke=smoke)
     try:
-        report = adopter.run()
+        with stopped_by_signal(getattr(adopter, "log", None) or (lambda m: print(m, file=sys.stderr, flush=True))):
+            try:
+                report = adopter.run()
+            except Interrupted as stop:
+                # handled inside the handler's scope: a second signal during this print is only logged
+                print("\n".join(adopter.report.lines()), file=out)
+                print(f"yeto image adopt: stopped by {signal.Signals(stop.signum).name}; the site image catalog "
+                      f"{catalog} is unchanged", file=sys.stderr)
+                return 128 + stop.signum
     except AdoptError as error:
         print("\n".join(adopter.report.lines()), file=out)
         print(f"yeto image adopt: {error}; the site image catalog {catalog} is unchanged", file=sys.stderr)

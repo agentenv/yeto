@@ -811,7 +811,10 @@ to adopt the image. The steps, in order:
 4. **pull**: every node of the role (spares included, `roles: [trainer-spare]`)
    is checked over SSH, and its image root (the docker data root, or
    `/var/lib/containerd` with the containerd image store, or podman's storage
-   graphroot) must have `--min-image-free-gib` free (default 120). A podman node
+   graphroot) must have `--min-image-free-gib` free (default 120). The probe
+   node already holds the image (the probe pulled it): its image root needs that
+   room less the image's size (`<engine> image inspect`; the full room when the
+   size cannot be read), since its pull adds nothing. A podman node
    whose graphroot `podman info` does not print, or that the disk probe does not
    find, fails: the image store's disk cannot be confirmed. Only when every node
    passes does the pull run, on every node in parallel with its own container
@@ -895,10 +898,14 @@ to adopt the image. The steps, in order:
      pool mounts only those its preflight finds), so a node missing one can fail
      the smoke (podman refuses a missing mount source).
 
-   Whatever the smoke's outcome, a failure or a timeout, its containers are
-   removed and its run stopped (`yeto down`), and its artifacts are deleted: the
-   cut on the node, the checkpoint under `--smoke-store`, the launcher's files.
-   `--keep-smoke-artifacts` keeps them and prints where they are and their size.
+   Whatever the smoke's outcome, a failure, a timeout or a stop (SIGTERM, SIGHUP,
+   Ctrl-C), its containers are removed (the prune's included) and its run stopped
+   (`yeto down`), and its artifacts are deleted: the cut on the node, the launch's
+   `<scratch>/<run>` and island state dirs on the node (through `sudo -n` when a
+   docker trainer left root-owned files), the checkpoint under `--smoke-store`,
+   the launcher's files. A stopped adopt exits 128 + the signal number once that
+   cleanup ran; a second signal during the cleanup is only logged (SIGKILL skips
+   it). `--keep-smoke-artifacts` keeps them and prints where they are and their size.
 
 Any failed step stops the adoption and leaves the catalog unchanged. The image
 stays pulled on the nodes that already have it (the error names them): a retry

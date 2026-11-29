@@ -491,7 +491,9 @@ def trainer_plan(node: Node, *, model: str, config: Mapping[str, Any], engine: s
               f"$((free_kb / 1048576)) GiB free; the cut ({size} GiB) and the shards it reads need {need_gib} GiB\"; "
               "exit 7; fi\n"
               f"base64 -d > {hub_q}/.prune_layers.py <<'YETO_PRUNE_EOF'\n{script_b64}\nYETO_PRUNE_EOF\n")
-    node_argv = ("docker", "run", "--rm", "--network", "host", *mounts,
+    # named into the run's containers (``yeto-<run>-``): the cleanup removes it even when the
+    # adopt is stopped mid-prune (the ssh that ran it gone, the container left running)
+    node_argv = ("docker", "run", "--rm", "--name", f"yeto-{run_id}-prune", "--network", "host", *mounts,
                  "-v", f"{host_hub}/.prune_layers.py:/tmp/yeto-prune_layers.py:ro",
                  *(a for name in PASS_ENV for a in ("-e", name)), "--entrypoint", "bash", REF, "-c", inner)
     prune_show = (f"docker run --rm {' '.join(mounts)} {REF} {PYTHON} scripts/prune_layers.py {source} "
@@ -551,15 +553,26 @@ def trainer_plan(node: Node, *, model: str, config: Mapping[str, Any], engine: s
               "docker rm -f \"$c\" >/dev/null 2>&1 || true; done")
     cut_dirs = [f"{host_hub}/{HUB_SUBDIR}/{cache}", f"{host_hub}/.dl-{slug}", f"{host_hub}/.cut-{slug}"]
     markers = f"{shlex.quote(f'{host_hub}/{COMPLETE_DIR}/{SMOKE_MODEL_ORG}--{slug}@')}*.json"
-    artifacts = (*(("node", d) for d in cut_dirs), ("store", run_store), ("launcher", str(workdir)))
+    # the launch's own node dirs: <scratch>/<run> (its staging, tmp, Ray spill) and the island's
+    # state under the remote $HOME (ssh_node_storage / ssh_trainer_island name them by the run id)
+    from .node_lease import TRAINER_STATE_DIR  # noqa: PLC0415
+    from .ssh_node_storage import host_scratch, run_dir_name  # noqa: PLC0415
+
+    run_dirs = [shlex.quote(str(host_scratch(node, run_id))),
+                f'"$HOME"/{shlex.quote(f"{TRAINER_STATE_DIR}/{run_dir_name(run_id)}")}']
+    node_dirs = [shlex.quote(d) for d in cut_dirs] + run_dirs
+    artifacts = (*(("node", d) for d in cut_dirs), ("node", str(host_scratch(node, run_id))),
+                 ("node", f"$HOME/{TRAINER_STATE_DIR}/{run_dir_name(run_id)}"),
+                 ("store", run_store), ("launcher", str(workdir)))
     cleanup = [SmokeStep("stop", "launcher", argv=(*yeto, "down", run_id, "--missing-ok"), timeout_s=600.0),
                SmokeStep("containers", "node", script=remove, timeout_s=300.0)]
     if keep:
-        cleanup.append(SmokeStep("keep", "node", script="du -sh " + " ".join(shlex.quote(d) for d in cut_dirs)
-                                 + " 2>/dev/null || true", timeout_s=300.0))
-    else:
-        cleanup.append(SmokeStep("artifacts", "node", script="rm -rf " + " ".join(shlex.quote(d) for d in cut_dirs)
-                                 + f"; rm -f {markers}", timeout_s=600.0))
+        cleanup.append(SmokeStep("keep", "node", script="du -sh " + " ".join(node_dirs) + " 2>/dev/null || true",
+                                 timeout_s=300.0))
+    else:  # a docker trainer writes them as root: sudo when the ssh user cannot
+        gone = " ".join([*node_dirs, markers])
+        cleanup.append(SmokeStep("artifacts", "node", script=f"rm -rf {gone} 2>/dev/null || sudo -n rm -rf {gone}",
+                                 timeout_s=600.0))
     return SmokePlan("trainer", node, steps,
                      files={str(inventory): yaml.safe_dump({"nodes": [entry]}, sort_keys=False),
                             str(prompts): "".join(json.dumps(p) + "\n" for p in PROMPTS)},
