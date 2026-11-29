@@ -339,8 +339,11 @@ def plan(weight_map: dict[str, str], layers: int, *, drop_vision: bool = False) 
 
 
 def copy_or_link(src: Path, dest: Path) -> None:
+    # an HF cache snapshot holds relative symlinks into ../../blobs: link (or copy) the file they
+    # point to, never the symlink itself, which would dangle once in another directory
+    src = Path(os.path.realpath(src))
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.exists():
+    if dest.exists() or dest.is_symlink():
         dest.unlink()
     try:
         os.link(src, dest)
