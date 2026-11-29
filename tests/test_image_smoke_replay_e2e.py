@@ -578,3 +578,64 @@ def test_only_a_replay_launch_gets_the_trainer_only_sglang_step(monkeypatch):
     assert images._trainer_only_sglang_install() in replay
     assert plain.replace(sglang_setup, images._miles_source_setup(trainer_only=True)[1]) == replay
     assert images._miles_source_setup(trainer_only=True)[0] == miles_setup
+
+
+# --------------------------------------------------------------------------- SGLang on an external-sampler trainer
+ADOPTED = "docker:radixark/miles@sha256:" + "c" * 64
+
+
+def test_yeto_built_images_are_told_apart():
+    from yeto.launch.images import yeto_built_image
+    from yeto.rl import default_rl_image
+
+    assert yeto_built_image(None) and yeto_built_image("")
+    assert yeto_built_image(default_rl_image())
+    assert yeto_built_image("docker:ghcr.io/agentenv/yeto-miles-k31@sha256:" + "3" * 64)
+    assert yeto_built_image("registry.example/mirror/yeto-miles-k31:tag")
+    assert not yeto_built_image(ADOPTED) and not yeto_built_image("docker:miles:latest")
+
+
+def test_the_external_sampler_trainer_rule():
+    from types import SimpleNamespace
+
+    from yeto.launch.images import external_sampler_trainer
+
+    def args(**kw):
+        return SimpleNamespace(**{**dict(training_mode="rl", gpu="ssh:1x1xa10g", tuning="full",
+                                         rl_sample_role="trainer", rl_placement="colocated",
+                                         rollout_num_gpus=0, rl_image=ADOPTED), **kw})
+
+    assert external_sampler_trainer(args(), 1)
+    assert external_sampler_trainer(args(tuning="lora"), 8)  # the LoRA trainer-only form
+    assert not external_sampler_trainer(args(tuning="lora"), 1)  # colocated: its engine needs the build
+    assert not external_sampler_trainer(args(rl_sample_role="both"), 1)
+    assert not external_sampler_trainer(args(rl_sample_role="sampler"), 1)
+    # the customer K3.1 trainer: trainer-only, but on a yeto-built image: steps unchanged
+    assert not external_sampler_trainer(args(rl_image="docker:ghcr.io/agentenv/yeto-miles-k31@sha256:" + "3" * 64), 48)
+    assert not external_sampler_trainer(args(rl_image=None), 1)
+
+
+def test_an_external_sampler_trainer_gets_the_probe_and_every_other_island_keeps_its_steps(monkeypatch):
+    """The island task of a trainer-only buffer trainer on an adopted (non-yeto) image
+    probes before building, as the replay does; the same launch on the pinned default
+    image, and a colocated sampler+trainer island, keep main's steps byte for byte."""
+    from test_rl_engine_selection import _cli, _island_task
+
+    from yeto.launch import images
+    from yeto.launcher import _prepare_rl_args
+
+    def setup(*extra, image=None, role="trainer"):
+        args = _cli(extra)
+        _prepare_rl_args(args)
+        args.rl_sample_role, args.tuning = role, "full"
+        args.rl_image = image
+        return _island_task(args, monkeypatch).setup
+
+    _, sglang_setup = images._miles_source_setup()
+    probe = images._miles_source_setup(trainer_only=True)[1]
+    pinned = setup()
+    adopted = setup(image=ADOPTED)
+    both = setup(image=ADOPTED, role="both")
+    assert sglang_setup in pinned and "yeto-sglang-probe" not in pinned
+    assert sglang_setup in both and "yeto-sglang-probe" not in both
+    assert probe in adopted and adopted == pinned.replace(sglang_setup, probe)

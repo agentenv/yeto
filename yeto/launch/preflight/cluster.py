@@ -1165,7 +1165,7 @@ class ClusterPreflight:
                  log: Callable[[str], None] = lambda m: print(m, file=sys.stderr, flush=True),
                  clock: Callable[[], float] = time.time, max_parallel: int = 32,
                  inventory: Sequence[Node] | None = None, engine: str = "docker", sudo: bool = False,
-                 by_engine: bool = False) -> None:
+                 by_engine: bool = False, ray_cpus: Any = None) -> None:
         """``engine``: the container engine whose image root the host probe checks and
         that :meth:`pull` pulls with (``docker``, the trainer's; ``podman`` for
         ``yeto image adopt`` on podman nodes); ``sudo``: it runs as ``sudo -n <engine>``
@@ -1174,6 +1174,9 @@ class ClusterPreflight:
         pulled and has its engine's image root checked, whatever its ``runtime`` (default:
         the preflight's rule, the nodes of ``runtime: docker``)."""
         self.nodes = list(nodes)
+        # ray_cpu_check.RayCpuNeed of the island the launch starts on these nodes (None: not
+        # checked): a FAIL when their vCPUs sum below it, no line when they fit
+        self.ray_cpus = ray_cpus
         self.engine = engine
         self.sudo = bool(sudo)
         self.by_engine = bool(by_engine)
@@ -1234,6 +1237,7 @@ class ClusterPreflight:
         checks += self._reach()
         live = [s for s in self.states if s.reachable]
         checks += self._host(live)
+        checks += self._ray_cpus(live)
         if self.steps.pull and any(s.node.runtime == "docker" for s in live):
             checks += self._pull(live)
         if self.steps.container:
@@ -1256,6 +1260,20 @@ class ClusterPreflight:
             (self.out_dir / "preflight.json").write_text(json.dumps(report.to_json(), indent=2) + "\n")
             (self.out_dir / "preflight.txt").write_text(report.table())
         return report
+
+    def _ray_cpus(self, live: Sequence[NodeState]) -> list[Check]:
+        """The FAIL of a Miles island whose Ray CPU need exceeds the nodes' vCPUs
+        (:mod:`yeto.launch.ray_cpu_check`); nothing when it fits or is not checked."""
+        if self.ray_cpus is None or not live:
+            return []
+        from ..ray_cpu_check import CHECK_NAME, check_nodes
+
+        found = check_nodes(self.ray_cpus, [s.node for s in live],
+                            lambda node, script: self._run(node, script, 60.0, CHECK_NAME))
+        if found is None:
+            return []
+        detail, fix = found
+        return [Check("cluster", CHECK_NAME, FAIL, detail, fix, {"need": self.ray_cpus.total})]
 
     def pull(self, *, blocking: Sequence[str] = ("ssh", "host_probe", "disk_images")) -> tuple[list[Check], bool]:
         """``(checks, pulled)``: ssh and the host probes on every node, then, when no node

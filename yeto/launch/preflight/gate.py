@@ -354,9 +354,12 @@ def launch_gate(args: Any, *, ops: Any = None, out: IO[str] | None = None,
                    / time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(clock())))
         _say(out, f"[yeto] cluster preflight on {len(nodes)} ssh node(s) of {entry} (node checks and TCP ports; "
                   f"{SKIP_FLAG} skips it) -> {out_dir}")
+        from ..ray_cpu_check import need as ray_cpu_need
+
         report = ClusterPreflight(nodes, image=image, ops=ops, req=requirements_from_env(), steps=GATE_STEPS,
                                   out_dir=out_dir, log=lambda m: _say(out, m), clock=clock,
-                                  inventory=getattr(args, "rl_node_inventory_nodes", None)).run()
+                                  inventory=getattr(args, "rl_node_inventory_nodes", None),
+                                  ray_cpus=ray_cpu_need(args, nodes)).run()
         for line in summary_lines(report):
             _say(out, line)
         reports.append({"gpu": entry, "ok": report.ok, "counts": report.counts, "report": str(out_dir)})

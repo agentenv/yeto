@@ -1516,6 +1516,8 @@ class Run:
             if commands:
                 _log(f"dry run: before ordering, run up would run the trainer's cluster preflight: {shown}")
             ok = self.own_nodes_reach(prefix="dry run: ") if check_nodes and egress else True
+            if ok and check_nodes and commands:
+                ok = self.own_nodes_ray_cpus(prefix="dry run: ")
             if ok:
                 self.log_own_nodes_spend()
             return ok
@@ -1529,6 +1531,8 @@ class Run:
                      "trainer's run dir; --skip-preflight skips it)")
         if ok and egress:
             ok = self.own_nodes_reach(prefix="cluster preflight: ")
+        if ok and commands:
+            ok = self.own_nodes_ray_cpus(prefix="cluster preflight: ")
         if ok and commands:
             self.cluster_preflight_passed = True
         return ok
@@ -1634,6 +1638,63 @@ class Run:
             _log(f"{prefix}an own node fails the egress check (the lines above name each node and endpoint): "
                  + "; ".join(fixes) + "; nothing is ordered (--skip-egress-check skips this check only)")
         return not failed
+
+    def own_nodes_ray_cpus(self, *, ops: Any = None, prefix: str = "cluster preflight: ") -> bool:
+        """The Ray CPU check of the trainer's ``ssh:`` nodes before anything is ordered
+        (:mod:`yeto.launch.ray_cpu_check`): False, with the FAIL line and its fix, when
+        the nodes' vCPUs (``nproc`` over SSH) sum below what the trainer's Miles island
+        asks its Ray for. Islands that take their nodes at launch time (``gate.pooled_nodes``)
+        are checked on the inventory's largest trainer nodes (the ones a launch could get).
+        Logs nothing when they fit, when the trainer is not checked (a verl, sampler or
+        convertible island) or when no node answers (the launch's own gate then checks the
+        nodes it took). True otherwise."""
+        from yeto.launch.node_inventory import InventoryError  # noqa: PLC0415
+        from yeto.launch.preflight.cluster import SshOps, resolve_nodes  # noqa: PLC0415
+        from yeto.launch.preflight.gate import argv_value, pooled_nodes, ssh_entries  # noqa: PLC0415
+        from yeto.launch.ray_cpu_check import NPROC, check_nodes, need, parse_nproc  # noqa: PLC0415
+
+        from .up_consistency import trainer_args  # noqa: PLC0415
+
+        argv = [str(a) for a in self.cfg["trainer"]["argv"]]
+        gpu, inventory = argv_value(argv, "--gpu"), argv_value(argv, "--rl-node-inventory")
+        if not ssh_entries(gpu):
+            return True
+        args = trainer_args(argv)
+        if args is None:
+            return True
+        pooled = pooled_nodes(gpu, inventory)
+        ssh = ops or SshOps()
+        counts: dict[str, int | None] = {}
+
+        def run(node: Any, script: str) -> tuple[int, str]:
+            try:
+                done = ssh.run(node, script, timeout=60.0)
+                return done.returncode, done.stdout or ""
+            except Exception:  # noqa: BLE001 - an unreachable node: the egress check names it
+                return 255, ""
+
+        def nproc(node: Any) -> int | None:
+            if node.name not in counts:
+                rc, text = run(node, NPROC)
+                counts[node.name] = parse_nproc(text) if rc == 0 else None
+            return counts[node.name]
+
+        for entry in ssh_entries(gpu):
+            try:
+                nodes = resolve_nodes(f"ssh:{inventory}", None) if pooled else resolve_nodes(entry, inventory)
+                if pooled:  # the island takes num_nodes of them at launch: the largest ones decide
+                    from yeto.gpu_spec import parse_gpu_spec  # noqa: PLC0415
+
+                    take = sum(spec.num_nodes for spec in parse_gpu_spec(entry))
+                    nodes = sorted(nodes, key=lambda n: -(nproc(n) or 0))[:take]
+            except (InventoryError, OSError, ValueError):
+                continue  # the preflight command names the inventory's problem
+            found = check_nodes(need(args, nodes), nodes, lambda node, _script: (0, str(nproc(node) or "")))
+            if found is not None:
+                detail, fix = found
+                _log(f"{prefix}  [FAIL] {entry} ray_cpus: {detail} -> {fix}; nothing is ordered")
+                return False
+        return True
 
     def log_own_nodes_spend(self) -> None:
         """The hourly spend a dry run of a single-trainer run on own nodes estimates: the

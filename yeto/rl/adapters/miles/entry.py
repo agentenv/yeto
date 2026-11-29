@@ -2235,6 +2235,21 @@ def trainer_actor_import_done_unix(list_tasks: Callable[..., Any] | None = None)
     return max(ends) / 1000.0 if ends else None
 
 
+def _init_watching_ray(runner: Any, init: Callable[[], Any], *, emit: Callable[[dict], None],
+                       watch_factory: Callable[..., Any] | None = None) -> Any:
+    """``runner.run(init())`` with the watch of :mod:`.ray_pending` beside it: a Ray actor
+    that stays unplaceable ends the init with ``RayActorsUnplaceable`` in seconds instead
+    of a silent wait until the stall timeout (own-cluster rehearsal F2)."""
+    from .ray_pending import PendingWatch
+
+    watch = (watch_factory or PendingWatch)(emit=emit)
+    watch.start()
+    try:
+        return runner.run(init())
+    finally:
+        watch.stop()
+
+
 def run_ports_island(
     miles_args: Any,
     launch: Any,
@@ -2395,7 +2410,8 @@ def run_ports_island(
 
     error: BaseException | None = None
     try:
-        controller, executor, actor, critic, dispatcher = runner.run(init())
+        controller, executor, actor, critic, dispatcher = _init_watching_ray(
+            runner, init, emit=lambda record: append_tape_event(miles_args, record))
         if not callable(getattr(actor, "run_plugin", None)):
             raise RuntimeError("upstream actor group exposes no run_plugin")
 
