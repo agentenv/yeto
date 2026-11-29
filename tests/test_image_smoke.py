@@ -256,6 +256,31 @@ def test_the_trainer_plan_cuts_trains_and_resumes_on_one_node(tmp_path):
     assert plan.data["notes"] == list(plan.notes) and plan.data["tuning"] == "lora"
 
 
+def test_the_resume_launches_its_own_run_on_the_trains_store(tmp_path):
+    """A second launch of the train's run reattaches to its finished incarnation (rank 0
+    exit 0, ssh_resident) and replays it; the resume is its own run on the same store, and
+    the cleanup stops and removes both runs."""
+    plan = _trainer_plan(tmp_path)
+    _prune, train, resume = (list(s.argv or ()) for s in plan.steps)
+
+    def value(argv, flag):
+        return argv[argv.index(flag) + 1]
+
+    run = plan.data["run"]
+    assert value(train, "--cluster-prefix") == run and value(resume, "--cluster-prefix") == sm.resume_run(run) != run
+    assert value(train, "--rl-checkpoint-store") == value(resume, "--rl-checkpoint-store") == plan.data["store"]
+    assert "@RUN@" not in train + resume
+    # apart from the run name and the round count the two launches are the same
+    strip = lambda argv: [a for a in argv if a not in (run, sm.resume_run(run))][:-1]  # noqa: E731
+    assert strip(train) == strip(resume)
+    downs = [list(s.argv)[-3:] for s in plan.cleanup if s.argv]
+    assert downs == [["down", run, "--missing-ok"], ["down", sm.resume_run(run), "--missing-ok"]]
+    rm = next(s.script for s in plan.cleanup if s.name == "artifacts")
+    nodes = [d for kind, d in plan.artifacts if kind == "node"]
+    for r in (run, sm.resume_run(run)):
+        assert any(d.endswith("/" + r) or r in d for d in nodes) and r in rm
+
+
 def test_a_node_path_takes_the_checkpoint_from_the_node(tmp_path):
     def script(**kw):
         return _trainer_plan(tmp_path, **kw).steps[0].render({sm.REF: PINNED, sm.PYTHON: PY}, {}).script

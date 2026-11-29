@@ -25,7 +25,9 @@ one step, saves a checkpoint, reads it back and trains on:
    ``--rl-stop-after-rounds 1`` ends the
    round with a cut (the checkpoint) in ``--smoke-store``. The step passes when the
    trainer's ``rl_round_cut`` event names a cut whose manifest is in the store;
-3. ``resume`` (on the launcher): the same launch with ``--rl-stop-after-rounds 2``: it
+3. ``resume`` (on the launcher): the same launch with ``--rl-stop-after-rounds 2`` under its
+   own run name (``<run>-r``, the same ``--rl-checkpoint-store``): a second launch of the train's
+   run would reattach to its finished incarnation (rank 0 exit 0) instead of starting one; it
    passes when its ``rl_resume`` / ``rl_round_cut_restored`` event names that cut.
 
 Whatever the outcome (a failure, a timeout), the smoke's containers are removed and
@@ -565,19 +567,24 @@ def trainer_plan(node: Node, *, model: str, config: Mapping[str, Any], engine: s
     base = [*yeto, "launch", *flags, "--model-revision", REVISION,
             "--gpu", f"ssh:1x{node.cards_per_node}x{node.card}", "--rl-node-inventory", str(inventory),
             "--rl-image", f"docker:{REF}", "--model-store", f"local://{HUB_IN_CONTAINER}",
-            "--rl-checkpoint-store", run_store, "--cluster-prefix", run_id,
+            "--rl-checkpoint-store", run_store, "--cluster-prefix", "@RUN@",
             "--controller", "local", "--rl-single-island-no-sync", NO_RELAUNCH, *((TRUST,) if trust else ()),
             "--data", str(prompts), "--rl-allow-local-data", "--reward-function", REWARD,
             *batch["add"],
             *(a for flag, value in LAUNCH_DEFAULTS if _flag_value(extra_args, flag) is None for a in (flag, value)),
             "--island-env", f"{SYNTH_ENV}={json.dumps(synth, separators=(',', ':'))}",
             "--island-env", f"{REPLAY_ENV}={REPLAY_PATH}", *extra_args]
+    resume_id = resume_run(run_id)
+
+    def launch(run: str, rounds: int) -> tuple[str, ...]:
+        return (*(run if a == "@RUN@" else a for a in base), "--rl-stop-after-rounds", str(rounds))
+
     steps = (
         SmokeStep("prune", "node", node_argv=node_argv, prefix=prefix, suffix="\n", timeout_s=PRUNE_TIMEOUT_S,
                   expect=REVISION_MARK, show=prune_show, env=PASS_ENV),
-        SmokeStep("train", "launcher", argv=(*base, "--rl-stop-after-rounds", "1"), timeout_s=TRAIN_TIMEOUT_S,
+        SmokeStep("train", "launcher", argv=launch(run_id, 1), timeout_s=TRAIN_TIMEOUT_S,
                   check="round_cut"),
-        SmokeStep("resume", "launcher", argv=(*base, "--rl-stop-after-rounds", "2"), timeout_s=TRAIN_TIMEOUT_S,
+        SmokeStep("resume", "launcher", argv=launch(resume_id, 2), timeout_s=TRAIN_TIMEOUT_S,
                   check="resume"),
     )
     import yaml  # noqa: PLC0415
@@ -608,13 +615,16 @@ def trainer_plan(node: Node, *, model: str, config: Mapping[str, Any], engine: s
     from .node_lease import TRAINER_STATE_DIR  # noqa: PLC0415
     from .ssh_node_storage import host_scratch, run_dir_name  # noqa: PLC0415
 
-    run_dirs = [shlex.quote(str(host_scratch(node, run_id))),
-                f'"$HOME"/{shlex.quote(f"{TRAINER_STATE_DIR}/{run_dir_name(run_id)}")}']
+    runs = (run_id, resume_id)  # the train's run and the resume's (the container filter covers both)
+    run_dirs = [d for r in runs for d in (shlex.quote(str(host_scratch(node, r))),
+                                          f'"$HOME"/{shlex.quote(f"{TRAINER_STATE_DIR}/{run_dir_name(r)}")}')]
     node_dirs = [shlex.quote(d) for d in cut_dirs] + run_dirs
-    artifacts = (*(("node", d) for d in cut_dirs), ("node", str(host_scratch(node, run_id))),
-                 ("node", f"$HOME/{TRAINER_STATE_DIR}/{run_dir_name(run_id)}"),
+    artifacts = (*(("node", d) for d in cut_dirs),
+                 *(a for r in runs for a in (("node", str(host_scratch(node, r))),
+                                             ("node", f"$HOME/{TRAINER_STATE_DIR}/{run_dir_name(r)}"))),
                  ("store", run_store), ("launcher", str(workdir)))
-    cleanup = [SmokeStep("stop", "launcher", argv=(*yeto, "down", run_id, "--missing-ok"), timeout_s=600.0),
+    cleanup = [*(SmokeStep("stop" if r == run_id else "stop-resume", "launcher",
+                           argv=(*yeto, "down", r, "--missing-ok"), timeout_s=600.0) for r in runs),
                SmokeStep("containers", "node", script=remove, timeout_s=300.0)]
     if keep:
         cleanup.append(SmokeStep("keep", "node", script="du -sh " + " ".join(node_dirs) + " 2>/dev/null || true",
@@ -632,6 +642,12 @@ def trainer_plan(node: Node, *, model: str, config: Mapping[str, Any], engine: s
                          "engine": engine, "store": run_store, "workdir": str(workdir), "keep": bool(keep),
                          "cut_gib": size, "host_gib": host_gib, "batch": {k: batch[k] for k in ("samples", "global_batch", "steps", "dp")}, "trust_remote_code": trust, "notes": list(notes)},
                      cleanup=tuple(cleanup), artifacts=artifacts)
+
+
+def resume_run(run_id: str) -> str:
+    """The run name of the trainer smoke's resume launch: its own run, so the launcher starts a
+    new incarnation (a second launch of ``run_id`` reattaches to the train's finished one)."""
+    return f"{run_id}-r"
 
 
 def remote_code(config: Mapping[str, Any], family: str | None,
