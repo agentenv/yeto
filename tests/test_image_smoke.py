@@ -1496,3 +1496,93 @@ def test_a_failed_step_is_printed_with_one_prefix(tmp_path, capsys, monkeypatch)
                                                "site image catalog ")
     assert err[0].count("image adopt:") == 1
     assert str(ia.AdoptError("fit", "why")) == "step fit failed: why"
+
+
+# -- the trainer smoke's batch: the replay trains at least one step (rehearsal C4) ----
+
+
+def _launch_args(argv):
+    """The smoke's ``yeto launch`` argv through the real parser (its defaults included)."""
+    from yeto import cli
+
+    return cli.build_parser().parse_args(list(argv)[3:])
+
+
+def _replay(plan, step):
+    argv = list(next(s for s in plan.steps if s.name == step).render(
+        {sm.REF: PINNED, sm.PYTHON: PY, sm.REVISION: REV}, {}).argv)
+    synth = json.loads(next(a for a in argv if a.startswith(sm.SYNTH_ENV + "=")).split("=", 1)[1])
+    return _launch_args(argv), synth
+
+
+@pytest.mark.parametrize("cards,extra,dp", [(8, (), 8), (1, (), 1), (8, ("--tensor-parallel", "2"), 4),
+                                            (4, ("--rollout-batch-size", "3", "--n-samples-per-prompt", "4"), 4),
+                                            (8, ("--rl-optimizer-steps=2",), 8)])
+@pytest.mark.parametrize("step", ["train", "resume"])
+def test_the_trainer_smoke_replay_trains_at_least_one_step(tmp_path, cards, extra, dp, step):
+    """Miles trains ``len(samples) // global_batch_size`` steps of a replayed rollout:
+    the launch's defaults (32 x 4 = 128) on 2 synthetic samples trained none
+    (``UnboundLocalError: train_step_outcome``)."""
+    plan = _trainer_plan(tmp_path, node=node(0, cards_per_node=cards), extra_args=list(extra))
+    args, synth = _replay(plan, step)
+    steps = int(getattr(args, "rl_optimizer_steps", 1) or 1)
+    rollout = args.rollout_batch_size * args.n_samples_per_prompt
+    global_batch = rollout // steps
+    micro = 1  # the Miles config's --micro-batch-size (no --use-dynamic-batch-size in the smoke)
+    assert rollout % steps == 0
+    assert synth["samples"] == rollout  # the rollout holds exactly the batch the trainer asks for
+    assert 1 <= global_batch <= synth["samples"]
+    assert synth["samples"] // global_batch == steps >= 1
+    assert global_batch % (micro * dp) == 0
+    assert len(synth["lengths"]) >= 2  # round 1 replays rollout 0, the resumed round 2 rollout 1
+    assert plan.data["batch"] == {"samples": rollout, "global_batch": global_batch, "steps": steps, "dp": dp}
+    assert any(f"global batch {global_batch}" in n for n in plan.notes)
+
+
+def test_the_smoke_batch_shrinks_to_the_data_parallel_ranks():
+    assert sm.smoke_batch([], 1) == {"add": ["--rollout-batch-size", "1", "--n-samples-per-prompt", "2"],
+                                     "samples": 2, "global_batch": 2, "steps": 1, "dp": 1}
+    assert sm.smoke_batch([], 8)["add"] == ["--rollout-batch-size", "8", "--n-samples-per-prompt", "2"]
+    given = sm.smoke_batch(["--rollout-batch-size=2", "--n-samples-per-prompt", "8"], 4)
+    assert given["add"] == [] and given["samples"] == 16 and given["global_batch"] == 16
+    assert sm.smoke_batch(["--n-samples-per-prompt", "4"], 2)["add"] == ["--rollout-batch-size", "2"]
+    assert sm.smoke_dp(["--tensor-parallel", "2", "--context-parallel=2"], 8) == 2
+    assert sm.smoke_dp(["--tensor-parallel", "16"], 8) == 1
+
+
+@pytest.mark.parametrize("flags,dp,why", [
+    (["--rollout-batch-size", "3", "--n-samples-per-prompt", "2"], 4, "data-parallel"),
+    (["--rollout-batch-size", "1", "--n-samples-per-prompt", "2", "--rl-optimizer-steps", "4"], 1, "optimizer"),
+    (["--rollout-batch-size", "0"], 1, "positive"),
+    (["--n-samples-per-prompt", "x"], 1, "integer"),
+])
+def test_a_smoke_batch_the_ranks_do_not_divide_is_refused(flags, dp, why):
+    with pytest.raises(sm.SmokeError, match=why):
+        sm.smoke_batch(flags, dp)
+
+
+@pytest.mark.parametrize("cards", [1, 4])
+def test_a_small_node_smoke_launch_passes_the_real_launch_checks_in_a_dry_run(tmp_path, capsys, monkeypatch, cards):
+    """The batch the smoke picks for a 1- and a 4-card node is one the launch's own
+    checks (rl_args: rollout batch x group divisible by DP) take."""
+    from yeto import cli
+
+    monkeypatch.setattr(cli, "DEFAULT_INNER_LR", cli._DefaultLR(3e-4))
+    monkeypatch.delenv(model_check.MODE_ENV, raising=False)
+
+    def no_hub(*_args, **_kw):
+        raise FileNotFoundError("404")
+
+    monkeypatch.setattr(model_check, "hub_files", no_hub)
+    monkeypatch.setenv("YETO_RL_STORE_S3_ACCESS_KEY_ID", "test-key-id")
+    monkeypatch.setenv("YETO_RL_STORE_S3_SECRET_ACCESS_KEY", "test-secret")
+    plan = _trainer_plan(tmp_path, node=node(0, cards_per_node=cards))
+    for path, text in plan.files.items():
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_text(text)
+    argv = list(plan.steps[1].render({sm.REF: PINNED, sm.PYTHON: PY, sm.REVISION: REV}, {}).argv)
+    try:
+        rc = cli.main([*argv[3:], "--dry-run"])
+    except SystemExit as exit_:
+        rc = exit_.code
+    assert rc == 0, capsys.readouterr().err[-2000:]
