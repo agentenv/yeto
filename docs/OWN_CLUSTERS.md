@@ -1240,6 +1240,14 @@ host names with empty or dash-edged labels (`a..b`, `a-`). With it:
 - the **syncer service** (`yeto fleet service-run --role syncer`, what the unit runs) runs the
   fleet's syncer on that host. A syncer process that dies is started again at once and resumes
   from its checkpoint, on the same address and at the same term.
+- **Files on the syncer host.** The service reads the run config and prepares the syncer
+  launch from its trainer argv there, so the local files that launch reads must be on the
+  syncer host at the same paths: `--rl-algorithm-spec` (the critic syncer and the algorithm
+  digest come from it), `--breakers`, and the `--data-mix` sources that are local files.
+  `--rl-node-inventory` is not read there: the trainers' nodes are the control plane's (the
+  syncer's command does not depend on them). `run up --dry-run` on the control plane lists
+  the files (`fleet: syncer: the service on <host> reads ...`); a service that misses one of
+  the first two refuses to start (exit 10) and names it.
 - **One service at a time.** The service holds a lease in the run store
   (`fleet/syncer_service/lock`, 570 s, renewed with each heartbeat). A second service, on this
   host or another, refuses to start (exit 2) while that lease runs. A service restarted on the

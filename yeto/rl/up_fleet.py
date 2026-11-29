@@ -390,6 +390,23 @@ def breaker_pool_problems(plan: Any, section: Any) -> list[str]:
     return out
 
 
+def syncer_host_files_line(service: str, trainer_argv: Sequence[str]) -> str:
+    """What the on-site syncer service on ``service`` reads besides the run config: the local
+    files of the trainer argv it reads at the same path there
+    (:func:`yeto.rl.fleet_service.syncer_host_files`), and the flags it leaves to this host."""
+    from yeto.rl.fleet_service import CONTROL_PLANE_ONLY_FLAGS, syncer_host_files  # noqa: PLC0415
+
+    files = syncer_host_files(trainer_argv, data_mix=True)
+    here = " and ".join(f for f in CONTROL_PLANE_ONLY_FLAGS if _argv_value(trainer_argv, f))
+    rest = f"; {here} is read on the control plane only" if here else ""
+    if not files:
+        return (f"fleet: syncer: the service on {service} reads the run config at its --config path there and no "
+                f"other local file of it{rest}")
+    named = ", ".join(f"{flag} {path}" for flag, path in files)
+    return (f"fleet: syncer: the service on {service} reads the run config at its --config path there and these "
+            f"local files at the same paths there (copy them; it refuses to start without them): {named}{rest}")
+
+
 def syncer_lines(plan: Any, trainer_argv: Sequence[str], syncer: dict[str, Any] | None) -> list[str]:
     """The syncer's region as the launch resolves it (it follows islands pinned to one
     area unless ``--syncer-region`` is set) and the launch's warnings for islands placed
@@ -404,6 +421,7 @@ def syncer_lines(plan: Any, trainer_argv: Sequence[str], syncer: dict[str, Any] 
     if service:  # no syncer VM: the on-site service's own machine, wherever the islands run
         out.append(f"fleet: syncer: an on-site service on {service} (fleet.syncer_service; start it with "
                    "`yeto fleet service --role syncer`), no syncer VM; the syncer launch only watches it")
+        out.append(syncer_host_files_line(service, trainer_argv))
     args = None if service else trainer_args([str(a) for a in trainer_argv])
     try:
         specs = parse_gpu_spec(args.gpu) if args is not None and getattr(args, "gpu", None) else []

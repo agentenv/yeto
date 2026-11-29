@@ -59,7 +59,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -779,14 +779,56 @@ def launch_args(argv: list[str], environ: dict[str, str] | None = None) -> Any:
     return args
 
 
+# launch flags of the run config's trainer argv the syncer service leaves out: the trainers'
+# nodes, which only the control plane's island launches read (the syncer's command, learner
+# count and shard addresses do not depend on them), so the syncer host needs no copy of the file
+CONTROL_PLANE_ONLY_FLAGS = ("--rl-node-inventory",)
+# the local files the syncer service's own launch prepare reads, at the path the run config
+# gives, on the syncer host: the algorithm (its critic syncer, the algorithm digest) and the breakers
+SYNCER_HOST_FILE_FLAGS = ("--rl-algorithm-spec", "--breakers")
+
+
+def syncer_host_files(argv: Sequence[str], *, data_mix: bool = False) -> list[tuple[str, str]]:
+    """``(flag, path)`` of each local file of ``argv`` the syncer service reads on its host
+    (:data:`SYNCER_HOST_FILE_FLAGS`); ``data_mix``: also the ``--data-mix`` sources that are
+    files on this host (the service materializes the mix as the launch does; a source that is
+    no file here is a Hub dataset to it)."""
+    from yeto.rl.island_launches import _argv_value  # noqa: PLC0415
+
+    argv = [str(a) for a in argv]
+    out = [(flag, value) for flag in SYNCER_HOST_FILE_FLAGS if (value := _argv_value(argv, flag))]
+    mix = _argv_value(argv, "--data-mix") if data_mix else None
+    if mix:
+        from yeto.launch.data_mix import parse_data_mix  # noqa: PLC0415
+
+        try:
+            sources = parse_data_mix(mix)
+        except ValueError:
+            sources = []
+        out += [("--data-mix", s.source) for s in sources if os.path.isfile(os.path.expanduser(s.source))]
+    return out
+
+
+def missing_host_files(argv: Sequence[str]) -> str | None:
+    """Why the syncer service cannot prepare its launch on this host: a file of
+    :func:`syncer_host_files` that is not here (None: every one is)."""
+    missing = [f"{flag} {path}" for flag, path in syncer_host_files(argv)
+               if not os.path.isfile(os.path.expanduser(path))]
+    if not missing:
+        return None
+    return (f"the run config names local files the syncer service reads on this host, at the same path, and "
+            f"they are not here: {', '.join(missing)}; copy them to this host at those paths (the control plane's "
+            f"`run up --dry-run` lists them; {', '.join(CONTROL_PLANE_ONLY_FLAGS)} is read on the control plane only)")
+
+
 def syncer_launch_argv(run: Any) -> tuple[list[str], str]:
     """The fleet's syncer launch argv as ``run up`` starts it, without the service flag
-    (this process runs that syncer), and the service host."""
+    (this process runs that syncer) and :data:`CONTROL_PLANE_ONLY_FLAGS`, and the service host."""
     from yeto.rl.island_launches import SYNCER_SERVICE_FLAG, _without  # noqa: PLC0415
 
     argv = [str(a) for a in run.trainer_argv()]
     host = run.fleet_plan().syncer_service
-    return _without(argv, (SYNCER_SERVICE_FLAG,)), str(host)
+    return _without(argv, (SYNCER_SERVICE_FLAG, *CONTROL_PLANE_ONLY_FLAGS)), str(host)
 
 
 def _checkpoints(args: Any, home: str) -> list[str]:
@@ -1397,6 +1439,10 @@ def run_syncer(config: str, *, binary: str | None = None, objects: Any = None,
         log(f"[syncer service] refused: {refused}")
         return CONFIG_ERROR_EXIT
     argv, host = syncer_launch_argv(run)
+    problem = missing_host_files(argv)
+    if problem:
+        log(f"[syncer service] refused: {problem} (a configuration error: exit {CONFIG_EXIT}, not restarted)")
+        return CONFIG_EXIT
     try:
         args = parse(argv) if parse is not None else launch_args(argv, env)
         if objects is None:
