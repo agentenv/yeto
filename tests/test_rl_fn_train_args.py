@@ -177,3 +177,49 @@ def test_convert_renders_full_b0_command():
     # PP4 x TP2 on one 8-GPU node (TP2 PP1 would need ~180 GB/rank, estimate)
     assert _get(cmd, "--tensor-model-parallel-size") == "2"
     assert _get(cmd, "--pipeline-model-parallel-size") == "4"
+
+
+def _fn_run_config(backend: str):
+    """The Qwen3.8-Flash-Next learner's run config with ``--rl-training-attention-backend``
+    set to ``backend`` (the island args of the 2x8 launch, as :func:`miles_argv`)."""
+    for p in (str(REPO), str(REPO / "tests")):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+    import _pytest.monkeypatch as _m
+
+    from rl_e2e_launch import island_run, learner_from_run
+    from yeto.rl.engine import run_config
+    from yeto.rl.engine.run_config import resolve_rl_run_config
+    from yeto.rl.profiles import qwen3_8_next as q
+
+    mp = _m.MonkeyPatch()
+    try:
+        run = island_run(tuple(_argv("2x8")), mp)
+        args, _env = learner_from_run(run, Path(tempfile.mkdtemp()) / "home")
+        args.rl_training_attention_backend = backend
+        mp.setattr(run_config, "_resolve_ref_load",
+                   lambda a, model_path: a.megatron_ref_load or str(model_path))
+        return resolve_rl_run_config(
+            args, model_path=fp_fn.FN_SNAPSHOT, rollout_model_path=None,
+            prompt_path="/root/yeto-rl/prompts.jsonl", eval_prompt_path=None,
+            provider=fp_fn.fn_provider(48),
+            target_modules=sorted({m.rsplit(".", 1)[-1] for m in q.LORA_TARGET_MODULES}),
+            yeto_policy_sync=False)
+    finally:
+        mp.undo()
+
+
+@pytest.mark.parametrize("backend", ["unfused", "fused"])
+def test_the_flash_only_qwen3_8_next_recipe_refuses_another_attention_backend(backend):
+    from yeto.rl.engine import run_config
+
+    assert run_config.RECIPE_QWEN3_8_NEXT in run_config.FLASH_ONLY_RECIPES
+    with pytest.raises(ValueError, match="the qwen3_8_next recipe requires --rl-training-attention-backend flash "
+                                         r"\(its kernels have no unfused/fused path\)"):
+        _fn_run_config(backend)
+
+
+def test_the_qwen3_8_next_recipe_takes_flash_by_name_and_by_default():
+    for backend in ("flash", "auto"):
+        rc = _fn_run_config(backend)
+        assert (rc.model_recipe.name, rc.model_recipe.training_attention_backend) == ("qwen3_8_next", "flash"), backend

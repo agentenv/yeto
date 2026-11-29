@@ -730,15 +730,17 @@ def container_pull_command(conf: SshPoolConf, image: str) -> str:
 def container_run_argv(conf: SshPoolConf, node: Node, *, name: str, image: str, yeto_dir: str, spec_path: str,
                        env: Mapping[str, str], env_file: str | None, cards: Sequence[int],
                        host_paths: Sequence[str] | None = None, command: str | None = None,
-                       labels: Mapping[str, str] | None = None) -> list[str]:
+                       labels: Mapping[str, str] | None = None, detach: bool = True) -> list[str]:
     """``<engine> run -d``: the node's device flags (the inventory's ``docker_args``,
     else the defaults of its family for ``cards``: :meth:`NodeProfile.devices`),
     ``security_opt``, the workdir and mounts at the same paths as on the host, then
     ``exec`` of the engine sampler as PID 1. ``labels``: ``--label`` flags (a leased
-    node's run label, :func:`~.node_lease.run_labels`; none: the argv as before)."""
+    node's run label, :func:`~.node_lease.run_labels`; none: the argv as before).
+    ``detach`` False: ``run --rm`` in the foreground instead of ``-d`` (``yeto image
+    adopt``'s sampler smoke runs ``command`` in the pool's container and waits for it)."""
     c = conf.container
     assert c is not None
-    argv = [*(["sudo", "-n"] if c.sudo else []), c.engine, "run", "-d", "--name", name,
+    argv = [*(["sudo", "-n"] if c.sudo else []), c.engine, "run", "-d" if detach else "--rm", "--name", name,
             "--network", "host", "--ipc", "host", "--shm-size", c.shm_size]
     for key, value in sorted((labels or {}).items()):
         argv += ["--label", f"{key}={value}"]

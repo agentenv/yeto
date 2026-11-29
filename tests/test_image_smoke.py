@@ -999,7 +999,8 @@ def _pool_config(path, inventory, **container):
     """A pool config the ssh sampler pool takes (``parse_config``), over ``inventory``."""
     extra = container.pop("provider", {})
     provider = {"kind": "ssh", "inventory": str(inventory), "workdir": "/srv/yeto/run1", "runtime": "container",
-                "container": {"engine": "podman", "image": "auto", **container}, **extra}
+                "container": {"engine": "podman", "image": "auto", "mounts": {"/models": "/models"}, **container},
+                **extra}
     path.write_text(yaml.safe_dump({"provider": provider}))
     return path
 
@@ -1231,6 +1232,17 @@ def test_an_unparsable_smoke_launch_keeps_the_asked_backend(tmp_path):
     assert ia.smoke_training_attention(plan, "unfused", from_flag=True) == ("unfused", "--attention-backend", False)
 
 
+def test_a_flash_next_model_under_the_generic_recipe_name_is_still_flash_only(tmp_path):
+    """The engine picks the Qwen3.8-Flash-Next recipe by fingerprint (the model id), not
+    by --rl-model-recipe, and refuses any backend but flash: the adoption holds it so too."""
+    plan = _trainer_plan(tmp_path)
+    argv = list(next(s for s in plan.steps if s.name == "train").argv)
+    argv[argv.index("--model") + 1] = "Qwen/Qwen3.8-Flash-Next"
+    flash_next = SimpleNamespace(steps=[SimpleNamespace(name="train", argv=tuple(argv))])
+    assert ia.smoke_training_attention(flash_next, "auto", from_flag=False)[2] is True
+    assert ia.smoke_training_attention(plan, "auto", from_flag=False)[2] is False
+
+
 def _pool_with_inventory(tmp_path, inventory, name="pool.yaml", **provider):
     return _pool_config(tmp_path / name, inventory, provider=provider)
 
@@ -1351,3 +1363,126 @@ def test_a_sampler_without_a_pool_config_notes_where_its_engine_comes_from(tmp_p
                         _inventory(tmp_path), "--model-config", REGISTRY_CONFIGS / "qwen3_30b_a3b.json",
                         "--smoke-store", "s3://b/s", "--dry-run"), ops=SimpleNamespace(run=None)) == 0
     assert "NOTE: engine from inventory" not in capsys.readouterr().err
+
+
+# --- the sampler smoke in the pool's own container (--pool-config) ---------------------------
+
+
+def _npu_pool(tmp_path, **container):
+    from tests.test_ssh_sampler_pool import npu_node, provider_section
+    from yeto.launch import ssh_sampler_pool as sp
+
+    node = npu_node()
+    section = provider_section(container={"engine": "podman", "image": "img", "security_opt": ["seccomp=unconfined"],
+                                          "shm_size": "32g", "args": ["--ulimit", "memlock=-1"], **container},
+                               env={"YETO_POOL_KNOB": "s3cr3t-value"})
+    conf = sp.parse_config({"provider": section}, inventory=[node])
+    return conf, sp.pool_profile(conf.nodes[0], conf)
+
+
+def _release_on_host(argv, release):
+    """The host file the smoke container reads for ``release`` (an in-container path)
+    through the argv's ``-v HOST:INSIDE`` mounts, else None."""
+    best = None
+    for i, a in enumerate(argv[:-1]):
+        if a == "-v":
+            host, inside = argv[i + 1].split(":")[:2]
+            if (release == inside or release.startswith(inside.rstrip("/") + "/")) and (
+                    best is None or len(inside) > len(best[1])):
+                best = (host, inside)
+    return None if best is None else Path(best[0] + release[len(best[1]):])
+
+
+def test_the_pool_s_container_runs_the_sampler_smoke_and_reads_a_release_under_its_mount(tmp_path):
+    models = tmp_path / "pool-models"
+    (models / "r1").mkdir(parents=True)
+    (models / "r1" / "config.json").write_text("{}")
+    conf, node = _npu_pool(tmp_path, mounts={str(models): "/mnt/pool-models"}, python="/usr/local/py311/bin/python3")
+    plan = sm.sampler_plan(node, spec=FAKE_SPEC, run_id="adopt-s", release="/mnt/pool-models/r1",
+                           code=("c" * 12, b"tar"), pool=conf)
+    upload, engine = plan.steps
+    argv = list(engine.node_argv)
+    assert argv[:4] == ["podman", "run", "--rm", "--name"] and "-d" not in argv  # foreground, removed after
+    assert argv[argv.index("--shm-size") + 1] == "32g" and "--security-opt" in argv
+    assert argv[argv.index("--security-opt") + 1] == "seccomp=unconfined"  # the Ascend podman need
+    assert "--device" in argv and "/dev/davinci0" in argv and "/dev/davinci1" not in argv  # devices [0] only
+    assert "/usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro" in argv  # the driver mounts the pool passes
+    assert f"{models}:/mnt/pool-models" in argv and "/srv/yeto/run0:/srv/yeto/run0" in argv
+    assert "/srv/yeto/shared:/srv/yeto/shared" in argv  # the inventory's mounts, as the pool mounts them
+    assert argv[argv.index("--ulimit") + 1] == "memlock=-1"  # container.args
+    assert "ASCEND_RT_VISIBLE_DEVICES=0" in argv and "YETO_POOL_KNOB=s3cr3t-value" in argv
+    assert argv[-3] == sm.REF and argv[-4] == "bash"
+    spec_in = "/srv/yeto/run0/image-adopt/adopt-s/spec.json"
+    assert argv[-1].endswith(f"exec /usr/local/py311/bin/python3 -m yeto.node.smoke --spec {spec_in} "
+                             "--release /mnt/pool-models/r1")  # the pool's container.python
+    assert argv[-1].startswith("export PYTHONPATH=/srv/yeto/run0/image-adopt/yeto/cccccccccccc")
+    assert "/srv/yeto/run0/image-adopt/yeto/cccccccccccc" in upload.script and spec_in in upload.script
+    # the release the container reads is the file on the node under the pool's model mount
+    assert (_release_on_host(argv, "/mnt/pool-models/r1") / "config.json").read_text() == "{}"
+    assert "s3cr3t-value" not in engine.text() and "YETO_POOL_KNOB=<set>" in engine.text()
+    (container_rm, artifacts) = plan.cleanup
+    assert container_rm.script.startswith("podman rm -f yeto-adopt-adopt-s")
+    assert artifacts.script == "rm -rf /srv/yeto/run0/image-adopt/adopt-s"
+
+
+def test_a_release_outside_the_pool_s_mounts_is_refused_and_sudo_follows_the_pool(tmp_path):
+    conf, node = _npu_pool(tmp_path, mounts={"/data/models": "/mnt/pool-models"}, sudo=True)
+    with pytest.raises(sm.SmokeError, match=r"the reload loads /models/r1, which is under none of the pool's "
+                                            r"container mounts"):
+        sm.sampler_plan(node, spec=FAKE_SPEC, run_id="r", release="/models/r1", code=("c" * 12, b""), pool=conf)
+    with pytest.raises(sm.SmokeError, match="the reload loads /mnt/pool-models2/r1, which is under none"):
+        sm.sampler_plan(node, spec=FAKE_SPEC, run_id="r", release="/mnt/pool-models2/r1", code=("c" * 12, b""),
+                        pool=conf)  # a sibling directory is not under the mount
+    plan = sm.sampler_plan(node, spec=FAKE_SPEC, run_id="r", release="/mnt/pool-models/r1", code=("c" * 12, b""),
+                           pool=conf)
+    assert list(plan.steps[1].node_argv)[:5] == ["sudo", "-n", "podman", "run", "--rm"]
+    assert plan.cleanup[0].script.startswith("sudo -n podman rm -f yeto-adopt-r")
+    based = {**FAKE_SPEC, "engine": {**FAKE_SPEC["engine"], "server": {"base_dir": "/srv/yeto/run0/base"}}}
+    plan = sm.sampler_plan(node, spec=based, run_id="r", code=("c" * 12, b""), pool=conf)  # under the workdir
+    assert "--release" not in plan.steps[1].node_argv[-1]
+
+
+def test_without_a_pool_config_the_sampler_smoke_starts_as_the_node_runtime_does(tmp_path):
+    from yeto.node import launch as node_launch
+    from yeto.node.profile import CONTAINER_WORK
+
+    target = node(0)
+    plan = sm.sampler_plan(target, spec=FAKE_SPEC, run_id="adopt-s", release="/models/r1", code=("c" * 12, b""))
+    spec_in = f"{CONTAINER_WORK}/image-adopt/adopt-s/spec.json"
+    profile = sm.profile_of(target)
+    want = node_launch.container_argv(
+        profile, name="yeto-adopt-adopt-s", image=sm.REF, python=sm.PYTHON_SH, spec_path=spec_in, sudo=False,
+        env={"PYTHONPATH": f"{CONTAINER_WORK}/image-adopt/yeto/{'c' * 12}", "PYTHONUNBUFFERED": "1",
+             **profile.family_env()},
+        module="yeto.node.smoke", module_args=["--spec", spec_in, "--release", "/models/r1"])
+    assert list(plan.steps[1].node_argv) == list(want) and plan.steps[1].show == ""
+
+
+def test_the_cli_runs_the_sampler_smoke_in_the_pool_s_container(tmp_path, capsys):
+    inv = _podman_inventory(tmp_path)
+    spec = tmp_path / "spec.json"
+    spec.write_text(json.dumps(FAKE_SPEC))
+    pool = _pool_config(tmp_path / "pool.yaml", inv, mounts={"/data/models": "/mnt/pool-models"},
+                        security_opt=["label=disable"])
+    base = (TAGGED, "--model", "org/m", "--role", "sampler", "--sampler-spec", spec, "--pool-config", pool,
+            "--dry-run")
+    assert ia.main(_cli(*base, "--release", "/mnt/pool-models/r1")) == 0
+    out = capsys.readouterr().out
+    assert "podman run --rm --name yeto-adopt-" in out and "--security-opt label=disable" in out
+    assert "-v /data/models:/mnt/pool-models" in out and "--release /mnt/pool-models/r1" in out
+    assert ia.main(_cli(*base, "--release", "/models/r1")) == 2
+    assert "the reload loads /models/r1, which is under none of the pool's container mounts" in \
+        capsys.readouterr().err
+
+
+def test_a_failed_step_is_printed_with_one_prefix(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(ia, "Adopter", _CaptureAdopter)
+    spec = tmp_path / "spec.json"
+    spec.write_text(json.dumps(FAKE_SPEC))
+    assert ia.main(_cli(TAGGED, "--model", "org/m", "--role", "sampler", "--inventory", _inventory(tmp_path),
+                        "--sampler-spec", spec, "--release", RELEASE)) == 1
+    err = [line for line in capsys.readouterr().err.splitlines() if "failed" in line]
+    assert len(err) == 1 and err[0].startswith("yeto image adopt: step manifest failed: stopped by the test; the "
+                                               "site image catalog ")
+    assert err[0].count("image adopt:") == 1
+    assert str(ia.AdoptError("fit", "why")) == "step fit failed: why"

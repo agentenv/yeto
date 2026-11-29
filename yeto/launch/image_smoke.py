@@ -547,12 +547,21 @@ def _mtp_layers(config: Mapping[str, Any]) -> int:
 
 
 def sampler_plan(node: Node, *, spec: Mapping[str, Any], run_id: str, release: str | None = None,
-                 code: tuple[str, bytes] | None = None, keep: bool = False, sudo: bool = False) -> SmokePlan:
+                 code: tuple[str, bytes] | None = None, keep: bool = False, sudo: bool = False,
+                 pool: Any = None) -> SmokePlan:
     """The sampler smoke's steps: put the yeto tree and the spec on the node, then the
     node runtime's container start of :mod:`yeto.node.smoke` on the image. The reload
     loads ``release``, else the spec's ``engine.server.base_dir``: a spec with neither
     is refused here. ``keep``: the cleanup leaves the run's directory on the node;
-    ``sudo``: the engine runs as ``sudo -n <engine>`` (the pool's ``container.sudo``)."""
+    ``sudo``: the engine runs as ``sudo -n <engine>`` (the pool's ``container.sudo``).
+
+    ``pool`` (the ssh sampler pool's :class:`~.ssh_sampler_pool.SshPoolConf`, ``yeto
+    image adopt --pool-config``): the engine step is the pool's own container start
+    (:func:`.ssh_sampler_pool.container_run_argv`: its device flags, ``security_opt``,
+    ``shm_size``, ``container.args``, the workdir and mounts at the host's paths), in the
+    foreground with ``--rm``, running :mod:`yeto.node.smoke` with the pool's
+    ``container.python``; the tree and the spec go under the pool's workdir, and the
+    path the reload loads must be under one of the container's mounts."""
     from yeto.node import launch as node_launch  # noqa: PLC0415
     from yeto.node.code import tree_code_tar  # noqa: PLC0415
     from yeto.node.profile import CONTAINER_WORK, node_dirs  # noqa: PLC0415
@@ -568,35 +577,81 @@ def sampler_plan(node: Node, *, spec: Mapping[str, Any], run_id: str, release: s
         raise SmokeError("the sampler smoke's reload loads a release: pass --release (a container path), or give "
                          "the spec's engine.server.base_dir")
     sha, tar = code or tree_code_tar(REPO_ROOT)
-    work = node_dirs(profile)["work"]
-    base = f"{work}/image-adopt/{run_id}"
-    tree_host, tree_in = f"{work}/image-adopt/yeto/{sha}", f"{CONTAINER_WORK}/image-adopt/yeto/{sha}"
-    spec_host = f"{base}/spec.json"
-    spec_in = f"{CONTAINER_WORK}/image-adopt/{run_id}/spec.json"
+    if pool is not None:  # the pool mounts its workdir at the same path in the container
+        base = f"{pool.workdir}/image-adopt/{run_id}"
+        tree_host = tree_in = f"{pool.workdir}/image-adopt/yeto/{sha}"
+        spec_host = spec_in = f"{base}/spec.json"
+    else:
+        work = node_dirs(profile)["work"]
+        base = f"{work}/image-adopt/{run_id}"
+        tree_host, tree_in = f"{work}/image-adopt/yeto/{sha}", f"{CONTAINER_WORK}/image-adopt/yeto/{sha}"
+        spec_host = f"{base}/spec.json"
+        spec_in = f"{CONTAINER_WORK}/image-adopt/{run_id}/spec.json"
     put = (f"set -euo pipefail\nmkdir -p {shlex.quote(base)}\n"
            f"if [ ! -d {shlex.quote(tree_host)}/yeto ]; then rm -rf {shlex.quote(tree_host)}.tmp; "
            f"mkdir -p {shlex.quote(tree_host)}.tmp; base64 -d <<'YETO_TREE_EOF' | tar x -C {shlex.quote(tree_host)}.tmp\n"
            f"{base64.b64encode(tar).decode()}\nYETO_TREE_EOF\nmv {shlex.quote(tree_host)}.tmp {shlex.quote(tree_host)}; fi\n"
            f"cat > {shlex.quote(spec_host)} <<'YETO_SPEC_EOF'\n{json.dumps(dict(spec), indent=1)}\nYETO_SPEC_EOF\n")
-    env = {"PYTHONPATH": tree_in, "PYTHONUNBUFFERED": "1", **profile.family_env()}
     name = container_name(run_id)
-    argv = node_launch.container_argv(profile, name=name, image=REF, env=env, python=PYTHON_SH,
-                                      spec_path=spec_in, sudo=sudo, module="yeto.node.smoke",
-                                      module_args=["--spec", spec_in, *(["--release", release] if release else [])])
+    module_args = ["--spec", spec_in, *(["--release", release] if release else [])]
+    if pool is not None:
+        argv = pool_engine_argv(pool, node, name=name, yeto_dir=tree_in, spec_path=spec_in, module_args=module_args,
+                                reload=str(release or base_dir(spec)))
+        sudo, engine_name = bool(pool.container.sudo), pool.container.engine
+        show = shlex.join(masked_env(argv, pool.env))  # the pool's env values are not printed
+    else:
+        env = {"PYTHONPATH": tree_in, "PYTHONUNBUFFERED": "1", **profile.family_env()}
+        argv = node_launch.container_argv(profile, name=name, image=REF, env=env, python=PYTHON_SH,
+                                          spec_path=spec_in, sudo=sudo, module="yeto.node.smoke",
+                                          module_args=module_args)
+        engine_name = profile.container
+        show = ""
     steps = (SmokeStep("upload", "node", script=put, timeout_s=600.0,
                        show=f"put the yeto tree {sha} at {tree_host} and the spec at {spec_host}"),
-             SmokeStep("engine", "node", node_argv=tuple(argv), timeout_s=SAMPLER_TIMEOUT_S))
+             SmokeStep("engine", "node", node_argv=tuple(argv), timeout_s=SAMPLER_TIMEOUT_S, show=show))
     engine = spec["engine"]
     notes = (f"engine {engine.get('adapter') or engine.get('factory')}: start, generate, reload "
              f"({'release ' + release if release else 'the base weights'} as version 1), generate; the reload "
              "exercises the engine's hot-reload endpoint, not the format of a trainer release",)
-    ce = ("sudo -n " if sudo else "") + shlex.quote(profile.container)
+    ce = ("sudo -n " if sudo else "") + shlex.quote(engine_name)
     cleanup = [SmokeStep("container", "node", script=f"{ce} rm -f {shlex.quote(name)} >/dev/null 2>&1 || true",
                          timeout_s=300.0)]
     cleanup.append(SmokeStep("keep", "node", script=f"du -sh {shlex.quote(base)} 2>/dev/null || true", timeout_s=300.0)
                    if keep else SmokeStep("artifacts", "node", script=f"rm -rf {shlex.quote(base)}", timeout_s=300.0))
     return SmokePlan("sampler", node, steps, notes=notes, data={"run": run_id, "code": sha, "keep": bool(keep)},
                      cleanup=tuple(cleanup), artifacts=(("node", base),))
+
+
+def pool_engine_argv(pool: Any, node: Node, *, name: str, yeto_dir: str, spec_path: str,
+                     module_args: Sequence[str], reload: str) -> list[str]:
+    """The sampler smoke's engine step on an ssh sampler pool's node: the pool's
+    container start (:func:`.ssh_sampler_pool.container_run_argv`, its card variables
+    and ``env``) with ``--rm`` in the foreground, ``yeto.node.smoke`` as the command.
+    :class:`SmokeError` when ``reload`` (the release, else the spec's base dir) is under
+    none of the container's mounts: the pool's samplers would not read it either."""
+    from . import ssh_sampler_pool as sp  # noqa: PLC0415
+
+    c = pool.container
+    inside = [pool.workdir, *dict(node.mounts).values(), *dict(c.mounts).values(),
+              *([pool.store] if pool.store else [])]
+    if not any(reload == p or reload.startswith(str(p).rstrip("/") + "/") for p in inside):
+        raise SmokeError(f"the reload loads {reload}, which is under none of the pool's container mounts "
+                         f"({sorted(set(map(str, inside)))}): put the release under one (provider.container.mounts, "
+                         "the inventory's mounts) or pass a --release there")
+    cards = list(pool.devices) if pool.devices is not None else list(range(node.cards_per_node))
+    env = {"PYTHONUNBUFFERED": "1", **sp.device_env(node, pool), **pool.env}
+    command = f"exec {shlex.quote(c.python)} -m yeto.node.smoke {shlex.join(module_args)}"
+    return sp.container_run_argv(pool, node, name=name, image=REF, yeto_dir=yeto_dir, spec_path=spec_path, env=env,
+                                 env_file=None, cards=cards, command=command, detach=False)
+
+
+def masked_env(argv: Sequence[str], keys: Mapping[str, str] | Sequence[str]) -> list[str]:
+    """``argv`` with the value of each ``-e KEY=VALUE`` of ``keys`` shown as ``KEY=<set>``."""
+    out = list(argv)
+    for i in range(1, len(out)):
+        if out[i - 1] == "-e" and out[i].split("=", 1)[0] in keys and "=" in out[i]:
+            out[i] = out[i].split("=", 1)[0] + "=<set>"
+    return out
 
 
 def container_name(run_id: str) -> str:

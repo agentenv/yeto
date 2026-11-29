@@ -107,6 +107,15 @@ def test_container_argv_carries_the_configured_seccomp_and_cards():
                                                          spec_path="/s", env={}, env_file=None, cards=[0])
 
 
+
+def test_container_argv_runs_in_the_foreground_only_when_asked():
+    kw = dict(name="n", image="img", yeto_dir="/y", spec_path="/s", env={}, env_file=None, cards=[0])
+    detached = sp.container_run_argv(conf(), npu_node(), **kw)
+    assert detached[:3] == ["podman", "run", "-d"] and "--rm" not in detached
+    fg = sp.container_run_argv(conf(), npu_node(), detach=False, command="exec true", **kw)
+    assert fg[:3] == ["podman", "run", "--rm"] and "-d" not in fg
+    assert fg[3:] == detached[3:-1] + [fg[-1]] and fg[-1].endswith("; exec true")
+
 def test_pull_by_digest_when_the_image_is_missing():
     cmd = sp.container_pull_command(conf(), "3a7d901460ab")
     assert f"podman pull {DIGEST}" in cmd and "inspect --type image 3a7d901460ab" in cmd
