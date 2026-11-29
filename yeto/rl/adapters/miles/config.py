@@ -1961,6 +1961,9 @@ def _apply_test_debug_rollout(args: Any) -> Any:
             raise MilesConfigError(f"{TEST_DEBUG_ROLLOUT_ENV} must contain {{rollout_id}}")
         print(f"[rl] TEST ONLY: --load-debug-rollout-data {path} (debug_train_only)", flush=True)
         args.load_debug_rollout_data = path
+        from yeto.rl.adapters.miles.synth_rollout import bind_num_rollout
+
+        bind_num_rollout(args)  # every loop stops at the last synthetic dump written
         backend = os.environ.get("YETO_TEST_MILES_ATTENTION_BACKEND")
         if backend:  # e.g. "fused" on a pre-Hopper test GPU (flash_attn.cute needs sm90)
             from megatron.core.transformer.enums import AttnBackend

@@ -343,7 +343,7 @@ A10G_FACTS = probe_out(arch_list=["sm_80", "sm_86", "sm_90", "sm_100", "sm_103"]
     ("H100", "flash", "trainer", False),     # sm90: the floor itself
     ("B300", "flash", "trainer", False),     # sm103
     ("A10G", "unfused", "trainer", False),   # unfused trains on sm86
-    ("A10G", "fused", "trainer", False),     # the floor is flash's only
+    ("H100", "fused", "trainer", False),     # fused has its own check (below)
     ("A10G", "auto", "trainer", False),
     ("A10G", "flash", "sampler", False),     # inference attention: no such floor
 ])
@@ -358,6 +358,29 @@ def test_the_trainer_s_flash_attention_needs_sm90(tmp_path, card, backend, role,
                             "the full score matrix, short sequences only)"]
     else:
         assert problems == []
+
+
+@pytest.mark.parametrize("card, outcome", [
+    ("A10G", "refused"),   # sm86: TE has no fused backend (rehearsal phase D try 2)
+    ("L40S", "warned"),    # sm89: below sm90, never run
+    ("A100-80GB", "warned"),
+    ("H100", "clean"),
+    ("B300", "clean"),
+])
+def test_the_trainer_s_fused_attention_below_sm90(tmp_path, card, outcome):
+    node = b300(0, card=card, hbm_gib=24.0 if card == "A10G" else 80.0)
+    req = request([node], tmp_path, attention_backend="fused")
+    problems, warnings, _ = ia.fit_problems(req, PINNED, ia.parse_probe(A10G_FACTS), "miles")
+    fused = [w for w in warnings if "fused attention" in w]
+    if outcome == "refused":
+        assert problems == [f"node b300-0: the trainer's fused attention has no Transformer Engine backend on A10G "
+                            "(sm86) (\"No dot product attention backend is available\"): pass --attention-backend "
+                            "unfused (the smoke trains with it; it holds the full score matrix, short sequences only)"]
+    else:
+        assert problems == []
+        assert bool(fused) is (outcome == "warned")
+    for other in ("unfused", "auto", "flash"):
+        assert ia.fused_trainer_problem(node, other) is None
 
 
 def test_flash_on_sm86_stops_the_adoption_at_fit_on_any_node_of_the_role(tmp_path):

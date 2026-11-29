@@ -18,8 +18,11 @@ one step, saves a checkpoint, reads it back and trains on:
    the registry's flags for the cut model (recipe, tuning, TP / PP / EP), a small
    local prompt file and the built-in numeric reward (the launch's own checks need
    them), ``--trust-remote-code`` as :func:`remote_code` decides, and a train-only
-   replay of synthetic rollouts (Miles' debug-rollout replay,
-   ``YETO_TEST_SYNTH_ROLLOUT``: no sampler); ``--rl-stop-after-rounds 1`` ends the
+   replay of synthetic rollouts (``YETO_TEST_SYNTH_ROLLOUT``: no sampler; Miles'
+   debug-rollout data, trained by yeto's island driver, so ``--rl-stop-after-rounds``,
+   round cuts and their restore are the driver's own; ``num_rollout`` is bound to the
+   rollouts written), ``--no-island-relaunch`` (a failure is final);
+   ``--rl-stop-after-rounds 1`` ends the
    round with a cut (the checkpoint) in ``--smoke-store``. The step passes when the
    trainer's ``rl_round_cut`` event names a cut whose manifest is in the store;
 3. ``resume`` (on the launcher): the same launch with ``--rl-stop-after-rounds 2``: it
@@ -81,6 +84,9 @@ PROMPTS = [{"prompt": "What is 2 + 2? Put the answer in \\boxed{}.", "label": "4
 # launch flags the smoke sets unless --smoke-arg gives them: a rate (one step: it barely matters); no model
 # preflight from the launcher (the cut exists only on the node: the prune step made and checked it)
 LAUNCH_DEFAULTS = (("--inner-lr", "1e-6"), ("--preflight-model", "off"))
+# a failed smoke launch is final: the launcher's relaunch of the island would only fail
+# again, ~8 minutes later (rehearsal phase D, 2026-11-29); yeto launch's own switch
+NO_RELAUNCH = "--no-island-relaunch"
 ATTENTION = "--rl-training-attention-backend"  # the trainer's attention backend (yeto image adopt --attention-backend)
 ATTENTION_BACKENDS = ("auto", "flash", "fused", "unfused")  # the launch flag's choices
 BYTES_PER_PARAM = {"bf16": 2.0, "fp16": 2.0, "fp32": 4.0, "fp8": 1.0, "int8": 1.0, "mxfp4": 0.53, "int4": 0.53,
@@ -418,6 +424,42 @@ def smoke_batch(flags: Sequence[str], dp: int) -> dict[str, Any]:
     return {"add": add, "samples": samples, "global_batch": samples // steps, "steps": steps, "dp": dp}
 
 
+# Host memory of the smoke's launch: a colocated trainer-only island, whose trainer is
+# offloaded to host memory between rounds (Miles offload_train, target cpu). Calibrated
+# on the own-cluster rehearsal (phase D, 2026-11-29, g5.xlarge: 16 GiB in the inventory,
+# MemTotal 15, MemAvailable 14): the full-parameter 16-layer Qwen2.5-0.5B cut (380.6M
+# parameters; the registry's 18 bytes/parameter: 6.4 GiB per card) was OOM-killed holding
+# 5.6 GiB offloaded (shmem-rss) while the rest of the island (Ray, the trainer's own
+# 2.2 GiB anon-rss, the launcher's containers) held the other ~8 GiB; the LoRA cut
+# (2 bytes/parameter: 0.7 GiB) trained. HOST_RESERVE_GIB: what the OS keeps (16 -> 14).
+HOST_BASE_GIB = 8.0
+HOST_RESERVE_GIB = 2.0
+HOST_WARN_FRACTION = 0.8
+
+
+def smoke_host_memory(state_gib_per_card: float, node: Node) -> tuple[float, str | None, bool]:
+    """``(need_gib, message, refused)`` of the smoke's host memory on ``node``: the
+    trainer state of its cards (offloaded to the host: ``state_gib_per_card`` x cards)
+    plus :data:`HOST_BASE_GIB`, against the inventory's ``host_memory_gib`` less
+    :data:`HOST_RESERVE_GIB`. Refused above it, a warning above
+    :data:`HOST_WARN_FRACTION` of it, no message below (or without a host memory)."""
+    offload = float(state_gib_per_card) * int(node.cards_per_node)
+    need = round(offload + HOST_BASE_GIB, 1)
+    have = float(getattr(node, "host_memory_gib", 0.0) or 0.0)
+    if have <= 0:
+        return need, None, False
+    usable = have - HOST_RESERVE_GIB
+    what = (f"the smoke's colocated trainer offloads its state to host memory: ~{round(offload, 1)} GiB "
+            f"({node.cards_per_node} card(s) x {state_gib_per_card} GiB) + ~{HOST_BASE_GIB:g} GiB for the rest of "
+            f"the island = ~{need} GiB of node {node.name}'s {have:g} GiB ({round(usable, 1)} GiB usable)")
+    if need > usable:
+        return need, (what + ": the kernel would OOM-kill the trainer; adopt on a node with more host memory or "
+                      "smoke a smaller state (--smoke-arg=--tuning=lora, --smoke-layers N)"), True
+    if need > HOST_WARN_FRACTION * usable:
+        return need, f"WARN: {what}: little headroom", False
+    return need, None, False
+
+
 def trainer_plan(node: Node, *, model: str, config: Mapping[str, Any], engine: str | None, store: str | None,
                  run_id: str, workdir: Path, model_revision: str | None = None, model_path: str | None = None,
                  layers: int | None = None, extra_args: Sequence[str] = (), python: str | None = None,
@@ -439,6 +481,9 @@ def trainer_plan(node: Node, *, model: str, config: Mapping[str, Any], engine: s
         raise SmokeError("the trainer smoke writes its checkpoint to a run store: pass --smoke-store s3://BUCKET/PREFIX")
     tuning = _flag_value(extra_args, "--tuning")
     layout = smoke_layout(config, node, engine=engine, layers=layers, tuning=tuning)
+    host_gib, host_note, host_refused = smoke_host_memory(layout["plan"]["state_gib_per_card"], node)
+    if host_refused:
+        raise SmokeError(host_note)
     engine = layout["engine"]
     if engine not in TRAINER_BACKENDS:
         raise SmokeError(f"no trainer smoke for backend {engine} yet (smoke recipes: {list(TRAINER_BACKENDS)}): "
@@ -518,7 +563,7 @@ def trainer_plan(node: Node, *, model: str, config: Mapping[str, Any], engine: s
             "--gpu", f"ssh:1x{node.cards_per_node}x{node.card}", "--rl-node-inventory", str(inventory),
             "--rl-image", f"docker:{REF}", "--model-store", f"local://{HUB_IN_CONTAINER}",
             "--rl-checkpoint-store", run_store, "--cluster-prefix", run_id,
-            "--controller", "local", "--rl-single-island-no-sync", *((TRUST,) if trust else ()),
+            "--controller", "local", "--rl-single-island-no-sync", NO_RELAUNCH, *((TRUST,) if trust else ()),
             "--data", str(prompts), "--rl-allow-local-data", "--reward-function", REWARD,
             *batch["add"],
             *(a for flag, value in LAUNCH_DEFAULTS if _flag_value(extra_args, flag) is None for a in (flag, value)),
@@ -544,6 +589,8 @@ def trainer_plan(node: Node, *, model: str, config: Mapping[str, Any], engine: s
              "checkpoint, round 2 resumes from it",
              f"batch: {batch['samples']} synthetic samples per rollout, global batch {batch['global_batch']} "
              f"x {batch['steps']} optimizer step(s) over {batch['dp']} data-parallel rank(s)", *trust_notes]
+    if host_note:
+        notes.append(host_note)
     mtp = _mtp_layers(config)
     if mtp:
         notes.append(f"the cut drops the model's {mtp} MTP layer(s) (num_nextn_predict_layers): the smoke does not "
@@ -580,7 +627,7 @@ def trainer_plan(node: Node, *, model: str, config: Mapping[str, Any], engine: s
                          "tensor_parallel", "pipeline_parallel", "expert_parallel", "data_parallel")},
                          "recipe": layout["recipe"].rl_model_recipe, "tuning": layout["tuning"], "run": run_id,
                          "engine": engine, "store": run_store, "workdir": str(workdir), "keep": bool(keep),
-                         "cut_gib": size, "batch": {k: batch[k] for k in ("samples", "global_batch", "steps", "dp")}, "trust_remote_code": trust, "notes": list(notes)},
+                         "cut_gib": size, "host_gib": host_gib, "batch": {k: batch[k] for k in ("samples", "global_batch", "steps", "dp")}, "trust_remote_code": trust, "notes": list(notes)},
                      cleanup=tuple(cleanup), artifacts=artifacts)
 
 
