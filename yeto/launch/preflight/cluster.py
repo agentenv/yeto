@@ -51,6 +51,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ...names import name_arg
 from ...hw import card_tools
 from ...hw.host_probe import (  # noqa: F401 - re-exported: the preflight's parsers live there
     RC,
@@ -1841,7 +1842,7 @@ def add_parser(sub: Any) -> argparse.ArgumentParser:
     p.add_argument("--gpu", required=True, help="ssh:NxMxCARD (with --rl-node-inventory) or ssh:<inventory file>")
     p.add_argument("--rl-node-inventory", default=None, help="the SSH node inventory (YAML / JSON)")
     p.add_argument("--image", default=None, help="trainer image (default: the inventory's)")
-    p.add_argument("--cluster-prefix", default="baremetal",
+    p.add_argument("--cluster-prefix", default="baremetal", type=name_arg("--cluster-prefix"),
                    help="run name: the report goes to <runs dir>/<name>/preflight/<time>")
     p.add_argument("--run-dir", default=None, help="write the report here instead")
     p.add_argument("--no-pull", action="store_true", help="do not docker pull the image")

@@ -50,6 +50,8 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from yeto.names import name_problem
+
 SCHEMA = "yeto.fleet.desired/v1"
 DESIRED_KEY = "fleet/desired.json"
 APPLIED_KEY = "fleet/applied.json"  # what the controller applied (FleetReconciler): generation, pools, removals
@@ -95,8 +97,9 @@ def validate(doc: Any) -> dict[str, Any]:
         if kind not in KINDS:
             raise DesiredError(f"{where}: kind {kind!r} is not one of {', '.join(KINDS)}")
         name = m.get("name")
-        if not isinstance(name, str) or not name or "/" in name or name in (".", ".."):
-            raise DesiredError(f"{where}: 'name' must be a non-empty word without '/'")
+        problem = name_problem(name, f"{where}: name")
+        if problem is not None:
+            raise DesiredError(problem)
         key = f"{kind}:{name}"
         if key in names:
             raise DesiredError(f"{where}: two {kind} members named {name!r}")
@@ -117,6 +120,10 @@ def validate(doc: Any) -> dict[str, Any]:
         else:
             if isinstance(m.get("learner_id"), bool) or not isinstance(m.get("learner_id"), int):
                 raise DesiredError(f"{where}: a trainer member needs an integer learner_id")
+            if m.get("prefix") is not None:  # its launches' --cluster-prefix
+                problem = name_problem(m["prefix"], f"{where}: prefix")
+                if problem is not None:
+                    raise DesiredError(problem)
     return doc
 
 

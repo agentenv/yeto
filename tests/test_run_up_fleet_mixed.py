@@ -229,8 +229,8 @@ def test_the_breaker_budget_counts_the_miles_sampler_to_its_island(files):
     (lambda s: s.update(gpu="modal:1xl40s,modal:1xl40s"), r"samplers\[0\].gpu must be one --gpu cluster"),
     (lambda s: s.pop("gpu"), r"samplers\[0\].gpu must be one --gpu cluster"),
     (lambda s: s.update(usd_per_h=-2), r"samplers\[0\].usd_per_h must be a number >= 0"),
-    (lambda s: s.update(name="a b"), "a Miles sampler needs a name"),
-    (lambda s: s.pop("name"), "a Miles sampler needs a name"),
+    (lambda s: s.update(name="a b"), "a Miles sampler's name"),
+    (lambda s: s.pop("name"), "a Miles sampler's name"),
     (lambda s: s.update(argv=["--rl-sampler-max-backlog-rounds", "4"]), r"unknown .*samplers\[0\] keys \['argv'\]"),
     (lambda s: s.update(name="sglang"), "pool names repeat"),
 ])

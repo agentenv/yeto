@@ -41,6 +41,7 @@ NOT_CONFIG = {
 
 # Placeholder values for the guide's angle-bracket placeholders that must be numbers / ids.
 NUMBERS = {"price_usd_h": 3.5}
+NAMES = ("run", "shard_base")  # a run's name and a pool's run tag: letters, digits and _ . : + - only
 CMD_VALUES = {"<N>": "2", "<ticket>": "t-1", "<id>": "1", "<name>": "nc"}
 
 
@@ -72,6 +73,8 @@ def _filled(doc: Any, tmp: Path, key: str = "") -> Any:
             return NUMBERS[key]
         if key == "YETO_NC_ACCOUNTS":
             return ",".join(str(i) for i in range(1, doc.count(",") + 2))
+        if key in NAMES:  # a name (yeto.names), not a path
+            return re.sub(r"[<>]", "", doc)
         return str(tmp / re.sub(r"[<>/ :]", "_", doc))
     return doc
 

@@ -759,7 +759,7 @@ def test_pool_config_guards(tmp_path):
         cli.pool_config(dict(base, accounts_all=True), allowed={7})
     with pytest.raises(ValueError, match="repeats"):
         cli.pool_config(dict(base, accounts=[7, 7]), allowed={7})
-    with pytest.raises(ValueError, match="non-empty word"):
+    with pytest.raises(ValueError, match=r"pool run tag 'a b': character\(s\) ' ' not allowed"):
         cli.pool_config(dict(base, run="a b"), allowed={7})
     assert isinstance(cli.pool_ops(dict(base)), cli.NcSshOps)
     with pytest.raises(ValueError, match="route"):

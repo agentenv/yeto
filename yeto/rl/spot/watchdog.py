@@ -58,6 +58,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from yeto.names import name_arg
 from yeto.exact_argparse import ExactArgumentParser
 from yeto.launch.rollout.offers import PRICES_8GPU, Candidate, candidates, load_prices  # noqa: F401 - re-exported
 
@@ -555,7 +556,8 @@ def provider_ops(a: argparse.Namespace, cands: list[Candidate], envs: list[str],
 
 def main(argv: list[str] | None = None) -> int:
     p = ExactArgumentParser(description=__doc__.split("\n\n")[0])
-    p.add_argument("--cluster-prefix", required=True, help="must match --own-name-re; clusters are PREFIX-<n>")
+    p.add_argument("--cluster-prefix", required=True, type=name_arg("--cluster-prefix", template=True),
+                   help="must match --own-name-re; clusters are PREFIX-<n>")
     p.add_argument("--own-name-re", default=os.environ.get("YETO_SPOT_OWN_NAME_RE") or DEFAULT_OWN_NAME,
                    help="regex our cluster names match; nothing else is ever deleted "
                         "(default $YETO_SPOT_OWN_NAME_RE or %(default)s)")
@@ -595,6 +597,12 @@ def main(argv: list[str] | None = None) -> int:
         for c in cands:
             print(f"{c.key:32s} ${c.price_hr:.2f}/h")
         return 0
+    from yeto.names import placeholder_problem
+
+    held = placeholder_problem(a.cluster_prefix, "--cluster-prefix", "the spot watchdog")
+    if held:  # the dry run reads a template's placeholder; the watchdog would name clusters after it
+        print(f"[watchdog] {held}", file=sys.stderr)
+        return 2
     if not a.yaml:
         p.error("--yaml (or YETO_SPOT_SKY_YAML) is required")
     os.makedirs(a.dir, exist_ok=True)

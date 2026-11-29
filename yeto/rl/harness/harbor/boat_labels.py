@@ -30,12 +30,14 @@ from __future__ import annotations
 import logging
 import os
 import re
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from yeto.names import name_arg
 from yeto.exact_argparse import ExactArgumentParser
 
 logger = logging.getLogger(__name__)
@@ -266,7 +268,7 @@ def main(argv: list[str] | None = None) -> int:
     p = ExactArgumentParser(prog="boat_labels")
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("sweep")
-    s.add_argument("--run", required=True)
+    s.add_argument("--run", required=True, type=name_arg("--run", template=True))
     s.add_argument("--island", default=None)
     s.add_argument("--dry-run", action="store_true")
     a = p.parse_args(argv)
@@ -275,6 +277,12 @@ def main(argv: list[str] | None = None) -> int:
         boxes = select(client.list_sandboxes(), run=clean(a.run), island=a.island)
         print(" ".join(b.sandbox_id for b in boxes) or "(none)")
         return 0
+    from yeto.names import placeholder_problem
+
+    held = placeholder_problem(a.run, "--run", "sweep")
+    if held:  # the dry run reads a template's placeholder; a sweep deletes nothing by it
+        print(f"boat_labels: {held}", file=sys.stderr)
+        return 2
     ids = sweep(client, run=clean(a.run), island=a.island, reason="operator sweep")
     print(f"deleted {len(ids)}: {' '.join(ids)}")
     return 0

@@ -29,6 +29,7 @@ import sys
 import threading
 import time
 
+from yeto.names import name_arg
 from . import runs
 from .exact_argparse import ExactArgumentParser
 from .losses import LOSS_FUNCTIONS
@@ -768,7 +769,8 @@ def _add_launch_args(p: argparse.ArgumentParser) -> None:
         "'local' runs a detached worker on this machine plus a separate "
         "syncer VM (this machine must stay up for the whole run)",
     )
-    infra.add_argument("--cluster-prefix", default="yeto", help="cluster name prefix; also the run's name")
+    infra.add_argument("--cluster-prefix", default="yeto", type=name_arg("--cluster-prefix", template=True),
+                       help="cluster name prefix; also the run's name")
     infra.add_argument("--keep", action="store_true", help="do not tear down clusters at the end")
     infra.add_argument(
         "--keep-abandoned", action="store_true",
@@ -933,7 +935,8 @@ def _add_diffusion_sample_args(p: argparse.ArgumentParser) -> None:
     infra.add_argument("--learner-cpus", default=None, help="vCPU hint for the sampler node")
     infra.add_argument("--learner-instance-type", default=None, help="pin sampler node to an instance type")
     infra.add_argument("--learner-image", default=None, help="override the sampler machine image")
-    infra.add_argument("--cluster-prefix", default="yeto-sample", help="cluster name prefix")
+    infra.add_argument("--cluster-prefix", default="yeto-sample", type=name_arg("--cluster-prefix"),
+                       help="cluster name prefix")
     infra.add_argument("--keep", action="store_true", help="do not tear down the sampler cluster")
     infra.add_argument("--retry-until-up", action="store_true", help="keep retrying provisioning until capacity is found")
     infra.add_argument("--controller-poll", type=int, default=30, help="job status poll interval (seconds)")
@@ -1405,6 +1408,13 @@ def _cluster_preflight(args) -> int | None:
 
 
 def cmd_launch(args) -> int:
+    from .names import placeholder_problem
+
+    held = None if getattr(args, "dry_run", False) else placeholder_problem(
+        args.cluster_prefix, "--cluster-prefix", "launch")
+    if held:  # a template's dry run reads it; a launch would name its run and clusters after it
+        print(f"[yeto] {held}", file=sys.stderr)
+        return 2
     error = _fleet_args_error(args)
     if error:
         print(f"[yeto] {error}", file=sys.stderr)
@@ -1512,7 +1522,8 @@ def _add_engine_sampler_modal_args(p: argparse.ArgumentParser) -> None:
     p.description = ("Configuration from the environment (RUN, SHARD, SELECTION, PROMPTS, RELOAD, DROP_ZV, "
                      "N, MAX_TOKENS, GROUPS, BACKLOG, THINKING_EFFORT, DATA_SLOT, EP, ...; "
                      "yeto.cloud.modal_engine_sampler); the flags below override it.")
-    p.add_argument("--run", default=None, help="run name: the store is s3://BUCKET/runs/RUN")
+    p.add_argument("--run", default=None, type=name_arg("--run", template=True),
+                   help="run name: the store is s3://BUCKET/runs/RUN")
     p.add_argument("--shard", default=None, help="this sampler's buffer shard (the trainer lists it "
                    "in --rl-buffer-shards)")
     p.add_argument("--data-slot", default=None, metavar="I/N",
@@ -1544,6 +1555,12 @@ def cmd_engine_sampler_modal(args) -> int:
     if args.dry_run or report["problems"]:
         print(json.dumps(report, indent=2))
         return 1 if report["problems"] else 0
+    from .names import placeholder_problem
+
+    held = placeholder_problem(args.run, "--run", "engine-sampler-modal")
+    if held:  # the dry run reads a template's placeholder; a launch would name the store after it
+        print(f"[sampler] {held}", file=sys.stderr)
+        return 2
     result = mes.launch(config, wait=not args.no_wait)
     print(json.dumps(result) if isinstance(result, dict) else result)
     return 0 if not isinstance(result, dict) or result.get("rc") == 0 else 1

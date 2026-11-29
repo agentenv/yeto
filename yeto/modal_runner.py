@@ -42,6 +42,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from yeto.names import name_arg
 from yeto.exact_argparse import ExactArgumentParser
 from yeto.config_errors import CONFIG_ERROR_EXIT, CONFIG_ERROR_MARKER, ISLAND_STOP_EXIT, ISLAND_STOP_MARKER
 
@@ -2512,7 +2513,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--syncer-addr", default=None, help="HOST:PORT reachable from Modal")
     p.add_argument("--rl-single-island-no-sync", action="store_true",
                    help="RL island with no syncer (rl-algorithm-capabilities); no --syncer-addr")
-    p.add_argument("--cluster-prefix", default="yeto", help="run name (names the Modal app)")
+    p.add_argument("--cluster-prefix", default="yeto", type=name_arg("--cluster-prefix"),
+                   help="run name (names the Modal app)")
     p.add_argument("--gpu", default="H100", help="sky accelerator name")
     p.add_argument("--gpus-per-node", type=int, default=1)
     p.add_argument("--num-nodes", type=int, default=1)

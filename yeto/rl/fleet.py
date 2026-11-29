@@ -164,6 +164,15 @@ GENERATED_PREFIX = "--rl-island-"
 SHARED_ISLAND_FLAGS = ("--rl-island-straggler-cycles",)
 EXCLUSIVE_KEYS = ("trainer", "pool", "samplers")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+# an island or pool name: a part of shard, pool and cluster names, so narrower than yeto.names
+NAME_RULE = "letters, digits and _ . - (starting with a letter or digit), at most 64 characters"
+
+
+def name_problem(name: Any, what: str) -> str | None:
+    """Why ``name`` is no island or pool name (``yeto.names``' rule with :data:`NAME` on top)."""
+    from yeto.names import name_problem as problem_of  # noqa: PLC0415
+
+    return problem_of(name, what, pattern=NAME, rule=NAME_RULE)
 # an island's samplers entry of a Miles sampler island of the fleet's launch (module doc)
 MILES_KIND = "miles"
 MILES_KEYS = frozenset({"kind", "name", "gpu", "usd_per_h"})
@@ -913,8 +922,8 @@ def _miles_sampler(entry: dict[str, Any], k: int, j: int, island_where: str) -> 
         raise _err(f"unknown {where} keys {sorted(unknown)} (a Miles sampler takes {sorted(MILES_KEYS)}; its "
                    "sampler options are the launch's, in fleet.trainer_argv)")
     name = entry.get("name")
-    if not isinstance(name, str) or not NAME.fullmatch(name):
-        raise _err(f"{where}: a Miles sampler needs a name of letters, digits, '.', '_' or '-' (got {name!r})")
+    if (problem := name_problem(name, f"{where}: a Miles sampler's name")) is not None:
+        raise _err(problem)
     return name, _gpu(entry.get("gpu"), f"{where}.gpu"), _price(entry.get("usd_per_h"), f"{where}.usd_per_h")
 
 
@@ -1397,8 +1406,8 @@ def compile_fleet(cfg: dict[str, Any], *, strict_breakers: bool = True) -> tuple
         if not isinstance(island, dict):
             raise _err(f"{where} must be an object (name, trainer, samplers)")
         name = island.get("name")
-        if not isinstance(name, str) or not NAME.fullmatch(name):
-            raise _err(f"{where}: name must be a word of letters, digits, '.', '_' or '-' (got {name!r})")
+        if (problem := name_problem(name, f"{where}: name")) is not None:
+            raise _err(problem)
         where = f"islands[{k}] ({name})"
         if name in names:
             raise _err(f"{where}: island names repeat ({name!r})")
