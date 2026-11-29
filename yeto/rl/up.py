@@ -1502,11 +1502,16 @@ class Run:
             return False
 
     def _cluster_preflight(self, *, dry_run: bool, check_nodes: bool, egress: bool) -> bool:
-        from yeto.launch.preflight.gate import commands_for_launch_argv  # noqa: PLC0415
+        from yeto.launch.preflight.gate import argv_value, commands_for_launch_argv, pooled_nodes  # noqa: PLC0415
 
         # the image the trainer's launch resolves, under the environment it starts with
-        commands = commands_for_launch_argv([str(a) for a in self.cfg["trainer"]["argv"]], self.env)
+        argv = [str(a) for a in self.cfg["trainer"]["argv"]]
+        commands = commands_for_launch_argv(argv, self.env)
         shown = "; ".join("yeto " + shlex.join(c) for c in commands)  # quoted: runs as pasted
+        pooled = pooled_nodes(argv_value(argv, "--gpu"), argv_value(argv, "--rl-node-inventory")) if commands else None
+        if pooled:  # which node an island gets is decided at its launch: every candidate is checked now
+            _log(f"{'dry run: ' if dry_run else ''}cluster preflight: {pooled}: every trainer node of the inventory is "
+                 "checked (not only the nodes the first islands would take)")
         if dry_run:
             if commands:
                 _log(f"dry run: before ordering, run up would run the trainer's cluster preflight: {shown}")
@@ -1561,21 +1566,28 @@ class Run:
 
     def own_node_targets(self) -> list[tuple[Any, tuple[Any, ...]]]:
         """``(node, endpoints)`` of every own (SSH inventory) node of the run: the nodes of
-        the trainer's ``ssh:`` islands (the run store and the trainer image's registry) and
-        of each ``provider.kind: ssh`` pool (its store and image registry)."""
+        the trainer's ``ssh:`` islands (the run store and the trainer image's registry; every
+        trainer node of the inventory when the islands take theirs at launch time,
+        ``gate.pooled_nodes``) and of each ``provider.kind: ssh`` pool (its store and image
+        registry)."""
         from yeto.launch.preflight.cluster import resolve_nodes  # noqa: PLC0415
         from yeto.launch.preflight.gate import (  # noqa: PLC0415
             argv_value,
             launch_endpoints,
             node_endpoints,
+            pooled_nodes,
             ssh_entries,
         )
 
         argv = [str(a) for a in self.cfg["trainer"]["argv"]]
         inventory = argv_value(argv, "--rl-node-inventory")
         out = []
-        for entry in ssh_entries(argv_value(argv, "--gpu")):
-            nodes = resolve_nodes(entry, inventory)
+        gpu = argv_value(argv, "--gpu")
+        if pooled_nodes(gpu, inventory):  # any trainer node of the inventory may be an island's
+            groups = [resolve_nodes(f"ssh:{inventory}", None)]
+        else:
+            groups = [resolve_nodes(entry, inventory) for entry in ssh_entries(gpu)]
+        for nodes in groups:
             endpoints = launch_endpoints(argv, self.env, nodes)
             out += [(node, node_endpoints(endpoints, node)) for node in nodes]
         for ref in self.pools:
@@ -2791,10 +2803,28 @@ class Run:
         return [self.py, "-I", str(Path(parent_guard.__file__).resolve()), "--parent", str(os.getpid()), "--",
                 *argv]
 
+    def dashboard_port(self) -> tuple[str, bool]:
+        """``(port, auto)``: ``dashboard.port`` as given (``auto`` False), else a free loopback
+        port (``auto`` True): the one an earlier up of this run picked when its dashboard still
+        runs or the port is free again (an operator's ssh tunnel keeps working), else a new one
+        the kernel hands out. No fixed default: one could be another dashboard's on the host."""
+        configured = (self.cfg.get("dashboard") or {}).get("port")
+        if configured is not None:
+            return str(configured), False
+        step = (self.state.get("steps") or {}).get("dashboard") or {}
+        before = _url_port(step.get("url")) if step.get("auto_port") else None
+        if before is not None:
+            old = (self.state.get("procs") or {}).get("dashboard")
+            if (old and old.get("pid") and _alive(old["pid"])) or _loopback_port_free(before):
+                return str(before), True
+        return str(_free_loopback_port()), True
+
     def dashboard(self) -> None:
-        port = str((self.cfg.get("dashboard") or {}).get("port", 8795))
+        port, auto = self.dashboard_port()
+        if auto:
+            _log(f"dashboard: port {port} (dashboard.port is not set: a free loopback port; set it to pin one)")
         self._spawn("dashboard", self.dashboard_argv(port))
-        self.mark("dashboard", url=f"http://127.0.0.1:{port}/")
+        self.mark("dashboard", url=f"http://127.0.0.1:{port}/", **({"auto_port": True} if auto else {}))
 
     # -- guards
     def spend_usd(self) -> float:
@@ -4963,6 +4993,34 @@ def _signal(pid: Any, sig: int) -> bool:
         os.kill(int(pid), sig)
     except ProcessLookupError:
         return False
+    return True
+
+
+def _url_port(url: Any) -> int | None:
+    """The port of an ``http://host:port/`` URL (None: none, or not a URL)."""
+    match = re.match(r"^https?://[^/:]+:(\d{1,5})/?", str(url or ""))
+    port = int(match.group(1)) if match else 0
+    return port if 0 < port < 65536 else None
+
+
+def _free_loopback_port() -> int:
+    """A port no process listens on at 127.0.0.1 now (the kernel's pick)."""
+    import socket  # noqa: PLC0415
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _loopback_port_free(port: int) -> bool:
+    """No process listens on 127.0.0.1:``port`` (it binds now)."""
+    import socket  # noqa: PLC0415
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        try:
+            sock.bind(("127.0.0.1", int(port)))
+        except OSError:
+            return False
     return True
 
 

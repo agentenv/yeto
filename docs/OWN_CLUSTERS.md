@@ -63,6 +63,19 @@ the pinned default), or the launch and the preflight refuse it ("the run's
 image decides"). A preflight that has no image for a docker node refuses
 (`no trainer image resolved`) and pulls nothing.
 
+Which nodes it checks: an island of its own inventory (one `ssh:NxMxCARD` entry,
+no `lease_store`) is checked on the nodes its launch takes, one command per
+entry. When the islands take their nodes only at launch time from a shared
+pool (several `ssh:` entries over one `--rl-node-inventory`, or an inventory
+`lease_store`), which node an island gets is not known yet, so `run up` checks
+every trainer node of the inventory (`yeto preflight --gpu ssh:<inventory>
+--no-ports ...`; nodes with `roles: [trainer]` or no roles, spares not
+included) and says why (`cluster preflight: ... every trainer node of the
+inventory is checked`). A multi-node island also gets its own command first,
+for the cross-node TCP ports on the nodes it would take first; the egress
+check below covers every trainer node too. The islands' launches then skip
+their own preflight (`run up` passed it).
+
 The real `yeto run up` then runs the trainer's cluster preflight and the
 **egress check of your nodes** before it orders anything (any pool: National
 Compute, sky, Modal). `--dry-run --check-nodes` runs the same egress check in

@@ -294,3 +294,85 @@ def test_run_up_dry_run_prints_the_preflight_command_quoted(make_up, capsys, tmp
     words = shlex.split(shown)
     assert words[:4] == ["yeto", "preflight", "--gpu", "ssh:2x8xb300"]
     assert words[words.index("--rl-node-inventory") + 1] == str(inventory)
+
+
+# ---------------------------------------------- islands that take their nodes at launch time (phase C rehearsal)
+
+
+def _leased(tmp_path):
+    inv = _inventory(tmp_path)
+    inv.write_text(inv.read_text() + "lease_store: file:///tmp/leases\n")
+    return inv
+
+
+def test_islands_drawing_from_one_inventory_check_every_trainer_node(tmp_path):
+    inv = _inventory(tmp_path)
+    argv = ["--gpu", "ssh:1x8xb300,ssh:1x8xb300", "--rl-node-inventory", str(inv), "--cluster-prefix", "f"]
+    assert gate.pooled_nodes("ssh:1x8xb300,ssh:1x8xb300", str(inv)) == \
+        f"2 ssh: islands take their nodes from the one inventory {inv} at launch time"
+    assert gate.commands_for_launch_argv(argv) == [
+        ["preflight", "--gpu", f"ssh:{inv}", "--no-bench", "--no-ports", "--cluster-prefix", "f"]]
+
+
+def test_a_leased_island_checks_every_trainer_node(tmp_path):
+    inv = _leased(tmp_path)
+    assert gate.pooled_nodes("ssh:1x8xb300", str(inv)) == \
+        "the ssh: island leases its nodes in file:///tmp/leases at launch time (the free ones then)"
+    (cmd,) = gate.commands_for_launch_argv(["--gpu", "ssh:1x8xb300", "--rl-node-inventory", str(inv),
+                                            "--rl-image", "docker:reg/x@sha256:" + "a" * 64])
+    assert cmd[:3] == ["preflight", "--gpu", f"ssh:{inv}"] and "--no-ports" in cmd
+    assert cmd[cmd.index("--image") + 1] == "docker:reg/x@sha256:" + "a" * 64
+
+
+def test_multi_node_islands_keep_their_own_cross_node_check_first(tmp_path):
+    inv = _inventory(tmp_path, n=4)
+    argv = ["--gpu", "ssh:2x8xb300,ssh:2x8xb300", "--rl-node-inventory", str(inv), "--cluster-prefix", "f"]
+    first, second, every = gate.commands_for_launch_argv(argv)
+    assert first[:3] == second[:3] == ["preflight", "--gpu", "ssh:2x8xb300"] and "--no-ports" not in first
+    assert every[:3] == ["preflight", "--gpu", f"ssh:{inv}"] and "--no-ports" in every
+
+
+def test_a_single_island_of_its_own_inventory_is_unchanged(tmp_path):
+    inv = _inventory(tmp_path)
+    assert gate.pooled_nodes("ssh:2x8xb300", str(inv)) is None
+    assert gate.pooled_nodes(f"ssh:{inv}", None) is None and gate.pooled_nodes(f"ssh:{inv},ssh:{inv}", None) is None
+    assert gate.pooled_nodes("ssh:1x8xb300,ssh:1x8xb300", None) is None
+    assert gate.pooled_nodes("ssh:1x8xb300", str(tmp_path / "missing.yaml")) is None
+    (tmp_path / "l").mkdir()
+    leased = _leased(tmp_path / "l")
+    assert gate.pooled_nodes(f"ssh:{leased}", str(leased)) is None  # the file form already names every node
+    assert gate.commands_for_launch_argv(["--gpu", "ssh:2x8xb300", "--rl-node-inventory", str(inv)]) == [
+        ["preflight", "--gpu", "ssh:2x8xb300", "--rl-node-inventory", str(inv), "--no-bench",
+         "--cluster-prefix", "baremetal"]]
+
+
+def test_the_every_node_command_probes_each_trainer_node(tmp_path):
+    inv = _leased(tmp_path)
+    (cmd,) = gate.commands_for_launch_argv(["--gpu", "ssh:1x8xb300", "--rl-node-inventory", str(inv)])
+    args = cli.build_parser().parse_args([*cmd, "--run-dir", str(tmp_path / "r")])
+    ops = _fake()
+    assert cp.main(args, ops=ops) == 0
+    assert {n for n, s in ops.scripts if "@@yeto-section" in s} == {"b300-0", "b300-1"}
+    assert not any(" ports --ports " in s for _, s in ops.scripts)
+
+
+def test_run_up_says_why_and_its_egress_check_covers_every_node(make_up, capsys, tmp_path, monkeypatch):
+    from tests.test_own_cluster_templates import FakeSsh
+
+    monkeypatch.setattr(cp, "SshOps", FakeSsh)
+    FakeSsh.unreachable, FakeSsh.calls = set(), []
+    inv = _leased(tmp_path)
+    argv = ["--gpu", "ssh:1x8xb300", "--rl-node-inventory", str(inv), "--cluster-prefix", "k31-bm",
+            "--rl-checkpoint-store", "s3://b/runs/r1", "--rl-object-store-endpoint", "https://store.example"]
+    assert make_up(argv).cluster_preflight(dry_run=True, check_nodes=True)
+    out = "".join(capsys.readouterr())
+    assert ("dry run: cluster preflight: the ssh: island leases its nodes in file:///tmp/leases at launch time (the "
+            "free ones then): every trainer node of the inventory is checked") in out
+    assert f"would run the trainer's cluster preflight: yeto preflight --gpu ssh:{inv}" in out
+    assert "dry run: own nodes b300-0, b300-1: checking over ssh" in out
+    assert {node for node, _ in FakeSsh.calls} == {"b300-0", "b300-1"}
+    run = make_up(argv)
+    monkeypatch.setattr(run, "own_nodes_reach", lambda **kw: True)
+    assert run.cluster_preflight()
+    (call,) = run.calls
+    assert f"ssh:{inv}" in call and "cluster preflight: the ssh: island leases" in "".join(capsys.readouterr())
