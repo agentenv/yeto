@@ -181,6 +181,35 @@ def trainer_only_replay(args) -> bool:
     return bool(parse_island_env(args).get(TEST_REPLAY_ENV))
 
 
+def yeto_built_image(image: str | None) -> bool:
+    """Whether ``image`` (an ``--rl-image``; None or empty: the pinned default) is one of
+    the trainer images yeto builds (repository ``yeto-*``, on any registry): they ship the
+    pinned SGLang fork installed, so their setup never builds it, and their setup steps
+    are left exactly as they are (:func:`external_sampler_trainer`)."""
+    ref = str(image or "").strip().removeprefix("docker:")
+    if not ref:
+        return True
+    name = ref.split("@", 1)[0].rsplit("/", 1)[-1].split(":", 1)[0]
+    return name.startswith("yeto-")
+
+
+def external_sampler_trainer(args, gpus: int | None = None) -> bool:
+    """Whether the island ``args`` starts is a trainer that starts no SGLang engine on its
+    nodes -- the trainer-only form (Miles' debug train-only mode; samples come from the
+    store, written by samplers elsewhere: ``yeto.launch.ray_cpu_check.island_form``) --
+    on an image yeto does not build (:func:`yeto_built_image`: an own-cluster site image,
+    e.g. one ``yeto image adopt`` recorded). Such an island needs only SGLang's Python
+    part, so its setup takes the import probe of the trainer-only replay
+    (:func:`_trainer_only_sglang_install`) instead of the source build (~15 minutes on a
+    4-vCPU node, own-cluster rehearsal phase F). A colocated or fixed-partition island
+    (its engines need the built SGLang) and every yeto-built image keep their steps."""
+    from .ray_cpu_check import TRAINER_ONLY, island_form
+
+    if yeto_built_image(getattr(args, "rl_image", None)):
+        return False
+    return island_form(args, gpus) == TRAINER_ONLY
+
+
 def _miles_source_setup(miles_commit: str | None = None, *,
                         trainer_only: bool = False) -> tuple[str, str]:
     """Return the (miles_setup, sglang_setup) remote steps of the pinned Miles/SGLang forks.
@@ -190,7 +219,8 @@ def _miles_source_setup(miles_commit: str | None = None, *,
     check then use it, so the island does not fetch a pin the image lacks.
 
     ``trainer_only`` (an island that starts no rollout engine: the debug-rollout
-    replay of image adopt's trainer smoke): when the image does not ship the pinned
+    replay of image adopt's trainer smoke, or a trainer-only island fed by samplers
+    elsewhere on an image yeto does not build, :func:`external_sampler_trainer`): when the image does not ship the pinned
     SGLang, the checkout is still made (it is on the island's PYTHONPATH), but its
     editable install -- a source build of SGLang's Rust extensions, ~17 minutes on a
     4-vCPU node (own-cluster rehearsal phases D/E) -- runs only if the trainer's

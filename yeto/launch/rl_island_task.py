@@ -43,7 +43,7 @@ from .storage import (
 from .island_tasks import island_task_data
 from .rl_ports import _ports_algorithm_flags
 from .rl_args import sao_contract_mounts
-from .images import _miles_source_setup, trainer_only_replay
+from .images import _miles_source_setup, external_sampler_trainer, trainer_only_replay, yeto_built_image
 from ..rl.engine.start_phases import SUBMITTED_ENV, shell_mark, shell_reset
 from .in_vm_docker import (
     DOCKER_LOGIN_UNSET, IN_VM_DOCKER_CLOUDS, in_vm_docker_run, in_vm_docker_setup,
@@ -274,6 +274,20 @@ def _rl_trainable_island_flags(args, learner_id: int, num_learners: int) -> str:
     if getattr(args, "expert_full_count", 0):
         return lora + sweep
     return " --parameter-mode full" + sweep
+
+
+def _island_role_args(args, learner_id: int, num_learners: int):
+    """``args`` as island ``learner_id`` sees its sample role (``sample_roles.island_args``);
+    ``args`` itself when the launch's island roles do not resolve for this count (the
+    launch's own checks name that)."""
+    from yeto.rl.engine import sample_roles
+
+    if yeto_built_image(getattr(args, "rl_image", None)):  # external_sampler_trainer is False anyway
+        return args
+    try:
+        return sample_roles.island_args(args, learner_id, num_learners)
+    except ValueError:
+        return args
 
 
 def make_miles_island_task(
@@ -510,8 +524,10 @@ def make_miles_island_task(
 
         image_miles_commit = backends.module("pins", "miles").image_miles_commit
 
+        trainer_only = trainer_only_replay(args) or external_sampler_trainer(
+            _island_role_args(args, learner_id, num_learners), spec.num_nodes * spec.gpus_per_node)
         miles_setup, sglang_setup = _miles_source_setup(
-            image_miles_commit(getattr(args, "rl_image", None)), trainer_only=trainer_only_replay(args))
+            image_miles_commit(getattr(args, "rl_image", None)), trainer_only=trainer_only)
     else:  # rl-verl-backend: the engine image carries its own pinned source
         miles_setup = sglang_setup = ": # no Miles/SGLang checkout for this backend"
     model = resolve(args.model)
