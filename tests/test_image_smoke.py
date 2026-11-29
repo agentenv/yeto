@@ -1586,3 +1586,113 @@ def test_a_small_node_smoke_launch_passes_the_real_launch_checks_in_a_dry_run(tm
     except SystemExit as exit_:
         rc = exit_.code
     assert rc == 0, capsys.readouterr().err[-2000:]
+
+
+# -- a stopped adopt cleans up what the smoke started (phase C rehearsal) ---------------
+
+
+class FullNodes(TrainerNodes):
+    """:class:`TrainerNodes` that keeps the cleanup scripts verbatim."""
+
+    def run(self, node, script, *, timeout=300.0):
+        if script.startswith(("docker ps -aq", "rm -rf", "du -sh")):
+            self.full = getattr(self, "full", []) + [script]
+        return super().run(node, script, timeout=timeout)
+
+
+class SignalledLaunches(Launches):
+    """The train step is stopped by ``signum`` (the operator's SIGTERM / a closed terminal);
+    ``again``: the cleanup's ``yeto down`` gets a second one."""
+
+    def __init__(self, store, signum, *, again=False):
+        super().__init__(store)
+        self.signum, self.again = signum, again
+
+    def __call__(self, argv, **kw):
+        if "down" in argv:
+            if self.again:
+                os.kill(os.getpid(), self.signum)
+            return super().__call__(argv, **kw)
+        os.kill(os.getpid(), self.signum)
+        raise AssertionError("the signal did not stop the step")
+
+
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGHUP", "SIGINT"])
+def test_a_stop_signal_mid_smoke_runs_the_whole_cleanup(tmp_path, name):
+    import signal
+
+    signum = getattr(signal, name)
+    before = signal.getsignal(signum)
+    nodes = [node(0)]
+    launches = SignalledLaunches(tmp_path / "store", signum)
+    ops = FullNodes(nodes, launches)
+    logs = []
+    with pytest.raises(ia.Interrupted) as stop:
+        with ia.stopped_by_signal(logs.append):
+            _adopt(nodes, tmp_path, _trainer_plan(tmp_path), ops, "trainer").run()
+    assert stop.value.signum == signum
+    assert signal.getsignal(signum) == before  # the handler is put back
+    assert launches.downs and ops.kinds()[-2:] == ["cleanup-docker", "cleanup-rm"]
+    assert not (tmp_path / "work").exists() and not (tmp_path / "site-images.yaml").exists()
+    assert f"[image adopt] {name}: stopping; removing what the smoke started first" in logs
+
+
+def test_a_second_signal_during_the_cleanup_does_not_cut_it_short(tmp_path):
+    import signal
+
+    nodes = [node(0)]
+    launches = SignalledLaunches(tmp_path / "store", signal.SIGTERM, again=True)
+    ops = FullNodes(nodes, launches)
+    logs = []
+    with pytest.raises(ia.Interrupted):
+        with ia.stopped_by_signal(logs.append):
+            _adopt(nodes, tmp_path, _trainer_plan(tmp_path), ops, "trainer").run()
+    assert ops.kinds()[-2:] == ["cleanup-docker", "cleanup-rm"] and not (tmp_path / "work").exists()
+    assert any(m.startswith("[image adopt] SIGTERM again: still cleaning up") for m in logs)
+
+
+def test_the_cli_exits_128_plus_the_signal_and_leaves_the_catalog(tmp_path, monkeypatch, capsys):
+    import signal
+
+    class Stopped:
+        def __init__(self, request, **kw):
+            self.report = ia.AdoptReport(request)
+            self.log = lambda m: None
+
+        def run(self):
+            os.kill(os.getpid(), signal.SIGTERM)
+            raise AssertionError("not stopped")
+
+    monkeypatch.setattr(ia, "Adopter", Stopped)
+    before = signal.getsignal(signal.SIGTERM)
+    args = _cli(TAGGED, "--model", "Qwen/Qwen3-30B-A3B", "--role", "trainer", "--inventory", _inventory(tmp_path),
+                "--model-config", REGISTRY_CONFIGS / "qwen3_30b_a3b.json", "--smoke-store", "s3://b/s")
+    assert ia.main(args) == 128 + signal.SIGTERM
+    assert "yeto image adopt: stopped by SIGTERM; the site image catalog" in capsys.readouterr().err
+    assert signal.getsignal(signal.SIGTERM) == before
+    assert not list(tmp_path.rglob("site-images.yaml"))
+
+
+def test_the_prune_container_is_one_the_cleanup_removes(tmp_path):
+    plan = _trainer_plan(tmp_path)
+    prune = plan.steps[0].render({sm.REF: PINNED, sm.PYTHON: PY}, {})
+    argv = shlex.split(prune.script.split("YETO_PRUNE_EOF\n", 2)[-1])
+    name = argv[argv.index("--name") + 1]
+    assert name == "yeto-adopt-t-prune"
+    (containers,) = [s for s in plan.cleanup if s.name == "containers"]
+    pattern = re.search(r"--filter name=(\S+)", containers.script).group(1)
+    assert re.search(shlex.split(pattern)[0], name)
+
+
+def test_the_cleanup_removes_the_launch_s_node_dirs_too(tmp_path):
+    plan = _trainer_plan(tmp_path)
+    (gone,) = [s.script for s in plan.cleanup if s.name == "artifacts"]
+    dirs = "/mnt/nvme/yeto/image-adopt/hub/hub/models--yeto-local--Qwen3-30B-A3B-16layer"
+    marker = "/mnt/nvme/yeto/image-adopt/hub/yeto-complete/yeto-local--Qwen3-30B-A3B-16layer@*.json"
+    for want in (dirs, marker, "/mnt/nvme/yeto/adopt-t", '"$HOME"/.yeto/trainer-islands/adopt-t'):
+        assert want in gone
+    head, sudo = gone.split(" 2>/dev/null || ")
+    assert head.startswith("rm -rf ") and sudo == "sudo -n " + head  # root-owned files of a docker trainer
+    kept = _trainer_plan(tmp_path, keep=True)
+    (du,) = [s.script for s in kept.cleanup if s.name == "keep"]
+    assert "/mnt/nvme/yeto/adopt-t" in du and '"$HOME"/.yeto/trainer-islands/adopt-t' in du
