@@ -257,9 +257,27 @@ _hooks_installed = False
 EXIT_SIGNALS = ("SIGTERM", "SIGINT", "SIGHUP")
 
 
+_owner_pid = os.getpid()  # the process the exit cleanup belongs to (register_for_exit)
+
+
 def close_pools_now() -> int:
-    """Delete the VMs of every pool registered for exit cleanup."""
+    """Delete the VMs of every pool registered for exit cleanup. A child forked from the
+    process that registered them (it inherits the atexit hook and the signal handlers)
+    deletes none: the parent still uses them."""
+    if os.getpid() != _owner_pid:
+        return 0
     return sum(pool.close_now() for pool in list(_exit_pools))
+
+
+def _forget_in_child() -> None:
+    """A forked child owns none of the parent's VMs; a pool it makes registers anew."""
+    global _hooks_installed, _owner_pid
+    _exit_pools.clear()
+    _hooks_installed, _owner_pid = False, os.getpid()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_forget_in_child)
 
 
 def _on_signal(signum: int, frame: Any, previous: Any) -> None:
@@ -275,11 +293,12 @@ def _on_signal(signum: int, frame: Any, previous: Any) -> None:
 
 def register_for_exit(pool: BoatSandboxPool) -> None:
     """Delete ``pool``'s VMs at interpreter exit and on SIGTERM/SIGINT/SIGHUP (chaining earlier handlers)."""
-    global _hooks_installed
+    global _hooks_installed, _owner_pid
     _exit_pools.add(pool)
     if _hooks_installed:
         return
     _hooks_installed = True
+    _owner_pid = os.getpid()
     atexit.register(close_pools_now)
     if threading.current_thread() is not threading.main_thread():
         logger.warning("boat pool: not on the main thread; only atexit cleanup is installed")

@@ -1407,6 +1407,28 @@ left it writes its final heartbeat, then releases the lease. With one still in f
 not release the lease (a late renewal would undo the release; the lease runs out on its own),
 and writes the final heartbeat only after that call, so a late `running` never covers it.
 
+### Restarts the host makes on its own
+
+On an on-site host, turn off the automatic restart of the yeto units by unattended-upgrades and
+needrestart (Ubuntu 22.04 and later install both and restart services after a package upgrade),
+or exclude the yeto units from needrestart. A restart of the syncer unit costs the islands a
+resume from the syncer's checkpoint (the sampler pools keep running), and a restart of the
+control unit leaves the pools undriven until it is up again; neither should happen in the
+middle of a run because a library was upgraded. To exclude the units from needrestart:
+
+```
+# /etc/needrestart/conf.d/yeto.conf
+$nrconf{override_rc}{qr(^yeto-.+\.service$)} = 0;  # never restart a yeto unit
+```
+
+To turn off the unattended upgrades on the host while it runs a fleet:
+
+```
+# /etc/apt/apt.conf.d/20auto-upgrades
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "0";
+```
+
 ### The ended marker
 
 A service that ended its run (the exits with an ended marker above) writes a marker to its
