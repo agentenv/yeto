@@ -1287,56 +1287,7 @@ def extract_rollout_metadata(
 def _extract_rollout_metadata(args: Any, all_samples: Any, data_source: Any, *,
                               round_counts: Mapping[str, Any] | None) -> None:
     try:
-        # fully_async (round_counts): the trainer is waiting for this batch; the
-        # cross-version estimate is read only after its train step
-        payload = _timed("build", build_metadata, args, all_samples,
-                         defer_estimate=round_counts is not None)
-        if elastic_metadata_enabled(args):
-            cursor, buffer_length = data_cursor(data_source)
-            if cursor is not None:
-                payload["data_cursor"] = cursor
-            if buffer_length is not None:
-                payload["buffer_length"] = buffer_length
-        submitted = _timed("submitted", submitted_groups, args, data_source)
-        if round_counts is not None:
-            from yeto.rl.engine.overlap import ROLLOUT_OVERLAP_MODE
-
-            # Overlap: groups drawn this round finish in later rounds, so
-            # the draws and Miles' stale drops are reported as they are
-            # (stale_dropped_groups None = unknown), not balanced per round.
-            payload.update(round_counts, execution_mode=ROLLOUT_OVERLAP_MODE)
-        elif submitted is not None and payload.get("max_policy_age"):
-            # 4.1: under partial rollout the abort does not discard; the groups
-            # submitted (new + resubmitted from the buffer) and not completed
-            # went back to the buffer to continue next round.
-            generated = payload["completed"] + payload["filtered"]
-            payload["submitted_groups"] = submitted
-            payload["carried_out_groups"] = max(
-                0, submitted + int(payload.get("resubmitted_groups", 0)) - generated)
-            if "suspended_groups" in payload:
-                # 5.1 agentic: the fork counted the groups it kept at this cut-off
-                payload["carried_out_groups"] = int(payload["suspended_groups"])
-        elif submitted is not None:
-            generated = payload["completed"] + payload["filtered"]
-            payload["submitted_groups"] = submitted
-            # submitted but not completed when the batch filled: aborted in
-            # flight (partial_rollout off -> their prompts are consumed, never
-            # trained: terminal, A2/F5 'filtered' with reason aborted_in_flight)
-            payload["aborted_in_flight_groups"] = max(0, submitted - generated)
-        # agentic-rollout-utilization 1.2: the fork's abort() tally (Miles fork)
-        # is exact, first rollout included; absent on
-        # older images -> the offset-derived count above (tokens unknown).
-        from yeto.rl.engine.rollout_cutoff import discard_stats_fields
-
-        payload.update(discard_stats_fields(take_runtime_stats(args, "abort_discard")))
-        # rl-algo-supplement 2.6: the over-sampling tally (MetricGatherer; the
-        # same numbers are Miles' rollout/over_sampling/* metrics). Absent on
-        # older images -> no field, unknown
-        from yeto.rl.engine.ports import over_sampling_fields
-
-        over_sampling = over_sampling_fields(take_runtime_stats(args, "over_sampling"))
-        if over_sampling is not None:
-            payload["over_sampling"] = over_sampling
+        payload = rollout_metadata_payload(args, all_samples, data_source, round_counts=round_counts)
         _timed("put", put_to_sink, payload)
     finally:
         # Reset per-rollout state: the bounded filter keys its memo on
@@ -1347,3 +1298,129 @@ def _extract_rollout_metadata(args: Any, all_samples: Any, data_source: Any, *,
         _reset_sample_filters(args)
         for attr in (_TRAINED_ATTR, _BOUNDED_FILTER_STATE_ATTR, _PLACEHOLDER_ATTR):
             pop_proc_state(args, attr)
+
+
+def rollout_metadata_payload(args: Any, all_samples: Any, data_source: Any, *,
+                             round_counts: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """The rollout metadata record of one round (``METADATA_SCHEMA``), after
+    :func:`record_trained_groups` saw the trained groups: the one writer of the
+    generate path (:func:`extract_rollout_metadata`) and of the debug-rollout replay
+    (:func:`report_replayed_rollout`)."""
+    # fully_async (round_counts): the trainer is waiting for this batch; the
+    # cross-version estimate is read only after its train step
+    payload = _timed("build", build_metadata, args, all_samples,
+                     defer_estimate=round_counts is not None)
+    if elastic_metadata_enabled(args):
+        cursor, buffer_length = data_cursor(data_source)
+        if cursor is not None:
+            payload["data_cursor"] = cursor
+        if buffer_length is not None:
+            payload["buffer_length"] = buffer_length
+    submitted = _timed("submitted", submitted_groups, args, data_source)
+    if round_counts is not None:
+        from yeto.rl.engine.overlap import ROLLOUT_OVERLAP_MODE
+
+        # Overlap: groups drawn this round finish in later rounds, so
+        # the draws and Miles' stale drops are reported as they are
+        # (stale_dropped_groups None = unknown), not balanced per round.
+        payload.update(round_counts, execution_mode=ROLLOUT_OVERLAP_MODE)
+    elif submitted is not None and payload.get("max_policy_age"):
+        # 4.1: under partial rollout the abort does not discard; the groups
+        # submitted (new + resubmitted from the buffer) and not completed
+        # went back to the buffer to continue next round.
+        generated = payload["completed"] + payload["filtered"]
+        payload["submitted_groups"] = submitted
+        payload["carried_out_groups"] = max(
+            0, submitted + int(payload.get("resubmitted_groups", 0)) - generated)
+        if "suspended_groups" in payload:
+            # 5.1 agentic: the fork counted the groups it kept at this cut-off
+            payload["carried_out_groups"] = int(payload["suspended_groups"])
+    elif submitted is not None:
+        generated = payload["completed"] + payload["filtered"]
+        payload["submitted_groups"] = submitted
+        # submitted but not completed when the batch filled: aborted in
+        # flight (partial_rollout off -> their prompts are consumed, never
+        # trained: terminal, A2/F5 'filtered' with reason aborted_in_flight)
+        payload["aborted_in_flight_groups"] = max(0, submitted - generated)
+    # agentic-rollout-utilization 1.2: the fork's abort() tally (Miles fork)
+    # is exact, first rollout included; absent on
+    # older images -> the offset-derived count above (tokens unknown).
+    from yeto.rl.engine.rollout_cutoff import discard_stats_fields
+
+    payload.update(discard_stats_fields(take_runtime_stats(args, "abort_discard")))
+    # rl-algo-supplement 2.6: the over-sampling tally (MetricGatherer; the
+    # same numbers are Miles' rollout/over_sampling/* metrics). Absent on
+    # older images -> no field, unknown
+    from yeto.rl.engine.ports import over_sampling_fields
+
+    over_sampling = over_sampling_fields(take_runtime_stats(args, "over_sampling"))
+    if over_sampling is not None:
+        payload["over_sampling"] = over_sampling
+    return payload
+
+
+# --------------------------------------------------------------------------
+# Debug-rollout replay (TEST ONLY: image adopt's trainer smoke)
+# --------------------------------------------------------------------------
+
+REPLAY_HOOK_ATTR = "_yeto_replay_metadata"
+
+
+def replay_groups(samples: Sequence[Any]) -> list[list[Any]]:
+    """The groups of a rollout dump's flat sample list (Miles saves ``list(data)``
+    flattened): samples by ``group_index``, groups in first-seen order."""
+    groups: dict[Any, list[Any]] = {}
+    for sample in samples:
+        groups.setdefault(getattr(sample, "group_index", None), []).append(sample)
+    return list(groups.values())
+
+
+def stamp_replay_policy(samples: Sequence[Any], token: str | None) -> int:
+    """Stamp every replayed sample with the publication the driver bound this round
+    to (what an engine stamps on the samples it generates): a dump's own versions,
+    if any, belong to the run that recorded it. Returns the samples stamped (0
+    without a token: they keep what they carry and the driver refuses the round)."""
+    if not token:
+        return 0
+    for sample in samples:
+        if isinstance(getattr(sample, "weight_versions", None), list):
+            sample.weight_versions = []
+        meta = getattr(sample, "metadata", None)
+        if meta is None:
+            sample.metadata = meta = {}
+        meta["weight_version"] = token
+    return len(samples)
+
+
+def report_replayed_rollout(args: Any, samples: Sequence[Any], data_source: Any = None) -> None:
+    """Debug-rollout replay: Miles' rollout executor reads the dump and calls no
+    generate function, so neither metadata hook runs and the driver waits for a
+    record that never comes (``RolloutMetadataError: no rollout metadata``, own-cluster
+    rehearsal phase E). Run the generate path's own hooks over the dump's samples,
+    stamped with the round's publication: the same record, from the same writer."""
+    samples = list(samples)
+    stamp_replay_policy(samples, current_policy_token())
+    groups = replay_groups(samples)
+    record_trained_groups(args, groups)
+    extract_rollout_metadata(args, groups, data_source)
+
+
+def install_replay_metadata(executor: Any) -> bool:
+    """Runs INSIDE the rollout executor (``MilesRolloutPool._in_executor``): wrap the
+    debug-rollout loader Miles' executor calls (``rollout_executor.load_debug_rollout_data``,
+    a module global) so every replayed rollout reports its metadata. Idempotent."""
+    from miles.ray.rollout import rollout_executor as upstream
+
+    load = upstream.load_debug_rollout_data
+    if getattr(load, REPLAY_HOOK_ATTR, False):
+        return True
+    source = getattr(executor, "data_source", None)
+
+    def load_and_report(args: Any, rollout_id: int) -> Any:
+        data, metadata = load(args, rollout_id=rollout_id)
+        report_replayed_rollout(args, data, source)
+        return data, metadata
+
+    setattr(load_and_report, REPLAY_HOOK_ATTR, True)
+    upstream.load_debug_rollout_data = load_and_report
+    return True

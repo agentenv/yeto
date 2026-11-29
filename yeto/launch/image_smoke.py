@@ -421,7 +421,8 @@ def smoke_batch(flags: Sequence[str], dp: int) -> dict[str, Any]:
         raise SmokeError(f"the smoke's rollout of {samples} samples (--rollout-batch-size x --n-samples-per-prompt) "
                          f"in {steps} optimizer step(s) is not a global batch the {dp} data-parallel rank(s) divide "
                          "(micro batch 1): change the --smoke-arg batch flags")
-    return {"add": add, "samples": samples, "global_batch": samples // steps, "steps": steps, "dp": dp}
+    return {"add": add, "samples": samples, "global_batch": samples // steps, "steps": steps, "dp": dp,
+            "group": values["--n-samples-per-prompt"]}
 
 
 # Host memory of the smoke's launch: a colocated trainer-only island, whose trainer is
@@ -552,7 +553,9 @@ def trainer_plan(node: Node, *, model: str, config: Mapping[str, Any], engine: s
     facts = layout["recommendation"].facts
     batch = smoke_batch([*flags, *extra_args], smoke_dp([*flags, *extra_args], node.cards_per_node))
     # two rollouts: round 1 (train) replays rollout 0, round 2 (resume) rollout 1
-    synth = {"lengths": [2048, 2048], "samples": batch["samples"], "prompt": 1024, "topk": 2, "layers": n,
+    # group: the samples of one prompt (the replayed rollout's groups, as a generation draws them)
+    synth = {"lengths": [2048, 2048], "samples": batch["samples"], "group": batch["group"], "prompt": 1024,
+             "topk": 2, "layers": n,
              "dense_layers": min(int(facts.first_k_dense or 0), n), "router_topk": max(1, int(facts.topk or 1)),
              "experts": max(1, int(facts.num_experts or 1)), "vocab": int(facts.vocab)}
     if synth["experts"] % synth["router_topk"]:

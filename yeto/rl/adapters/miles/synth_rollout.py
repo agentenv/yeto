@@ -3,12 +3,16 @@
 ``YETO_TEST_SYNTH_ROLLOUT`` (JSON) makes the debug-rollout replay
 (``YETO_TEST_MILES_LOAD_DEBUG_ROLLOUT_DATA``) train on generated samples instead of
 a recorded dump: rollout ``i`` holds ``samples`` sequences of ``lengths[i]`` tokens
-(``prompt`` prompt tokens, the rest response). Every Ray node writes the same files
+(``prompt`` prompt tokens, the rest response), in groups of ``group`` samples (one
+prompt's; default: the whole rollout). Every Ray node writes the same files
 at the dump path template, so the rollout actor finds them wherever Ray places it.
 
 The content is deterministic in (``seed``, length, sample index): the same length
 gives byte-identical samples in every rollout and every parallel layout, so the
-loss, grad norm and train log-probs of two layouts compare directly. Rollout
+loss, grad norm and train log-probs of two layouts compare directly. Only the sample
+and group indices differ between rollouts: they count on over the rollouts, as a
+generation's do (Miles' ``sample_index`` / ``sample_group_index``), so the island's
+ledger sees each rollout's groups as new ones. Rollout
 log-probs are 0, so Miles' ``train_rollout_logprob_abs_diff`` is the mean negative
 train log-prob. Routing replay ids are uniform (token ``t`` of layer ``l`` takes
 experts ``(r + j * experts / router_topk) % experts``, ``r`` random), which is the
@@ -31,6 +35,7 @@ SYNTH_ENV = "YETO_TEST_SYNTH_ROLLOUT"
 class SynthSpec:
     lengths: tuple[int, ...]
     samples: int = 2
+    group: int | None = None
     prompt: int = 1024
     topk: int = 128
     layers: int = 93
@@ -47,6 +52,8 @@ class SynthSpec:
             raise ValueError(f"{SYNTH_ENV}: lengths is empty")
         if self.samples < 1:
             raise ValueError(f"{SYNTH_ENV}: samples must be positive")
+        if self.group is not None and (self.group < 1 or self.samples % self.group):
+            raise ValueError(f"{SYNTH_ENV}: group must be a positive divisor of samples")
         if any(int(n) <= self.prompt for n in self.lengths):
             raise ValueError(f"{SYNTH_ENV}: every length must exceed prompt {self.prompt}")
         if self.experts % self.router_topk:
@@ -104,6 +111,13 @@ def synth_sample_dict(spec: SynthSpec, length: int, index: int) -> dict[str, Any
     return sample.to_dict()
 
 
+def sample_ids(spec: SynthSpec, rollout_id: int, position: int) -> dict[str, int]:
+    """``index`` / ``group_index`` of the sample at ``position`` of rollout ``rollout_id``:
+    counted on over the rollouts, ``spec.group`` samples per group."""
+    index = int(rollout_id) * spec.samples + int(position)
+    return {"index": index, "group_index": index // (spec.group or spec.samples)}
+
+
 def write_synth_dumps(spec: SynthSpec, path_template: str) -> list[str]:
     """Write rollout ``i`` of ``spec`` at ``path_template.format(rollout_id=i)``; files that
     carry this spec's digest are kept. Returns the paths."""
@@ -123,7 +137,8 @@ def write_synth_dumps(spec: SynthSpec, path_template: str) -> list[str]:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(path.suffix + ".tmp")
         torch.save(dict(rollout_id=rollout_id, metadata={"synthetic": spec.digest()},
-                        samples=by_length[length]), tmp)
+                        samples=[dict(sample, **sample_ids(spec, rollout_id, i))
+                                 for i, sample in enumerate(by_length[length])]), tmp)
         os.replace(tmp, path)
         marker.write_text(spec.digest())
     return paths

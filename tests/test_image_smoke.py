@@ -1550,10 +1550,10 @@ def test_the_trainer_smoke_replay_trains_at_least_one_step(tmp_path, cards, extr
 
 def test_the_smoke_batch_shrinks_to_the_data_parallel_ranks():
     assert sm.smoke_batch([], 1) == {"add": ["--rollout-batch-size", "1", "--n-samples-per-prompt", "2"],
-                                     "samples": 2, "global_batch": 2, "steps": 1, "dp": 1}
+                                     "samples": 2, "global_batch": 2, "steps": 1, "dp": 1, "group": 2}
     assert sm.smoke_batch([], 8)["add"] == ["--rollout-batch-size", "8", "--n-samples-per-prompt", "2"]
     given = sm.smoke_batch(["--rollout-batch-size=2", "--n-samples-per-prompt", "8"], 4)
-    assert given["add"] == [] and given["samples"] == 16 and given["global_batch"] == 16
+    assert given["add"] == [] and given["samples"] == 16 and given["global_batch"] == 16 and given["group"] == 8
     assert sm.smoke_batch(["--n-samples-per-prompt", "4"], 2)["add"] == ["--rollout-batch-size", "2"]
     assert sm.smoke_dp(["--tensor-parallel", "2", "--context-parallel=2"], 8) == 2
     assert sm.smoke_dp(["--tensor-parallel", "16"], 8) == 1
