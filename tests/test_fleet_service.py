@@ -3712,3 +3712,112 @@ def test_a_pool_code_upload_from_a_tree_that_is_no_git_tree_says_why(tmp_path, m
         node_code.git_code_tar("HEAD", repo=tree)
     assert node_code.code_sha("HEAD") == _REAL_RUN(["git", "-C", str(node_code.REPO_ROOT), "rev-parse", "--short=12",
                                                      "HEAD"], capture_output=True, text=True).stdout.strip()
+
+
+# -- the run config's local files on the syncer host (phase C rehearsal) --------------------------
+
+
+def _ssh_onsite(tmp_path, *extra):
+    """An on-site fleet of two ssh: islands on an inventory of the control plane, the
+    trainer argv given ``extra`` flags too."""
+    import yaml
+
+    inv = tmp_path / "inventory.yaml"
+    inv.write_text(yaml.safe_dump({"nodes": [
+        {"name": f"n{i}", "host": f"ops@10.0.1.{i}", "address": f"10.0.1.{i}", "device_family": "cuda",
+         "cpu_arch": "x86_64", "card": "H100", "cards_per_node": 2, "hbm_gib": 80, "host_memory_gib": 512,
+         "fabric": "tcp", "runtime": "docker", "roles": ["trainer"]} for i in range(2)]}))
+    doc = onsite_doc(tmp_path)
+    for island in doc["islands"]:
+        island["trainer"]["gpu"] = "ssh:1x2xh100"
+    doc["fleet"]["trainer_argv"] += ["--rl-node-inventory", str(inv), *extra]
+    path = tmp_path / "run.json"
+    path.write_text(json.dumps(doc))
+    return path, inv
+
+
+def test_the_syncer_service_does_not_read_the_trainers_inventory_and_runs_the_same_syncer(tmp_path, monkeypatch):
+    from yeto.gpu_spec import parse_gpu_spec
+    from yeto.launch.syncer import syncer_command, syncer_shard_addrs
+    from yeto.rl.engine import sample_roles
+
+    monkeypatch.setattr(up, "STATE_ROOT", tmp_path / "state")
+    path, inv = _ssh_onsite(tmp_path)
+    run = up.open_run(str(path))
+
+    def syncer(argv):
+        args = _prepared(list(argv))
+        n = sample_roles.syncer_learner_count(args, len(parse_gpu_spec(args.gpu)))
+        return syncer_command(args, n, binary="/b"), n, syncer_shard_addrs("10.0.0.5", args)
+
+    full = island_launches._without([str(a) for a in run.trainer_argv()], (island_launches.SYNCER_SERVICE_FLAG,))
+    assert "--rl-node-inventory" in full
+    with_inventory = syncer(full)  # read on the control plane: the launch loads it
+    argv, host = fs.syncer_launch_argv(run)
+    assert host == "10.0.0.5" and "--rl-node-inventory" not in argv and str(inv) not in argv
+    inv.unlink()  # the syncer host has no copy
+    with pytest.raises(ValueError, match="cannot read the node inventory"):
+        syncer(full)  # what the service read before (its exit 10 on the rehearsal's syncer host)
+    assert syncer(argv) == with_inventory  # the same command, learners and shard addresses
+    assert fs.missing_host_files(argv) is None
+
+
+def test_the_flag_equals_form_is_left_out_too(tmp_path, monkeypatch):
+    monkeypatch.setattr(up, "STATE_ROOT", tmp_path / "state")
+    path, inv = _ssh_onsite(tmp_path)
+    doc = json.loads(path.read_text())
+    argv = doc["fleet"]["trainer_argv"]
+    i = argv.index("--rl-node-inventory")
+    argv[i:i + 2] = [f"--rl-node-inventory={inv}"]
+    path.write_text(json.dumps(doc))
+    argv, _host = fs.syncer_launch_argv(up.open_run(str(path)))
+    assert not any(a.startswith("--rl-node-inventory") for a in argv)
+
+
+def test_a_syncer_host_without_the_algorithm_spec_refuses_and_names_it(tmp_path, monkeypatch):
+    spec = tmp_path / "algo.json"
+    spec.write_text((pathlib.Path(__file__).resolve().parents[1] / "examples" / "k31"
+                     / "algorithm-spec.async-age2-tis.json").read_text())
+    path = onsite_config(tmp_path)
+    doc = json.loads(path.read_text())
+    argv = doc["fleet"]["trainer_argv"]
+    argv[argv.index("--rl-algorithm-spec") + 1] = str(spec)
+    path.write_text(json.dumps(doc))
+    monkeypatch.setattr(up, "STATE_ROOT", tmp_path / "state")
+    spec.unlink()
+    logs: list[str] = []
+    assert fs.run_syncer(str(path), objects=DirectoryObjectStore(tmp_path / "store"), parse=_prepared,
+                         make_syncer=lambda *a: pytest.fail("no syncer without its files"),
+                         log=logs.append) == fs.CONFIG_EXIT
+    assert f"--rl-algorithm-spec {spec}" in logs[-1] and "not here" in logs[-1]
+    assert "copy them to this host at those paths" in logs[-1] and "--rl-node-inventory" in logs[-1]
+
+
+def test_the_dry_run_names_the_files_the_syncer_host_needs(tmp_path, monkeypatch):
+    from yeto.rl import up_fleet
+
+    monkeypatch.setattr(up, "STATE_ROOT", tmp_path / "state")
+    mix = tmp_path / "rows.jsonl"
+    mix.write_text('{"prompt": "1+1", "label": "2"}\n')
+    breakers = tmp_path / "breakers.yaml"
+    breakers.write_text("{}\n")
+    path, _inv = _ssh_onsite(tmp_path, "--breakers", str(breakers))
+    run = up.open_run(str(path))
+    lines = up_fleet.syncer_lines(run.fleet_plan(), run.trainer_argv(), None)
+    (line,) = [m for m in lines if "reads the run config" in m]
+    assert line.startswith("fleet: syncer: the service on 10.0.0.5 reads the run config at its --config path there "
+                           "and these local files at the same paths there")
+    assert "--rl-algorithm-spec examples/k31/algorithm-spec.async-age2-tis.json" in line
+    assert f"--breakers {breakers}" in line
+    assert line.endswith("; --rl-node-inventory is read on the control plane only")
+    files = fs.syncer_host_files([*run.trainer_argv(), "--data-mix", f"{mix}=1,openai/gsm8k=1"], data_mix=True)
+    assert ("--data-mix", str(mix)) in files and ("--data-mix", "openai/gsm8k") not in files
+    assert ("--data-mix", str(mix)) not in fs.syncer_host_files([*run.trainer_argv(), "--data-mix", f"{mix}=1,openai/gsm8k=1"])
+
+
+def test_a_service_with_no_local_file_says_so(tmp_path):
+    from yeto.rl import up_fleet
+
+    line = up_fleet.syncer_host_files_line("h", ["--model", "m"])
+    assert line == "fleet: syncer: the service on h reads the run config at its --config path there and no other " \
+                   "local file of it"
