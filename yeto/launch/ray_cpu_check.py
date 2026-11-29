@@ -17,7 +17,7 @@ What a Miles island holds (Miles ``miles/ray/specs``, ``miles/ray/placement_grou
 * outside it, on the island Ray: the TrainerController, the RolloutExecutor and the
   InferenceController (1 CPU each, :data:`CONTROLLER_CPUS`), plus the SGLang router
   (0.2, :data:`ROUTER_CPUS`) when the island starts engines (every form but the
-  trainer-only one, Miles ``--debug-train-only``).
+  trainer-only one, Miles' debug train-only mode).
 
 The island's Ray is started with one CPU slot per vCPU of each node (a Miles island's
 ``ray start`` passes no ``--num-cpus``), so :func:`shortfall` compares the sum of the
@@ -78,10 +78,10 @@ def island_form(args: Any, gpus: int | None = None) -> str | None:
     here: not a Miles RL launch, or a sampler / convertible island (module doc)."""
     if getattr(args, "training_mode", "rl") != "rl":
         return None
-    from .rl_island_task import island_ray_min_cpus
+    from .rl_backend import _rl_backend_module
 
-    if island_ray_min_cpus(args) is not None:  # verl: its own Ray CPU floor and check
-        return None
+    if getattr(_rl_backend_module(args, "launch_flags"), "ISLAND_RAY_MIN_CPUS", None):
+        return None  # verl: its own Ray CPU floor and check (rl_island_task.island_ray_min_cpus)
     role = str(getattr(args, "rl_sample_role", None) or "both")
     rollout = getattr(args, "rollout_num_gpus", None) or 0
     placement = str(getattr(args, "rl_placement", None) or "colocated")
@@ -115,13 +115,33 @@ def _island_gpus(args: Any) -> int | None:
         return None
 
 
-def need(args: Any, nodes: Sequence[Any]) -> RayCpuNeed | None:
-    """The Ray CPU need of the island ``args`` starts on ``nodes`` (inventory nodes: their
-    ``cards_per_node`` are the island's GPUs); None when it is not checked (:func:`island_form`)."""
+def island_role_args(launch_args: Any, entry: str | None = None) -> Any:
+    """``launch_args`` as the island of ``--gpu`` entry ``entry`` (default: the first
+    ``ssh:`` one) sees its sample role (``sample_roles.island_args``); the launch's own
+    args when the islands' roles do not resolve (the launch's checks name that)."""
+    from ..gpu_spec import parse_gpu_spec
+    from ..rl.engine import sample_roles
+
+    try:
+        specs = parse_gpu_spec(str(getattr(launch_args, "gpu", "") or ""))
+        entries = [e.strip() for e in str(launch_args.gpu).split(",") if e.strip()]
+        if entry is not None and len(entries) == len(specs) and entry in entries:
+            index = entries.index(entry)
+        else:
+            index = next(i for i, spec in enumerate(specs) if spec.cloud == "ssh")
+        return sample_roles.island_args(launch_args, index, len(specs))
+    except (ValueError, TypeError, AttributeError, StopIteration):
+        return launch_args
+
+
+def need(launch_args: Any, nodes: Sequence[Any], entry: str | None = None) -> RayCpuNeed | None:
+    """The Ray CPU need of the island of ``--gpu`` entry ``entry`` that the launch
+    ``launch_args`` starts on ``nodes`` (inventory nodes: their ``cards_per_node`` are the
+    island's GPUs); None when it is not checked (:func:`island_form`)."""
     if not nodes:
         return None
     gpus = sum(int(getattr(n, "cards_per_node", 0) or 0) for n in nodes)
-    form = island_form(args, gpus)
+    form = island_form(island_role_args(launch_args, entry), gpus)
     if form is None:
         return None
     return RayCpuNeed(form=form, gpus=gpus)

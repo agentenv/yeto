@@ -359,7 +359,7 @@ def launch_gate(args: Any, *, ops: Any = None, out: IO[str] | None = None,
         report = ClusterPreflight(nodes, image=image, ops=ops, req=requirements_from_env(), steps=GATE_STEPS,
                                   out_dir=out_dir, log=lambda m: _say(out, m), clock=clock,
                                   inventory=getattr(args, "rl_node_inventory_nodes", None),
-                                  ray_cpus=ray_cpu_need(args, nodes)).run()
+                                  ray_cpus=ray_cpu_need(args, nodes, entry)).run()
         for line in summary_lines(report):
             _say(out, line)
         reports.append({"gpu": entry, "ok": report.ok, "counts": report.counts, "report": str(out_dir)})

@@ -209,6 +209,9 @@ PLACEMENT_DESTS = {"rl_placement", "rl_standby_gpus", "rl_island_use_gpus_per_no
 ISLAND_ARGS_READERS = {
     "rl_island_spec", "rl_actor_gpus_per_node", "rl_trainer_shape", "rl_island_layout",
     "rl_min_nodes", "_ports_algorithm_flags",
+    # ray_cpu_check / images.external_sampler_trainer: given the island's args
+    # (ray_cpu_check.island_role_args, rl_island_task._island_role_args)
+    "island_form",
 }
 RUN_WIDE_READERS = {"_prepare_sao_streaming", "_prepare_dense_full_sweep"}
 

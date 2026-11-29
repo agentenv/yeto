@@ -639,3 +639,24 @@ def test_an_external_sampler_trainer_gets_the_probe_and_every_other_island_keeps
     assert sglang_setup in pinned and "yeto-sglang-probe" not in pinned
     assert sglang_setup in both and "yeto-sglang-probe" not in both
     assert probe in adopted and adopted == pinned.replace(sglang_setup, probe)
+
+
+def test_the_island_role_lookup_never_breaks_a_launch(monkeypatch):
+    """rl_island_task._island_role_args: a yeto-built image is not looked at (its steps
+    never change); on another image, a role layout that does not resolve for this island
+    count (a held trainer launched alone) keeps the launch's args instead of raising."""
+    from types import SimpleNamespace
+
+    from yeto.launch import rl_island_task
+    from yeto.rl.engine import sample_roles
+
+    calls = []
+
+    def refused(args, island, num):
+        calls.append((island, num))
+        raise ValueError("--rl-island-sample-role '1:trainer': --gpu has 1 island(s)")
+
+    monkeypatch.setattr(sample_roles, "island_args", refused)
+    pinned, adopted = SimpleNamespace(rl_image=None), SimpleNamespace(rl_image=ADOPTED)
+    assert rl_island_task._island_role_args(pinned, 0, 1) is pinned and calls == []
+    assert rl_island_task._island_role_args(adopted, 0, 1) is adopted and calls == [(0, 1)]

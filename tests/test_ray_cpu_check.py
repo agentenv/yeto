@@ -256,3 +256,27 @@ def test_run_up_cluster_preflight_runs_the_check_before_ordering(tmp_path, monke
     assert run._cluster_preflight(dry_run=True, check_nodes=False, egress=True) is True and len(asked) == 1
     assert run._cluster_preflight(dry_run=True, check_nodes=True, egress=True) is False
     assert asked[-1] == {"prefix": "dry run: "}
+
+
+def test_the_need_reads_the_ssh_islands_own_role(monkeypatch):
+    """A mixed launch: the ssh: island's role (sample_roles.island_args of its index) decides
+    its form, not the launch's; a role layout that does not resolve keeps the launch's."""
+    from yeto.rl.engine import sample_roles
+
+    seen = []
+
+    def island_args(args, island, num):
+        seen.append((island, num))
+        return types.SimpleNamespace(**{**vars(args), "rl_sample_role": "trainer", "tuning": "full"})
+
+    monkeypatch.setattr(sample_roles, "island_args", island_args)
+    launch = _args(gpu="modal:1xa10g,ssh:1x1xa10g", rl_sample_role="both")
+    assert rc.need(launch, [_node()], "ssh:1x1xa10g").form == rc.TRAINER_ONLY
+    assert rc.need(launch, [_node()]).form == rc.TRAINER_ONLY
+    assert seen == [(1, 2), (1, 2)]
+
+    def refused(args, island, num):
+        raise ValueError("no such island")
+
+    monkeypatch.setattr(sample_roles, "island_args", refused)
+    assert rc.need(launch, [_node()], "ssh:1x1xa10g").form == rc.COLOCATED  # the launch's role

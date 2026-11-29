@@ -195,7 +195,7 @@ def yeto_built_image(image: str | None) -> bool:
 
 def external_sampler_trainer(args, gpus: int | None = None) -> bool:
     """Whether the island ``args`` starts is a trainer that starts no SGLang engine on its
-    nodes -- the trainer-only form (Miles ``--debug-train-only``; samples come from the
+    nodes -- the trainer-only form (Miles' debug train-only mode; samples come from the
     store, written by samplers elsewhere: ``yeto.launch.ray_cpu_check.island_form``) --
     on an image yeto does not build (:func:`yeto_built_image`: an own-cluster site image,
     e.g. one ``yeto image adopt`` recorded). Such an island needs only SGLang's Python

@@ -1689,7 +1689,7 @@ class Run:
                     nodes = sorted(nodes, key=lambda n: -(nproc(n) or 0))[:take]
             except (InventoryError, OSError, ValueError):
                 continue  # the preflight command names the inventory's problem
-            found = check_nodes(need(args, nodes), nodes, lambda node, _script: (0, str(nproc(node) or "")))
+            found = check_nodes(need(args, nodes, entry), nodes, lambda node, _script: (0, str(nproc(node) or "")))
             if found is not None:
                 detail, fix = found
                 _log(f"{prefix}  [FAIL] {entry} ray_cpus: {detail} -> {fix}; nothing is ordered")
