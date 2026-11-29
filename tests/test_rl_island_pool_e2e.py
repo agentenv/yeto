@@ -15,6 +15,7 @@ import os
 import secrets
 import subprocess
 import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -318,23 +319,88 @@ def test_a_silent_island_that_delivers_again_is_carried_and_waited_for_again(syn
     assert not [r for r in syncer.records("round_attempt_timeout") if r["next"] == "new_attempt"]
 
 
+class _Pushes:
+    """The base versions an island pushed on, in order, as its pushes leave."""
+
+    def __init__(self) -> None:
+        self.bases: list[int] = []
+        self._cond = threading.Condition()
+
+    def add(self, base: int) -> None:
+        with self._cond:
+            self.bases.append(base)
+            self._cond.notify_all()
+
+    def wait(self, ready, timeout: float = 60.0) -> None:
+        with self._cond:
+            assert self._cond.wait_for(lambda: ready(self.bases), timeout), f"island 0 pushed only {self.bases}"
+
+
+def _record_pushes(monkeypatch, sync) -> _Pushes:
+    """Record the bases ``sync``'s island pushes on (its client is created when it starts)."""
+    from yeto.rl import pool_client
+
+    pushes, real = _Pushes(), pool_client.PoolIslandClient.delta_tensor
+
+    def delta_tensor(client, *, base_version, **kwargs):
+        step = real(client, base_version=base_version, **kwargs)
+        if client is sync.client:
+            pushes.add(base_version)
+        return step
+
+    monkeypatch.setattr(pool_client.PoolIslandClient, "delta_tensor", delta_tensor)
+    return pushes
+
+
+def _wait_until(predicate, timeout: float, what: str) -> None:
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < deadline, what
+        time.sleep(0.01)
+
+
+def _complete_records(syncer, kind):
+    """``syncer.records(kind)`` of the complete lines of a tape the live syncer still appends to."""
+    text = syncer.tape.read_text()
+    rows = [json.loads(line) for line in text[: text.rfind("\n") + 1].splitlines() if line.strip()]
+    return [r for r in rows if r.get("kind") == kind]
+
+
 @pytest.mark.parametrize("max_base_lag", ["0", "2"])
 def test_a_silent_island_that_comes_back_slower_than_the_others_is_waited_for_again(syncer_binary, tmp_path,
-                                                                                     max_base_lag):
+                                                                                     max_base_lag, monkeypatch):
     """Island 1 misses one deadline, then keeps pushing a little later than island 0. The
     other island's merges keep their pace: no round but the first missed one (and at most
     one second chance after a refused push) waits for the quorum deadline, and no round
     is retried. With carry (--max-base-lag 2) island 1's late push is carried, which ends
     its excuse, and the later rounds wait for it and merge it again."""
-    rounds, timeout_s = 16, 2  # island 0 runs ~6 rounds while island 1 is held
+    rounds, timeout_s = 16, 2
     syncer = Syncer(syncer_binary, tmp_path, learners=2, rounds=rounds, quorum_timeout_s=timeout_s,
                     extra=["--quorum", "1", "--quorum-theta", "1.0", "--max-base-lag", max_base_lag,
                            "--island-lease-s", "30", "--final-grace-s", "10"])
     try:
         islands = [_island(tmp_path, syncer, i, rounds) for i in range(2)]
         islands[0][0].debug_delay_s = lambda: 0.3
-        pushes = itertools.count()
-        islands[1][0].debug_delay_s = lambda: 4.0 if next(pushes) == 1 else 0.8  # slower than island 0
+        # Island 1's pushes are ordered by what it waits for, not by sleeps (a 0.8 s
+        # sleep against the 2 s quorum timeout missed it on a loaded host): its second
+        # push is held until its round merged without it at the quorum deadline and
+        # island 0 pushed 3 more rounds; every other push goes right after island 0
+        # pushed on the same base (or a newer one), a little later than island 0.
+        pushed = _record_pushes(monkeypatch, islands[0][0])
+        turns = itertools.count()
+
+        def island_1_turn(_seconds):
+            if next(turns) == 1:
+                _wait_until(lambda: any(s["timed_out"] for s in _complete_records(syncer, "outer_step")), 60,
+                            "island 1's round never reached the quorum deadline")
+                seen = len(pushed.bases)
+                pushed.wait(lambda bases: len(bases) >= seen + 3)
+            else:
+                sent_on = islands[1][0].base_version
+                pushed.wait(lambda bases: any(base >= sent_on for base in bases))
+
+        islands[1][0].debug_delay_s = lambda: 1.0  # any delay: the push waits in island_1_turn
+        islands[1][0]._sleep = island_1_turn
         assert _run_pool(tmp_path, syncer, islands) == 0
     finally:
         syncer.kill()
