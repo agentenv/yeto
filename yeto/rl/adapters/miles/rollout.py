@@ -791,6 +791,10 @@ class MilesRolloutPool:
         # An island that claims its rows from the dispenser (task_dispense)
         self._dispense_pending = bool(getattr(args, "yeto_rl_data_dispense", None))
         self._dispense_installed = False
+        # TEST ONLY: a debug-rollout replay (trainer-only, Miles --load-debug-rollout-data)
+        # reports each dump's metadata from the executor (rollout_meta_hook.install_replay_metadata)
+        self._replay_metadata_pending = bool(getattr(args, "debug_train_only", False)
+                                             and getattr(args, "load_debug_rollout_data", None))
         # Cells the fork declared at startup (startup bundles); None = membership verbs off.
         self._declared = None if declared_cells is None else tuple(str(c) for c in declared_cells)
         self._track_timeout_s = float(track_timeout_s)
@@ -954,6 +958,16 @@ class MilesRolloutPool:
         self._dispense_installed = False
         return self._in_executor(close_source)
 
+    def _install_replay_metadata(self) -> None:
+        """Once, before the first replayed rollout: Miles' executor reads the dump and
+        runs no generate function, so the metadata hooks would never run."""
+        if not getattr(self, "_replay_metadata_pending", False):
+            return
+        from .rollout_meta_hook import install_replay_metadata
+
+        self._in_executor(install_replay_metadata)
+        self._replay_metadata_pending = False
+
     def _install_data_passes(self) -> None:
         """Once, before the first draw or seek (``data_passes`` module doc)."""
         if not self._data_passes_pending:
@@ -1081,6 +1095,7 @@ class MilesRolloutPool:
             round_setter(rollout_id)
         self._install_data_passes()
         self._install_dispense()
+        self._install_replay_metadata()
         if self._fully_async and not self._prompt_ledger_installed:
             # Account for the prompts the background worker draws
             from .fully_async_prompts import install as install_prompt_ledger

@@ -161,12 +161,41 @@ def image_manifest_check(package: str, key: str, want: str, *, fallback: str,
     )
 
 
-def _miles_source_setup(miles_commit: str | None = None) -> tuple[str, str]:
+# What a trainer-only replay island (image adopt's trainer smoke: Miles
+# --debug-train-only, no rollout engine) imports from SGLang: Miles' argument parser
+# (sglang ServerArgs) and the Megatron actor's sglang helpers. Pure Python from the
+# pinned checkout on the island's PYTHONPATH ($HOME/sglang/python).
+TRAINER_ONLY_SGLANG_IMPORTS = ("miles.backends.sglang_utils.arguments", "miles.backends.megatron_utils.sglang")
+
+
+# yeto.rl.adapters.miles.config.TEST_DEBUG_ROLLOUT_ENV: a debug-rollout replay island
+TEST_REPLAY_ENV = "YETO_TEST_MILES_LOAD_DEBUG_ROLLOUT_DATA"
+
+
+def trainer_only_replay(args) -> bool:
+    """Whether the launch's islands replay rollout dumps instead of starting engines
+    (``--island-env YETO_TEST_MILES_LOAD_DEBUG_ROLLOUT_DATA=...``: image adopt's
+    trainer smoke). The island's Miles parser turns it into ``--debug-train-only``."""
+    from .modal_islands import parse_island_env
+
+    return bool(parse_island_env(args).get(TEST_REPLAY_ENV))
+
+
+def _miles_source_setup(miles_commit: str | None = None, *,
+                        trainer_only: bool = False) -> tuple[str, str]:
     """Return the (miles_setup, sglang_setup) remote steps of the pinned Miles/SGLang forks.
 
     ``miles_commit``: the Miles commit the run's image ships when it is not
     MILES_NEXT_COMMIT (pins.image_miles_commit); the checkout and the manifest
-    check then use it, so the island does not fetch a pin the image lacks."""
+    check then use it, so the island does not fetch a pin the image lacks.
+
+    ``trainer_only`` (an island that starts no rollout engine: the debug-rollout
+    replay of image adopt's trainer smoke): when the image does not ship the pinned
+    SGLang, the checkout is still made (it is on the island's PYTHONPATH), but its
+    editable install -- a source build of SGLang's Rust extensions, ~17 minutes on a
+    4-vCPU node (own-cluster rehearsal phases D/E) -- runs only if the trainer's
+    SGLang imports (:data:`TRAINER_ONLY_SGLANG_IMPORTS`) fail from the source tree.
+    Every other island: the steps are unchanged."""
 
     from ..rl import (
         MILES_NEXT_COMMIT,
@@ -282,6 +311,24 @@ def _miles_source_setup(miles_commit: str | None = None) -> tuple[str, str]:
         f"echo '[yeto-setup] image provides sglang {SGLANG_NEXT_COMMIT}'\n"
         "else\n"
         + checkout("~/sglang", SGLANG_NEXT_REPOSITORY, SGLANG_NEXT_COMMIT)
-        + "python3 -m pip install -q --no-deps -e ~/sglang/python\n"
-        "fi",
+        + (_trainer_only_sglang_install() if trainer_only
+           else "python3 -m pip install -q --no-deps -e ~/sglang/python\n")
+        + "fi",
+    )
+
+
+def _trainer_only_sglang_install() -> str:
+    """The SGLang install step of a trainer-only island (see :func:`_miles_source_setup`)."""
+    probe = "import " + ", ".join(TRAINER_ONLY_SGLANG_IMPORTS)
+    return (
+        "if PYTHONPATH=$HOME/sglang/python:$HOME/miles${PYTHONPATH:+:$PYTHONPATH} "
+        f"python3 -c {shlex.quote(probe)} >/tmp/yeto-sglang-probe.log 2>&1; then\n"
+        "echo '[yeto-setup] trainer-only island: the trainer imports SGLang from the "
+        "pinned checkout; its editable install (a source build) is skipped'\n"
+        "else\n"
+        "echo '[yeto-setup] trainer-only island: SGLang does not import from the checkout "
+        "(/tmp/yeto-sglang-probe.log); installing it' >&2\n"
+        "tail -3 /tmp/yeto-sglang-probe.log >&2 || true\n"
+        "python3 -m pip install -q --no-deps -e ~/sglang/python\n"
+        "fi\n"
     )

@@ -43,7 +43,7 @@ from .storage import (
 from .island_tasks import island_task_data
 from .rl_ports import _ports_algorithm_flags
 from .rl_args import sao_contract_mounts
-from .images import _miles_source_setup
+from .images import _miles_source_setup, trainer_only_replay
 from ..rl.engine.start_phases import SUBMITTED_ENV, shell_mark, shell_reset
 from .in_vm_docker import (
     DOCKER_LOGIN_UNSET, IN_VM_DOCKER_CLOUDS, in_vm_docker_run, in_vm_docker_setup,
@@ -511,7 +511,7 @@ def make_miles_island_task(
         image_miles_commit = backends.module("pins", "miles").image_miles_commit
 
         miles_setup, sglang_setup = _miles_source_setup(
-            image_miles_commit(getattr(args, "rl_image", None)))
+            image_miles_commit(getattr(args, "rl_image", None)), trainer_only=trainer_only_replay(args))
     else:  # rl-verl-backend: the engine image carries its own pinned source
         miles_setup = sglang_setup = ": # no Miles/SGLang checkout for this backend"
     model = resolve(args.model)
