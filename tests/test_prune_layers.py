@@ -368,3 +368,21 @@ def test_a_nemotron_h_moe_checkpoint_keeps_every_expert_of_its_kept_layers(pl, t
     assert not any(pl.layer_of(n) is not None and pl.layer_of(n) >= layers for n in kept)
     assert result["layer_kinds"][moe[0]] == "moe" and result["layer_kinds"][layers - 2] == "attention"
     assert len(kept) == len([n for n in tensors if pl.layer_of(n) is None or pl.layer_of(n) < layers])
+
+
+def test_a_hub_cache_symlink_is_linked_to_its_file_not_copied_as_a_symlink(pl, tmp_path):
+    """An HF cache snapshot holds relative symlinks into ../../blobs (the tokenizer, the chat
+    template): the cut gets the files, readable after the download cache is removed."""
+    blobs = tmp_path / "cache" / "blobs"
+    snap = tmp_path / "cache" / "snapshots" / "abc"
+    blobs.mkdir(parents=True)
+    snap.mkdir(parents=True)
+    (blobs / "f00d").write_text('{"chat_template": "x"}')
+    (snap / "tokenizer_config.json").symlink_to("../../blobs/f00d")
+    dest = tmp_path / "cut" / "tokenizer_config.json"
+    pl.copy_or_link(snap / "tokenizer_config.json", dest)
+    assert not dest.is_symlink()
+    import shutil
+
+    shutil.rmtree(tmp_path / "cache")  # the smoke removes the download cache after the cut
+    assert json.loads(dest.read_text()) == {"chat_template": "x"}

@@ -275,7 +275,11 @@ def store_object_envs(args, cloud: str, num_nodes: int = 1) -> dict[str, str]:
     # a store sky Storage cannot mount (custom endpoint): the whole store by object API,
     # whatever the island's role (there is no mount to fall back on)
     unmountable = bucket_unmountable_reason(args, cloud) is not None
-    if not unmountable and not (sample_roles.is_pair(args) or sample_roles.sample_role(args) != sample_roles.BOTH):
+    # an ssh: island has no bucket mount whatever its role: a launch without a sample role
+    # (e.g. the image adoption's train-only smoke) still fetches its code pack and writes its
+    # cuts by object API, so it needs the store settings and credential too
+    if not unmountable and cloud not in NO_BUCKET_MOUNT_CLOUDS \
+            and not (sample_roles.is_pair(args) or sample_roles.sample_role(args) != sample_roles.BOTH):
         return {}
     from ..cloud.s3_store import island_envs
 

@@ -462,9 +462,16 @@ def test_the_prune_script_on_the_node_writes_a_hub_snapshot(tmp_path):
                           env={**os.environ, "PATH": f"{shim.parent}{os.pathsep}{os.environ['PATH']}"})
     assert done.returncode == 0, done.stdout + done.stderr
     rev = re.search(rf"{sm.REVISION_MARK} ([0-9a-f]{{40}})", done.stdout).group(1)
-    hub = tmp_path / "scratch" / "image-adopt" / "hub" / "models--yeto-local--Qwen3-30B-A3B-4layer"
+    store = tmp_path / "scratch" / "image-adopt" / "hub"  # --model-store local:// of the launch
+    hub = store / "hub" / "models--yeto-local--Qwen3-30B-A3B-4layer"
     snapshot = hub / "snapshots" / rev
     assert (hub / "refs" / "main").read_text() == rev
+    # the completed marker storage.model_store_env needs before it serves the snapshot
+    assert (store / "yeto-complete" / f"yeto-local--Qwen3-30B-A3B-4layer@{rev}.json").is_file()
+    from yeto.launch.storage import model_store_env
+
+    served = model_store_env("yeto-local/Qwen3-30B-A3B-4layer", rev, mount=str(store))
+    assert str(snapshot) in served and f"yeto-local--Qwen3-30B-A3B-4layer@{rev}.json" in served
     assert json.loads((snapshot / "config.json").read_text())["num_hidden_layers"] == 4
     import hashlib
 
@@ -624,6 +631,9 @@ def test_the_trainer_smoke_launch_passes_the_real_launch_checks_in_a_dry_run(tmp
         raise RepositoryNotFoundError("404 yeto-local/Qwen3-30B-A3B-16layer")
 
     monkeypatch.setattr(model_check, "hub_files", no_hub)
+    # an ssh: node mounts no bucket: the launch ships the launcher's store credential to it
+    monkeypatch.setenv("YETO_RL_STORE_S3_ACCESS_KEY_ID", "test-key-id")
+    monkeypatch.setenv("YETO_RL_STORE_S3_SECRET_ACCESS_KEY", "test-secret")
     plan = _trainer_plan(tmp_path)
     for path, text in plan.files.items():
         Path(path).parent.mkdir(parents=True, exist_ok=True)
