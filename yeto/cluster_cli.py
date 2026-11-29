@@ -311,8 +311,9 @@ def idle_gate(busy: dict[str, list[tuple[str, str]]], *, force: bool, force_busy
     return True
 
 
-def estimate_s(n: int, *, nccl_pairs: str, ib_seconds: int, max_parallel: int) -> float:
-    """A rough wall time of a probe of ``n`` nodes (not counting the image pull)."""
+def estimate_s(n: int, *, nccl_pairs: str, ib_seconds: int, max_parallel: int, ib_nodes: int | None = None) -> float:
+    """A rough wall time of a probe of ``n`` nodes (not counting the image pull);
+    ``ib_nodes`` of them run ``ib_write_bw`` (default all)."""
     from .launch.preflight.cluster import disjoint_pairs, round_robin
 
     width = max(2, max_parallel)
@@ -323,7 +324,7 @@ def estimate_s(n: int, *, nccl_pairs: str, ib_seconds: int, max_parallel: int) -
     nccl_rounds = round_robin(n) if nccl_pairs == "all" else disjoint_pairs(n)
     waves = math.ceil(n / width)
     return (waves * (5 + 30 + 60 + 45)  # ssh + clock, host probes, container probes, TCP ports
-            + rounds_time(round_robin(n), ib_seconds + 40)  # container start, ib_write_bw
+            + rounds_time(round_robin(n if ib_nodes is None else ib_nodes), ib_seconds + 40)  # ib_write_bw
             + rounds_time(nccl_rounds, 120))  # container start, torch + NCCL init, collectives
 
 
@@ -383,9 +384,18 @@ def probe_main(args: argparse.Namespace, *, ops: Any = None, log: Any = None, cl
     n = len(nodes)
     pairs = n * (n - 1) // 2
     nccl_rounds = len(round_robin(n)) if args.nccl_pairs == "all" else len(disjoint_pairs(n))
-    est = estimate_s(n, nccl_pairs=args.nccl_pairs, ib_seconds=args.ib_seconds, max_parallel=args.max_parallel)
-    _say(f"[yeto] cluster probe: {n} node(s) ({', '.join(x.name for x in nodes)}); ib_write_bw on {pairs} "
-         f"pair(s) in {len(round_robin(n))} round(s); NCCL transport on {args.nccl_pairs} pairs in "
+    ib_n = n - len(no_rdma)  # the preflight measures ib_write_bw between nodes declaring ib / roce only
+    est = estimate_s(n, nccl_pairs=args.nccl_pairs, ib_seconds=args.ib_seconds, max_parallel=args.max_parallel,
+                     ib_nodes=ib_n)
+    if not no_rdma:
+        ib_plan = f"ib_write_bw on {pairs} pair(s) in {len(round_robin(n))} round(s)"
+    elif ib_n >= 2:
+        ib_plan = (f"ib_write_bw on {ib_n * (ib_n - 1) // 2} pair(s) of the {ib_n} ib / roce node(s) in "
+                   f"{len(round_robin(ib_n))} round(s)")
+    else:
+        ib_plan = "no ib_write_bw (fewer than two nodes declare ib / roce)"
+    _say(f"[yeto] cluster probe: {n} node(s) ({', '.join(x.name for x in nodes)}); {ib_plan}; NCCL transport on "
+         f"{args.nccl_pairs} pairs in "
          f"{nccl_rounds} round(s); image {image or 'of the inventory'}; up to {args.max_parallel} at once; "
          f"about {math.ceil(est / 60)} min (not counting the image pull), deadline {args.deadline:g} s")
     if not fg.grouped(inventory):

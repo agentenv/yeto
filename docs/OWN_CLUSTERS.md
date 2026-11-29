@@ -407,8 +407,8 @@ Exit codes:
 
 | Code | Meaning |
 |---|---|
-| 0 | every probed node is in a group and no edge is missing |
-| 1 | a node is fabric unavailable, an edge is missing, or the deadline cut the probe short |
+| 0 | every probed node is in a group and no edge is missing; a node that declares no RDMA fabric (`tcp`, `hccs`) is `no RDMA fabric` (no group, single-node islands only, no `ib_write_bw`) and no failure while its node checks pass (a clock skew alone is said, with `yeto preflight` to check it) |
+| 1 | a node is fabric unavailable, an edge is missing, a node that declares no RDMA fabric failed a node check (image pull, container, host probe, unreachable), or the deadline cut the probe short |
 | 2 | a usage or inventory error, including a bad profile key (`container`, `paths`) |
 | 3 | a node is busy, or another run leased a probed node during the probe |
 

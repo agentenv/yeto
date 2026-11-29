@@ -857,7 +857,9 @@ def _cuda_checks(state: NodeState, req: Requirements, add: Callable[..., None], 
         pairs = [(a, b, topo.link.get((a, b), "?")) for a in topo.gpus for b in topo.gpus if a < b]
         bad = [(a, b, v) for a, b, v in pairs if not v.startswith("NV")]
         kinds = sorted({v for _, _, v in pairs if v.startswith("NV")})
-        if bad:
+        if not pairs:  # one GPU: nothing to connect (the detail was "1 GPUs, all pairs " before)
+            add("nvlink", SKIP, "1 GPU: no GPU pair to connect")
+        elif bad:
             add("nvlink", FAIL, f"{len(bad)} GPU pairs without NVLink, e.g. {bad[0][0]}-{bad[0][1]} {bad[0][2]}",
                 "check NVLink / NVSwitch health (nvidia-smi nvlink -s, fabric manager)")
         else:
@@ -1439,10 +1441,14 @@ class ClusterPreflight:
         return out
 
     def _ib(self, ready: Sequence[NodeState]) -> list[Check]:
-        usable = [s for s in ready if s.compute and any(p.active for p in s.compute)
+        # only nodes that declare an RDMA fabric (ib / roce): a tcp node is not measured, even with
+        # an active HCA (yeto cluster probe groups ib / roce nodes only, and plans the pairs so)
+        usable = [s for s in ready if s.node.fabric in RDMA_FABRICS and s.compute and any(p.active for p in s.compute)
                   and (s.node.runtime != "docker" or s.tools.get("ib_write_bw"))]
         if len(usable) < 2:
-            return [Check("cluster", "ib_write_bw", SKIP, "fewer than two nodes with active HCAs and ib_write_bw")]
+            return [Check("cluster", "ib_write_bw", SKIP, "fewer than two nodes with active HCAs and ib_write_bw"
+                          + ("" if all(s.node.fabric in RDMA_FABRICS for s in ready)
+                             else " (nodes that declare no RDMA fabric, ib / roce, are not measured)"))]
         rounds = round_robin(len(usable)) if self.steps.ib_pairs == "all" else (
             [[(i, (i + 1) % len(usable))] for i in range(len(usable))] if len(usable) > 2 else [[(0, 1)]])
         self.log(f"[preflight] ib_write_bw: {sum(len(r) for r in rounds)} pair(s) in {len(rounds)} round(s)")
