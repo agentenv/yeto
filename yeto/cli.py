@@ -815,8 +815,9 @@ def _add_launch_args(p: argparse.ArgumentParser) -> None:
         "--spare-max-wait-s",
         type=float,
         default=None,
-        help="a resident ssh: trainer island with trainer-spare nodes that lost a node waits at most this "
-        "long for a free spare before it is given up (default 86400: 24 h)",
+        help="a resident ssh: trainer island that lost a node waits at most this long for a free spare "
+        "(with trainer-spare nodes) or for the lost node's health to pass again (without) before it is "
+        "given up (default 86400: 24 h)",
     )
     infra.add_argument(
         "--controller-poll",

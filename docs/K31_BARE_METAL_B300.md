@@ -641,8 +641,10 @@ on that node again while its health stays bad:
   240 s, ... at most every 15 min, and writes the event again when the reason changes and
   every hour.
 - While it waits, the fleet does not give the island up at its recover timeout.
-- The wait lasts at most **24 hours**. After that the relaunch is refused and the island
-  stops (`island_waiting_spare` with `given_up: true`).
+- The wait lasts at most `--spare-max-wait-s` seconds of the trainer launch (default
+  86400: **24 hours**; the same flag bounds the wait for a spare node when the inventory has
+  spares). Add it to `trainer.argv` of the run config to change it. After that the relaunch
+  is refused and the island stops (`island_waiting_spare` with `given_up: true`).
 - A trainer crash with healthy nodes (a Python traceback, an OOM) is not affected: it is
   relaunched in place on the same nodes as before.
 
