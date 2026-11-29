@@ -34,6 +34,11 @@ ROOT = Path(__file__).resolve().parents[1]
 REGISTRY_CONFIGS = ROOT / "tests" / "data" / "model_registry"
 QWEN = json.loads((REGISTRY_CONFIGS / "qwen3_30b_a3b.json").read_text())
 K31 = json.loads((REGISTRY_CONFIGS / "kimi_k31.json").read_text())
+# Qwen/Qwen2.5-0.5B-Instruct's config.json (the own-cluster rehearsal's smoke model)
+QWEN25_05B = {"architectures": ["Qwen2ForCausalLM"], "hidden_act": "silu", "hidden_size": 896,
+              "intermediate_size": 4864, "max_position_embeddings": 32768, "model_type": "qwen2",
+              "num_attention_heads": 14, "num_hidden_layers": 24, "num_key_value_heads": 2, "rms_norm_eps": 1e-06,
+              "rope_theta": 1000000.0, "tie_word_embeddings": True, "torch_dtype": "bfloat16", "vocab_size": 151936}
 FAKE_SPEC = {"sampler_id": "adopt", "engine": {"factory": "yeto.rl.adapters.sampler_engines.from_spec:build",
                                                "adapter": "fake", "kwargs": {}}}
 REV = "f" * 40
@@ -1225,7 +1230,11 @@ def test_a_flash_only_recipe_refuses_another_backend_and_the_generic_recipe_is_n
             "--model-config", REGISTRY_CONFIGS / "qwen3_30b_a3b.json", "--smoke-store", "s3://b/s")
     assert ia.main(_cli(*qwen)) == 1
     req = _CaptureAdopter.seen["request"]
-    assert (req.attention_backend, req.attention_source, req.flash_only) == ("fused", "the generic recipe", False)
+    # auto on an A10G: the generic recipe's fused attention has no backend there, the smoke trains unfused
+    assert (req.attention_backend, req.flash_only) == ("unfused", False)
+    assert req.attention_source == "auto: A10G (sm86) is below sm90, where the generic recipe's fused attention " \
+        "is not verified"
+    assert "NOTE: trainer attention unfused (auto: A10G (sm86)" in capsys.readouterr().err
     assert ia.flash_trainer_problem(req.probe_node, req.attention_backend) is None
     assert ia.main(_cli(*qwen, f"--smoke-arg={sm.ATTENTION}=flash")) == 1
     req = _CaptureAdopter.seen["request"]
@@ -1696,3 +1705,97 @@ def test_the_cleanup_removes_the_launch_s_node_dirs_too(tmp_path):
     kept = _trainer_plan(tmp_path, keep=True)
     (du,) = [s.script for s in kept.cleanup if s.name == "keep"]
     assert "/mnt/nvme/yeto/adopt-t" in du and '"$HOME"/.yeto/trainer-islands/adopt-t' in du
+
+
+def test_auto_attention_stays_the_recipe_s_on_sm90_cards_and_an_explicit_fused_is_kept(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(ia, "Adopter", _CaptureAdopter)
+    h100 = (TAGGED, "--model", "Qwen/Qwen3-30B-A3B", "--role", "trainer", "--inventory",
+            _inventory(tmp_path, card="H100", hbm_gib=80, cards_per_node=8),
+            "--model-config", REGISTRY_CONFIGS / "qwen3_30b_a3b.json", "--smoke-store", "s3://b/s")
+    assert ia.main(_cli(*h100)) == 1
+    assert _CaptureAdopter.seen["request"].attention_backend == "fused"
+    assert "NOTE: trainer attention unfused" not in capsys.readouterr().err
+    a10g = (TAGGED, "--model", "Qwen/Qwen3-30B-A3B", "--role", "trainer", "--inventory",
+            _inventory(tmp_path, card="A10G", hbm_gib=24, cards_per_node=1),
+            "--model-config", REGISTRY_CONFIGS / "qwen3_30b_a3b.json", "--smoke-store", "s3://b/s")
+    assert ia.main(_cli(*a10g, "--attention-backend", "fused")) == 1  # asked: kept (the fit refuses it)
+    req = _CaptureAdopter.seen["request"]
+    assert (req.attention_backend, req.attention_source) == ("fused", "--attention-backend")
+    assert ia.fused_trainer_problem(req.probe_node, req.attention_backend)[1] is True
+    assert ia.main(_cli(*a10g, "--dry-run"), ops=SimpleNamespace(run=None)) == 0
+    assert f"{sm.ATTENTION} unfused" in capsys.readouterr().out  # the smoke's launch trains unfused
+
+
+def test_the_smoke_estimates_its_host_memory_and_refuses_a_host_it_would_oom(tmp_path):
+    """Calibrated on the rehearsal (phase D): full-parameter Qwen2.5-0.5B 16 layers on a
+    16 GiB g5.xlarge was OOM-killed, the LoRA cut trained."""
+    need, why, refused = sm.smoke_host_memory(6.4, node(0, card="A10G", hbm_gib=24.0, cards_per_node=1,
+                                                         host_memory_gib=16.0))
+    assert (need, refused) == (14.4, True) and "OOM-kill" in why and "--tuning=lora" in why
+    need, why, refused = sm.smoke_host_memory(0.7, node(0, card="A10G", hbm_gib=24.0, cards_per_node=1,
+                                                         host_memory_gib=16.0))
+    assert (need, why, refused) == (8.7, None, False)
+    need, why, refused = sm.smoke_host_memory(1.8, node(0, card="A10G", hbm_gib=24.0, cards_per_node=1,
+                                                         host_memory_gib=14.0))
+    assert (need, refused) == (9.8, False) and why.startswith("WARN: ") and "little headroom" in why
+    assert sm.smoke_host_memory(6.4, node(0, cards_per_node=8, host_memory_gib=0.0))[1:] == (None, False)
+    assert sm.smoke_host_memory(10.0, node(0, cards_per_node=8, host_memory_gib=2048.0))[0] == 88.0
+    small = node(0, card="A10G", hbm_gib=24.0, cards_per_node=1, host_memory_gib=16.0)
+    with pytest.raises(sm.SmokeError, match="would OOM-kill the trainer"):
+        _trainer_plan(tmp_path, node=small, model="Qwen/Qwen2.5-0.5B-Instruct", config=QWEN25_05B,
+                      extra_args=("--tuning=full",))
+    plan = _trainer_plan(tmp_path, node=small, model="Qwen/Qwen2.5-0.5B-Instruct", config=QWEN25_05B)
+    assert plan.data["host_gib"] < 11.2
+
+
+def test_the_smoke_launch_is_not_relaunched_after_a_failure(tmp_path):
+    """A failed smoke launch is final: yeto launch's --no-island-relaunch (recover timeout 0)."""
+    from yeto.launch.modal_islands import effective_recover_timeout
+    from yeto.rl.up_consistency import trainer_args
+
+    plan = _trainer_plan(tmp_path)
+    for name in ("train", "resume"):
+        argv = [str(a) for a in next(s for s in plan.steps if s.name == name).argv]
+        assert argv.count(sm.NO_RELAUNCH) == 1
+        args = trainer_args(argv[argv.index("launch") + 1:])
+        assert args is not None and args.no_island_relaunch is True and effective_recover_timeout(args) == 0
+
+
+def test_a_failed_config_fetch_names_model_config_and_the_socks_proxy(tmp_path, monkeypatch, capsys):
+    from yeto.rl.model_registry import cli as registry_cli
+
+    def socks(model, filename, revision):
+        raise FileNotFoundError(f"cannot fetch {filename} of {model!r}: ImportError: Using SOCKS proxy, but the "
+                                "'socksio' package is not installed.")
+
+    monkeypatch.setattr(registry_cli, "_fetch", socks)
+    args = SimpleNamespace(model_config=None, model="Qwen/Qwen2.5-0.5B-Instruct", model_revision=None, dry_run=False)
+    with pytest.raises(FileNotFoundError) as raised:
+        ia._model_config(args)
+    text = str(raised.value)
+    assert text.startswith("cannot fetch config.json of 'Qwen/Qwen2.5-0.5B-Instruct': ImportError: Using SOCKS")
+    assert "pass --model-config <path to the model's config.json>" in text and "SOCKS proxy (all_proxy" in text
+    monkeypatch.setattr(registry_cli, "_fetch", lambda *a: (_ for _ in ()).throw(FileNotFoundError("cannot fetch: 401")))
+    with pytest.raises(FileNotFoundError) as raised:
+        ia._model_config(args)
+    assert "--model-config" in str(raised.value) and "SOCKS" not in str(raised.value)
+    # end to end: yeto image adopt prints it and exits 2
+    monkeypatch.setattr(registry_cli, "_fetch", socks)
+    base = (TAGGED, "--model", "Qwen/Qwen2.5-0.5B-Instruct", "--role", "trainer", "--inventory",
+            _inventory(tmp_path, card="A10G", hbm_gib=24, cards_per_node=1), "--smoke-store", "s3://b/s")
+    assert ia.main(_cli(*base)) == 2
+    assert "--model-config" in capsys.readouterr().err
+
+
+def test_yeto_image_adopt_prints_the_host_memory_warning(tmp_path, capsys, monkeypatch):
+    config = tmp_path / "q25.json"
+    config.write_text(json.dumps(QWEN25_05B))
+    monkeypatch.setattr(ia, "Adopter", _CaptureAdopter)
+    base = (TAGGED, "--model", "Qwen/Qwen2.5-0.5B-Instruct", "--role", "trainer", "--inventory",
+            _inventory(tmp_path, card="A10G", hbm_gib=24, cards_per_node=1, host_memory_gib=12),
+            "--model-config", config, "--smoke-store", "s3://b/s")
+    assert ia.main(_cli(*base)) == 1  # stopped by the capturing adopter, after the plan
+    err = capsys.readouterr().err
+    assert "yeto image adopt: WARN: the smoke's colocated trainer offloads its state to host memory" in err
+    assert ia.main(_cli(*base, "--smoke-arg=--tuning=full")) == 2
+    assert "would OOM-kill the trainer" in capsys.readouterr().err

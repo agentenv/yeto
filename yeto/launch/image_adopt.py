@@ -504,6 +504,40 @@ def flash_trainer_problem(node: Node, attention_backend: str | None, *, source: 
                    "short sequences only)")
 
 
+# The trainer's fused attention (Megatron --attention-backend fused: Transformer Engine's
+# fused kernels) has no backend on A10G (sm86) cards in the Miles image: TE raises "No dot
+# product attention backend is available" at the first training step (own-cluster
+# rehearsal phase D, 2026-11-29, adopt try 2), while unfused trains. Other cards below
+# sm90 were not run (A100 sm80 has TE fused kernels in general): a warning there.
+FUSED_TRAINER_REFUSED_ARCHES = frozenset({"sm86"})
+
+
+def below_sm90(node: Node) -> bool:
+    """``node``'s cards are CUDA cards below :data:`FLASH_TRAINER_MIN_ARCH` (False for an
+    unknown or non-CUDA architecture)."""
+    have, need = _cc(node_card_arch(node) or ""), _cc(FLASH_TRAINER_MIN_ARCH)
+    return have is not None and need is not None and have[1] < need[1]
+
+
+def fused_trainer_problem(node: Node, attention_backend: str | None, *,
+                          source: str = "") -> tuple[str, bool] | None:
+    """``(message, refused)`` of a trainer on ``node`` with the ``fused`` attention backend
+    on cards below sm90: refused on :data:`FUSED_TRAINER_REFUSED_ARCHES` (verified to
+    fail), a warning on the others; None for another backend or an sm90+ / unknown card."""
+    if (attention_backend or "auto") != "fused" or not below_sm90(node):
+        return None
+    arch = node_card_arch(node)
+    where = f" ({source})" if source else ""
+    if arch in FUSED_TRAINER_REFUSED_ARCHES:
+        return (f"node {node.name}: the trainer's fused attention{where} has no Transformer Engine backend on "
+                f"{node.card} ({arch}) (\"No dot product attention backend is available\"): pass "
+                "--attention-backend unfused (the smoke trains with it; it holds the full score matrix, short "
+                "sequences only)", True)
+    return (f"node {node.name}: the trainer's fused attention{where} was never run on {node.card} ({arch}) (it has "
+            f"no backend on {'/'.join(sorted(FUSED_TRAINER_REFUSED_ARCHES))}): make sure it trains there, or pass "
+            "--attention-backend unfused", False)
+
+
 def card_arch_fit(facts: ImageFacts, node: Node, *, strict: bool = False) -> tuple[str | None, str | None]:
     """``(problem, note)`` of the image's built card architectures on ``node``'s cards
     (problem None: they serve them, or the node's architecture is unknown; note: how).
@@ -606,6 +640,11 @@ def fit_problems(request: AdoptRequest, ref: str, facts: ImageFacts,
             if flash:  # the backend's own floor, before the image's (which flash would lift)
                 problems.append(flash)
                 continue
+            fused = fused_trainer_problem(node, request.attention_backend, source=request.attention_source)
+            if fused:
+                (problems if fused[1] else warnings).append(fused[0])
+                if fused[1]:
+                    continue
             found = trainer_image_check.image_problem(ref, node.card, attention_backend=request.attention_backend)
             if found:
                 (problems if found[1] else warnings).append(f"node {node.name}: {found[0]}")
@@ -994,8 +1033,23 @@ def _model_config(args: Any) -> dict[str, Any]:
             raise
     from ..rl.model_registry.cli import _fetch  # noqa: PLC0415 - config.json only, never weights
 
-    with open(_fetch(args.model, "config.json", args.model_revision), encoding="utf-8") as handle:
+    try:
+        path = _fetch(args.model, "config.json", args.model_revision)
+    except FileNotFoundError as error:
+        raise FileNotFoundError(config_fetch_hint(str(error))) from error
+    with open(path, encoding="utf-8") as handle:
         return json.load(handle)
+
+
+def config_fetch_hint(message: str) -> str:
+    """``message`` (a failed fetch of the model's ``config.json``) with the way around it:
+    ``--model-config`` reads a local copy and fetches nothing; a SOCKS proxy (the
+    ``all_proxy`` of a desktop proxy client; httpx needs ``socksio`` for it) is named."""
+    hint = "; pass --model-config <path to the model's config.json> to read a local copy instead (no fetch)"
+    if "socks" in message.lower():
+        hint += (" -- the fetch went through a SOCKS proxy (all_proxy / ALL_PROXY), which needs httpx[socks]; "
+                 "unset it or use --model-config")
+    return message + hint
 
 
 def _plan(args: Any, request: AdoptRequest, run_id: str, *, pool: PoolView | None = None) -> Any:
@@ -1235,12 +1289,26 @@ def main(args: Any, *, ops: Any = None, out: Any = None) -> int:
         slug = re.sub(r"[^a-z0-9]+", "-", args.model.rsplit("/", 1)[-1].lower()).strip("-")[:24] or "model"
         run_id = f"adopt-{slug}-{args.role}-{stamp}"
         plan = _plan(args, request, run_id, pool=pool)
+        for note in plan.notes:
+            if note.startswith("WARN:"):  # e.g. the smoke's host memory (image_smoke.smoke_host_memory)
+                print(f"yeto image adopt: {note}", file=sys.stderr)
         if args.role == "trainer":  # the fit checks the backend the smoke's launch resolves (auto: the recipe's)
             backend, source, flash_only = smoke_training_attention(plan, attention,
                                                                    from_flag=args.attention_backend != "auto")
             if flash_only and backend != "flash":
                 raise image_smoke.SmokeError(f"{source} {backend}: the smoke's recipe trains with flash attention only "
                                              "(its kernels have no unfused or fused path); drop it")
+            slow = [n for n in request.nodes if below_sm90(n)]
+            if attention == "auto" and backend == "fused" and slow:
+                # auto: the generic recipe's fused attention has no verified backend below sm90
+                # (FUSED_TRAINER_REFUSED_ARCHES); the smoke trains with unfused there
+                request = dataclasses.replace(request, attention_backend="unfused")
+                plan = _plan(args, request, run_id, pool=pool)
+                backend = "unfused"
+                source = (f"auto: {slow[0].card} ({node_card_arch(slow[0])}) is below {FLASH_TRAINER_MIN_ARCH}, "
+                          "where the generic recipe's fused attention is not verified")
+                print(f"yeto image adopt: NOTE: trainer attention unfused ({source}); pass --attention-backend "
+                      "to choose another", file=sys.stderr)
             request = dataclasses.replace(request, attention_backend=backend, attention_source=source,
                                           flash_only=flash_only)
         if args.role == "trainer" and not request.engine:  # the record names the backend the smoke ran

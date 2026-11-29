@@ -2312,6 +2312,11 @@ def run_ports_island(
     prewarm_remote_code(miles_args, emit=lambda event: append_tape_event(miles_args, event))
     # every node loads the release the head selected, not one an earlier launch left
     check_island_init_releases(miles_args)
+    from .synth_rollout import write_test_synth_dumps
+
+    # TEST ONLY (debug-rollout replay with YETO_TEST_SYNTH_ROLLOUT): the dumps on every node
+    # before the rollout executor reads them; a no-op otherwise
+    write_test_synth_dumps(miles_args)
 
     from miles.ray.placement_group import (
         create_rollout_components,

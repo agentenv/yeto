@@ -148,3 +148,48 @@ def write_synth_dumps_on_every_node(spec: SynthSpec, path_template: str) -> int:
     for paths in ray.get(refs):
         print(f"[rl] TEST ONLY: synthetic rollout dumps {paths}", flush=True)
     return len(nodes)
+
+
+def replay_rollouts(environ=None) -> int | None:
+    """The number of rollouts the debug-rollout replay has to read: ``len(lengths)`` of
+    the synthetic spec (rollouts ``0 .. n-1`` are written, no more), None without one
+    (a recorded dump: its size is the operator's)."""
+    spec = synth_spec_from_env(environ)
+    return None if spec is None else len(spec.lengths)
+
+
+def bind_num_rollout(args: Any, environ=None) -> int | None:
+    """Cap ``args.num_rollout`` at :func:`replay_rollouts` (unset or larger: set to it),
+    so no loop reads a rollout dump that was never written (the image smoke's
+    ``FileNotFoundError .../2.pt``, rehearsal 2026-11-29). Returns the bound, None
+    without a synthetic spec (``args`` unchanged)."""
+    count = replay_rollouts(environ)
+    if count is None:
+        return None
+    current = getattr(args, "num_rollout", None)
+    if current is None or int(current) > count:
+        args.num_rollout = count
+        print(f"[rl] TEST ONLY: num_rollout {current} -> {count} (the synthetic rollouts written)", flush=True)
+    return count
+
+
+def write_test_synth_dumps(miles_args: Any, environ=None, *, writer=None, ray_module=None) -> int | None:
+    """Write the synthetic rollout dumps on every node of the island's Ray before the
+    replay reads them (the yeto driver's ``run_ports_island``, after it connected to
+    Ray). None (nothing done) unless the replay is on (``YETO_TEST_MILES_LOAD_DEBUG_ROLLOUT_DATA``
+    with ``debug_train_only``) and ``YETO_TEST_SYNTH_ROLLOUT`` is set; else the node count."""
+    environ = os.environ if environ is None else environ
+    from yeto.rl.adapters.miles.config import TEST_DEBUG_ROLLOUT_ENV
+
+    if not (environ.get(TEST_DEBUG_ROLLOUT_ENV) and getattr(miles_args, "debug_train_only", False)):
+        return None
+    spec = synth_spec_from_env(environ)
+    if spec is None:
+        return None
+    if ray_module is None:
+        import ray as ray_module
+    if not ray_module.is_initialized():
+        ray_module.init(address=environ.get("RAY_ADDRESS") or "auto")
+    nodes = (writer or write_synth_dumps_on_every_node)(spec, miles_args.load_debug_rollout_data)
+    print(f"[rl] TEST ONLY: synthetic rollouts {list(spec.lengths)} on {nodes} nodes", flush=True)
+    return nodes

@@ -2644,15 +2644,34 @@ def run_critic_baseline(args, learner_argv: Sequence[str],
     run(command, check=True, env=env)
 
 
+REPLAY_LOOP_ENV = "YETO_TEST_MILES_REPLAY_LOOP"  # "upstream": Miles' own train.py loop (no round cuts)
+
+
 def _run_test_debug_rollout_replay(args, miles_args) -> bool:
-    """TEST ONLY (YETO_TEST_MILES_LOAD_DEBUG_ROLLOUT_DATA): train on a recorded
-    rollout dump with upstream Miles' own train loop (train.py). The yeto driver
-    publishes to rollout engines, which a dump replay does not start; this checks
-    the Miles training half (packing, critic, advantages, train dump) only."""
+    """TEST ONLY (YETO_TEST_MILES_LOAD_DEBUG_ROLLOUT_DATA): train on a recorded or
+    synthetic rollout dump instead of rollout engines.
+
+    By default the replay runs through yeto's island driver (``run_ports_island``;
+    this returns False): Miles' rollout executor reads the dump
+    (``--load-debug-rollout-data``), the trainer-only island publishes to no engine,
+    and the driver's ``--rl-stop-after-rounds``, round cuts and cut restore hold --
+    what ``yeto image adopt``'s trainer smoke proves. ``num_rollout`` is bound to the
+    synthetic rollouts written (``synth_rollout.bind_num_rollout``).
+
+    ``YETO_TEST_MILES_REPLAY_LOOP=upstream``: upstream Miles' own train loop
+    (train.py) instead, for raw Miles training-half probes (packing, critic,
+    advantages, train dump); it writes no round cut and ignores
+    ``--rl-stop-after-rounds``."""
 
     from yeto.rl.adapters.miles.config import TEST_DEBUG_ROLLOUT_ENV
 
     if not (os.environ.get(TEST_DEBUG_ROLLOUT_ENV) and getattr(miles_args, "debug_train_only", False)):
+        return False
+    loop = os.environ.get(REPLAY_LOOP_ENV) or "yeto"
+    if loop not in ("yeto", "upstream"):
+        raise ValueError(f"{REPLAY_LOOP_ENV} must be yeto or upstream, got {loop!r}")
+    if loop == "yeto":
+        print(f"[rl] TEST ONLY: yeto island driver on {miles_args.load_debug_rollout_data}", flush=True)
         return False
     import asyncio
     import importlib.util
@@ -2666,16 +2685,9 @@ def _run_test_debug_rollout_replay(args, miles_args) -> bool:
 
     # same job runtime_env as the ports island (PYTHONPATH -> pinned Miles/Megatron in the actors)
     connect_island_ray(miles_args=miles_config(miles_args))
-    from yeto.rl.adapters.miles.synth_rollout import synth_spec_from_env, write_synth_dumps_on_every_node
+    from yeto.rl.adapters.miles.synth_rollout import write_test_synth_dumps
 
-    synth = synth_spec_from_env()
-    if synth is not None:
-        import ray
-
-        if not ray.is_initialized():
-            ray.init(address=os.environ.get("RAY_ADDRESS") or "auto")
-        nodes = write_synth_dumps_on_every_node(synth, miles_args.load_debug_rollout_data)
-        print(f"[rl] TEST ONLY: synthetic rollouts {list(synth.lengths)} on {nodes} nodes", flush=True)
+    write_test_synth_dumps(miles_args)
     print(f"[rl] TEST ONLY: upstream Miles train loop on {miles_args.load_debug_rollout_data}", flush=True)
     from miles.utils.orchestration_utils import ArgvOrchestratorStartupInfo
 
