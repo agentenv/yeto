@@ -87,6 +87,8 @@ BYTES_PER_PARAM = {"bf16": 2.0, "fp16": 2.0, "fp32": 4.0, "fp8": 1.0, "int8": 1.
                    "nvfp4": 0.56}
 MAX_LAYERS = 16  # the MFU 16L cut
 HUB_IN_CONTAINER = "/data/image-adopt-hub"  # where the trainer sees the cut (--model-store local://)
+HUB_SUBDIR = "hub"  # storage.model_store_env: <store>/hub/models--<org>--<name>/snapshots/<rev>
+COMPLETE_DIR = "yeto-complete"  # storage.model_store_env: <store>/yeto-complete/<org>--<name>@<rev>.json
 SMOKE_MODEL_ORG = "yeto-local"
 REVISION_MARK = "YETO_SMOKE_REVISION"
 SPACE_MARK = "YETO_SMOKE_SPACE"
@@ -403,6 +405,11 @@ def trainer_plan(node: Node, *, model: str, config: Mapping[str, Any], engine: s
     # 1. prune: the cut as a hub snapshot on the node (models--<org>--<name>/snapshots/<rev>)
     source = model_path or f"hf://{model}"
     cache = f"models--{SMOKE_MODEL_ORG}--{slug}"
+    # the layout --model-store local:// reads (storage.model_store_env): the snapshot under <store>/hub and
+    # its completed marker <store>/yeto-complete/<org>--<name>@<rev>.json; without both the launch
+    # ignores the cut and downloads the (local-only) repo from the Hub
+    hub = f"{HUB_IN_CONTAINER}/{HUB_SUBDIR}"
+    marker = f"{HUB_IN_CONTAINER}/{COMPLETE_DIR}/{SMOKE_MODEL_ORG}--{slug}@"
     download = f"{HUB_IN_CONTAINER}/.dl-{slug}"
     size = cut_gib(config, n)
     need_gib = round(size * (1.1 if model_path else 2.2) + 1.0, 1)  # the cut, and the shards it reads (hf://)
@@ -416,9 +423,11 @@ def trainer_plan(node: Node, *, model: str, config: Mapping[str, Any], engine: s
     inner = (f"set -euo pipefail; tmp={HUB_IN_CONTAINER}/.cut-{slug}; rm -rf \"$tmp\"; "
              f"{PYTHON_SH} /tmp/yeto-prune_layers.py {shlex.quote(source)} \"$tmp\" --layers {n}{options}"
              + f"; rev=$(sha1sum \"$tmp/config.json\" | cut -c1-40); "
-             f"mkdir -p {HUB_IN_CONTAINER}/{cache}/snapshots {HUB_IN_CONTAINER}/{cache}/refs; "
-             f"rm -rf {HUB_IN_CONTAINER}/{cache}/snapshots/$rev; mv \"$tmp\" {HUB_IN_CONTAINER}/{cache}/snapshots/$rev; "
-             f"printf %s \"$rev\" > {HUB_IN_CONTAINER}/{cache}/refs/main; rm -rf {download}; echo {REVISION_MARK} $rev")
+             f"mkdir -p {hub}/{cache}/snapshots {hub}/{cache}/refs {HUB_IN_CONTAINER}/{COMPLETE_DIR}; "
+             f"rm -rf {hub}/{cache}/snapshots/$rev; mv \"$tmp\" {hub}/{cache}/snapshots/$rev; "
+             f"printf %s \"$rev\" > {hub}/{cache}/refs/main; rm -rf {download}; "
+             f"printf '{{\"source\": \"image adopt smoke\", \"layers\": {n}}}' > {marker}$rev.json; "
+             f"echo {REVISION_MARK} $rev")
     hub_q = shlex.quote(host_hub)
     prefix = (f"set -euo pipefail\nmkdir -p {hub_q}\n"
               f"free_kb=$(df -Pk {hub_q} | awk 'NR==2 {{print $4}}')\n"
@@ -430,7 +439,7 @@ def trainer_plan(node: Node, *, model: str, config: Mapping[str, Any], engine: s
                  "-v", f"{host_hub}/.prune_layers.py:/tmp/yeto-prune_layers.py:ro",
                  *(a for name in PASS_ENV for a in ("-e", name)), "--entrypoint", "bash", REF, "-c", inner)
     prune_show = (f"docker run --rm {' '.join(mounts)} {REF} {PYTHON} scripts/prune_layers.py {source} "
-                  f"<hub>/{cache}/snapshots/<sha1 of config.json> --layers {n}"
+                  f"<hub>/{HUB_SUBDIR}/{cache}/snapshots/<sha1 of config.json> --layers {n}"
                   + ("" if model_path else f" --cache-dir {download}") + f" (needs {need_gib} GiB free)")
     # 2./3. train and resume: yeto launch of a one-node ssh: island
     inventory = workdir / "inventory.yaml"
@@ -479,7 +488,8 @@ def trainer_plan(node: Node, *, model: str, config: Mapping[str, Any], engine: s
     container = f"^yeto-{run_id}-"
     remove = (f"docker ps -aq --filter name={shlex.quote(container)} | while read -r c; do "
               "docker rm -f \"$c\" >/dev/null 2>&1 || true; done")
-    cut_dirs = [f"{host_hub}/{cache}", f"{host_hub}/.dl-{slug}", f"{host_hub}/.cut-{slug}"]
+    cut_dirs = [f"{host_hub}/{HUB_SUBDIR}/{cache}", f"{host_hub}/.dl-{slug}", f"{host_hub}/.cut-{slug}"]
+    markers = f"{shlex.quote(f'{host_hub}/{COMPLETE_DIR}/{SMOKE_MODEL_ORG}--{slug}@')}*.json"
     artifacts = (*(("node", d) for d in cut_dirs), ("store", run_store), ("launcher", str(workdir)))
     cleanup = [SmokeStep("stop", "launcher", argv=(*yeto, "down", run_id, "--missing-ok"), timeout_s=600.0),
                SmokeStep("containers", "node", script=remove, timeout_s=300.0)]
@@ -487,8 +497,8 @@ def trainer_plan(node: Node, *, model: str, config: Mapping[str, Any], engine: s
         cleanup.append(SmokeStep("keep", "node", script="du -sh " + " ".join(shlex.quote(d) for d in cut_dirs)
                                  + " 2>/dev/null || true", timeout_s=300.0))
     else:
-        cleanup.append(SmokeStep("artifacts", "node", script="rm -rf " + " ".join(shlex.quote(d) for d in cut_dirs),
-                                 timeout_s=600.0))
+        cleanup.append(SmokeStep("artifacts", "node", script="rm -rf " + " ".join(shlex.quote(d) for d in cut_dirs)
+                                 + f"; rm -f {markers}", timeout_s=600.0))
     return SmokePlan("trainer", node, steps,
                      files={str(inventory): yaml.safe_dump({"nodes": [entry]}, sort_keys=False),
                             str(prompts): "".join(json.dumps(p) + "\n" for p in PROMPTS)},
