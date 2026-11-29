@@ -362,6 +362,62 @@ def _replace_flag(flags: list[str], extra: Sequence[str]) -> list[str]:
     return out
 
 
+SMOKE_GROUP = 2  # the smoke's --n-samples-per-prompt default: the smallest GRPO group
+BATCH_FLAGS = ("--rollout-batch-size", "--n-samples-per-prompt", "--rl-optimizer-steps")
+
+
+def smoke_dp(flags: Sequence[str], cards: int) -> int:
+    """The launch's data-parallel size of the smoke's one-node island: the node's cards
+    over TP x PP x CP of ``flags`` (``yeto launch``'s defaults 1; rl_args' check)."""
+    model_parallel = 1
+    for flag in ("--tensor-parallel", "--pipeline-parallel", "--context-parallel"):
+        try:
+            model_parallel *= max(1, int(_flag_value(flags, flag) or 1))
+        except ValueError:
+            raise SmokeError(f"{flag} {_flag_value(flags, flag)!r} is not an integer") from None
+    return max(1, int(cards) // model_parallel)
+
+
+def smoke_batch(flags: Sequence[str], dp: int) -> dict[str, Any]:
+    """The trainer smoke's batch: the launch flags it adds and the synthetic rollout's
+    sample count, so the replay trains at least one step. Miles trains
+    ``len(samples) // global_batch_size`` steps of a replayed rollout; the launch's
+    defaults (32 groups x 4 samples: a global batch of 128) on 2 synthetic samples
+    train none and Miles fails (``UnboundLocalError: train_step_outcome``). The
+    batch is shrunk, not the samples grown: ``--rollout-batch-size`` = ``dp`` and
+    ``--n-samples-per-prompt`` = :data:`SMOKE_GROUP` unless ``flags`` (the registry's
+    and the ``--smoke-arg`` flags) give them, and the rollout holds exactly
+    ``rollout_batch_size * n_samples_per_prompt`` samples: one rollout of one
+    global batch per optimizer step (micro batch 1 x ``dp`` divides it).
+    Returns ``{"add", "samples", "global_batch", "steps"}``; a :class:`SmokeError`
+    for flags whose global batch the data-parallel ranks do not divide."""
+    dp = max(1, int(dp))
+    given = {flag: _flag_value(flags, flag) for flag in BATCH_FLAGS}
+    defaults = {"--rollout-batch-size": dp, "--n-samples-per-prompt": SMOKE_GROUP}
+    add: list[str] = []
+    values: dict[str, int] = {}
+    for flag in BATCH_FLAGS:
+        raw = given[flag]
+        if raw is None:
+            values[flag] = defaults.get(flag, 1)
+            if flag in defaults:
+                add += [flag, str(values[flag])]
+            continue
+        try:
+            values[flag] = int(raw)
+        except ValueError:
+            raise SmokeError(f"--smoke-arg {flag} {raw!r} is not an integer") from None
+        if values[flag] < 1:
+            raise SmokeError(f"--smoke-arg {flag} {raw!r} must be positive")
+    samples = values["--rollout-batch-size"] * values["--n-samples-per-prompt"]
+    steps = values["--rl-optimizer-steps"]
+    if samples % steps or (samples // steps) % dp:
+        raise SmokeError(f"the smoke's rollout of {samples} samples (--rollout-batch-size x --n-samples-per-prompt) "
+                         f"in {steps} optimizer step(s) is not a global batch the {dp} data-parallel rank(s) divide "
+                         "(micro batch 1): change the --smoke-arg batch flags")
+    return {"add": add, "samples": samples, "global_batch": samples // steps, "steps": steps, "dp": dp}
+
+
 def trainer_plan(node: Node, *, model: str, config: Mapping[str, Any], engine: str | None, store: str | None,
                  run_id: str, workdir: Path, model_revision: str | None = None, model_path: str | None = None,
                  layers: int | None = None, extra_args: Sequence[str] = (), python: str | None = None,
@@ -447,7 +503,9 @@ def trainer_plan(node: Node, *, model: str, config: Mapping[str, Any], engine: s
     entry = inventory_entry(node, roles=["trainer"], image=None,
                             mounts={**dict(node.mounts), host_hub: HUB_IN_CONTAINER})
     facts = layout["recommendation"].facts
-    synth = {"lengths": [2048], "samples": 2, "prompt": 1024, "topk": 2, "layers": n,
+    batch = smoke_batch([*flags, *extra_args], smoke_dp([*flags, *extra_args], node.cards_per_node))
+    # two rollouts: round 1 (train) replays rollout 0, round 2 (resume) rollout 1
+    synth = {"lengths": [2048, 2048], "samples": batch["samples"], "prompt": 1024, "topk": 2, "layers": n,
              "dense_layers": min(int(facts.first_k_dense or 0), n), "router_topk": max(1, int(facts.topk or 1)),
              "experts": max(1, int(facts.num_experts or 1)), "vocab": int(facts.vocab)}
     if synth["experts"] % synth["router_topk"]:
@@ -460,6 +518,7 @@ def trainer_plan(node: Node, *, model: str, config: Mapping[str, Any], engine: s
             "--rl-checkpoint-store", run_store, "--cluster-prefix", run_id,
             "--controller", "local", "--rl-single-island-no-sync", *((TRUST,) if trust else ()),
             "--data", str(prompts), "--rl-allow-local-data", "--reward-function", REWARD,
+            *batch["add"],
             *(a for flag, value in LAUNCH_DEFAULTS if _flag_value(extra_args, flag) is None for a in (flag, value)),
             "--island-env", f"{SYNTH_ENV}={json.dumps(synth, separators=(',', ':'))}",
             "--island-env", f"{REPLAY_ENV}={REPLAY_PATH}", *extra_args]
@@ -480,7 +539,9 @@ def trainer_plan(node: Node, *, model: str, config: Mapping[str, Any], engine: s
              f"TP{plan['tensor_parallel']} PP{plan['pipeline_parallel']} EP{plan['expert_parallel']}, "
              f"{plan['state_gib_per_card']} GiB state per card",
              "train-only: synthetic rollouts replayed by the trainer (no sampler); the cut of round 1 is the "
-             "checkpoint, round 2 resumes from it", *trust_notes]
+             "checkpoint, round 2 resumes from it",
+             f"batch: {batch['samples']} synthetic samples per rollout, global batch {batch['global_batch']} "
+             f"x {batch['steps']} optimizer step(s) over {batch['dp']} data-parallel rank(s)", *trust_notes]
     mtp = _mtp_layers(config)
     if mtp:
         notes.append(f"the cut drops the model's {mtp} MTP layer(s) (num_nextn_predict_layers): the smoke does not "
@@ -506,7 +567,7 @@ def trainer_plan(node: Node, *, model: str, config: Mapping[str, Any], engine: s
                          "tensor_parallel", "pipeline_parallel", "expert_parallel", "data_parallel")},
                          "recipe": layout["recipe"].rl_model_recipe, "tuning": layout["tuning"], "run": run_id,
                          "engine": engine, "store": run_store, "workdir": str(workdir), "keep": bool(keep),
-                         "cut_gib": size, "trust_remote_code": trust, "notes": list(notes)},
+                         "cut_gib": size, "batch": {k: batch[k] for k in ("samples", "global_batch", "steps", "dp")}, "trust_remote_code": trust, "notes": list(notes)},
                      cleanup=tuple(cleanup), artifacts=artifacts)
 
 
