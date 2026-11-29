@@ -1896,6 +1896,7 @@ class Run:
         if not self.controller.drain_on_exit:
             _log("rollout.drain_on_exit is false: if this process exits, the sampler machines keep running "
                  "(and billing) undriven until `yeto run up` of this config adopts them, or `yeto run down`")
+            self._banner_pid = os.getpid()
             atexit.register(self._undriven_banner)
         _log(f"rollout controller: {len(slots)} pool(s) in this process ({', '.join(slots)})")
         return self.controller
@@ -2489,8 +2490,8 @@ class Run:
     def _undriven_banner(self) -> None:
         """At exit with ``rollout.drain_on_exit`` false: what is left running, undriven."""
         controller = self.controller
-        if controller is None or controller.stopped:
-            return
+        if controller is None or controller.stopped or os.getpid() != getattr(self, "_banner_pid", os.getpid()):
+            return  # not in a child forked from run up: it drives none of these pools
         live = {name: [m.ticket for m in pool.live()] for name, pool in controller.pools.items()}
         live = {name: tickets for name, tickets in live.items() if tickets}
         if live:

@@ -70,6 +70,10 @@ ENV_CONFLICT_TICKS_N = 3
 
 _ACTIVE: list[RolloutController] = []
 _ACTIVE_LOCK = threading.Lock()
+# the process the exit drain belongs to: a child forked from it (os.fork, a multiprocessing
+# "fork" worker) inherits _ACTIVE and the atexit hook, and its exit must never stop the
+# parent's pools (it would fence and release samplers the parent still drives)
+_OWNER_PID = os.getpid()
 
 
 @dataclass
@@ -831,7 +835,23 @@ def drain_active(why: str) -> dict[str, list[Member]]:
     return out
 
 
-atexit.register(lambda: drain_active("process exit"))
+def _exit_drain() -> None:
+    """The interpreter-exit drain, in the process that started the controllers only."""
+    if os.getpid() != _OWNER_PID:
+        return
+    drain_active("process exit")
+
+
+def _forget_in_child() -> None:
+    """A forked child drives none of the parent's controllers (their threads are not in it)."""
+    global _ACTIVE_LOCK
+    _ACTIVE_LOCK = threading.Lock()  # the parent may have held it at the fork
+    _ACTIVE.clear()
+
+
+atexit.register(_exit_drain)
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_forget_in_child)
 
 
 # -- the National Compute / Daytona pool of a pool.json --------------------------
