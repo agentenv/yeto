@@ -190,3 +190,23 @@ def test_an_elastic_sky_island_does_not_mount_an_r2_store(monkeypatch, tmp_path)
     envs = dict(task.envs)
     assert envs[s3_store.URI_ENV] == STORE and envs[s3_store.STAGE_ENV] == s3_store.DEFAULT_STAGE
     assert envs[s3_store.LAZY_CUT_SHARDS_ENV] == "1" and task.secrets[s3_store.SECRET_ENV] == SECRET
+
+
+@pytest.mark.usefixtures("_r2")
+def test_an_ssh_island_without_a_sample_role_gets_the_store_credential(monkeypatch):
+    """An ssh: node mounts no bucket: a launch with no sample role (the image adoption's
+    train-only smoke) fetches its code pack by object API, so it gets the store settings and
+    the launcher's store credential, on AWS S3 as on R2; a sky island keeps its mount."""
+    from yeto.launch.storage import store_object_envs
+    from yeto.rl.engine import sample_roles
+
+    monkeypatch.setattr(sample_roles, "is_pair", lambda _args: False)
+    monkeypatch.setattr(sample_roles, "sample_role", lambda _args: sample_roles.BOTH)
+    monkeypatch.setattr(storage, "ssh_nodes_hold_store_credentials", lambda _args: False)
+    monkeypatch.delenv(s3_store.ENDPOINT_ENV)
+    args = types.SimpleNamespace(rl_checkpoint_store="s3://yeto-aws-test/runs/p9", rl_object_store_endpoint=None,
+                                 rl_object_store_profile=None, modal_store_secret=None)
+    envs = store_object_envs(args, "ssh")
+    assert envs[s3_store.URI_ENV] == "s3://yeto-aws-test/runs/p9" and envs[s3_store.KEY_ID_ENV] == KEY_ID
+    assert envs[s3_store.SECRET_ENV] == SECRET and envs[s3_store.STAGE_ENV] == s3_store.DEFAULT_STAGE
+    assert store_object_envs(args, "aws") == {}  # a sky island on AWS S3: the bucket mount, unchanged
