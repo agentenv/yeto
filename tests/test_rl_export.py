@@ -476,3 +476,15 @@ def test_ports_engine_is_recorded_in_export_provenance(tmp_path):
         "sync_preset": "strict-avg",
         "policy_hash": policy_tensor_hash(state),
     }
+
+
+def test_a_remote_code_config_builds_the_remote_model_not_the_native_class():
+    """Nemotron-3 Nano 4B (OCX phase G): the checkpoint's remote config names
+    NemotronHForCausalLM, which transformers 5 also ships; the native class reads the
+    remote config's layer kinds differently, so the remote model is built."""
+    import transformers
+
+    Remote = type("NemotronHConfig", (), {"__module__": "transformers_modules.nvidia.x.configuration_nemotron_h"})
+    config = Remote()
+    config.architectures = ["NemotronHForCausalLM"]
+    assert rl_export._rl_model_factory(config) is transformers.AutoModelForCausalLM
