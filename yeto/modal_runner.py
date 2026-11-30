@@ -2048,15 +2048,33 @@ class ModalOps:
     def stream_container_logs(self, container_id: str):
         """The log lines of one container (``modal container logs``; follows while it
         runs). The function-call stream of :meth:`stream_logs` does not deliver the
-        lines of a container that Modal started after a reschedule."""
-        proc = subprocess.Popen([sys.executable, "-m", "modal", "container", "logs", str(container_id)],
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        try:
-            assert proc.stdout is not None
-            yield from proc.stdout
-        finally:
-            if proc.poll() is None:
-                proc.terminate()
+        lines of a container that Modal started after a reschedule.
+
+        ``-f``: newer clients (1.6) fetch the last 100 entries and exit without it,
+        so the launcher stopped seeing the new container's island events a minute
+        after the reschedule and ``launch.stall`` failed a healthy run. Older
+        clients stream by default and reject ``-f``; they are run without it."""
+        for cmd_args in ((str(container_id), "-f"), (str(container_id),)):
+            proc = subprocess.Popen([sys.executable, "-m", "modal", "container", "logs", *cmd_args],
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            try:
+                assert proc.stdout is not None
+                first = proc.stdout.readline()
+                if "-f" in cmd_args and _rejects_follow_flag(first):
+                    continue
+                if first:
+                    yield first
+                yield from proc.stdout
+                return
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+
+
+def _rejects_follow_flag(line: str) -> bool:
+    """True when ``modal container logs ... -f`` failed on the flag itself (old client)."""
+    low = str(line or "").lower()
+    return "no such option" in low or ("usage:" in low and "container logs" in low)
 
 
 def _pending_start(row: dict) -> bool:
@@ -2308,6 +2326,8 @@ class ContainerLogFollower:
                     collector.feed(text)
         except Exception as exc:  # noqa: BLE001 - the run goes on without this log
             self._print(f"[launcher] log of container {cid} ended: {exc}")
+            return
+        self._print(f"[launcher] log of container {cid} ended (no more lines from it)")
 
     def run(self) -> None:
         while not self._stop.wait(self.interval_s):
