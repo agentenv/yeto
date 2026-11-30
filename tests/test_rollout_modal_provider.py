@@ -1414,3 +1414,51 @@ def test_the_pool_ops_attach_the_provider_to_the_pool_s_control(tmp_path):
     from yeto.launch.pool import store_state
 
     assert store_state.read_provider_record(objects, "i0-modal")[1]["kind"] == "modal"
+
+
+def _recording_sdk(cfg, deploys, spawns):
+    """A ModalSdkClient over a fake ``modal`` whose deploys record the image they build."""
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    fn = SimpleNamespace(spawn=lambda payload: (spawns.append(payload),
+                                                 SimpleNamespace(object_id=f"fc-{len(spawns)}"))[1])
+    modal = SimpleNamespace(Function=SimpleNamespace(from_name=lambda app, name: fn))
+    client = ModalSdkClient(cfg, run_id="run-m", modal=modal)
+
+    def build_app():
+        image = client.cfg["image"]
+        return SimpleNamespace(app_id=f"ap-{len(deploys)}", deploy=lambda name: deploys.append((name, image)))
+
+    client.build_app = build_app
+    return client
+
+
+def test_the_function_is_deployed_once_per_definition():
+    """A spawn deploys only when the function's definition (image, python, gpu, secrets, ...)
+    differs from what this client deployed: the same config never deploys twice, a changed
+    one deploys again before its call spawns."""
+    deploys, spawns = [], []
+    client = _recording_sdk({"image": "old", "secret": "s", "python": "python3"}, deploys, spawns)
+    client.spawn({"shard": "a"})
+    client.spawn({"shard": "b"})
+    assert deploys == [("yeto-rollout-run-m", "old")]
+    client.cfg["image"] = "new"
+    client.spawn({"shard": "c"})
+    assert deploys == [("yeto-rollout-run-m", "old"), ("yeto-rollout-run-m", "new")]
+    assert client.deployed_fingerprint == client.fingerprint
+    client.cfg["env"] = {"X": "1"}  # payload only: the function is the same
+    client.spawn({"shard": "d"})
+    assert len(deploys) == 2 and len(spawns) == 4
+
+
+def test_the_function_fingerprint_covers_what_the_function_is_built_from():
+    from yeto.launch.pool.modal_provider import function_fingerprint  # noqa: PLC0415
+
+    base = {"image": "i", "secret": "s", "python": "python3", "gpu": "L4", "env": {"A": "1"}, "bucket": "b"}
+    fp = function_fingerprint(base)
+    for key, value in (("image", "j"), ("python", "/opt/x/bin/python3"), ("gpu", "H100"), ("gpus", 2),
+                       ("cpu", 8), ("memory_gib", 64), ("secrets", ["t"]), ("model_volume", "v"),
+                       ("timeout_h", 2), ("scaledown_window_s", 60)):
+        assert function_fingerprint({**base, key: value}) != fp, key
+    assert function_fingerprint(base, "agentenv") != fp
+    assert function_fingerprint({**base, "env": {"A": "2"}, "bucket": "c", "price_usd_h": 3}) == fp

@@ -1136,3 +1136,76 @@ def test_a_pruned_record_number_created_again_by_a_stale_writer_is_fenced(tmp_pa
     copy = json.loads(objects.read(dz.APPLIED_KEY))
     assert copy["seq"] == top and copy["writer"] == "b"
     assert b.read_applied()["writer"] == "b"
+
+
+def test_a_reconfigured_modal_pool_spawns_its_new_members_on_a_new_deploy(tmp_path, monkeypatch):
+    """OCL 11-30: `yeto fleet apply` changed a Modal pool's provider.image and provider.python.
+    The reconcile builds the pool's ops from the new config: the next call deploys the
+    function of the new image before it spawns (never the function deployed for the old
+    config) and runs the new interpreter; the ticket row names the image it runs."""
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from tests.test_rollout_entry import _NoThread  # noqa: PLC0415
+    from yeto.launch.pool import modal_provider as mp  # noqa: PLC0415
+
+    deploys, spawns = [], []
+    fn = SimpleNamespace(spawn=lambda payload: (spawns.append(payload),
+                                                 SimpleNamespace(object_id=f"fc-{len(spawns)}"))[1])
+    ended: set[str] = set()
+
+    def call(call_id):
+        def get(timeout=None):
+            if call_id not in ended:
+                raise TimeoutError
+            return {"rc": 0}
+
+        return SimpleNamespace(get=get, get_call_graph=lambda: [], cancel=lambda **kw: ended.add(call_id))
+
+    modal = SimpleNamespace(Function=SimpleNamespace(from_name=lambda app, name: fn),
+                            FunctionCall=SimpleNamespace(from_id=call),
+                            App=SimpleNamespace(lookup=lambda name: SimpleNamespace(app_id=None, stop=lambda: None)))
+    real = mp.ModalSdkClient
+
+    class Sdk(real):
+        def __init__(self, cfg, **kw):
+            super().__init__(cfg, **dict(kw, modal=modal))
+
+        def build_app(self):
+            image = self.cfg["image"]
+            return SimpleNamespace(app_id=f"ap-{len(deploys)}", deploy=lambda name: deploys.append(image),
+                                   stop=lambda: None)
+
+    monkeypatch.setattr(mp, "ModalSdkClient", Sdk)
+    objects = DirectoryObjectStore(tmp_path / "store")
+    up, cfg, _ = _store_run(tmp_path, monkeypatch, objects)
+    clock = Clock()
+    ops = {"nc": ProviderPoolOps(FakeProvider("nc", clock), FakeRoute(), FakeFencer())}  # modal: its real ops
+    c = up.Run(cfg).start_controller(ops=ops, thread_cls=_NoThread)
+    c.reconciler.poll_s = 0
+    def start_one(pool):  # what the pool's (background) start of a new member runs
+        ticket = pool.ops.order(1)
+        pool.ops.provider.spawn(ticket, {"shard": "mod-9", "python": pool.ops.provider.config.get("python", "python3")})
+        return ticket
+
+    try:
+        c.tick()
+        start_one(c.slots["modal"].pool)
+        start_one(c.slots["modal"].pool)  # the same config: no second deploy
+        assert deploys == ["i"] and all(p["python"] == "python3" for p in spawns)
+        before = len(spawns)
+
+        def new_image(d):
+            provider = next(m for m in d["members"] if m["name"] == "modal")["pool"]["provider"]
+            provider.update(image="new-image", python="/opt/venv/bin/python3")
+
+        dz.DesiredStore(objects).update(new_image)
+        c.tick()
+        pool = c.slots["modal"].pool
+        assert pool.ops.provider.config["image"] == "new-image"
+        ticket = start_one(pool)  # a member ordered after the new generation
+        assert deploys == ["i", "new-image"]
+        assert len(spawns) > before and all(p["python"] == "/opt/venv/bin/python3" for p in spawns[before:])
+        row = pool.ops.provider._rows()[ticket]  # noqa: SLF001
+        assert row["image"] == "new-image" and row["function"] == mp.function_fingerprint(pool.ops.provider.config)
+    finally:
+        c.stop("test end")
