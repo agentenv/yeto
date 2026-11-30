@@ -81,7 +81,8 @@ def test_lease_aliases_are_pool_config_keys_with_the_pool_defaults():
 def test_entries_without_an_off_today_cannot_be_disabled():
     """Only knobs that have an off spelling today (null) can be turned off."""
     off = {b.name for b in pool.BREAKERS if any(a.off_values for a in b.aliases) or b.enabled_by}
-    assert off == {"pool.engine_stall", "pool.sampler_stall", "pool.fence_hold", "pool.spend_cap"}
+    assert off == {"pool.engine_stall", "pool.sampler_stall", "pool.fence_hold", "pool.spend_cap",
+                   "pool.unscheduled_timeout"}
     assert all(not b.can_disable for b in pool.BREAKERS if b.name not in off)
 
 

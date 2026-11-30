@@ -112,6 +112,32 @@ BREAKERS: tuple[Breaker, ...] = (
         depends_on=("D14",), gauge="elapsed", owner=_OWNER,
         doc="a provisioning failure: the node is replaced and the provision breaker counts it"),
     Breaker(
+        name="pool.unscheduled_alert", layer="pool", kind="alert",
+        params=(Param("first_s", float, _E.unscheduled_alert_s, unit="s", lo=0,
+                      doc="first repeat of member_unscheduled; the interval doubles after each one"),
+                Param("warn_s", float, _E.unscheduled_warn_s, unit="s", lo=0,
+                      doc="waited this long: the report is a warning (a WARNING line, an rl_breaker warn)"),
+                Param("critical_s", float, _E.unscheduled_critical_s, unit="s", lo=0,
+                      doc="waited this long: the report is critical")),
+        actions=("warn",), default_action="warn", can_disable=False,
+        aliases=(_elastic("unscheduled_alert_s", "first_s"), _elastic("unscheduled_warn_s", "warn_s"),
+                 _elastic("unscheduled_critical_s", "critical_s")),
+        legacy_events=("nc_elastic_member_unscheduled", "rl_pool_member_unscheduled"),
+        gauge="elapsed", owner=_OWNER,
+        doc="a started member its provider has not placed (a Modal call queued for a GPU worker): "
+            "member_unscheduled repeated with the time waited, escalated to warning and critical"),
+    Breaker(
+        name="pool.unscheduled_timeout", layer="pool", kind="breaker",
+        params=(Param("limit_s", float, _E.unscheduled_timeout_s, unit="s", lo=0, nullable=True,
+                      doc="from the order to the provider placing the member (null: off)"),),
+        actions=("halt",), default_action="halt", default_enabled=False, enabled_by=("limit_s",),
+        aliases=(_elastic("unscheduled_timeout_s", "limit_s", off_values=(None,)),),
+        legacy_events=("nc_elastic_member_unscheduled_timeout", "rl_pool_member_unscheduled_timeout"),
+        gauge="elapsed", owner=_OWNER,
+        doc="off by default (pool.start_timeout still bounds the wait); past it the member is released "
+            "and the pool fails, so run up stops its island instead of billing the trainer while the pool "
+            "queues"),
+    Breaker(
         name="pool.unreachable", layer="pool", kind="breaker",
         params=(Param("grace_s", float, _E.unreachable_grace_s, unit="s", lo=0,
                       doc="failed node probes in a row before a node counts as lost"),),

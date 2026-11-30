@@ -203,6 +203,16 @@ class ElasticConfig:
     # before a pool-retry never count
     sampler_restart_reset_s: float | None = 1800.0
     start_timeout_s: float = 3600.0
+    # a started member the provider has not placed yet (a Modal call waiting for a GPU worker):
+    # member_unscheduled again after unscheduled_alert_s, then at doubling intervals, with the
+    # time it has waited; from unscheduled_warn_s on at level warning, from
+    # unscheduled_critical_s on critical (with a pool.unscheduled_alert rl_breaker warn).
+    # unscheduled_timeout_s (None: off, start_timeout_s still bounds the wait): past it the
+    # member is released and the pool fails (``failed``), so run up stops its island at once
+    unscheduled_alert_s: float = 300.0
+    unscheduled_warn_s: float = 1800.0
+    unscheduled_critical_s: float = 3600.0
+    unscheduled_timeout_s: float | None = None
     overdue_grace_s: float = 0.0
     lost_handoff_wait_s: float = 60.0
     breaker_failures: int = 3
@@ -246,6 +256,12 @@ class ElasticConfig:
                      "lost_handoff_wait_s", "breaker_cooldown_s", "breaker_max_cooldown_s"):
             if float(getattr(cfg, name)) < 0:
                 raise ValueError(f"elastic config: {name} must be >= 0")
+        if float(cfg.unscheduled_alert_s) <= 0:
+            raise ValueError("elastic config: unscheduled_alert_s must be > 0")
+        if not 0 <= float(cfg.unscheduled_warn_s) <= float(cfg.unscheduled_critical_s):
+            raise ValueError("elastic config: unscheduled_warn_s must be >= 0 and <= unscheduled_critical_s")
+        if cfg.unscheduled_timeout_s is not None and float(cfg.unscheduled_timeout_s) <= 0:
+            raise ValueError("elastic config: unscheduled_timeout_s must be > 0 (or null: off)")
         if cfg.sampler_restart_reset_s is not None and float(cfg.sampler_restart_reset_s) < 0:
             raise ValueError("elastic config: sampler_restart_reset_s must be >= 0 (or null: never reset)")
         if cfg.engine_stall_s is not None and float(cfg.engine_stall_s) <= 0:
