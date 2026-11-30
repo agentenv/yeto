@@ -4,7 +4,7 @@ A sampler process killed with SIGKILL (a crash, the stop grace running out) runs
 teardown, so the microVMs of its running trials stayed up until their TTL (three
 hours before the TTL followed the trial wall clock). Every microVM yeto creates
 therefore names its owner in the create's ``metadata`` (E2B-compatible, listed by
-``GET /sandboxes``):
+``GET /v2/sandboxes``, running and paused):
 
 * ``yeto_run``: the run (``YETO_SANDBOX_RUN_LABEL``, else ``YETO_NC_RUN_PREFIX``);
 * ``yeto_shard``: the sampler id (``YETO_SANDBOX_SHARD``, set by the sampler);

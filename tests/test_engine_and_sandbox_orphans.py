@@ -198,8 +198,9 @@ def test_the_client_lists_with_the_metadata_filter(monkeypatch):
 
     monkeypatch.setattr(httpx, "get", get)
     rows = _client().list_sandboxes({"yeto_run": "run-a", "yeto_shard": "run-a-1"})
-    assert seen["url"] == "http://gw.test/sandboxes" and seen["trust_env"] is False
-    assert seen["params"] == {"metadata": "yeto_run=run-a&yeto_shard=run-a-1"}
+    assert seen["url"] == "http://gw.test/v2/sandboxes" and seen["trust_env"] is False
+    assert seen["params"] == {"metadata": "yeto_run=run-a&yeto_shard=run-a-1", "state": "running,paused",
+                              "limit": "100"}
     assert seen["headers"]["X-API-Key"] and [r.sandbox_id for r in rows] == ["x"]
 
 

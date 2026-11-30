@@ -309,9 +309,103 @@ def test_the_rest_sweep_client_lists_by_metadata_and_deletes_by_id():
     client.delete("sb1")
     client.delete("sb2")  # already gone: not an error
     assert opener.requests == [
-        ("GET", "http://gw.test/sandboxes?metadata=yeto_run%3Dfleet-g3", "fake-gateway-key"),
+        ("GET", "http://gw.test/v2/sandboxes?state=running%2Cpaused&limit=100&metadata=yeto_run%3Dfleet-g3",
+         "fake-gateway-key"),
         ("DELETE", "http://gw.test/sandboxes/sb1", "fake-gateway-key"),
         ("DELETE", "http://gw.test/sandboxes/sb2", "fake-gateway-key")]
+
+
+class _StatefulGateway:
+    """An E2B-style gateway after an aenv restart: ``GET /sandboxes`` lists running
+    sandboxes only; ``GET /v2/sandboxes`` honours ``state`` and pages by ``x-next-token``."""
+
+    def __init__(self, rows, *, v2=True, page=1):
+        self.rows, self.v2, self.page, self.requests = {r["sandboxID"]: r for r in rows}, v2, page, []
+
+    def open(self, req, timeout=None):
+        import io
+        import urllib.error
+        from urllib.parse import parse_qs, urlsplit
+
+        url = urlsplit(req.full_url)
+        q = {k: v[0] for k, v in parse_qs(url.query).items()}
+        self.requests.append((req.get_method(), url.path, q))
+        if req.get_method() == "DELETE":
+            sid = url.path.rsplit("/", 1)[1]
+            if self.rows.pop(sid, None) is None:
+                raise urllib.error.HTTPError(req.full_url, 404, "gone", {}, io.BytesIO(b""))
+            return contextlib.nullcontext(io.BytesIO(b""))
+        if url.path == "/sandboxes":
+            states = {"running"}
+        elif url.path == "/v2/sandboxes" and self.v2:
+            states = set(q.get("state", "running,paused").split(","))
+        else:
+            raise urllib.error.HTTPError(req.full_url, 404, "no route", {}, io.BytesIO(b""))
+        rows = [r for r in self.rows.values() if r["state"] in states]
+        start = int(q.get("nextToken") or 0)
+        chunk = rows[start:start + self.page] if url.path == "/v2/sandboxes" else rows
+        resp = io.BytesIO(json.dumps(chunk).encode())
+        more = url.path == "/v2/sandboxes" and start + self.page < len(rows)
+        resp.headers = {"x-next-token": str(start + self.page)} if more else {}
+        return contextlib.nullcontext(resp)
+
+
+def _paused_rows():
+    meta = {"yeto_run": "ocl/trainer1", "yeto_shard": "ocls-i1-0", "yeto_inc": "1c1e6b81", "yeto_name": "t"}
+    return [{"sandboxID": "paused-a", "state": "paused", "metadata": dict(meta)},
+            {"sandboxID": "paused-b", "state": "paused", "metadata": dict(meta)},
+            {"sandboxID": "running-c", "state": "running", "metadata": dict(meta)},
+            {"sandboxID": "other-run", "state": "paused", "metadata": {**meta, "yeto_run": "someone-else"}},
+            {"sandboxID": "other-pool", "state": "paused", "metadata": {**meta, "yeto_shard": "zzz-0"}}]
+
+
+def _rest(gw):
+    from yeto.rl.harness.harbor.agentenv_client import RestSweepClient
+
+    return RestSweepClient(api_url="http://gw.test", environ={"AGENTENV_API_KEY": "fake-gateway-key"}, opener=gw)
+
+
+def test_the_pool_end_deletes_paused_microvms_and_checks_every_state():
+    gw = _StatefulGateway(_paused_rows())
+    out = _real({"run_prefix": "ocl/trainer1", "shard_base": "ocls-i1"}, {"env": {}}, "agentenv", client=_rest(gw))
+    assert out["result"] == "released" and out["removed"] == 3 and out["found"] == 3
+    assert sorted(gw.rows) == ["other-pool", "other-run"]  # never another run's or pool's
+    lists = [q for m, p, q in gw.requests if m == "GET"]
+    assert lists and all(q["state"] == "running,paused" for q in lists)
+
+
+def test_a_paused_microvm_the_delete_misses_is_reported_left(capsys):
+    class Sticky(_StatefulGateway):
+        def open(self, req, timeout=None):
+            if req.get_method() == "DELETE" and req.full_url.endswith("/paused-a"):
+                import io
+                self.requests.append(("DELETE", "/sandboxes/paused-a", {}))
+                return contextlib.nullcontext(io.BytesIO(b""))  # 2xx but the sandbox stays
+            return super().open(req, timeout)
+
+    gw = Sticky(_paused_rows())
+    out = _real({"run_prefix": "ocl/trainer1", "shard_base": "ocls-i1"}, {"env": {}}, "agentenv", client=_rest(gw))
+    assert out["result"] == "left" and out["left"] == ["paused-a"]
+    assert "CRITICAL: pool ocls-i1: 1 AgentENV microVM(s)" in capsys.readouterr().err
+
+
+def test_the_legacy_list_misses_paused_microvms_the_v2_list_pages_through_them():
+    rows = _paused_rows()
+    legacy = _rest(_StatefulGateway(rows, v2=False))
+    assert [r.sandbox_id for r in legacy.list_sandboxes({"yeto_run": "ocl/trainer1"})] == ["running-c"]
+    gw = _StatefulGateway(rows, page=2)
+    got = _rest(gw).list_sandboxes({"yeto_run": "ocl/trainer1"})
+    assert {r.sandbox_id: r.state for r in got} == {r["sandboxID"]: r["state"] for r in rows}
+    assert [q.get("nextToken") for m, p, q in gw.requests] == [None, "2", "4"]
+
+
+def test_the_incarnation_release_deletes_paused_microvms_of_its_incarnation_only():
+    rows = _paused_rows() + [{"sandboxID": "successor", "state": "paused",
+                              "metadata": {"yeto_run": "ocl/trainer1", "yeto_shard": "ocls-i1-0", "yeto_inc": "new"}}]
+    gw = _StatefulGateway(rows)
+    deleted, found = al.release_incarnations(_rest(gw), "ocl/trainer1", "ocls-i1-0", ["1c1e6b81"])
+    assert sorted(deleted) == ["paused-a", "paused-b", "running-c"] and found == 3
+    assert sorted(gw.rows) == ["other-pool", "other-run", "successor"]
 
 
 # -- the dry run refuses a controller that could not sweep -------------------------------
