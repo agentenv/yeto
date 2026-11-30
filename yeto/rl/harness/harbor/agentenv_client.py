@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import json
+import logging
 import os
 import time
 from collections.abc import Callable
@@ -368,26 +369,29 @@ class SdkAgentenvClient:
         return sandbox_id
 
     def list_sandboxes(self, metadata: dict[str, str]) -> list:
-        """The running sandboxes of this API key with their metadata (control plane
-        ``GET /sandboxes``, ``?metadata=`` as a filter hint: the caller checks every
-        row's metadata again, :func:`.agentenv_labels.sweep_stale`)."""
+        """The live sandboxes of this API key (every listed state: running and paused)
+        with their metadata (:func:`list_live`; ``metadata`` is a filter hint: the caller
+        checks every row's metadata again, :func:`.agentenv_labels.sweep_stale`)."""
         import httpx
-        from urllib.parse import urlencode
-
-        from .agentenv_labels import parse_listing
 
         base = self._api_url
         if not base:
             raise AgentenvError(f"agentenv list needs {API_URL_ENV} (the control-plane base URL)")
-        try:
-            resp = httpx.get(f"{base.rstrip('/')}/sandboxes", params={"metadata": urlencode(metadata)},
-                             headers={"X-API-Key": self._api_key}, timeout=self._request_timeout_s, trust_env=False)
-            resp.raise_for_status()
-            return parse_listing(resp.json())
-        except httpx.HTTPStatusError as exc:
-            raise AgentenvError(f"agentenv list failed: HTTP {exc.response.status_code}") from None
-        except (httpx.HTTPError, json.JSONDecodeError) as exc:
-            raise AgentenvError(f"agentenv list failed: {_error_text(exc)}") from None
+
+        def get(path: str, params: dict[str, str]) -> tuple[int, Any, str]:
+            try:
+                resp = httpx.get(f"{base.rstrip('/')}{path}", params=params, headers={"X-API-Key": self._api_key},
+                                 timeout=self._request_timeout_s, trust_env=False)
+                if resp.status_code == 404:
+                    return 404, None, ""
+                resp.raise_for_status()
+                return resp.status_code, resp.json(), str(resp.headers.get(NEXT_TOKEN_HEADER) or "")
+            except httpx.HTTPStatusError as exc:
+                raise AgentenvError(f"agentenv list failed: HTTP {exc.response.status_code}") from None
+            except (httpx.HTTPError, json.JSONDecodeError) as exc:
+                raise AgentenvError(f"agentenv list failed: {_error_text(exc)}") from None
+
+        return list_live(get, metadata)
 
     def _kill_quietly(self, sandbox_id: str) -> None:
         try:
@@ -627,6 +631,58 @@ def has_key(environ: dict[str, str] | None = None) -> bool:
     return any((env.get(k) or "").strip() for k in (API_KEY_ENV, SDK_API_KEY_ENV, API_KEY_FILE_ENV))
 
 
+
+# Listing for the sweeps. The legacy ``GET /sandboxes`` lists running sandboxes only:
+# a paused one (e.g. left by a gateway restart) was never seen, neither by the sweep
+# nor by its check after the delete. ``GET /v2/sandboxes`` (the E2B SDK's list) takes
+# ``state`` (comma separated) and pages with the ``x-next-token`` header; a gateway
+# without it (404) falls back to the legacy list.
+logger = logging.getLogger(__name__)
+LIVE_STATES = ("running", "paused")
+NEXT_TOKEN_HEADER = "x-next-token"
+LIST_PAGE_LIMIT = 100
+LIST_MAX_PAGES = 100
+
+
+def list_live(get: Any, metadata: dict[str, str]) -> list:
+    """Every sandbox in a :data:`LIVE_STATES` state whose metadata the gateway matches
+    to ``metadata`` (a hint only: the sweeps check each row again). ``get(path, params)``
+    returns ``(status, body, next token)``, status 404 when the path is unknown."""
+    from urllib.parse import urlencode  # noqa: PLC0415
+
+    from .agentenv_labels import parse_listing  # noqa: PLC0415
+
+    hint = urlencode(metadata) if metadata else ""
+    rows: list = []
+    seen: set[str] = set()
+    token = ""
+    for page in range(LIST_MAX_PAGES):
+        params = {"state": ",".join(LIVE_STATES), "limit": str(LIST_PAGE_LIMIT)}
+        if hint:
+            params["metadata"] = hint
+        if token:
+            params["nextToken"] = token
+        status, body, token = get("/v2/sandboxes", params)
+        if status == 404:
+            if page:
+                raise AgentenvError("agentenv list failed: HTTP 404 on a later page")
+            logger.warning("agentenv list: the gateway has no /v2/sandboxes; the legacy list may miss paused sandboxes")
+            status, body, _ = get("/sandboxes", {"metadata": hint} if hint else {})
+            if status == 404:
+                raise AgentenvError("agentenv list failed: HTTP 404")
+            return parse_listing(body)
+        for row in parse_listing(body):
+            if row.sandbox_id not in seen:
+                seen.add(row.sandbox_id)
+                rows.append(row)
+        if not token:
+            return rows
+    raise AgentenvError(f"agentenv list failed: more than {LIST_MAX_PAGES} pages")
+
+
+_MISSING = object()
+
+
 class RestSweepClient:
     """The control-plane calls a sweep needs (``GET /sandboxes``, ``DELETE
     /sandboxes/<id>``) over the standard library only: a pool controller sweeps the
@@ -645,7 +701,8 @@ class RestSweepClient:
         self._timeout = float(request_timeout_s)
         self._opener = opener or urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-    def _call(self, method: str, path: str) -> Any:
+    def _call(self, method: str, path: str, *, missing_ok: bool = False) -> tuple[Any, str]:
+        """``(body, next page token)``; ``(_MISSING, "")`` for a 404 when ``missing_ok``."""
         import urllib.error  # noqa: PLC0415
         import urllib.request  # noqa: PLC0415
 
@@ -654,30 +711,37 @@ class RestSweepClient:
         try:
             with self._opener.open(req, timeout=self._timeout) as resp:
                 body = resp.read()
+                headers = getattr(resp, "headers", None)
+                token = str((headers.get(NEXT_TOKEN_HEADER) if headers is not None else "") or "")
         except urllib.error.HTTPError as exc:
-            if method == "DELETE" and exc.code == 404:
-                return None  # already gone
+            if missing_ok and exc.code == 404:
+                return _MISSING, ""
             raise AgentenvError(f"agentenv {method} failed: HTTP {exc.code}") from None
         except (urllib.error.URLError, OSError) as exc:
             raise AgentenvError(f"agentenv {method} failed: {_error_text(exc)}") from None
         if not body:
-            return None
+            return None, token
         try:
-            return json.loads(body)
+            return json.loads(body), token
         except ValueError:
             raise AgentenvError(f"agentenv {method} failed: not JSON") from None
 
     def list_sandboxes(self, metadata: dict[str, str]) -> list:
-        from urllib.parse import quote, urlencode  # noqa: PLC0415
+        """Every live sandbox (running and paused) matching the hint (:func:`list_live`)."""
+        from urllib.parse import urlencode  # noqa: PLC0415
 
-        from .agentenv_labels import parse_listing  # noqa: PLC0415
+        def get(path: str, params: dict[str, str]) -> tuple[int, Any, str]:
+            body, token = self._call("GET", f"{path}?{urlencode(params)}", missing_ok=True)
+            if body is _MISSING:
+                return 404, None, ""
+            return 200, body, token
 
-        return parse_listing(self._call("GET", f"/sandboxes?metadata={quote(urlencode(metadata), safe='')}"))
+        return list_live(get, metadata)
 
     def delete(self, sandbox_id: str) -> None:
         from urllib.parse import quote  # noqa: PLC0415
 
-        self._call("DELETE", f"/sandboxes/{quote(str(sandbox_id), safe='')}")
+        self._call("DELETE", f"/sandboxes/{quote(str(sandbox_id), safe='')}", missing_ok=True)  # 404: already gone
 
 
 def process_client() -> SdkAgentenvClient:
