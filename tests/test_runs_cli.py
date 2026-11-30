@@ -5,7 +5,9 @@ sky teardown call are stubbed."""
 import argparse
 import json
 import os
+import signal
 import subprocess
+import sys
 import time
 
 import pytest
@@ -806,14 +808,22 @@ def test_ssh_island_stop_script_stops_and_verifies_on_a_node(tmp_path):
     script = cli.ssh_island_stop_script("r", "r-l0-ssh", grace_s=5)
     script = script.replace("command -v docker", "false")  # the test host's docker is not the island's
     assert subprocess.run(["bash", "-c", script], env=env, timeout=30).returncode == 0
-    proc = subprocess.Popen(["sleep", "300"], start_new_session=True)
+    # the island's process group as on a node: its leader is orphaned (the start script
+    # exited), so init reaps it once killed; a child of pytest would stay a zombie, which
+    # kill -0 still finds on Linux
+    spawn = ("import subprocess; print(subprocess.Popen(['sleep', '300'], start_new_session=True, "
+             "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).pid)")
+    pid = int(subprocess.run([sys.executable, "-c", spawn], capture_output=True, text=True, timeout=10).stdout)
     try:
-        (state / "pgid").write_text(str(proc.pid))
+        (state / "pgid").write_text(str(pid))
         assert subprocess.run(["bash", "-c", script], env=env, timeout=30).returncode == 0
-        assert proc.wait(timeout=10) is not None
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
     finally:
-        if proc.poll() is None:
-            proc.kill()
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
 
 def test_run_nodes_by_cluster_falls_back_to_single_node(capsys):
