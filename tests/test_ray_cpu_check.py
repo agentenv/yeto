@@ -280,3 +280,15 @@ def test_the_need_reads_the_ssh_islands_own_role(monkeypatch):
 
     monkeypatch.setattr(sample_roles, "island_args", refused)
     assert rc.need(launch, [_node()], "ssh:1x1xa10g").form == rc.COLOCATED  # the launch's role
+
+
+def test_the_rollout_dump_replay_smoke_starts_no_router():
+    """image adopt's trainer smoke (1-card LoRA, colocated, rollout-dump replay) is
+    Miles' debug train-only mode: 4.0 slots, it fits a 4-vCPU g5.xlarge (phase F ran it)."""
+    replay = _args(rl_sample_role=None, tuning="lora", gpu="ssh:1x1xa10g",
+                   island_env=["YETO_TEST_MILES_LOAD_DEBUG_ROLLOUT_DATA=/tmp/yeto-image-adopt-rollout/{rollout_id}.pt"])
+    want = rc.need(replay, [_node("a0", 1)])
+    assert want.form == rc.TRAINER_ONLY and want.total == 4.0
+    assert rc.shortfall(want, [("a0", 4)]) is None
+    plain = _args(rl_sample_role=None, tuning="lora", gpu="ssh:1x1xa10g", island_env=[])
+    assert rc.need(plain, [_node("a0", 1)]).form == rc.COLOCATED
