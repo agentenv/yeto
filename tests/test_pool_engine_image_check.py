@@ -67,16 +67,16 @@ def test_unknown_image_with_sglang_python_is_refused():
 
 
 def test_repository_name_names_the_other_engine():
-    problems, _ = check.report(_cfg(f"ghcr.io/acme/sglang-sampler@{SITE_DIGEST}"), _spec())
+    problems, _ = check.report(_cfg(f"registry.example.com/team/sglang-sampler@{SITE_DIGEST}"), _spec())
     assert problems and "repository name" in problems[0] and "yeto image adopt" in problems[0]
-    assert check.report(_cfg(f"ghcr.io/acme/vllm-sampler@{SITE_DIGEST}"), _spec()) == ([], [])
+    assert check.report(_cfg(f"registry.example.com/team/vllm-sampler@{SITE_DIGEST}"), _spec()) == ([], [])
 
 
 def test_unknown_image_is_a_note_not_a_refusal():
-    problems, notes = check.report(_cfg(f"ghcr.io/acme/sampler:sglang-dev"), _spec())
+    problems, notes = check.report(_cfg(f"registry.example.com/team/sampler:sglang-dev"), _spec())
     assert not problems and len(notes) == 1
     assert "cannot be verified" in notes[0] and "names sglang" in notes[0]
-    problems, notes = check.report(_cfg(f"ghcr.io/acme/sampler@{SITE_DIGEST}"), _spec())
+    problems, notes = check.report(_cfg(f"registry.example.com/team/sampler@{SITE_DIGEST}"), _spec())
     assert not problems and "cannot be verified" in notes[0]
 
 
@@ -87,7 +87,7 @@ def _adopt(engine, ref, status=site_images.VERIFIED):
 
 
 def test_site_catalog_engine_decides():
-    ref = f"ghcr.io/acme/sglang-sampler@{SITE_DIGEST}"
+    ref = f"registry.example.com/team/sglang-sampler@{SITE_DIGEST}"
     _adopt("vllm", ref)  # adopted for vllm: the misleading name is not refused
     assert check.report(_cfg(ref), _spec()) == ([], [])
     problems, _ = check.report(_cfg(ref), _spec("sglang-server"))
@@ -95,14 +95,14 @@ def test_site_catalog_engine_decides():
 
 
 def test_retired_site_record_is_ignored():
-    ref = f"ghcr.io/acme/sampler@{SITE_DIGEST}"
+    ref = f"registry.example.com/team/sampler@{SITE_DIGEST}"
     _adopt("sglang", ref, status=site_images.RETIRED)
     problems, notes = check.report(_cfg(ref), _spec())
     assert not problems and notes
 
 
 def test_vllm_ascend_site_image_serves_vllm_server():
-    ref = f"ghcr.io/acme/ascend-sampler@{SITE_DIGEST}"
+    ref = f"registry.example.com/team/ascend-sampler@{SITE_DIGEST}"
     _adopt("vllm-ascend", ref)
     assert check.report(_cfg(ref), _spec()) == ([], [])
 
