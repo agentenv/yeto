@@ -30,7 +30,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import shlex
+import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
@@ -47,6 +49,140 @@ T = TypeVar("T")
 # The guest paths the task owns; recycle wipes these and checks them empty.
 STAGING_DIR = "/tmp/yeto-xfer"
 DEFAULT_WORKDIR = "/home/user"
+
+
+# A delete that fails (the gateway is down for a moment) is tried again with a backoff;
+# one still failing is remembered and retried by the process sweeper and at pool close,
+# never only logged: before, such a microVM ran until its TTL (wall clock + margin).
+DELETE_ATTEMPTS = 4
+DELETE_BACKOFF_S = 2.0       # doubled after each failed attempt
+DELETE_BACKOFF_MAX_S = 15.0
+SWEEP_INTERVAL_ENV = "YETO_AGENTENV_SWEEP_INTERVAL_S"  # 0 turns the process sweeper off
+SWEEP_GRACE_ENV = "YETO_AGENTENV_SWEEP_GRACE_S"
+SWEEP_INTERVAL_S = 120.0
+SWEEP_GRACE_S = 900.0  # an untracked microVM younger than this is never swept (create races)
+
+
+class _Tracker:
+    """What this process holds on AgentENV, for the untracked sweep and the delete retries:
+    the ids of live microVMs (created or adopted, not yet deleted), the names whose create
+    is in flight (no id yet), and the ids whose delete kept failing (with their client)."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.live: set[str] = set()
+        self.creating: dict[str, int] = {}
+        self.undeleted: dict[str, object] = {}
+        self.sweeper: threading.Thread | None = None
+
+    def begin_create(self, name: str) -> None:
+        with self.lock:
+            self.creating[name] = self.creating.get(name, 0) + 1
+
+    def end_create(self, name: str, sandbox_id: str | None) -> None:
+        with self.lock:
+            if sandbox_id:
+                self.live.add(sandbox_id)
+            left = self.creating.get(name, 0) - 1
+            if left > 0:
+                self.creating[name] = left
+            else:
+                self.creating.pop(name, None)
+
+    def add_live(self, sandbox_id: str) -> None:
+        with self.lock:
+            self.live.add(sandbox_id)
+
+    def deleted(self, sandbox_id: str) -> None:
+        with self.lock:
+            self.live.discard(sandbox_id)
+            self.undeleted.pop(sandbox_id, None)
+
+    def failed(self, sandbox_id: str, client: object) -> None:
+        with self.lock:
+            self.live.discard(sandbox_id)
+            self.undeleted[sandbox_id] = client
+
+    def snapshot(self) -> tuple[set[str], set[str], dict[str, object]]:
+        with self.lock:
+            return set(self.live) | set(self.undeleted), set(self.creating), dict(self.undeleted)
+
+
+_TRACKER = _Tracker()
+
+
+def undeleted_ids() -> list[str]:
+    """The microVMs whose delete failed and that no retry has deleted yet."""
+    return sorted(_TRACKER.snapshot()[2])
+
+
+def retry_undeleted() -> list[str]:
+    """Try once more to delete every microVM whose delete failed; returns the ids deleted.
+    A 404 counts as deleted (the clients treat it so)."""
+    done = []
+    for sandbox_id, client in _TRACKER.snapshot()[2].items():
+        try:
+            client.delete(sandbox_id)  # type: ignore[attr-defined]
+        except Exception as error:  # noqa: BLE001 - the next sweep tries again
+            logger.warning("agentenv sandbox %s delete retry failed (%s)", sandbox_id, type(error).__name__)
+            continue
+        _TRACKER.deleted(sandbox_id)
+        done.append(sandbox_id)
+        logger.info("agentenv sandbox %s deleted on retry", sandbox_id)
+    return done
+
+
+def flush_undeleted() -> list[str]:
+    """The last try at a pool's close: retry the failed deletes once and list, at CRITICAL,
+    the microVMs still undeleted (they run until their TTL); returns those ids."""
+    retry_undeleted()
+    left = undeleted_ids()
+    if left:
+        logger.critical("agentenv: %d microVM(s) could not be deleted and run until their TTL: %s",
+                        len(left), ", ".join(left))
+    return left
+
+
+def sweep_once(client: object, *, now: float | None = None, grace_s: float | None = None,
+               environ: Mapping[str, str] | None = None) -> list[str]:
+    """One pass of the process sweeper: retry the failed deletes, then delete this
+    incarnation's microVMs no trial or pool of this process holds and older than the
+    grace (:func:`.agentenv_labels.sweep_untracked`, only this run / shard / incarnation).
+    Returns the ids deleted; never raises."""
+    from .agentenv_labels import owner_from_env, sweep_untracked  # noqa: PLC0415
+
+    deleted = retry_undeleted()
+    env = os.environ if environ is None else environ
+    if grace_s is None:
+        grace_s = float(env.get(SWEEP_GRACE_ENV, "") or SWEEP_GRACE_S)
+    tracked, creating, _ = _TRACKER.snapshot()
+    try:
+        deleted += sweep_untracked(client, owner_from_env(env), tracked_ids=tracked, creating_names=creating,
+                                   grace_s=grace_s, now=time.time() if now is None else now)
+    except Exception as error:  # noqa: BLE001 - best effort
+        logger.warning("agentenv untracked sweep failed (%s)", type(error).__name__)
+    return deleted
+
+
+def _ensure_sweeper(client: object) -> None:
+    """Start the process sweeper (a daemon thread, one per process) once a microVM of an
+    owned sampler exists; ``YETO_AGENTENV_SWEEP_INTERVAL_S=0`` turns it off."""
+    from .agentenv_labels import owner_from_env  # noqa: PLC0415
+
+    interval = float(os.environ.get(SWEEP_INTERVAL_ENV, "") or SWEEP_INTERVAL_S)
+    if interval <= 0 or owner_from_env() is None:
+        return
+    with _TRACKER.lock:
+        if _TRACKER.sweeper is not None and _TRACKER.sweeper.is_alive():
+            return
+
+        def run() -> None:
+            while True:
+                time.sleep(interval)
+                sweep_once(client)
+
+        _TRACKER.sweeper = threading.Thread(target=run, name="agentenv-sweeper", daemon=True)
+        _TRACKER.sweeper.start()
 
 
 @dataclass(frozen=True)
@@ -134,6 +270,8 @@ class AgentenvSandbox:
         # wait for it so the sandbox id is known and close() deletes the microVM;
         # otherwise it would run unseen until its TTL.
         env = dict(spec.env) if spec is not None and spec.env else None
+        name = self._name
+        _TRACKER.begin_create(name)  # before the create: the sweep never takes it meanwhile
         create = asyncio.ensure_future(asyncio.to_thread(
             self._client.create, template=template, ttl_seconds=self._ttl_s,
             metadata=self._metadata(), env=env,
@@ -144,6 +282,9 @@ class AgentenvSandbox:
             with contextlib.suppress(Exception):
                 self.sandbox_id = await create
             raise
+        finally:
+            _TRACKER.end_create(name, self.sandbox_id)
+        _ensure_sweeper(self._client)
 
     def _metadata(self) -> dict[str, str] | None:
         """The trial name and the owner (run / shard / incarnation,
@@ -165,6 +306,7 @@ class AgentenvSandbox:
         await self._quota.acquire()
         self._holds_slot = True
         self.sandbox_id = sandbox_id
+        _TRACKER.add_live(sandbox_id)
         self.forked = True
         self._name = name
         self.template = self.image = spec.template
@@ -242,7 +384,10 @@ class AgentenvSandbox:
         try:
             self._client.delete(sandbox_id)
         except Exception:
+            _TRACKER.failed(sandbox_id, self._client)
             logger.exception("agentenv sandbox %s delete at exit failed; its TTL stops it", sandbox_id)
+        else:
+            _TRACKER.deleted(sandbox_id)
 
     async def close(self) -> None:
         """Delete the microVM (idempotent).  Errors are logged: the caller is often unwinding."""
@@ -251,7 +396,9 @@ class AgentenvSandbox:
             if sandbox_id is not None:
                 await asyncio.shield(self._read_usage_and_delete(sandbox_id))
         except Exception:
-            logger.exception("agentenv sandbox %s delete failed; delete it by hand", sandbox_id)
+            _TRACKER.failed(sandbox_id, self._client)  # retried by the sweeper and at pool close
+            logger.exception("agentenv sandbox %s delete failed after %d attempts; retried later",
+                             sandbox_id, DELETE_ATTEMPTS)
         finally:
             if self._holds_slot:
                 self._holds_slot = False
@@ -262,7 +409,19 @@ class AgentenvSandbox:
             self.usage_seconds = await asyncio.to_thread(self._client.usage_seconds, sandbox_id)
         except Exception:  # usage is a metric; never block the delete
             logger.warning("agentenv usage read failed for %s", sandbox_id)
-        await asyncio.to_thread(self._client.delete, sandbox_id)
+        delay = DELETE_BACKOFF_S
+        for attempt in range(1, DELETE_ATTEMPTS + 1):
+            try:
+                await asyncio.to_thread(self._client.delete, sandbox_id)
+                break
+            except Exception as error:
+                if attempt >= DELETE_ATTEMPTS:
+                    raise
+                logger.warning("agentenv sandbox %s delete failed (%s); attempt %d/%d in %.0f s", sandbox_id,
+                               type(error).__name__, attempt + 1, DELETE_ATTEMPTS, delay)
+                await self._sleep(delay)
+                delay = min(DELETE_BACKOFF_MAX_S, delay * 2)
+        _TRACKER.deleted(sandbox_id)
         logger.info("agentenv sandbox %s deleted (%s billable s)", sandbox_id, self.usage_seconds)
 
     # -- exec ----------------------------------------------------------------

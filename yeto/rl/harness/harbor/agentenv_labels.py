@@ -93,6 +93,25 @@ class Listed:
     sandbox_id: str
     metadata: Mapping[str, Any]
     state: str = ""
+    started_at: float | None = None  # unix seconds (``startedAt``); None when the row has none
+
+
+def _unix_seconds(value: Any) -> float | None:
+    """``startedAt`` (RFC 3339, nanoseconds allowed) as unix seconds; None when unreadable."""
+    import datetime  # noqa: PLC0415
+
+    if not isinstance(value, str) or not value:
+        return None
+    text = value.strip().replace("Z", "+00:00")
+    match = re.fullmatch(r"(.*T\d{2}:\d{2}:\d{2})(\.\d+)?([+-]\d{2}:\d{2})?", text)
+    if match is None:
+        return None
+    base, frac, zone = match.group(1), match.group(2) or "", match.group(3) or "+00:00"
+    try:
+        stamp = datetime.datetime.fromisoformat(base + zone)
+    except ValueError:
+        return None
+    return stamp.timestamp() + (float(frac) if frac else 0.0)
 
 
 def parse_listing(rows: Any) -> list[Listed]:
@@ -107,7 +126,8 @@ def parse_listing(rows: Any) -> list[Listed]:
         sid = row.get("sandboxID") or row.get("sandbox_id") or row.get("id")
         meta = row.get("metadata")
         if sid and isinstance(meta, Mapping):
-            out.append(Listed(str(sid), dict(meta), str(row.get("state") or "")))
+            out.append(Listed(str(sid), dict(meta), str(row.get("state") or ""),
+                              _unix_seconds(row.get("startedAt") or row.get("started_at"))))
     return out
 
 
@@ -138,6 +158,46 @@ def sweep_stale(client: Any, owner: Owner | None, *, emit: Callable[..., None] |
         if emit is not None:
             emit("rl_sandbox_orphans_removed", provider="agentenv", shard=owner.shard, removed=len(deleted),
                  found=len(rows), incarnations=incs)
+    return deleted
+
+
+def sweep_untracked(client: Any, owner: Owner | None, *, tracked_ids: Iterable[str],
+                    creating_names: Iterable[str], grace_s: float, now: float,
+                    emit: Callable[..., None] | None = None) -> list[str]:
+    """Delete this incarnation's own microVMs that no trial or pool of this process holds:
+    a trial's delete that failed (a gateway outage) and was not retried leaves one running
+    until its TTL. A row is deleted only when its metadata names this run, this shard and
+    this (set) incarnation, its id is not in ``tracked_ids`` (leased, pooled or being
+    deleted), its ``yeto_name`` is not in ``creating_names`` (a create still in flight,
+    whose id is not known yet) and it started more than ``grace_s`` before ``now`` (a row
+    without ``startedAt`` is never deleted). Best effort: a failed list or delete is logged,
+    never raised; returns the ids deleted."""
+    if owner is None or not owner.run or not owner.shard or not owner.inc:
+        return []
+    tracked, creating = set(tracked_ids), set(creating_names)
+
+    def select(row: Listed) -> bool:
+        meta = row.metadata
+        return (str(meta.get(RUN_KEY) or "") == owner.run and str(meta.get(SHARD_KEY) or "") == owner.shard
+                and str(meta.get(INC_KEY) or "") == owner.inc and row.sandbox_id not in tracked
+                and str(meta.get("yeto_name") or "") not in creating
+                and row.started_at is not None and now - row.started_at > grace_s)
+
+    lister = getattr(client, "list_sandboxes", None)
+    if lister is None:
+        return []
+    try:
+        rows = [r for r in lister(owner.metadata()) if isinstance(r.metadata, Mapping) and select(r)]
+    except Exception as error:  # noqa: BLE001 - they still end at their TTL
+        logger.warning("agentenv untracked sweep: listing failed (%s)", type(error).__name__)
+        return []
+    deleted = _delete(client, rows)
+    if rows:
+        logger.warning("agentenv: deleted %d of %d untracked microVM(s) of run %s shard %s incarnation %s: %s",
+                       len(deleted), len(rows), owner.run, owner.shard, owner.inc, sorted(deleted))
+        if emit is not None:
+            emit("rl_sandbox_untracked_removed", provider="agentenv", shard=owner.shard, removed=len(deleted),
+                 found=len(rows))
     return deleted
 
 
