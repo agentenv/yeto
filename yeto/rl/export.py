@@ -76,19 +76,64 @@ def attention_output_gated(config) -> bool:
     return bool(getattr(text, "attn_output_gate", False))
 
 
+# Mamba hybrids (Nemotron-H): PEFT refuses LoRA on a Mamba mixer's ``out_proj`` and
+# ``conv1d`` for these model types (``peft.tuners.tuners_utils._check_lora_target_modules_mamba``;
+# nemotron_h joined the set in PEFT 0.20, 0.21 has the same sets). HF's fused Mamba-2 path (``mamba_split_conv1d_scan_combined``) reads
+# ``out_proj.weight`` directly, so an adapter there never runs outside Megatron, and an
+# exported adapter that names it does not load in PEFT. The mixer's ``in_proj`` stays.
+_MAMBA_MODEL_TYPES = frozenset({"falcon_h1", "mamba", "mamba2", "falcon_mamba", "nemotron_h"})
+_MAMBA_LORA_EXCLUDED = frozenset({"out_proj", "conv1d"})
+# PEFT's own default target_modules for nemotron_h
+# (TRANSFORMERS_MODELS_TO_LORA_TARGET_MODULES_MAPPING): the attention projections. The
+# generic attention preset also matches ``out_proj`` (Qwen3.5's GDN), here the Mamba mixer's.
+_MAMBA_ATTENTION_TARGETS = r".*\.(q_proj|k_proj|v_proj|o_proj)$"
+
+
+def mamba_hybrid(config) -> bool:
+    """A model type whose Mamba mixers PEFT keeps LoRA off ``out_proj`` / ``conv1d``."""
+
+    text = getattr(config, "text_config", None) or config
+    return getattr(text, "model_type", None) in _MAMBA_MODEL_TYPES
+
+
+def _mamba_all_linear_modules(model) -> list[str]:
+    """PEFT's ``all-linear`` (every ``nn.Linear`` but the output head) without the
+    Mamba mixers' ``out_proj``: attention q/k/v/o, Mamba ``in_proj``, the MLPs."""
+
+    import torch
+
+    output = getattr(model, "get_output_embeddings", lambda: None)()
+    return sorted(
+        name for name, module in model.named_modules()
+        if isinstance(module, torch.nn.Linear) and module is not output
+        and name.rsplit(".", 1)[-1] not in _MAMBA_LORA_EXCLUDED
+    )
+
+
+def _without_mamba_excluded(specs) -> tuple[CanonicalTensorSpec, ...]:
+    return tuple(
+        spec for spec in specs
+        if spec.name.rsplit(".lora_", 1)[0].rsplit(".", 1)[-1] not in _MAMBA_LORA_EXCLUDED
+    )
+
+
 def target_modules(choice: str, config) -> str:
     """Reuse Yeto's model-driven public LoRA target semantics.
 
     ``attention`` is narrowed to the output projections for gated-attention
     models because the Megatron engine cannot represent LoRA on their q/k/v
-    (see ``_GATED_ATTENTION_TARGETS``).
+    (see ``_GATED_ATTENTION_TARGETS``), and to PEFT's q/k/v/o default on a
+    Mamba hybrid (``_MAMBA_ATTENTION_TARGETS``).
     """
 
-    from ..learner import resolve_lora_targets
+    from ..learner import _ATTENTION_TARGETS, resolve_lora_targets
 
     if choice == "attention" and attention_output_gated(config):
         return _GATED_ATTENTION_TARGETS
-    return resolve_lora_targets(choice, config)
+    resolved = resolve_lora_targets(choice, config)
+    if resolved == _ATTENTION_TARGETS and mamba_hybrid(config):
+        return _MAMBA_ATTENTION_TARGETS
+    return resolved
 
 
 def _deepseek_v4_clone_expert_lora_specs(
@@ -215,8 +260,12 @@ def derive_peft_lora_specs(
             config,
             trust_remote_code=trust_remote_code,
         )
+        mamba = mamba_hybrid(config)
         if fused_experts:
-            return routed_expert_lora_specs(base, rank=rank, config=config)
+            specs = routed_expert_lora_specs(base, rank=rank, config=config)
+            return _without_mamba_excluded(specs) if mamba else specs
+        if mamba and targets == "all-linear":
+            targets = _mamba_all_linear_modules(base)
         if isinstance(targets, str) and targets != "all-linear":
             pattern = re.compile(targets)
             targets = sorted(
