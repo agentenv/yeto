@@ -407,6 +407,18 @@ def syncer_host_files_line(service: str, trainer_argv: Sequence[str]) -> str:
             f"local files at the same paths there (copy them; it refuses to start without them): {named}{rest}")
 
 
+def _syncer_disk_line(service: str, trainer_argv: Sequence[str]) -> str | None:
+    """The disk an on-site syncer service's host needs for its checkpoints (None: unknown)."""
+    from yeto.launch import syncer_disk  # noqa: PLC0415
+    from yeto.rl.up_consistency import trainer_args  # noqa: PLC0415
+
+    try:
+        args = trainer_args([str(a) for a in trainer_argv])
+        return None if args is None else syncer_disk.requirement_line(args, service)
+    except Exception:  # noqa: BLE001 - an estimate only
+        return None
+
+
 def syncer_lines(plan: Any, trainer_argv: Sequence[str], syncer: dict[str, Any] | None) -> list[str]:
     """The syncer's region as the launch resolves it (it follows islands pinned to one
     area unless ``--syncer-region`` is set) and the launch's warnings for islands placed
@@ -422,6 +434,9 @@ def syncer_lines(plan: Any, trainer_argv: Sequence[str], syncer: dict[str, Any] 
         out.append(f"fleet: syncer: an on-site service on {service} (fleet.syncer_service; start it with "
                    "`yeto fleet service --role syncer`), no syncer VM; the syncer launch only watches it")
         out.append(syncer_host_files_line(service, trainer_argv))
+        disk = _syncer_disk_line(service, trainer_argv)
+        if disk:
+            out.append(disk)
     args = None if service else trainer_args([str(a) for a in trainer_argv])
     try:
         specs = parse_gpu_spec(args.gpu) if args is not None and getattr(args, "gpu", None) else []

@@ -3919,3 +3919,27 @@ def test_launch_args_of_the_syncer_service_skips_the_cloud_credential_checks(tmp
     argv, _host = fs.syncer_launch_argv(up.open_run(str(onsite_config(tmp_path))))
     fs.launch_args(argv, {})
     assert seen == [{"cloud_credentials": False}]
+
+
+def test_the_service_refuses_a_disk_too_small_for_its_checkpoints(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from yeto.launch import syncer_disk
+
+    monkeypatch.delenv("YETO_SYNCER_DISK_CHECK")
+    monkeypatch.setattr(up, "STATE_ROOT", tmp_path / "state")
+    monkeypatch.setattr(syncer_disk, "estimate", lambda args: {
+        "synced": "full-parameter", "synced_params": 4 << 30, "roles": 1, "bytes_per_param": 8,
+        "ckpt_bytes": 32 << 30, "eval_checkpoints": 0, "eval_bytes": 0, "peak_bytes": 64 << 30})
+    objects = DirectoryObjectStore(tmp_path / "store")
+    logs: list[str] = []
+
+    def free(gib):
+        return lambda path: SimpleNamespace(f_bavail=gib << 18, f_frsize=4096)
+
+    assert fs.run_syncer(str(onsite_config(tmp_path)), objects=objects, parse=_prepared, node="site-s",
+                         workdir=str(tmp_path / "work"), statvfs=free(60),
+                         make_syncer=lambda *a: pytest.fail("no syncer on a disk too small"),
+                         log=logs.append) == fs.CONFIG_EXIT
+    assert "refused: syncer disk:" in logs[-1] and "has 60.0 GiB free" in logs[-1] and "~64.0 GiB more" in logs[-1]
+    assert fleet_syncer.read_service_status(objects) is None  # before the lock and its heartbeat

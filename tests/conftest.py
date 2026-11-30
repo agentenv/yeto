@@ -279,6 +279,14 @@ def _no_real_image_manifest_check(monkeypatch):
 
 
 @_pytest.fixture(autouse=True)
+def _no_host_disk_check(monkeypatch):
+    """The on-site syncer service checks the free space of this host's disk for its
+    checkpoints (launch.syncer_disk); unit tests never depend on this host's disk. Tests
+    of the check clear the variable and pass a fake statvfs."""
+    monkeypatch.setenv("YETO_SYNCER_DISK_CHECK", "off")
+
+
+@_pytest.fixture(autouse=True)
 def _no_sky_server_version_check(monkeypatch):
     """The launch preflight asks the running sky API server for its version (GET
     /api/health); unit tests never depend on a server of this host. Tests of the

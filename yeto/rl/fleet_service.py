@@ -1410,7 +1410,8 @@ def run_syncer(config: str, *, binary: str | None = None, objects: Any = None,
                workdir: str | None = None, log: Callable[[str], None] = print,
                fresh_path: Path | None = None, heartbeat_store: Any = None, poll_s: float | None = None,
                call_s: float | None = None, clock: Callable[[], float] = time.time,
-               monotonic: Callable[[], float] = time.monotonic) -> int:
+               monotonic: Callable[[], float] = time.monotonic,
+               statvfs: Callable[[str], Any] = os.statvfs) -> int:
     """The fleet's syncer on this host (``fleet.syncer_service``): the syncer launch's syncer,
     run as the head runs it (``LocalSyncer``: a process that dies is restarted from its
     checkpoint, and its record written again), under the service lock, plus the service's
@@ -1434,7 +1435,9 @@ def run_syncer(config: str, *, binary: str | None = None, objects: Any = None,
     ``heartbeat_store``: the heartbeat's store client (default :func:`heartbeat_objects`, or
     ``objects`` when given); ``poll_s`` / ``call_s``: the budget of :class:`Heartbeat`;
     ``clock`` / ``monotonic``: the lock's wall clock and the lease's monotonic one
-    (:class:`ServiceLease`)."""
+    (:class:`ServiceLease`); ``statvfs``: the free space of the checkpoint's filesystem
+    (:func:`yeto.launch.syncer_disk.check`: too little for the next checkpoint is refused,
+    exit 10)."""
     from yeto.config_errors import CONFIG_ERROR_EXIT, ISLAND_STOP_EXIT  # noqa: PLC0415
     from yeto.gpu_spec import parse_gpu_spec  # noqa: PLC0415
     from yeto.launch import fleet_syncer  # noqa: PLC0415
@@ -1518,6 +1521,15 @@ def run_syncer(config: str, *, binary: str | None = None, objects: Any = None,
             "fleet service-run --role syncer --config <run.json> --fresh`), then start the unit. Or put the "
             "checkpoint back")
         return 2
+    from yeto.launch import syncer_disk  # noqa: PLC0415
+
+    refusal, warning = (syncer_disk.check(args, _checkpoints(args, home), statvfs=statvfs)
+                        if syncer_disk.enabled() else (None, None))
+    if warning:
+        log(f"[syncer service] WARNING: {warning}")
+    if refusal:  # before the lock: a syncer that cannot write its checkpoint costs every island a catch-up
+        log(f"[syncer service] refused: {refusal} (a configuration error: exit {CONFIG_EXIT}, not restarted)")
+        return CONFIG_EXIT
     built = None
     if make_syncer is None and not binary:  # before the lock and its heartbeat: a build never spends the lease
         from yeto.launch.syncer import build_syncer_binary  # noqa: PLC0415
