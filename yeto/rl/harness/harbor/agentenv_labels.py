@@ -192,6 +192,23 @@ def release_pool(client: Any, run: str, shard_base: str) -> tuple[list[str], int
                   lambda m: str(m.get(RUN_KEY) or "") == run and bool(shard.fullmatch(str(m.get(SHARD_KEY) or ""))))
 
 
+def pool_sandboxes(client: Any, run: str, shard_base: str) -> list[str] | None:
+    """The ids of the microVMs of ``run`` on the shards of the pool ``shard_base`` still
+    listed (the check after :func:`release_pool`); None when the list failed."""
+    run, base = str(run or "").strip().strip("/"), str(shard_base or "").strip()
+    lister = getattr(client, "list_sandboxes", None)
+    if not run or not base or lister is None:
+        return [] if lister is not None else None
+    shard = re.compile(rf"{re.escape(base)}-\d+")
+    try:
+        rows = lister({RUN_KEY: run})
+    except Exception as error:  # noqa: BLE001
+        logger.warning("agentenv sandbox check: listing failed (%s)", type(error).__name__)
+        return None
+    return [r.sandbox_id for r in rows if isinstance(r.metadata, Mapping)
+            and str(r.metadata.get(RUN_KEY) or "") == run and bool(shard.fullmatch(str(r.metadata.get(SHARD_KEY) or "")))]
+
+
 def run_label(environ: Mapping[str, str] | None = None) -> str:
     """The run a microVM's ``yeto_run`` names (:func:`owner_from_env`); empty without one."""
     env = os.environ if environ is None else environ
