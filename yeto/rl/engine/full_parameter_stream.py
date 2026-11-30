@@ -1573,6 +1573,14 @@ class FullParameterRoleStream:
     def has_staged_broadcast(self, fragment_id: int, version: int) -> bool:
         return (fragment_id, version) in self._staged
 
+    def released_round(self, fragment_id: int, version: int) -> bool:
+        """The syncer released this island from round ``version`` of
+        ``fragment_id`` while it was away (lease): its paired broadcast will
+        never come; a later version or the re-JOIN catch-up replaces it."""
+
+        released = getattr(self.client, "released_round", None)
+        return bool(released is not None and released(version, fragment_id))
+
     async def apply_staged_broadcast(
         self,
         fragment_id: int,

@@ -966,6 +966,61 @@ def test_a_missing_broadcast_still_times_out():
     assert actor.closed
 
 
+class _ReleasedRole(_ArrivingRole):
+    """The syncer released the island from ``released`` rounds while it was away."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.released: set[tuple[int, int]] = set()
+        self.unpinned: list[int] = []
+
+    def released_round(self, fragment_id, version):
+        return (fragment_id, version) in self.released
+
+    def release_candidate(self, candidate):
+        self.unpinned.append(candidate.permit.global_step)
+
+
+def test_a_round_released_while_away_is_dropped_not_timed_out():
+    # A long-run fault: island b was cut off from the syncer for longer than
+    # the lease; the syncer released it from round 1 and committed that round
+    # on island a.  On the re-JOIN island b learns that and stops waiting for
+    # round 1's paired broadcast instead of failing with a TimeoutError.
+    actor = _ReleasedRole("actor", [_candidate("actor", 1)], [])
+    pairing = _timed_pairing(actor, wait_timeout=1.0)
+    assert _submitted(pairing.submit_ready()) == [1]
+    (key,) = pairing.inflight
+    pairing.inflight[key].retained_at -= 5.0
+    actor.released.add((key[1], key[0]))
+
+    pairing.submit_ready()  # no TimeoutError
+
+    assert not pairing.inflight
+    assert actor.unpinned == [1]
+    assert pairing.released_rounds == 1
+    assert not actor.closed
+
+
+def test_a_released_round_is_not_pushed_again():
+    actor = _ReleasedRole("actor", [_candidate("actor", 1)], [])
+    pairing = _timed_pairing(actor, wait_timeout=1.0)
+    actor.released.add((_candidate("actor", 1).logical_key[1], 1))
+    assert _submitted(pairing.submit_ready()) == []
+    assert not pairing.inflight
+
+
+def test_a_round_released_for_one_role_only_still_times_out():
+    actor = _ReleasedRole("actor", [_candidate("actor", 1)], [])
+    critic = _ReleasedRole("critic", [_candidate("critic", 1)], [])
+    pairing = _timed_pairing(actor, critic, wait_timeout=1.0)
+    pairing.submit_ready()
+    (key,) = pairing.inflight
+    pairing.inflight[key].retained_at -= 5.0
+    actor.released.add((key[1], key[0]))
+    with pytest.raises(TimeoutError, match="paired WAN broadcast"):
+        pairing.submit_ready()
+
+
 def test_syncer_progress_on_an_earlier_round_restarts_the_wait():
     # A fleet run's healthy island: while a peer island was cut off, the
     # syncer held round 13 for its lease and grace, then round 14 for the

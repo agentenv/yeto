@@ -76,6 +76,11 @@ MSG_LEAVE = 27
 # syncer/src/local_init.rs).
 MSG_INIT_DIGEST = 28
 MSG_INIT_CONFIRM = 29
+# Syncer -> island after a re-JOIN HELLO: rounds an earlier generation was
+# released from (lease ran out while away, or it left) before answering them.
+# Payload: u32 count | count x (u64 step, u32 fragment).
+MSG_SLOTS_RELEASED = 30
+MAX_SLOTS_RELEASED = 4096
 # receive-only subscriber (syncer subscriber.rs); 60-66 are the
 # sample relay (yeto.rl.spot_rollout.relay, syncer sample_relay.rs).
 MSG_SUBSCRIBE = 67
@@ -1464,6 +1469,10 @@ class SyncerClient:
         self._recovery_events: queue.Queue = queue.Queue()
         self._snapshot_requests: queue.Queue = queue.Queue()
         self.lease_expiries = 0
+        # (step, fragment) rounds the syncer released this island from while
+        # it was away (MSG_SLOTS_RELEASED): no paired broadcast will close them.
+        self._released_rounds: set[tuple[int, int]] = set()
+        self._released_lock = threading.Lock()
         # None: the fixed defaults, scaled only when opted in (see
         # scaled_sync_timeout); an explicit value is always kept.
         layout_f32_bytes = 4 * sum(int(fragment.numel) for fragment in layout.fragments)
@@ -2211,6 +2220,29 @@ class SyncerClient:
     def drain_updates(self) -> list[BcastFragment]:
         return self._drain(self._bcasts)
 
+    def _note_released_rounds(self, payload: bytes | memoryview) -> None:
+        if len(payload) < 4:
+            raise ValueError("SLOTS_RELEASED header truncated")
+        (count,) = struct.unpack_from("<I", payload)
+        if count > MAX_SLOTS_RELEASED or len(payload) != 4 + 12 * count:
+            raise ValueError(f"SLOTS_RELEASED payload of {len(payload)} bytes for {count} rounds")
+        rounds = set()
+        for index in range(count):
+            step, fragment_id = struct.unpack_from("<QI", payload, 4 + 12 * index)
+            if fragment_id >= self.layout.num_fragments:
+                raise ValueError(f"SLOTS_RELEASED for unknown fragment {fragment_id}")
+            rounds.add((step, fragment_id))
+        _connect_log(f"syncer released learner {self.learner_id} from {count} round(s) "
+                     f"it missed while away: {sorted(rounds)[:8]}")
+        with self._released_lock:
+            self._released_rounds |= rounds
+
+    def released_round(self, step: int, fragment_id: int) -> bool:
+        """The syncer stopped waiting for this island in round ``step`` of
+        ``fragment_id`` while it was away: that round closes without it."""
+        with self._released_lock:
+            return (step, fragment_id) in self._released_rounds
+
     # -- peer recovery (yeto.rl.peer_recovery drives these) --------------------
 
     @property
@@ -2763,6 +2795,7 @@ class SyncerClient:
             + 8 * self.layout.num_fragments,
             MSG_SHUTDOWN: 0,
             MSG_INIT_CONFIRM: 32,
+            MSG_SLOTS_RELEASED: 4 + 12 * MAX_SLOTS_RELEASED,
             MSG_ERROR: MAX_ERROR_FRAME,
             MSG_CHUNK: _CHUNK_HEAD.size + CHUNK_SIZE,
             rp.MSG_RECOVERY_CLOCK: rp.MAX_RECOVERY_FRAME,
@@ -3217,6 +3250,9 @@ class SyncerClient:
             if isinstance(event, rp.RecoveryDone):
                 self._recover.clear()
             self._recovery_events.put(event)
+            return
+        if msg_type == MSG_SLOTS_RELEASED:
+            self._note_released_rounds(payload)
             return
         if msg_type == MSG_INIT_CONFIRM:
             if self._init_combined is None:

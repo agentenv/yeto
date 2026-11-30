@@ -38,6 +38,14 @@ pub const MSG_INIT_DIGEST: u8 = 28;
 /// the island adopts its local weights as version 0 and no initial BCAST
 /// follows. Payload: `[32]` SHA-256 over the concatenated fragment digests.
 pub const MSG_INIT_CONFIRM: u8 = 29;
+/// Syncer -> island, right after a re-JOIN HELLO: the rounds an earlier
+/// generation of this island was released from (its lease ran out while it
+/// was away, or it left) before it answered them. Those rounds closed or will
+/// close without the island, so it stops waiting for their paired broadcast;
+/// the catch-up or a later version brings the fragment instead. Payload:
+/// `u32 count | count x (u64 step, u32 fragment)`, count <= MAX_SLOTS_RELEASED.
+pub const MSG_SLOTS_RELEASED: u8 = 30;
+pub const MAX_SLOTS_RELEASED: usize = 4096;
 /// Task dispenser (`dispense.rs`): the first frame of a dispense
 /// connection, its own connection like BW_PROBE (never part of a learner
 /// session). Payload: `u16 version (=1) | u32 learner_id | u64 incarnation |
@@ -433,6 +441,19 @@ pub fn encode_final_manifest(global_step: u64, versions: &[u64]) -> Vec<u8> {
     out.extend_from_slice(&(versions.len() as u32).to_le_bytes());
     for version in versions {
         out.extend_from_slice(&version.to_le_bytes());
+    }
+    out
+}
+
+/// Encode MSG_SLOTS_RELEASED; keeps the newest MAX_SLOTS_RELEASED rounds.
+pub fn encode_slots_released(slots: &std::collections::BTreeSet<(u64, u32)>) -> Vec<u8> {
+    let skip = slots.len().saturating_sub(MAX_SLOTS_RELEASED);
+    let count = slots.len() - skip;
+    let mut out = Vec::with_capacity(4 + count * 12);
+    out.extend_from_slice(&(count as u32).to_le_bytes());
+    for (step, fragment) in slots.iter().skip(skip) {
+        out.extend_from_slice(&step.to_le_bytes());
+        out.extend_from_slice(&fragment.to_le_bytes());
     }
     out
 }
