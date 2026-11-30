@@ -23,6 +23,11 @@ if _miles_installed():
     from yeto.rl.adapters.miles.lora_non_gated_fc1 import install as _install_non_gated_fc1
 
     _install_non_gated_fc1()
+    # The HF LoRA target layout of Nemotron-H: Miles' adapter save / export needs one per family
+    # (a LoRA buffer trainer's --save-hf and its releases). Added only where Miles defines none.
+    from yeto.rl.adapters.miles.lora_nemotron_h_layout import install as _install_nemotron_h_layout
+
+    _install_nemotron_h_layout()
 
 if os.environ.get("YETO_DSV4_EXPERT_CLONE") == "1":
     from yeto.rl.adapters.miles.models.deepseek_v4.sglang_clone import install
