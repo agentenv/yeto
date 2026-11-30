@@ -564,6 +564,11 @@ def pre_cloud_checks(args, *, counter=None, sleep=None, clock=time.monotonic, ou
     from .launch.downlink_demand import downlink_preflight
 
     downlink = downlink_preflight(args, out=out)  # a WARNING only, never a refusal
+    from .launch.syncer_disk import vm_disk_warning
+
+    disk = vm_disk_warning(args) if downlink is not None else None  # only with --syncer-disk-gib set
+    if disk:
+        print(disk, file=out or sys.stdout, flush=True)
     if downlink is not None:  # only a launch with a syncer gets the record
         preflight["downlink"] = downlink
     check_policy_age_spec(args)  # global flag (island copies: island_overrides.check_island_args)
