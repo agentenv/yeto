@@ -46,7 +46,7 @@ from dataclasses import dataclass
 from yeto.rl.agentic.loop_local import LoopLocal
 
 from .agentenv_client import AgentenvClient, AgentenvQuota, process_client, process_quota
-from .agentenv_sandbox import AgentenvSandbox, SandboxSpec
+from .agentenv_sandbox import AgentenvSandbox, SandboxSpec, flush_undeleted
 from .boat_pool import close_pools_now, register_for_exit  # shared exit cleanup
 
 logger = logging.getLogger(__name__)
@@ -276,6 +276,7 @@ class AgentenvSandboxPool:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._reaper
         await asyncio.gather(*(e.sandbox.close() for e in idle))
+        await asyncio.to_thread(flush_undeleted)  # the failed deletes: once more, then CRITICAL
 
     def close_now(self) -> int:
         """Delete every idle and leased microVM synchronously (process exit); return how many.
@@ -288,6 +289,7 @@ class AgentenvSandboxPool:
         self._idle, self._leased = [], set()
         for sandbox in sandboxes:
             sandbox.delete_now()
+        flush_undeleted()  # the failed deletes: once more, then CRITICAL
         return len(sandboxes)
 
 
