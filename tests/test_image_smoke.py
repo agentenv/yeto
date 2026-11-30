@@ -1824,3 +1824,27 @@ def test_yeto_image_adopt_prints_the_host_memory_warning(tmp_path, capsys, monke
     assert "yeto image adopt: WARN: the smoke's colocated trainer offloads its state to host memory" in err
     assert ia.main(_cli(*base, "--smoke-arg=--tuning=full")) == 2
     assert "would OOM-kill the trainer" in capsys.readouterr().err
+
+
+def test_smoke_layout_keeps_an_attention_layer_of_a_hybrid_model():
+    """Nemotron-3 Nano 4B: the first attention layer is layer 12; the node's prune step
+    refuses a shorter cut, so the plan refuses it before any node is touched (OCX G)."""
+    pattern = "M-M-M-MM-M-M*-M-M*-M-M-M*-M-M-MM*-MMM-M-M-"
+    assert sm.hybrid_attention_floor({"hybrid_override_pattern": pattern}) == 13
+    assert sm.hybrid_attention_floor({"layers_block_type": ["mamba", "mlp", "attention"]}) == 3
+    assert sm.hybrid_attention_floor(QWEN) == 1
+    assert sm.hybrid_attention_floor({"hybrid_override_pattern": "MM-"}) == 1
+
+
+def test_smoke_layout_refuses_a_hybrid_cut_without_attention():
+    nano = json.loads((ROOT / "tests" / "data" / "prune_layers" / "nemotron_h_nano_4b.json").read_text())
+    floor = sm.hybrid_attention_floor(nano)
+    assert floor > 1
+    with pytest.raises(sm.SmokeError, match=f"keep at least --smoke-layers {floor}"):
+        sm.smoke_layout(nano, node(0), engine="miles", layers=floor - 1, tuning="lora")
+    try:
+        layout = sm.smoke_layout(nano, node(0), engine="miles", tuning="lora")
+    except sm.SmokeError as error:  # no cut fits: the search never went below the floor
+        assert "at most" in str(error)
+    else:
+        assert layout["layers"] >= floor
