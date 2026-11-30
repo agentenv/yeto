@@ -1597,3 +1597,22 @@ def test_the_unscheduled_timeout_releases_the_member_and_fails_the_pool(tmp_path
 def test_bad_unscheduled_knobs_are_refused(bad):
     with pytest.raises(ValueError, match="unscheduled"):
         el.ElasticConfig.from_dict(bad)
+
+
+def test_a_restored_pool_does_not_repeat_the_unscheduled_reports_already_sent(tmp_path):
+    """The report count is not in the state file (no state format change): a pool restored
+    mid-queue counts the reports already due as sent and goes on with the next interval."""
+    pool, events, t, _lines = _queued_pool(tmp_path, start_timeout_s=7200, unscheduled_alert_s=300)
+    for _ in range(11):  # reports at once, 300 s, 600 s
+        pool.tick()
+        t[0] += 60
+    before = len(_named(events, "member_unscheduled"))
+    assert "unscheduled_reports" not in pool.snapshot()["members"][0]
+    pool._unscheduled_reports.clear()  # what a restore leaves
+    pool.tick()  # 660 s: nothing new is due
+    t[0] += 60
+    assert len(_named(events, "member_unscheduled")) == before
+    while t[0] <= 1260:
+        pool.tick()
+        t[0] += 60
+    assert len(_named(events, "member_unscheduled")) == before + 1  # the next one, at 1200 s

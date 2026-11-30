@@ -154,7 +154,6 @@ class Member:
     unreachable_seen: float | None = None
     status_fail_since: float | None = None
     alerted: list[str] = field(default_factory=list)  # one-shot events already sent
-    unscheduled_reports: int = 0  # member_unscheduled events sent for the current wait
     predecessor_lost: bool = False  # the shard it continues has no live sampler to wait for
     predecessor_retired: bool = False  # at its start the pool had already retired that shard's sampler
     handed_off: bool = False  # a successor that continues this shard started (its sampler stops)
@@ -343,6 +342,9 @@ class IslandPool(PoolMoves):
     _executor: Any = None
     state_path: Path | None = None  # saved right after every order
     _recheck: set[str] = field(default_factory=set)  # restored STARTING members: probe before a new start
+    # member_unscheduled reports sent per ticket (not in the state file: a restored pool
+    # rebuilds the count from the time the member has waited, see _unscheduled)
+    _unscheduled_reports: dict[str, int] = field(default_factory=dict)
     # ``pool-scale``: the control file the running loop reads every tick (target, retire tickets)
     scale_path: Path | None = None
     scale_run: str | None = None  # the run id the scale file must carry (None: not checked)
@@ -2464,22 +2466,29 @@ class IslandPool(PoolMoves):
         released and the pool fails like :meth:`_fatal_start` (``failed``: run up stops the
         island instead of billing its trainer while the pool queues). True: ``m`` was retired."""
         cfg, waited = self.ecfg, now - m.created
+        first = float(cfg.unscheduled_alert_s)
+        sent = self._unscheduled_reports.get(m.ticket)
         if "unscheduled" not in m.alerted:
             m.alerted.append("unscheduled")
-            m.unscheduled_reports = 0
-        due = 0.0 if m.unscheduled_reports == 0 else float(cfg.unscheduled_alert_s) * 2 ** (m.unscheduled_reports - 1)
+            sent = 0
+        elif sent is None:  # reported before a pool restart: the reports already due count as sent
+            sent = 1
+            while waited >= first * 2 ** (sent - 1):
+                sent += 1
+        due = 0.0 if sent == 0 else first * 2 ** (sent - 1)
         if waited >= due:
-            m.unscheduled_reports += 1
+            sent += 1
             level = ("critical" if waited >= cfg.unscheduled_critical_s else
                      "warning" if waited >= cfg.unscheduled_warn_s else "info")
             self._event("member_unscheduled", ticket=m.ticket, account=m.account, shard=m.shard, detail=detail,
-                        waited_s=round(waited), level=level, report=m.unscheduled_reports)
+                        waited_s=round(waited), level=level, report=sent)
             if level != "info":
                 self.log(f"pool: {level.upper()}: {m.ticket} still waits to be scheduled after {waited:.0f} s"
                          f" ({detail})"[:300])
                 limit = cfg.unscheduled_critical_s if level == "critical" else cfg.unscheduled_warn_s
                 self._trip("pool.unscheduled_alert", round(waited), limit, "warn", state="warn",
                            detail=f"{m.ticket} unscheduled for {waited:.0f} s ({level})")
+        self._unscheduled_reports[m.ticket] = sent
         timeout = cfg.unscheduled_timeout_s
         if timeout is None or waited <= timeout:
             return False
