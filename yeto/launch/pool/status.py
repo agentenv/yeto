@@ -500,6 +500,28 @@ class Budget:
 
     spent_ucr: float = 0.0
     orders: int = 0
+    # tickets of earlier run ups' orders whose node was lost before its sampler was ever
+    # ready (:meth:`forgive_failed_orders`): not counted against max_orders any more
+    forgiven: list = field(default_factory=list)
+
+    @property
+    def counted_orders(self) -> int:
+        """The orders ``max_orders`` judges: every order but the :attr:`forgiven` ones."""
+        return max(0, self.orders - len(self.forgiven))
+
+    def forgive_failed_orders(self, members: Any) -> list[str]:
+        """A ``yeto run up`` restarting the pool: the orders of the earlier run ups whose
+        node ended (lost, evicted, start failed) before its sampler was ever ready got the
+        run no node, so they no longer count against ``max_orders`` (two failed run ups do
+        not refuse the third). Within one run up every order counts (a failure loop stays
+        bounded), an order a stop or a scale down ended counts, and spend is never
+        forgiven. Returns the tickets newly forgiven."""
+        new = [m.ticket for m in members
+               if getattr(m, "state", None) == "gone" and not getattr(m, "ever_ready", False)
+               and getattr(m, "end_reason", None) and m.end_reason != "scaled down"
+               and m.ticket not in self.forgiven]
+        self.forgiven.extend(new)
+        return new
 
     def charge(self, seconds: float, hourly_ucr: int) -> None:
         if seconds > 0:
@@ -516,9 +538,11 @@ class Budget:
         if billed_nodes >= cap_nodes:
             return Refusal(f"{billed_nodes} nodes billed, max_nodes {cap_nodes}", "pool.node_cap",
                            billed_nodes, cap_nodes)
-        if cfg.max_orders is not None and self.orders >= cfg.max_orders:
-            return Refusal(f"{self.orders} orders placed, max_orders {cfg.max_orders}", "pool.node_cap",
-                           self.orders, cfg.max_orders)
+        counted = self.counted_orders
+        if cfg.max_orders is not None and counted >= cfg.max_orders:
+            more = f" (+{len(self.forgiven)} forgiven: lost before ready in an earlier run up)" if self.forgiven else ""
+            return Refusal(f"{counted} orders placed{more}, max_orders {cfg.max_orders}", "pool.node_cap",
+                           counted, cfg.max_orders)
         if cfg.max_run_spend_ucr is not None and self.spent_ucr + hourly_ucr > cfg.max_run_spend_ucr:
             return Refusal(f"spend {self.spent_ucr:.0f} + one node hour {hourly_ucr} > "
                            f"max_run_spend_ucr {cfg.max_run_spend_ucr}", "pool.spend_cap",

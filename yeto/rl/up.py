@@ -2781,14 +2781,24 @@ class Run:
                 "wait for samples that never come. Run `yeto run down --config <run.json>` first (it waits "
                 "for the release), then `yeto run up` again")
         budget = getattr(pool, "budget", None)
+        forgiven: list[str] = []
+        if budget is not None and hasattr(budget, "forgive_failed_orders"):  # on a copy: a refusal changes nothing
+            budget = copy.deepcopy(budget)
+            forgiven = budget.forgive_failed_orders(pool.members)
+        if forgiven:
+            _log(f"pool {name}: {len(forgiven)} order(s) of an earlier run up lost their node before the sampler "
+                 f"was ever ready ({', '.join(forgiven)}): not counted against elastic.max_orders any more")
         refused = None if budget is None else budget.refusal(pool.ecfg, billed_nodes=0, target=pool.config.target,
                                                             hourly_ucr=pool.config.hourly())
         if refused:
             raise RunUpRefused(
                 f"pool {name} would refuse every order: {refused}. elastic.max_orders and "
                 "elastic.max_run_spend_ucr / max_run_spend_usd count over the WHOLE run (every earlier run up "
-                "included), so a restarted run starts at the totals it already reached. Raise the limit in the "
+                "included, but for max_orders the orders lost before their sampler was ever ready), so a "
+                "restarted run starts at the totals it already reached. Raise the limit in the "
                 "pool config (or start a new run name), then `yeto run up` again")
+        if forgiven:
+            pool.budget = budget
         _log(f"pool {name}: its state says stopped ({pool.stopped}) by an earlier stop of this run and no "
              "member is live: this run up drives it again")
         pool.stopped = None

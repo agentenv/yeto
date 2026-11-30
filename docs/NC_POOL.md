@@ -226,7 +226,7 @@ idempotent and exit 0; a non-zero exit fails the node start.
 |---|---|---|
 | `max_run_spend_ucr` | Cap on the run's estimated spend; no order is placed past it. Set it. | none (no cap) |
 | `max_nodes` | Most billed nodes at once. | `2 x target` (in practice at most one per account) |
-| `max_orders` | Most orders over the whole run. | none |
+| `max_orders` | Most orders over the whole run (a restarting `yeto run up` stops counting the earlier run ups' orders whose node was lost before its sampler was ever ready). | none |
 | `unreachable_grace_s` | How long probes must fail before a node counts as lost. Shorter failures count as network blips. | `300` |
 | `fence_alert_failures`, `fence_alert_s` | A shard fence that fails is tried again every tick. After this many failures, or this long without success, the pool sends `fence_stuck` once and keeps trying. | `5`, `600` |
 | `fence_order_ahead_s`, `fence_blocked_hold_s` | While a shard's fence is owed, a node to continue the shard is ordered only in the first `fence_order_ahead_s` of the failure. A granted node whose start the fence holds back is released after `fence_blocked_hold_s` (`fence_blocked_node_released`) and ordered again once the fence succeeded. | `300`, `1800` |

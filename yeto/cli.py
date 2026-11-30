@@ -2393,6 +2393,100 @@ def run_nodes_by_cluster(meta: dict) -> dict[str, int]:
         return {}
 
 
+def _ssh_trainer_islands(meta: dict) -> dict[str, list]:
+    """``{cluster: trainer nodes}`` of the recorded run's ``ssh:`` trainer islands (an RL
+    run with ``--rl-node-inventory``, not a sampler run): the inventory's trainer nodes,
+    every one of which ``yeto down`` asks (a launch that failed early recorded no node
+    choice). {} for anything else or an unreadable record."""
+    args = meta.get("args") or {}
+    gpu, prefix, inventory = args.get("gpu"), args.get("cluster_prefix") or meta.get("name"), \
+        args.get("rl_node_inventory")
+    if not gpu or not prefix or not inventory or args.get("training_mode") != "rl" \
+            or args.get("rl_sample_role") == "sampler":
+        return {}
+    try:
+        from .gpu_spec import parse_gpu_spec
+        from .launch.node_inventory import island_nodes, load_inventory
+        from .launch.sky_ops import learner_cluster_names
+
+        specs = parse_gpu_spec(gpu)
+        if not any(spec.cloud == "ssh" for spec in specs):
+            return {}
+        nodes = island_nodes(list(load_inventory(inventory)), "trainer")
+        return {name: nodes for name, spec in zip(learner_cluster_names(prefix, specs), specs)
+                if spec.cloud == "ssh" and nodes}
+    except Exception as e:  # noqa: BLE001 - best effort: the cluster takes the sky route
+        print(f"[yeto] could not read the ssh: trainer nodes of the run ({e})", file=sys.stderr)
+        return {}
+
+
+def ssh_island_stop_script(run_id: str, island: str, grace_s: int = 30) -> str:
+    """Stop and verify, on one node, every incarnation of an ``ssh:`` trainer island:
+    its docker containers (``yeto-<run>-<island>-i*``) are removed and the process group
+    of each incarnation state dir's pid file is TERMed, then KILLed; exit 0 only when no
+    container and no process group of the island is left."""
+    import re
+    import shlex
+
+    from .launch.node_lease import TRAINER_STATE_DIR
+    from .launch.ssh_trainer_island import container_name
+
+    prefix = container_name(run_id, island, 0, 0)[: -len("-i0-n0")] + "-i"
+    filt = shlex.quote(f"name=^{re.escape(prefix)}")
+    base = f'"$HOME"/{shlex.quote(TRAINER_STATE_DIR)}/{shlex.quote(run_id)}'
+    g = int(grace_s)
+    return (
+        "left=0\n"
+        "if command -v docker >/dev/null 2>&1; then\n"
+        f"  for c in $(docker ps -aq --filter {filt}); do docker rm -f \"$c\" >/dev/null 2>&1 || true; done\n"
+        f"  for _ in $(seq {g}); do [ -z \"$(docker ps -aq --filter {filt})\" ] && break; sleep 1; done\n"
+        f"  if [ -n \"$(docker ps -aq --filter {filt})\" ]; then echo \"[yeto] container(s) of {island} left\" >&2; left=1; fi\n"
+        "fi\n"
+        f"for d in {base}/{shlex.quote(island)}-i*; do\n"
+        "  [ -d \"$d\" ] || continue\n"
+        "  pid=$(cat \"$d/pgid\" 2>/dev/null) || continue\n"
+        "  [ -n \"$pid\" ] || continue\n"
+        "  kill -TERM -- -$pid 2>/dev/null || continue\n"
+        f"  for _ in $(seq {g}); do kill -0 -- -$pid 2>/dev/null || break; sleep 1; done\n"
+        "  kill -KILL -- -$pid 2>/dev/null || true\n"
+        "  sleep 1\n"
+        "  if kill -0 -- -$pid 2>/dev/null; then echo \"[yeto] process group $pid in $d left\" >&2; left=1; fi\n"
+        "done\n"
+        "exit $left\n"
+    )
+
+
+def _ssh_ops():
+    """The SSH calls of :func:`_ssh_island_down_and_verify` (patched in tests)."""
+    from .launch.ssh_trainer_island import SshOps
+
+    return SshOps()
+
+
+def _ssh_island_down_and_verify(meta: dict, cluster: str, nodes: list) -> bool:
+    """Stop an ``ssh:`` trainer island on each of ``nodes`` and confirm it per node
+    (:func:`ssh_island_stop_script`). True only when every node answered exit 0; an
+    unreachable node or anything left on one is named and leaves it unconfirmed."""
+    run_id = (meta.get("args") or {}).get("cluster_prefix") or meta.get("name")
+    ops, script, bad = _ssh_ops(), ssh_island_stop_script(str(run_id), cluster), []
+    for node in nodes:
+        try:
+            done = ops.run(node, script, timeout=120.0)
+            rc, why = done.returncode, (done.stderr or "").strip()[-200:]
+        except Exception as e:  # noqa: BLE001 - reported; the island stays unconfirmed
+            rc, why = None, f"{type(e).__name__}: {e}"
+        if rc == 0:
+            print(f"[yeto] {cluster}: node {node.name} confirmed: no container or process of the island")
+        else:
+            bad.append(node.name)
+            print(f"[yeto] {cluster}: node {node.name} NOT confirmed (rc {rc}){': ' + why if why else ''}",
+                  file=sys.stderr)
+    if bad:
+        print(f"[yeto] {cluster}: unconfirmed ssh node(s) {', '.join(bad)}; rerun `yeto down` once they "
+              "answer over ssh", file=sys.stderr)
+    return not bad
+
+
 def _modal_app_stopped(run_name: str) -> tuple[bool, str]:
     """Confirm the run's Modal app is stopped with no running task (patched
     out in tests). Returns (confirmed, detail)."""
@@ -2539,8 +2633,19 @@ def _cmd_down_clusters(args) -> int:
     ssh_names = [c for c in clusters if (runs.run_dir(name) / RESIDENT_DIR / f"{c}-jobs.json").exists()]
     for c in ssh_names:
         print(f"[yeto] {c}: resident ssh: island, stopped on its nodes through the resource ledger")
-    local_names = [c for c in clusters if c not in modal_names and c not in on_head and c not in ssh_names]
+    # an ssh: trainer island whose launch failed before it wrote a journal (e.g. the node
+    # preflight lost ssh): no sky cluster either; confirmed per node over ssh instead
+    ssh_unjournaled = {c: n for c, n in _ssh_trainer_islands(meta).items()
+                       if c in clusters and c not in ssh_names and c not in modal_names and c not in on_head}
+    local_names = [c for c in clusters if c not in modal_names and c not in on_head and c not in ssh_names
+                   and c not in ssh_unjournaled]
     unconfirmed: list[str] = []
+    for c, nodes in ssh_unjournaled.items():
+        if _ssh_island_down_and_verify(meta, c, nodes):
+            print(f"[yeto] {c}: down (confirmed on each of its {len(nodes)} ssh node(s))")
+        else:
+            print(f"[yeto] {c}: not confirmed down", file=sys.stderr)
+            unconfirmed.append(c)
 
     if modal_names:
         _modal_stop_app(name)
