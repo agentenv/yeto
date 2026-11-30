@@ -24,12 +24,14 @@ import logging
 import os
 import random
 import re
+import secrets
 import threading
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from yeto.rl.agentic import AgentTask, HarnessConfigError, TrialVerdict
 from yeto.rl.agentic.trust import check_agent_env, task_dir
@@ -54,6 +56,14 @@ CUSTOM_PROVIDERS: Mapping[str, str] = {
     # Harbor's docker environment on the daemon of DOCKER_HOST (another host)
     "remote-docker": "yeto.rl.harness.harbor.remote_docker_env:RemoteDockerEnvironment",
 }
+
+# Per-trial compose interpolation (``${FLAG}`` in the task compose file).
+# Harbor's ``DockerEnvironment._compose_env_vars`` reads ``os.environ`` plus the
+# task/persistent env, and that persistent env is copied into the main service.
+# A sampler runs many trials in one process, so FLAG cannot live in either.
+# ``RemoteDockerEnvironment`` copies this mapping into the compose CLI env only.
+# Harbor's plain ``docker`` provider ignores the kwarg and needs the same hook.
+COMPOSE_INTERPOLATION_ENV = "compose_interpolation_env"
 
 # A deployment's own sandbox implementations: ``{"name": "module:Class"}``
 # (a Harbor ``BaseEnvironment`` subclass).  A task names the provider by its
@@ -169,6 +179,59 @@ def setup_retries_from_env() -> int:
     return int(breaker_settings.setting("harness.setup_retries.max_n"))
 
 
+def model_allowed_hosts(endpoint: str) -> list[str]:
+    """The model endpoint's hostname, for ``AgentConfig.extra_allowed_hosts``.
+
+    One host, not the internet and not ``host:port``. Pinned Harbor's
+    ``normalize_allowed_hosts`` rejects ports ("not URLs, ports, or paths").
+    """
+    from harbor.models.task.config import normalize_allowed_hosts
+
+    host = urlparse(endpoint).hostname
+    if not host:
+        raise HarnessConfigError(f"model endpoint {endpoint!r} has no host to allow")
+    try:
+        return normalize_allowed_hosts([host])
+    except ValueError as exc:
+        raise HarnessConfigError(f"model endpoint {endpoint!r} is not an allowlist host ({exc})") from exc
+
+
+def bind_trial_runtime(config: Any, endpoint: str) -> str | None:
+    """Hostname allowlist and verifier ``FLAG`` after whichever builder ran.
+
+    Miles' built-in ``docker`` builder is not :func:`build_trial_config`, so
+    :meth:`HarborHarness.run` calls this on the returned config. Dict fakes
+    used by CPU tests have no ``agent`` / ``verifier`` and are left alone.
+
+    Returns the FLAG to publish for compose interpolation, or ``None``.
+    Does not write ``os.environ`` or ``EnvironmentConfig.env``.
+    """
+    agent = getattr(config, "agent", None)
+    if agent is not None and hasattr(agent, "extra_allowed_hosts"):
+        agent.extra_allowed_hosts = model_allowed_hosts(endpoint)
+    verifier = getattr(config, "verifier", None)
+    if verifier is None or not hasattr(verifier, "env"):
+        return None
+    env = dict(verifier.env or {})
+    flag = str(env.get("FLAG") or secrets.token_hex(16))
+    if env.get("FLAG") != flag:
+        verifier.env = {**env, "FLAG": flag}
+    return flag
+
+
+def _compose_interpolation_env(env_kwargs: dict[str, Any], flag: str) -> None:
+    """Put ``FLAG`` on the compose-only kwargs slot, not the container env."""
+    raw = env_kwargs.get(COMPOSE_INTERPOLATION_ENV)
+    if raw is None:
+        slot: dict[str, str] = {}
+    elif isinstance(raw, Mapping):
+        slot = {str(key): str(value) for key, value in raw.items()}
+    else:
+        raise HarnessConfigError(f"{COMPOSE_INTERPOLATION_ENV} must be a mapping")
+    slot["FLAG"] = flag
+    env_kwargs[COMPOSE_INTERPOLATION_ENV] = slot
+
+
 def agent_env(agent: str, endpoint: str) -> dict[str, str]:
     """Environment that points an installed agent at ``endpoint`` (OpenAI base URL).
 
@@ -191,9 +254,18 @@ def build_trial_config(task: AgentTask, endpoint: str, settings: HarborSettings)
 
     verl uses it for every provider; Miles uses it for :data:`CUSTOM_PROVIDERS`
     (the Miles example only accepts Harbor's built-in ``EnvironmentType``).
+
+    Each trial gets a new ``FLAG`` (``secrets.token_hex(16)``). The verifier
+    receives that literal in ``TrialConfig.verifier.env`` (verifier exec only).
+    Docker compose interpolation receives it through
+    :data:`COMPOSE_INTERPOLATION_ENV` on ``docker`` and ``remote-docker``.
+    It is not placed in the agent env or ``EnvironmentConfig.env``: those are
+    copied into the main container.
     """
     from harbor.models.environment_type import EnvironmentType
-    from harbor.models.trial.config import AgentConfig, EnvironmentConfig, TaskConfig, TrialConfig
+    from harbor.models.trial.config import (
+        AgentConfig, EnvironmentConfig, TaskConfig, TrialConfig, VerifierConfig,
+    )
 
     try:
         path = task_dir(settings.tasks_dir, task)
@@ -219,6 +291,7 @@ def build_trial_config(task: AgentTask, endpoint: str, settings: HarborSettings)
         name=task.agent,
         model_name=f"{model_provider}/{task.model_name}",
         override_timeout_sec=task.budget.agent_timeout_s,
+        extra_allowed_hosts=model_allowed_hosts(endpoint),
         env=agent_env(task.agent, endpoint),
         kwargs=kwargs,
     )
@@ -230,10 +303,16 @@ def build_trial_config(task: AgentTask, endpoint: str, settings: HarborSettings)
     ttl_s = sandbox_ttl_s(task.provider, task.budget.wall_clock_s, settings)
     if ttl_s is not None and "ttl_s" not in env_kwargs:
         env_kwargs["ttl_s"] = ttl_s
+    flag = secrets.token_hex(16)
+    # Shallow-copy the operator slot before writing FLAG: provider_kwargs is
+    # shared by every trial in the process.
+    if task.provider == "docker" or import_path == CUSTOM_PROVIDERS["remote-docker"]:
+        _compose_interpolation_env(env_kwargs, flag)
     return TrialConfig(
         task=TaskConfig(path=path),
         agent=agent,
         environment=EnvironmentConfig(**env_target, delete=True, kwargs=env_kwargs),
+        verifier=VerifierConfig(env={"FLAG": flag}),
         trials_dir=settings.trials_dir,
         timeout_multiplier=settings.timeout_multiplier,
     )
@@ -403,16 +482,22 @@ class HarborHarness:
             check_image_at_start()  # the image's Harbor layer must match docker/harbor-layer
             from harbor.trial.trial import Trial
 
+            from .verifier_workspace import install_verifier_workspace_hook
+
+            install_verifier_workspace_hook()
             self._trial_cls = Trial
         return self._trial_cls
 
-    async def _create_and_run(self, slots: Any, config: Any) -> tuple[Any, Any]:
-        if slots is None:
-            trial = await self._trial().create(config)
-            return trial, await trial.run()
-        async with slots.slot():  # held from create to teardown (.capacity)
-            trial = await self._trial().create(config)
-            return trial, await trial.run()
+    async def _create_and_run(self, slots: Any, config: Any, flag: str | None) -> tuple[Any, Any]:
+        from .compose_flag import compose_flag
+
+        with compose_flag(flag):
+            if slots is None:
+                trial = await self._trial().create(config)
+                return trial, await trial.run()
+            async with slots.slot():  # held from create to teardown (.capacity)
+                trial = await self._trial().create(config)
+                return trial, await trial.run()
 
     async def run(self, task: AgentTask, endpoint: str) -> TrialVerdict:
         retried: list[str] = []
@@ -421,8 +506,9 @@ class HarborHarness:
         slots = None if provider is None else (self._limits or process_limits()).slots(provider)
         while True:
             config = self._build_config(task, endpoint)  # config errors raise: they fail every sample
+            flag = bind_trial_runtime(config, endpoint)
             # Trial.run stops its environment on cancellation (the outer wall-clock cap).
-            trial, result = await self._create_and_run(slots, config)
+            trial, result = await self._create_and_run(slots, config, flag)
             failure = retryable_setup_failure(result)
             if failure is None or attempt >= self._setup_retries:
                 break
