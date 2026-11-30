@@ -1,0 +1,330 @@
+{
+ "_comment": "LoRA targets of the models yeto trains, recorded on origin/main d2833488d before the Nemotron-H fix (tests/test_rl_nemotron_h_lora_targets.py regenerates the same rows).",
+ "_peft": "0.19.1",
+ "_transformers": "5.13.0",
+ "rows": {
+  "deepseek_v3/all-linear/learner": "all-linear",
+  "deepseek_v3/all-linear/routed=False": {
+   "error": "ValueError"
+  },
+  "deepseek_v3/all-linear/routed=True": {
+   "hash": "a70494e1d01b493d",
+   "leaves": {
+    "down_proj": 6,
+    "gate_proj": 6,
+    "kv_a_proj_with_mqa": 2,
+    "kv_b_proj": 2,
+    "o_proj": 2,
+    "q_a_proj": 2,
+    "q_b_proj": 2,
+    "up_proj": 6
+   },
+   "n": 56
+  },
+  "deepseek_v3/all-linear/target": "all-linear",
+  "deepseek_v3/attention/learner": ".*\\.(q_proj|k_proj|v_proj|o_proj|qkv_proj|out_proj|q_a_proj|q_b_proj|kv_a_proj_with_mqa|kv_b_proj)$",
+  "deepseek_v3/attention/routed=False": {
+   "hash": "0396df00ddcc80e5",
+   "leaves": {
+    "kv_a_proj_with_mqa": 2,
+    "kv_b_proj": 2,
+    "o_proj": 2,
+    "q_a_proj": 2,
+    "q_b_proj": 2
+   },
+   "n": 20
+  },
+  "deepseek_v3/attention/routed=True": {
+   "hash": "0396df00ddcc80e5",
+   "leaves": {
+    "kv_a_proj_with_mqa": 2,
+    "kv_b_proj": 2,
+    "o_proj": 2,
+    "q_a_proj": 2,
+    "q_b_proj": 2
+   },
+   "n": 20
+  },
+  "deepseek_v3/attention/target": ".*\\.(q_proj|k_proj|v_proj|o_proj|qkv_proj|out_proj|q_a_proj|q_b_proj|kv_a_proj_with_mqa|kv_b_proj)$",
+  "deepseek_v3/auto/learner": ".*\\.(q_proj|k_proj|v_proj|o_proj|qkv_proj|out_proj|q_a_proj|q_b_proj|kv_a_proj_with_mqa|kv_b_proj)$",
+  "deepseek_v3/auto/routed=False": {
+   "hash": "0396df00ddcc80e5",
+   "leaves": {
+    "kv_a_proj_with_mqa": 2,
+    "kv_b_proj": 2,
+    "o_proj": 2,
+    "q_a_proj": 2,
+    "q_b_proj": 2
+   },
+   "n": 20
+  },
+  "deepseek_v3/auto/routed=True": {
+   "hash": "0396df00ddcc80e5",
+   "leaves": {
+    "kv_a_proj_with_mqa": 2,
+    "kv_b_proj": 2,
+    "o_proj": 2,
+    "q_a_proj": 2,
+    "q_b_proj": 2
+   },
+   "n": 20
+  },
+  "deepseek_v3/auto/target": ".*\\.(q_proj|k_proj|v_proj|o_proj|qkv_proj|out_proj|q_a_proj|q_b_proj|kv_a_proj_with_mqa|kv_b_proj)$",
+  "deepseek_v41": {
+   "all-linear": [
+    "attn",
+    "mlp"
+   ],
+   "attention": [
+    "attn"
+   ],
+   "auto": [
+    "attn"
+   ]
+  },
+  "flash_next": [
+   "down_proj",
+   "gate_proj",
+   "gate_up_proj",
+   "in_proj_a",
+   "in_proj_b",
+   "in_proj_qkv",
+   "in_proj_z",
+   "k_proj",
+   "o_proj",
+   "out_proj",
+   "q_proj",
+   "up_proj",
+   "v_proj"
+  ],
+  "kimi_k31": {
+   "all-linear": [
+    "all-linear"
+   ],
+   "attention": [
+    "attn"
+   ],
+   "auto": [
+    "attn"
+   ]
+  },
+  "llama/all-linear/learner": "all-linear",
+  "llama/all-linear/routed=False": {
+   "hash": "57a15e4efd8560c8",
+   "leaves": {
+    "down_proj": 2,
+    "gate_proj": 2,
+    "k_proj": 2,
+    "o_proj": 2,
+    "q_proj": 2,
+    "up_proj": 2,
+    "v_proj": 2
+   },
+   "n": 28
+  },
+  "llama/all-linear/routed=True": {
+   "hash": "57a15e4efd8560c8",
+   "leaves": {
+    "down_proj": 2,
+    "gate_proj": 2,
+    "k_proj": 2,
+    "o_proj": 2,
+    "q_proj": 2,
+    "up_proj": 2,
+    "v_proj": 2
+   },
+   "n": 28
+  },
+  "llama/all-linear/target": "all-linear",
+  "llama/attention/learner": ".*\\.(q_proj|k_proj|v_proj|o_proj|qkv_proj|out_proj|q_a_proj|q_b_proj|kv_a_proj_with_mqa|kv_b_proj)$",
+  "llama/attention/routed=False": {
+   "hash": "2c0a11442cb8de2b",
+   "leaves": {
+    "k_proj": 2,
+    "o_proj": 2,
+    "q_proj": 2,
+    "v_proj": 2
+   },
+   "n": 16
+  },
+  "llama/attention/routed=True": {
+   "hash": "2c0a11442cb8de2b",
+   "leaves": {
+    "k_proj": 2,
+    "o_proj": 2,
+    "q_proj": 2,
+    "v_proj": 2
+   },
+   "n": 16
+  },
+  "llama/attention/target": ".*\\.(q_proj|k_proj|v_proj|o_proj|qkv_proj|out_proj|q_a_proj|q_b_proj|kv_a_proj_with_mqa|kv_b_proj)$",
+  "llama/auto/learner": "all-linear",
+  "llama/auto/routed=False": {
+   "hash": "57a15e4efd8560c8",
+   "leaves": {
+    "down_proj": 2,
+    "gate_proj": 2,
+    "k_proj": 2,
+    "o_proj": 2,
+    "q_proj": 2,
+    "up_proj": 2,
+    "v_proj": 2
+   },
+   "n": 28
+  },
+  "llama/auto/routed=True": {
+   "hash": "57a15e4efd8560c8",
+   "leaves": {
+    "down_proj": 2,
+    "gate_proj": 2,
+    "k_proj": 2,
+    "o_proj": 2,
+    "q_proj": 2,
+    "up_proj": 2,
+    "v_proj": 2
+   },
+   "n": 28
+  },
+  "llama/auto/target": "all-linear",
+  "qwen3/all-linear/learner": "all-linear",
+  "qwen3/all-linear/routed=False": {
+   "hash": "57a15e4efd8560c8",
+   "leaves": {
+    "down_proj": 2,
+    "gate_proj": 2,
+    "k_proj": 2,
+    "o_proj": 2,
+    "q_proj": 2,
+    "up_proj": 2,
+    "v_proj": 2
+   },
+   "n": 28
+  },
+  "qwen3/all-linear/routed=True": {
+   "hash": "57a15e4efd8560c8",
+   "leaves": {
+    "down_proj": 2,
+    "gate_proj": 2,
+    "k_proj": 2,
+    "o_proj": 2,
+    "q_proj": 2,
+    "up_proj": 2,
+    "v_proj": 2
+   },
+   "n": 28
+  },
+  "qwen3/all-linear/target": "all-linear",
+  "qwen3/attention/learner": ".*\\.(q_proj|k_proj|v_proj|o_proj|qkv_proj|out_proj|q_a_proj|q_b_proj|kv_a_proj_with_mqa|kv_b_proj)$",
+  "qwen3/attention/routed=False": {
+   "hash": "2c0a11442cb8de2b",
+   "leaves": {
+    "k_proj": 2,
+    "o_proj": 2,
+    "q_proj": 2,
+    "v_proj": 2
+   },
+   "n": 16
+  },
+  "qwen3/attention/routed=True": {
+   "hash": "2c0a11442cb8de2b",
+   "leaves": {
+    "k_proj": 2,
+    "o_proj": 2,
+    "q_proj": 2,
+    "v_proj": 2
+   },
+   "n": 16
+  },
+  "qwen3/attention/target": ".*\\.(q_proj|k_proj|v_proj|o_proj|qkv_proj|out_proj|q_a_proj|q_b_proj|kv_a_proj_with_mqa|kv_b_proj)$",
+  "qwen3/auto/learner": "all-linear",
+  "qwen3/auto/routed=False": {
+   "hash": "57a15e4efd8560c8",
+   "leaves": {
+    "down_proj": 2,
+    "gate_proj": 2,
+    "k_proj": 2,
+    "o_proj": 2,
+    "q_proj": 2,
+    "up_proj": 2,
+    "v_proj": 2
+   },
+   "n": 28
+  },
+  "qwen3/auto/routed=True": {
+   "hash": "57a15e4efd8560c8",
+   "leaves": {
+    "down_proj": 2,
+    "gate_proj": 2,
+    "k_proj": 2,
+    "o_proj": 2,
+    "q_proj": 2,
+    "up_proj": 2,
+    "v_proj": 2
+   },
+   "n": 28
+  },
+  "qwen3/auto/target": "all-linear",
+  "qwen3_moe/all-linear/learner": "all-linear",
+  "qwen3_moe/all-linear/routed=False": {
+   "error": "ValueError"
+  },
+  "qwen3_moe/all-linear/routed=True": {
+   "hash": "cf14f28c78e6fef6",
+   "leaves": {
+    "down_proj": 8,
+    "gate_proj": 8,
+    "k_proj": 2,
+    "o_proj": 2,
+    "q_proj": 2,
+    "up_proj": 8,
+    "v_proj": 2
+   },
+   "n": 64
+  },
+  "qwen3_moe/all-linear/target": "all-linear",
+  "qwen3_moe/attention/learner": ".*\\.(q_proj|k_proj|v_proj|o_proj|qkv_proj|out_proj|q_a_proj|q_b_proj|kv_a_proj_with_mqa|kv_b_proj)$",
+  "qwen3_moe/attention/routed=False": {
+   "hash": "2c0a11442cb8de2b",
+   "leaves": {
+    "k_proj": 2,
+    "o_proj": 2,
+    "q_proj": 2,
+    "v_proj": 2
+   },
+   "n": 16
+  },
+  "qwen3_moe/attention/routed=True": {
+   "hash": "2c0a11442cb8de2b",
+   "leaves": {
+    "k_proj": 2,
+    "o_proj": 2,
+    "q_proj": 2,
+    "v_proj": 2
+   },
+   "n": 16
+  },
+  "qwen3_moe/attention/target": ".*\\.(q_proj|k_proj|v_proj|o_proj|qkv_proj|out_proj|q_a_proj|q_b_proj|kv_a_proj_with_mqa|kv_b_proj)$",
+  "qwen3_moe/auto/learner": ".*\\.(q_proj|k_proj|v_proj|o_proj|qkv_proj|out_proj|q_a_proj|q_b_proj|kv_a_proj_with_mqa|kv_b_proj)$",
+  "qwen3_moe/auto/routed=False": {
+   "hash": "2c0a11442cb8de2b",
+   "leaves": {
+    "k_proj": 2,
+    "o_proj": 2,
+    "q_proj": 2,
+    "v_proj": 2
+   },
+   "n": 16
+  },
+  "qwen3_moe/auto/routed=True": {
+   "hash": "2c0a11442cb8de2b",
+   "leaves": {
+    "k_proj": 2,
+    "o_proj": 2,
+    "q_proj": 2,
+    "v_proj": 2
+   },
+   "n": 16
+  },
+  "qwen3_moe/auto/target": ".*\\.(q_proj|k_proj|v_proj|o_proj|qkv_proj|out_proj|q_a_proj|q_b_proj|kv_a_proj_with_mqa|kv_b_proj)$"
+ }
+}
