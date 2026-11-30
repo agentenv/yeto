@@ -261,10 +261,15 @@ def smoke_layout(config: Mapping[str, Any], node: Node, *, engine: str | None,
     if tuning is not None and tuning not in recipe.tunings:
         raise SmokeError(f"--tuning {tuning}: the recipe {recipe.name} has tunings {list(recipe.tunings)}")
     tuning = tuning or rec.trainer_parallel.get("tuning") or recipe.tunings[0]
-    candidates = [int(layers)] if layers else list(range(min(MAX_LAYERS, full.layers), 0, -1))
+    floor = hybrid_attention_floor(config)
+    candidates = [int(layers)] if layers else list(range(min(MAX_LAYERS, full.layers), floor - 1, -1))
     for n in candidates:
         if n < 1 or n > full.layers:
             raise SmokeError(f"--smoke-layers {n}: the model has {full.layers} layers")
+        if n < floor:  # the prune step would refuse this cut on the node (scripts/prune_layers.py)
+            raise SmokeError(f"--smoke-layers {n}: the first {n} layers of this hybrid model have no attention "
+                             f"layer (the first is layer {floor - 1}, 0-based): a hybrid cut needs one; "
+                             f"keep at least --smoke-layers {floor}")
         facts = facts_from_config(cut_config(config, n))
         plan = plan_trainer(facts, hw, recipe, tuning)
         if plan.get("fits"):  # max_nodes 1: a fitting world is one node
@@ -277,6 +282,20 @@ def smoke_layout(config: Mapping[str, Any], node: Node, *, engine: str | None,
                     "plan": cut.trainer_parallel, "flags": flags, "unresolved": unresolved, "tuning": tuning}
     raise SmokeError(f"no cut of at most {candidates[0]} layers fits one {node.cards_per_node} x {node.card} node "
                      f"in the registry's sizing (tuning {tuning})")
+
+
+def hybrid_attention_floor(config: Mapping[str, Any]) -> int:
+    """The fewest layers a cut of a hybrid (Mamba) model may keep: one past its first
+    softmax attention layer, the rule ``scripts/prune_layers.py`` applies on the node
+    (1 for a model without a hybrid pattern or without attention layers)."""
+    from ..rl.hybrid_params import HybridParamError, hybrid_pattern  # noqa: PLC0415
+
+    try:
+        pattern = hybrid_pattern(config)
+    except (HybridParamError, AttributeError, TypeError):
+        return 1
+    first = pattern.find("*")
+    return first + 1 if first >= 0 else 1
 
 
 def inventory_entry(node: Node, **over: Any) -> dict[str, Any]:

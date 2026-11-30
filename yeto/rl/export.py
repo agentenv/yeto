@@ -33,6 +33,11 @@ def _rl_model_factory(config):
 
     import transformers
 
+    if type(config).__module__.startswith("transformers_modules."):
+        # a remote-code config (the checkpoint's auto_map) builds the remote model: a native
+        # class of the same architecture name may read the config differently (Nemotron-3
+        # Nano's remote layers_block_type "mamba" is no native NemotronH mixer: KeyError)
+        return transformers.AutoModelForCausalLM
     for architecture in getattr(config, "architectures", None) or ():
         factory = getattr(transformers, architecture, None)
         if factory is not None:

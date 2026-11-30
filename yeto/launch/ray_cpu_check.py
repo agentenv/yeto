@@ -17,7 +17,8 @@ What a Miles island holds (Miles ``miles/ray/specs``, ``miles/ray/placement_grou
 * outside it, on the island Ray: the TrainerController, the RolloutExecutor and the
   InferenceController (1 CPU each, :data:`CONTROLLER_CPUS`), plus the SGLang router
   (0.2, :data:`ROUTER_CPUS`) when the island starts engines (every form but the
-  trainer-only one, Miles' debug train-only mode).
+  trainer-only one, Miles' debug train-only mode; image adopt's rollout-dump replay
+  smoke is that mode whatever its placement).
 
 The island's Ray is started with one CPU slot per vCPU of each node (a Miles island's
 ``ray start`` passes no ``--num-cpus``), so :func:`shortfall` compares the sum of the
@@ -46,6 +47,8 @@ PLACEMENT_CPUS_PER_GPU = 1.0
 
 COLOCATED, TRAINER_ONLY, FIXED_PARTITION = "colocated", "trainer-only", "fixed-partition"
 CHECK_NAME = "ray_cpus"
+# images.TEST_REPLAY_ENV: image adopt's rollout-dump replay (yeto.rl.adapters.miles.config.TEST_DEBUG_ROLLOUT_ENV)
+TEST_REPLAY_ENV = "YETO_TEST_MILES_LOAD_DEBUG_ROLLOUT_DATA"
 
 
 @dataclass(frozen=True)
@@ -82,6 +85,8 @@ def island_form(args: Any, gpus: int | None = None) -> str | None:
 
     if getattr(_rl_backend_module(args, "launch_flags"), "ISLAND_RAY_MIN_CPUS", None):
         return None  # verl: its own Ray CPU floor and check (rl_island_task.island_ray_min_cpus)
+    if _replays_dumps(args):
+        return TRAINER_ONLY  # image adopt's trainer smoke: Miles debug_train_only, no engine, no router
     role = str(getattr(args, "rl_sample_role", None) or "both")
     rollout = getattr(args, "rollout_num_gpus", None) or 0
     placement = str(getattr(args, "rl_placement", None) or "colocated")
@@ -96,6 +101,20 @@ def island_form(args: Any, gpus: int | None = None) -> str | None:
     if rollout or placement == "fixed-partition":
         return FIXED_PARTITION
     return COLOCATED
+
+
+def _replays_dumps(args: Any) -> bool:
+    """Whether the launch replays rollout dumps (``images.trainer_only_replay``: image
+    adopt's trainer smoke). Its island runs Miles' debug train-only mode whatever the
+    placement says: no engine and no router (a 1-card LoRA smoke on a 4-vCPU g5.xlarge
+    trained, checkpointed and resumed in own-cluster rehearsal phase F). Reads the
+    island env itself: ``images`` imports this module, so it cannot import ``images``."""
+    from .modal_islands import parse_island_env
+
+    try:
+        return bool(parse_island_env(args).get(TEST_REPLAY_ENV))
+    except (AttributeError, TypeError, ValueError):
+        return False
 
 
 def _island_gpus(args: Any) -> int | None:

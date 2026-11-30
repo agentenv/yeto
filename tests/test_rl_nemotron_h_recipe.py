@@ -105,10 +105,11 @@ def test_train_flags_follow_the_measured_recipe():
     flags = _train_flags()
     assert flags == ["--recompute-granularity", "selective", "--recompute-modules", "moe", "layernorm",
                      "--use-dynamic-batch-size", "--max-tokens-per-gpu", "8192",
-                     "--moe-token-dispatcher-type", "alltoall", "--moe-permute-fusion"]
+                     "--moe-token-dispatcher-type", "alltoall", "--moe-permute-fusion",
+                     "--no-bias-swiglu-fusion"]
     deepep = _train_flags(deepep=True)
-    assert deepep[-5:] == ["--moe-token-dispatcher-type", "flex", "--moe-flex-dispatcher-backend", "deepep",
-                           "--moe-permute-fusion"]
+    assert deepep[-6:] == ["--moe-token-dispatcher-type", "flex", "--moe-flex-dispatcher-backend", "deepep",
+                           "--moe-permute-fusion", "--no-bias-swiglu-fusion"]
     # 8192 tokens per TP rank, and never below one sample per packed micro batch.
     assert _flag(_train_flags(tensor_parallel=2), "--max-tokens-per-gpu") == "16384"
     assert _flag(_train_flags(seq_len=20000, context_parallel=2), "--max-tokens-per-gpu") == "10000"
@@ -122,6 +123,8 @@ def test_train_flags_step_aside_for_explicit_options():
                                    activation_recompute=False, max_tokens_per_gpu=None, tensor_parallel=1,
                                    context_parallel=1, seq_len=4096, deepep=True)
     assert "--moe-token-dispatcher-type" not in dense and "--moe-permute-fusion" not in dense
+    # relu2 MLPs (Nano 4B has dense "-" layers): Megatron refuses bias_swiglu_fusion on them
+    assert "--no-bias-swiglu-fusion" in dense
 
 
 def test_explicit_megatron_flags_override_the_defaults(tmp_path, monkeypatch):
