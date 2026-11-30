@@ -284,6 +284,113 @@ def test_container_log_follower_streams_new_containers_only():
     assert streamed == ["ta-b"] and collector.lines[-1] == "round 2 done\nround 3 done"
 
 
+class _FakeLogsProc:
+    def __init__(self, lines, rc=0):
+        self.stdout = io.StringIO("".join(lines))
+        self.rc = rc
+
+    def poll(self):
+        return self.rc
+
+    def terminate(self):
+        pass
+
+
+def test_stream_container_logs_follows_the_container(monkeypatch):
+    # modal 1.6 `container logs ID` prints the last 100 entries and exits; only `-f` follows
+    from yeto import modal_runner
+
+    calls = []
+
+    def popen(cmd, **_kw):
+        calls.append(cmd)
+        return _FakeLogsProc(["a\n", "b\n"])
+
+    monkeypatch.setattr(modal_runner.subprocess, "Popen", popen)
+    gen = modal_runner.ModalOps.stream_container_logs(None, "ta-x")
+    assert list(gen) == ["a\n", "b\n"]
+    assert calls[0][-3:] == ["logs", "ta-x", "-f"] and len(calls) == 1
+
+
+def test_stream_container_logs_old_client_without_follow_flag(monkeypatch):
+    from yeto import modal_runner
+
+    calls = []
+
+    def popen(cmd, **_kw):
+        calls.append(cmd)
+        if cmd[-1] == "-f":
+            return _FakeLogsProc(["Usage: python -m modal container logs [OPTIONS] CONTAINER_ID\n",
+                                  "Error: No such option: -f\n"], rc=2)
+        return _FakeLogsProc(["live\n"])
+
+    monkeypatch.setattr(modal_runner.subprocess, "Popen", popen)
+    assert list(modal_runner.ModalOps.stream_container_logs(None, "ta-x")) == ["live\n"]
+    assert calls[0][-1] == "-f" and calls[1][-1] == "ta-x"
+
+
+def _stall_controller(count):
+    from yeto.launch.fleet import FleetController
+
+    class Ops:
+        t = 0.0
+
+        def now(self):
+            return self.t
+
+    ops = Ops()
+    return ops, FleetController({}, None, ops, poll_interval=1, recover_timeout=0,
+                                progress_probe=lambda: count(), stall_timeout=1800.0)
+
+
+def test_rescheduled_container_events_keep_the_stall_clock_alive():
+    # after a reschedule the island's events arrive only through the followed container log
+    import threading
+
+    from yeto.launch.fleet import RunStalled
+    from yeto.modal_runner import ContainerLogFollower
+
+    class Collector:
+        def __init__(self):
+            self.n = 0
+
+        def feed(self, text):
+            self.n += str(text).count("YETO_RL_EVENT")
+
+    collector, gate = Collector(), threading.Event()
+    collector.n = 944  # events of the first container
+    step = threading.Semaphore(0)
+
+    def stream(cid):
+        yield f"[modal-island 1] rank 0 container {cid}\n"
+        for i in range(3):
+            step.acquire()
+            yield f'YETO_RL_EVENT {{"event":"rl_round","i":{i}}}\n'
+            gate.set()
+
+    lists = iter([{"ta-a"}, {"ta-b"}])
+    follower = ContainerLogFollower(lambda: next(lists), stream, expected=1,
+                                    route=lambda learner: ("island1", collector), out=io.StringIO())
+    ops, ctl = _stall_controller(lambda: collector.n)
+    follower.poll_once()
+    ctl._check_stall()
+    assert follower.poll_once() == ["ta-b"]
+    for i in range(3):
+        ops.t += 1000.0
+        gate.clear()
+        step.release()
+        assert gate.wait(5)
+        ctl._check_stall()  # the new container's events count: no stall
+    follower.threads[0].join(5)
+    assert collector.n == 947
+    ops.t += 1000.0
+    ctl._check_stall()
+    ops.t += 1000.0
+    with pytest.raises(RunStalled):  # the island really went silent: still a stall
+        ctl._check_stall()
+    assert "log of container ta-b ended" in follower.out.getvalue()
+
+
 def test_container_log_follower_only_when_new_containers_are_expected():
     from yeto.launch.modal_islands import container_log_follower_for
 
