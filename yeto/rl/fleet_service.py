@@ -458,6 +458,22 @@ def trainer_launch_name(cfg: dict[str, Any]) -> str:
     return str(up.Run.trainer_launch_name(types.SimpleNamespace(cfg=cfg)))
 
 
+def onsite_store_env(cfg: dict[str, Any], environ: dict[str, str]) -> dict[str, str]:
+    """The store client environment of the run's syncer launch argv (``trainer.argv``: its
+    ``--rl-object-store-endpoint`` / ``--rl-object-store-profile``) over ``environ``, by the
+    rules of :func:`~yeto.launch.store_env.store_client_environ`."""
+    import types  # noqa: PLC0415
+
+    from yeto.launch.island_join import flag_of  # noqa: PLC0415
+    from yeto.launch.store_env import store_client_environ  # noqa: PLC0415
+
+    trainer = cfg.get("trainer") if isinstance(cfg.get("trainer"), dict) else {}
+    argv = [str(a) for a in trainer.get("argv") or ()]
+    return store_client_environ(types.SimpleNamespace(
+        rl_object_store_endpoint=flag_of(argv, "--rl-object-store-endpoint"),
+        rl_object_store_profile=flag_of(argv, "--rl-object-store-profile")), environ)
+
+
 # -- what a unit runs -----------------------------------------------------------------------------
 
 class Onsite:
@@ -489,9 +505,17 @@ class Onsite:
         if self._objects is None:
             from yeto.cloud.s3_store import head_objects  # noqa: PLC0415
 
-            self._objects = head_objects(self.cfg["store"], environ=self.env)
+            self._objects = head_objects(self.cfg["store"], environ=self.store_env)
             self._built = True
         return self._objects
+
+    @property
+    def store_env(self) -> dict[str, str]:
+        """The environment of this service's store client: run up's (:attr:`env`) with the
+        syncer launch's ``--rl-object-store-endpoint`` / ``--rl-object-store-profile`` applied
+        (``store_client_environ``), so the ended marker, the heartbeat and the stop are read and
+        written at the endpoint the syncer launch's own store client uses."""
+        return onsite_store_env(self.cfg, self.env)
 
     @property
     def ended_path(self) -> Path:
@@ -513,7 +537,7 @@ class Onsite:
         """:func:`store_credential_problem` of this run's store (none with a store given)."""
         if self._objects is not None:
             return None
-        return store_credential_problem(self.cfg.get("store"), self.env)
+        return store_credential_problem(self.cfg.get("store"), self.store_env)
 
     def read_ended(self, *, sleep: Callable[[float], None] | None = None, log: Callable[[str], None] = print
                    ) -> dict[str, Any] | None:
@@ -535,7 +559,7 @@ class Onsite:
                 raw = self.objects.read(self.ended_key)
                 break
             except Exception as error:  # noqa: BLE001 - asked again until it answers
-                if _credential_error(error, self.env):  # no store will answer this host: not one that is down
+                if _credential_error(error, self.store_env):  # no store will answer this host: not one that is down
                     raise ServiceError(f"the run store refuses this host's credentials ({type(error).__name__}: "
                                        f"{error})") from error
                 no_credentials = type(error).__name__ == "NoCredentialsError"
@@ -543,7 +567,7 @@ class Onsite:
                     self._objects = None  # a dynamic source may give one later: the next try's client asks again
                 tries += 1
                 if no_credentials:  # a dynamic source (the instance metadata, a container endpoint) gave none
-                    sources = ", ".join(credential_sources(self.env)["dynamic"]) or "none"
+                    sources = ", ".join(credential_sources(self.store_env)["dynamic"]) or "none"
                     log(f"[{self.role} service] no credential for the run store yet (NoCredentialsError; dynamic "
                         f"sources: {sources}): check this host's store credentials (the env file, ~/.aws, or "
                         "AWS_EC2_METADATA_DISABLED=true where there is no instance metadata); its ended marker is "
@@ -585,7 +609,7 @@ class Onsite:
         try:
             objects = self._objects
             if objects is None:
-                objects = heartbeat_objects(self.cfg.get("store"), self.env) or self.objects
+                objects = heartbeat_objects(self.cfg.get("store"), self.store_env) or self.objects
             CallChannel(HEARTBEAT_CALL_S).call("ended marker", lambda: objects.write(self.ended_key, data.encode()))
         except Exception as error:  # noqa: BLE001 - this host's marker then holds alone; said
             stored = False
@@ -757,7 +781,8 @@ def launch_args(argv: list[str], environ: dict[str, str] | None = None) -> Any:
     """``yeto launch <argv>`` parsed and prepared as the launch does (the syncer's profile and
     command are built from these). ``environ``: the environment its store clients read (run
     up's; ``store_env.bind_environ``, never an attribute of the args), never written to this
-    process's."""
+    process's. The checks of this machine's cloud credentials (a Modal token) are skipped:
+    the syncer service orders no island."""
     from yeto import cli  # noqa: PLC0415
     from yeto.launch.data_mix import materialize_data_mix  # noqa: PLC0415
     from yeto.launcher import prepare_launch_args  # noqa: PLC0415
@@ -775,7 +800,7 @@ def launch_args(argv: list[str], environ: dict[str, str] | None = None) -> Any:
 
         bind_environ(args, environ)
     materialize_data_mix(args)
-    prepare_launch_args(args)
+    prepare_launch_args(args, cloud_credentials=False)  # this host orders nothing: no cloud's token here
     return args
 
 

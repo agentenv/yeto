@@ -18,8 +18,13 @@ def prepare_launch_args(
     *,
     allow_local_rl_data: bool = False,
     allow_remote_rl_model: bool = False,
+    cloud_credentials: bool = True,
 ) -> None:
-    """Resolve immutable inputs and executable artifacts before cloud spend."""
+    """Resolve immutable inputs and executable artifacts before cloud spend.
+
+    ``cloud_credentials`` False: skip the checks of this machine's cloud credentials and
+    provisioning config (a Modal token, Nebius projects), for a caller that orders nothing
+    (the on-site syncer service); the shape and rule checks still run."""
     # --rl-allow-local-data (ports) is honoured by every caller (CLI, worker,
     # head second hop), not only the one that parsed the flag.
     allow_local_rl_data = allow_local_rl_data or bool(
@@ -120,7 +125,7 @@ def prepare_launch_args(
         from .syncer_region import resolve_syncer_region
 
         resolve_syncer_region(args, specs)  # before anything reads --syncer-region
-        check_cloud_prerequisites(specs, args=args)
+        check_cloud_prerequisites(specs, args=args, cloud_credentials=cloud_credentials)
     _prepare_rl_args(
         args,
         allow_local_data=allow_local_rl_data,
@@ -133,6 +138,7 @@ def check_cloud_prerequisites(
     project_ids: dict[str, str] | None = None,
     args=None,
     modal_ok: bool | None = None,
+    cloud_credentials: bool = True,
 ) -> None:
     """Per-cloud facts that must hold before any cloud spend.
 
@@ -146,6 +152,10 @@ def check_cloud_prerequisites(
     (whole nodes for multi-container groups), need a token on this
     machine, cannot mount object-store data, and (for RL) need the Miles
     image pinned by digest. `modal_ok` overrides the token check in tests.
+
+    `cloud_credentials` False skips what only an order needs on this machine
+    (the Modal token, the Nebius project per region): a caller that orders
+    nothing, such as the on-site syncer service.
     """
     if args is not None and getattr(args, "modal_sandbox_secret", None):
         for s in specs:
@@ -153,7 +163,7 @@ def check_cloud_prerequisites(
     if args is not None and getattr(args, "modal_store_secret", None):
         check_store_secret_islands(args, specs)  # Modal islands attach it, the others get the launcher's key
     nebius_regions = sorted({s.region for s in specs if s.cloud == "nebius" and s.region})
-    if nebius_regions:
+    if nebius_regions and cloud_credentials:
         from ..shape.providers import SKY_CONFIG_PATH, nebius_project_ids
 
         have = project_ids if project_ids is not None else nebius_project_ids()
@@ -183,7 +193,7 @@ def check_cloud_prerequisites(
 
         for spec in modal_specs:
             validate_modal_shape(spec.gpu, spec.gpus_per_node, spec.num_nodes)
-        if not (modal_ok if modal_ok is not None else modal_available()):
+        if cloud_credentials and not (modal_ok if modal_ok is not None else modal_available()):
             raise ValueError(f"modal islands need a Modal token: {modal_credential_hint()}")
         if args is not None:
             if getattr(args, "training_mode", "sft") == "rl":

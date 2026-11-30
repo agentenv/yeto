@@ -2664,7 +2664,7 @@ def test_launch_args_reads_the_store_environment_it_is_given(tmp_path, monkeypat
     from yeto import launcher
     from yeto.launch.store_env import store_client_environ
 
-    monkeypatch.setattr(launcher, "prepare_launch_args", lambda args: None)
+    monkeypatch.setattr(launcher, "prepare_launch_args", lambda args, **kw: None)
     monkeypatch.setattr("yeto.launch.data_mix.materialize_data_mix", lambda args: None)
     monkeypatch.setattr(up, "STATE_ROOT", tmp_path / "state")
     argv, _host = fs.syncer_launch_argv(up.open_run(str(onsite_config(tmp_path))))
@@ -3623,7 +3623,7 @@ def test_the_store_environment_given_to_a_launch_is_never_in_its_args(tmp_path, 
     from yeto.launch.store_env import store_client_environ
 
     secret = "run-up-secret-value-for-the-test"
-    monkeypatch.setattr(launcher, "prepare_launch_args", lambda args: None)
+    monkeypatch.setattr(launcher, "prepare_launch_args", lambda args, **kw: None)
     monkeypatch.setattr("yeto.launch.data_mix.materialize_data_mix", lambda args: None)
     monkeypatch.setattr(up, "STATE_ROOT", tmp_path / "state")
     argv, _host = fs.syncer_launch_argv(up.open_run(str(onsite_config(tmp_path))))
@@ -3821,3 +3821,101 @@ def test_a_service_with_no_local_file_says_so(tmp_path):
     line = up_fleet.syncer_host_files_line("h", ["--model", "m"])
     assert line == "fleet: syncer: the service on h reads the run config at its --config path there and no other " \
                    "local file of it"
+
+
+# -- the service's store endpoint and cloud credentials (own-cluster long run) -----------------
+
+R2_ENDPOINT = "https://acct.r2.cloudflarestorage.example"
+
+
+def _with_argv_endpoint(tmp_path):
+    doc = onsite_doc(tmp_path)
+    argv = doc["fleet"]["trainer_argv"]
+    while "--rl-object-store-endpoint" in argv:  # the endpoint only in the syncer launch's argv
+        i = argv.index("--rl-object-store-endpoint")
+        del argv[i:i + 2]
+    argv += ["--rl-object-store-endpoint", R2_ENDPOINT]
+    path = tmp_path / "run.json"
+    path.write_text(json.dumps(doc))
+    return up.load_config(str(path))
+
+
+@pytest.mark.parametrize("role", ["syncer", "control"])
+def test_the_service_store_client_uses_the_syncer_launch_s_endpoint(tmp_path, monkeypatch, role):
+    """The ended marker, heartbeat, stop, clear-ended and fresh read and write the run store
+    at the syncer launch's --rl-object-store-endpoint when this host's environment names none
+    (not the AWS default endpoint)."""
+    from yeto.cloud import s3_store
+
+    for name in (s3_store.ENDPOINT_ENV, "AWS_ENDPOINT_URL", s3_store.REGION_ENV, s3_store.PROFILE_ENV,
+                 "AWS_REGION", "AWS_DEFAULT_REGION"):
+        monkeypatch.delenv(name, raising=False)
+    built: list[dict] = []
+    monkeypatch.setattr(s3_store, "head_objects", lambda uri, environ=None: built.append(dict(environ)) or object())
+    onsite = fs.Onsite(_with_argv_endpoint(tmp_path), role)
+    assert onsite.objects is not None
+    assert built[-1][s3_store.ENDPOINT_ENV] == R2_ENDPOINT
+    assert built[-1][s3_store.REGION_ENV] == "auto"
+    assert s3_store.ENDPOINT_ENV not in onsite.env  # run up's environment itself is unchanged
+    assert fs.heartbeat_objects(onsite.cfg["store"], onsite.store_env) is not None
+    assert built[-1][s3_store.ENDPOINT_ENV] == R2_ENDPOINT
+
+
+def test_an_endpoint_in_the_environment_still_holds_without_one_in_the_argv(monkeypatch):
+    from yeto.cloud import s3_store
+
+    monkeypatch.setenv(s3_store.ENDPOINT_ENV, "https://env.example")
+    env = fs.onsite_store_env({"trainer": {"argv": []}}, dict(__import__("os").environ))
+    assert env[s3_store.ENDPOINT_ENV] == "https://env.example"
+
+
+def test_the_syncer_service_prepares_its_launch_without_a_modal_token(monkeypatch):
+    """The syncer host orders no island: its launch prepare skips the Modal token check, which
+    a launch that orders still makes; the Modal shape rules hold for both."""
+    from yeto import modal_runner
+    from yeto.gpu_spec import parse_gpu_spec
+    from yeto.launch import args as launch_args_mod
+
+    monkeypatch.delenv("MODAL_TOKEN_ID", raising=False)
+    monkeypatch.delenv("MODAL_TOKEN_SECRET", raising=False)
+    monkeypatch.setattr(modal_runner, "modal_available", lambda: False)
+    specs = parse_gpu_spec("modal:8xB200")
+    with pytest.raises(ValueError, match="need a Modal token"):
+        launch_args_mod.check_cloud_prerequisites(specs)
+    launch_args_mod.check_cloud_prerequisites(specs, cloud_credentials=False)
+    with pytest.raises(ValueError):
+        launch_args_mod.check_cloud_prerequisites(parse_gpu_spec("modal:2x4xB200"), cloud_credentials=False)
+
+    # prepare_launch_args forwards it; the run up / launch default still refuses
+    stubs = ("verify_source_tree_sha256", "pin_runtime_provenance")
+    from yeto import provenance
+
+    monkeypatch.setattr(provenance, stubs[0], lambda sha: "c" * 64)
+    monkeypatch.setattr(provenance, stubs[1], lambda args, allow_remote_model=False: {
+        "model": {"requested_identifier": "m", "requested_revision": "r"}})
+    monkeypatch.setattr("yeto.adapter_lifecycle.prepare_parent_source", lambda args: None)
+    monkeypatch.setattr("yeto.adapter_lifecycle.selected_parent", lambda args: (None, None))
+    monkeypatch.setattr(launch_args_mod, "resolve_loss_function", lambda loss, **kw: "builtin")
+    monkeypatch.setattr(launch_args_mod, "resolve_default_rl_image", lambda args: None)
+    monkeypatch.setattr(launch_args_mod, "apply_object_store_endpoint", lambda args: None)
+    monkeypatch.setattr(launch_args_mod, "_prepare_rl_args", lambda args, **kw: None)
+    monkeypatch.setattr("yeto.launch.syncer_region.resolve_syncer_region", lambda args, specs: None)
+
+    def ns():
+        return types.SimpleNamespace(gpu="modal:8xB200", loss_function="builtin", diffusion_adapter=None)
+
+    with pytest.raises(ValueError, match="need a Modal token"):
+        launch_args_mod.prepare_launch_args(ns())
+    launch_args_mod.prepare_launch_args(ns(), cloud_credentials=False)
+
+
+def test_launch_args_of_the_syncer_service_skips_the_cloud_credential_checks(tmp_path, monkeypatch):
+    from yeto import launcher
+
+    seen: list[dict] = []
+    monkeypatch.setattr(launcher, "prepare_launch_args", lambda args, **kw: seen.append(kw))
+    monkeypatch.setattr("yeto.launch.data_mix.materialize_data_mix", lambda args: None)
+    monkeypatch.setattr(up, "STATE_ROOT", tmp_path / "state")
+    argv, _host = fs.syncer_launch_argv(up.open_run(str(onsite_config(tmp_path))))
+    fs.launch_args(argv, {})
+    assert seen == [{"cloud_credentials": False}]
