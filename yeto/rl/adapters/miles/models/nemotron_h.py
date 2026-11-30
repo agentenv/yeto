@@ -208,6 +208,10 @@ def train_flags(
 ) -> tuple[str, ...]:
     """The Nemotron-H training defaults (module docstring) for one island."""
 
+    # Nemotron-H's MLPs are squared ReLU (relu2): Megatron's default bias_swiglu_fusion
+    # makes TransformerConfig refuse a dense MLP layer ("When bias_activation_fusion is
+    # True, activation function should be either gelu, swiglu, or quick_geglu"; Nano 4B,
+    # whose pattern has "-" layers; the MoE-only Nano 30B never built one)
     flags: list[str] = []
     if not activation_recompute:  # --rl-activation-recompute keeps full recompute
         flags += ["--recompute-granularity", "selective", "--recompute-modules", *SELECTIVE_RECOMPUTE_MODULES]
@@ -221,6 +225,7 @@ def train_flags(
         else:
             flags += ["--moe-token-dispatcher-type", "alltoall"]
         flags.append("--moe-permute-fusion")
+    flags.append("--no-bias-swiglu-fusion")
     return tuple(flags)
 
 
