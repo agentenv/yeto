@@ -4280,6 +4280,10 @@ async fn scheduler(
                             }
                             info!(step = st.global_step, "resumed from checkpoint");
                             resumed = true;
+                            // Loading blocked this loop: heartbeats sent
+                            // meanwhile are still queued, so restart the
+                            // leases instead of expiring every island.
+                            registry.lock().unwrap().membership.renew_all(Instant::now());
                             // A subscriber that joins before the next merge gets the resumed cut.
                             let hub = registry.lock().unwrap().subscribers.clone();
                             if let Some(hub) = hub {

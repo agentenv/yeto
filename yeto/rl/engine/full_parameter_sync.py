@@ -605,6 +605,11 @@ class RolePairing:
         if self._pusher is not None:
             if replays:
                 self._push_in_background(pair, replays)
+                if pair.job is not None:
+                    # As on the synchronous path: a replay answers a reopened
+                    # round, so its wait starts now, not at the first push
+                    # (the island may have idled without a boundary since).
+                    pair.retained_at = time.monotonic()
             return
         for role, replayed in replays.items():
             stream = self.streams[role]

@@ -219,6 +219,43 @@ def test_a_push_that_was_not_queued_waits_for_the_replayed_pull():
     assert next(iter(pairing.inflight.values())).complete
 
 
+def test_a_replay_after_an_idle_island_restarts_the_round_wait():
+    # The first push met an outage (not queued); the island then trained no
+    # boundary for longer than the wait timeout. The re-sent PULL seen at the
+    # next boundary starts a new attempt: its replay must not be judged by
+    # the first push's age.
+    attempts = []
+
+    def queued(step):
+        attempts.append(step)
+        return len(attempts) > 1
+
+    role = _BackgroundRole([_candidate(1)], queued=queued)
+    pairing = _pairing(role, wait_timeout=0.2)
+    pairing.submit_ready()
+    _wait_jobs(pairing)
+    role.empty_polls = 1  # the boundary that harvests the outage sees no PULL
+    assert _steps(pairing.submit_ready()) == []
+    time.sleep(0.3)  # idle island: no boundary for longer than the timeout
+    assert _steps(pairing.submit_ready()) == []  # replay submitted, no timeout
+    _wait_jobs(pairing)
+    assert _steps(pairing.submit_ready()) == [1]
+    assert attempts == [1, 1]
+
+
+def test_a_pair_whose_pull_never_returns_still_times_out():
+    role = _BackgroundRole([_candidate(1)], queued=False)
+    pairing = _pairing(role, wait_timeout=0.2)
+    pairing.submit_ready()
+    _wait_jobs(pairing)
+    role.empty_polls = 1
+    pairing.submit_ready()
+    time.sleep(0.3)
+    role.empty_polls = 1  # the round's PULL is never re-sent
+    with pytest.raises(TimeoutError, match="one-sided paired submission"):
+        pairing.submit_ready()
+
+
 def test_close_cancels_queued_pushes_and_waits_for_running_ones(monkeypatch):
     monkeypatch.setenv(sync_module.PUSH_WORKERS_ENV, "1")
     gate = threading.Event()
