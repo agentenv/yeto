@@ -512,6 +512,8 @@ class FleetRuntime:
             if why:
                 return why
             elapsed = up.time.monotonic() - start
+            self.pools_failed_check(waiting, name="run.first_group", value=elapsed)
+            waiting = [k for k in waiting if k in self.active()]
             for k in waiting:
                 entry = self.resolved(k).entry("run.first_group")
                 timeout = entry.params.get("timeout_s") if entry.enabled else None
@@ -524,6 +526,29 @@ class FleetRuntime:
             if all(str(k) in seen for k in self.active()):
                 continue  # the islands left all have a group: recorded at the top
             up.time.sleep(poll)
+
+    # -- failed pools
+    def pools_failed_check(self, islands: Any = None, *, name: str = "run.starvation",
+                           value: float | None = None) -> None:
+        """Stop each running island (``islands``: those; None: every active one) whose sampler
+        pools all failed for good (:meth:`Run.pools_failed`: deterministic start failures, no
+        group can come): a CRITICAL line and an island trip of ``name`` (its island STOP: the
+        trainer worker releases its trainer now instead of at ``trainer.sample_wait``). An
+        island without pools, or with any pool not failed, is not touched."""
+        for k in list(self.active() if islands is None else islands):
+            indices = self.pool_indices(k)
+            failed = self.run.pools_failed(indices) if indices else None
+            if not failed:
+                continue
+            _log(f"CRITICAL fleet_island_pools_failed: {self.label(k)}: {failed}")
+            limit = None
+            try:
+                entry = self.resolved(k).entry(name)
+                limit = entry.params.get("timeout_s" if name == "run.first_group" else "stop_s")
+            except Exception:  # noqa: BLE001 - a view only
+                pass
+            self.trip_island(k, name, value=value, limit=None if limit is None else float(limit),
+                             why=f"its sampler pools failed, no group can reach its buffer ({failed})")
 
     # -- starvation
     def new_groups(self, k: int) -> int | None:
