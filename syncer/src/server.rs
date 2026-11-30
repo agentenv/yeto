@@ -1619,6 +1619,16 @@ fn carry_only_window(
         .min(cap)
 }
 
+/// Write a checkpoint on the scheduler thread, then restart every live
+/// lease. The write (tens of GB) blocks this loop, so heartbeats sent
+/// meanwhile are still queued; without the renewal the first lease check
+/// after the write would expire every online island.
+fn save_checkpoint_renewing_leases(st: &GlobalState, path: &std::path::Path, registry: &Registry) -> Result<()> {
+    st.save_checkpoint(path)?;
+    registry.lock().unwrap().membership.renew_all(Instant::now());
+    Ok(())
+}
+
 /// `--checkpoint-on-start`: write the checkpoint before the first round.
 /// Without it the first rounds (16 at ~860 s per write on the 120B run) have
 /// no checkpoint, and a restart then loses the INIT and every merge so far.
@@ -4435,12 +4445,13 @@ async fn scheduler(
     if checkpoint_each_round || cfg.policy_sweep_fragments.is_some() {
         if let Some(path) = cfg.checkpoint_path.as_ref() {
             if !cfg.resume || !path.exists() {
-                st.save_checkpoint(path)?;
+                save_checkpoint_renewing_leases(&st, path, &registry)?;
                 info!(step = st.global_step, path = %path.display(), "checkpoint committed");
             }
         }
-    } else {
-        save_start_checkpoint(&cfg, &st, resumed, last_step)?;
+    } else if save_start_checkpoint(&cfg, &st, resumed, last_step)? && !cfg.background_checkpoint {
+        // A synchronous start checkpoint blocked this loop as well.
+        registry.lock().unwrap().membership.renew_all(Instant::now());
     }
     // Send everyone the initial (or resumed) global parameters so all
     // learners start bit-identical (also serves recovery for late joiners).
@@ -7367,7 +7378,7 @@ async fn commit_round(
     if persist_before_broadcast(cfg, committed.t) {
         if let Some(path) = cfg.checkpoint_path.as_ref() {
             let checkpoint_start = Instant::now();
-            st.save_checkpoint(path)?;
+            save_checkpoint_renewing_leases(st, path, registry)?;
             checkpoint_ms = Some(checkpoint_start.elapsed().as_millis() as u64);
             info!(step = committed.t, path = %path.display(), "checkpoint committed");
         }
@@ -7545,7 +7556,7 @@ async fn publish_round(
                     st.save_checkpoint_in_background(path)?;
                     info!(step = t, path = %path.display(), "background checkpoint started");
                 } else {
-                    st.save_checkpoint(path)?;
+                    save_checkpoint_renewing_leases(st, path, registry)?;
                     info!(step = t, path = %path.display(), "checkpoint written");
                 }
             }
@@ -16896,6 +16907,26 @@ mod tests {
         catch_ups.abandon(current);
         assert!(matches!(catch_ups.next_step(), Some(CatchUpStep::Done(done)) if done.member == current));
         assert!(catch_ups.next_step().is_none());
+    }
+
+    #[test]
+    fn a_blocking_checkpoint_write_does_not_expire_online_islands() {
+        let directory = std::env::temp_dir().join(format!("yeto-ckpt-lease-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let checkpoint = directory.join("state.ckpt");
+        let registry = leased_registry(1);
+        let island = member(0, 10);
+        // Last heard from before a write that outlasted the lease.
+        let before_write = Instant::now() - Duration::from_secs(5);
+        registry.lock().unwrap().register_group(test_group(island), before_write).unwrap();
+        save_checkpoint_renewing_leases(&broadcast_test_state(DTYPE_F32), &checkpoint, &registry).unwrap();
+        assert!(checkpoint.exists());
+        assert!(registry.lock().unwrap().expire_leases(Instant::now()).is_empty());
+        assert!(registry.lock().unwrap().membership.is_live(island));
+        // A silent island still expires one lease after the write.
+        let expired = registry.lock().unwrap().expire_leases(Instant::now() + Duration::from_secs(2));
+        assert_eq!(expired.len(), 1);
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[tokio::test]
