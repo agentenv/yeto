@@ -524,6 +524,15 @@ impl Membership {
         }
     }
 
+    /// Restart every live member's lease at `now`. For a pause in which
+    /// the syncer itself could not read traffic (e.g. a blocking checkpoint
+    /// resume): heartbeats queued meanwhile must not count as silence.
+    pub fn renew_all(&mut self, now: Instant) {
+        for m in self.live.values_mut() {
+            m.last_seen = now;
+        }
+    }
+
     /// Live islands as `(id, capacity, lease remaining)`, in id order; the
     /// lease is None without one.
     pub fn live_status(&self, now: Instant) -> Vec<(u32, f64, Option<Duration>)> {
@@ -624,6 +633,21 @@ mod tests {
         assert_eq!(ms.expire(t0 + Duration::from_secs(10)), vec![m(0, 11)]);
         assert!(!ms.is_live(m(0, 11)) && ms.is_live(m(1, 21)));
         assert!(!ms.renew(m(0, 11), t0 + Duration::from_secs(12)), "expired generation cannot renew");
+    }
+
+    #[test]
+    fn renew_all_restarts_every_live_lease_after_a_syncer_pause() {
+        let t0 = Instant::now();
+        let mut ms = leased(10);
+        ms.admit(m(0, 11), t0).unwrap();
+        ms.admit(m(1, 21), t0).unwrap();
+        // The syncer was blocked (checkpoint resume) past the lease.
+        let resumed = t0 + Duration::from_secs(240);
+        ms.renew_all(resumed);
+        assert!(ms.expire(resumed + Duration::from_secs(2)).is_empty());
+        assert_eq!(ms.next_expiry(), Some(resumed + Duration::from_secs(10)));
+        // A member that stays silent after the pause still expires.
+        assert_eq!(ms.expire(resumed + Duration::from_secs(10)).len(), 2);
     }
 
     #[test]
