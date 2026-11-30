@@ -47,6 +47,8 @@ PLACEMENT_CPUS_PER_GPU = 1.0
 
 COLOCATED, TRAINER_ONLY, FIXED_PARTITION = "colocated", "trainer-only", "fixed-partition"
 CHECK_NAME = "ray_cpus"
+# images.TEST_REPLAY_ENV: image adopt's rollout-dump replay (yeto.rl.adapters.miles.config.TEST_DEBUG_ROLLOUT_ENV)
+TEST_REPLAY_ENV = "YETO_TEST_MILES_LOAD_DEBUG_ROLLOUT_DATA"
 
 
 @dataclass(frozen=True)
@@ -105,11 +107,12 @@ def _replays_dumps(args: Any) -> bool:
     """Whether the launch replays rollout dumps (``images.trainer_only_replay``: image
     adopt's trainer smoke). Its island runs Miles' debug train-only mode whatever the
     placement says: no engine and no router (a 1-card LoRA smoke on a 4-vCPU g5.xlarge
-    trained, checkpointed and resumed in own-cluster rehearsal phase F)."""
-    from .images import trainer_only_replay
+    trained, checkpointed and resumed in own-cluster rehearsal phase F). Reads the
+    island env itself: ``images`` imports this module, so it cannot import ``images``."""
+    from .modal_islands import parse_island_env
 
     try:
-        return trainer_only_replay(args)
+        return bool(parse_island_env(args).get(TEST_REPLAY_ENV))
     except (AttributeError, TypeError, ValueError):
         return False
 
