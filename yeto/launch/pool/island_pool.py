@@ -342,6 +342,9 @@ class IslandPool(PoolMoves):
     _executor: Any = None
     state_path: Path | None = None  # saved right after every order
     _recheck: set[str] = field(default_factory=set)  # restored STARTING members: probe before a new start
+    # member_unscheduled reports sent per ticket (not in the state file: a restored pool
+    # rebuilds the count from the time the member has waited, see _unscheduled)
+    _unscheduled_reports: dict[str, int] = field(default_factory=dict)
     # ``pool-scale``: the control file the running loop reads every tick (target, retire tickets)
     scale_path: Path | None = None
     scale_run: str | None = None  # the run id the scale file must carry (None: not checked)
@@ -2162,9 +2165,10 @@ class IslandPool(PoolMoves):
         if status.state == "active":
             if m.granted is None and not status.billing and status.detail:
                 # started, but the provider has not placed it yet (no Modal GPU worker free):
-                # not granted, not billed; said once, the start timeout bounds the wait
-                self._once(m, "unscheduled", "member_unscheduled", detail=status.detail,
-                           waited_s=round(now - m.created))
+                # not granted, not billed; reported again at doubling intervals, escalated,
+                # and ended by unscheduled_timeout_s (when set) or start_timeout_s
+                if self._unscheduled(m, now, status.detail):
+                    return
             if m.granted is None and status.billing:  # nothing runs (or bills) before the provider schedules it
                 since = status.billing_since
                 m.granted = now if since is None else max(min(float(since), now), m.created)
@@ -2452,6 +2456,54 @@ class IslandPool(PoolMoves):
         self.halted = None
         self.failed, self.fatal_starts = None, 0
         return done
+
+    def _unscheduled(self, m: Member, now: float, detail: Any) -> bool:
+        """``m`` waits for the provider to place it. ``member_unscheduled`` at once, then after
+        ``unscheduled_alert_s`` and at doubling intervals (``waited_s``, ``level`` info / warning /
+        critical by ``unscheduled_warn_s`` / ``unscheduled_critical_s``); a warning or critical
+        report also logs a line and writes a ``pool.unscheduled_alert`` warn. Past
+        ``unscheduled_timeout_s`` (when set): ``member_unscheduled_timeout``, the member is
+        released and the pool fails like :meth:`_fatal_start` (``failed``: run up stops the
+        island instead of billing its trainer while the pool queues). True: ``m`` was retired."""
+        cfg, waited = self.ecfg, now - m.created
+        first = float(cfg.unscheduled_alert_s)
+        sent = self._unscheduled_reports.get(m.ticket)
+        if "unscheduled" not in m.alerted:
+            m.alerted.append("unscheduled")
+            sent = 0
+        elif sent is None:  # reported before a pool restart: the reports already due count as sent
+            sent = 1
+            while waited >= first * 2 ** (sent - 1):
+                sent += 1
+        due = 0.0 if sent == 0 else first * 2 ** (sent - 1)
+        if waited >= due:
+            sent += 1
+            level = ("critical" if waited >= cfg.unscheduled_critical_s else
+                     "warning" if waited >= cfg.unscheduled_warn_s else "info")
+            self._event("member_unscheduled", ticket=m.ticket, account=m.account, shard=m.shard, detail=detail,
+                        waited_s=round(waited), level=level, report=sent)
+            if level != "info":
+                self.log(f"pool: {level.upper()}: {m.ticket} still waits to be scheduled after {waited:.0f} s"
+                         f" ({detail})"[:300])
+                limit = cfg.unscheduled_critical_s if level == "critical" else cfg.unscheduled_warn_s
+                self._trip("pool.unscheduled_alert", round(waited), limit, "warn", state="warn",
+                           detail=f"{m.ticket} unscheduled for {waited:.0f} s ({level})")
+        self._unscheduled_reports[m.ticket] = sent
+        timeout = cfg.unscheduled_timeout_s
+        if timeout is None or waited <= timeout:
+            return False
+        why = f"{m.ticket} not scheduled by its provider within {timeout:.0f} s"
+        self._event("member_unscheduled_timeout", level="critical", ticket=m.ticket, account=m.account,
+                    shard=m.shard, waited_s=round(waited), limit_s=timeout, detail=detail)
+        self._trip("pool.unscheduled_timeout", round(waited), timeout, "halt", detail=why)
+        if self.failed is None:
+            self.failed = f"{why}: {detail}"[:500]
+            self.halted = self.halted or f"pool failed: {self.failed}"
+            self.log(f"pool: CRITICAL: pool failed: {self.failed}; no further order (the provider has no "
+                     "capacity: run up stops this pool's island)")
+            self._event("pool_failed", level="critical", reason="unscheduled_timeout", detail=self.failed)
+        self._retire(m, "unscheduled timeout", lost=False, must_release=True)
+        return True
 
     def _fatal_start(self, m: Member, now: float, detail: str) -> None:
         """``m``'s sampler failed its start checks before it joined (:func:`is_fatal_start`):

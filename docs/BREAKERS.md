@@ -239,6 +239,8 @@ later (see [CHANGELOG.md](../CHANGELOG.md)).
 | `pool.engine_stall` | breaker | limit_s=600 max_restart_failures_n=3 | replace | yes | pool elastic engine_stall_s, pool elastic max_stall_restart_failures | fences and restarts a stalled engine in place, then retires the node |
 | `pool.sampler_stall` | breaker | limit_s=null | replace | yes | pool elastic stall_s | the sampler counts as crashed |
 | `pool.start_timeout` | breaker | limit_s=3600 | replace | no | pool elastic start_timeout_s | a provisioning failure: the node is replaced and the provision breaker counts it |
+| `pool.unscheduled_alert` | alert | first_s=300 warn_s=1800 critical_s=3600 | warn | no | pool elastic unscheduled_alert_s, pool elastic unscheduled_warn_s, pool elastic unscheduled_critical_s | a started member its provider has not placed (a Modal call queued for a GPU worker): member_unscheduled repeated with the time waited, escalated to warning and critical |
+| `pool.unscheduled_timeout` | breaker | limit_s=null | halt | yes | pool elastic unscheduled_timeout_s | off by default (pool.start_timeout still bounds the wait); past it the member is released and the pool fails, so run up stops its island instead of billing the trainer while the pool queues |
 | `pool.unreachable` | breaker | grace_s=300 | replace | no | pool elastic unreachable_grace_s |  |
 | `pool.fence_hold` | breaker | limit_s=7200 | - | yes | pool elastic fence_max_hold_s | releases the node (the fence is still retried) |
 | `pool.lease_overdue` | breaker | grace_s=0 | replace | no | pool elastic overdue_grace_s | a lease-bounded provider only; deletes this pool's own ticket |

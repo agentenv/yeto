@@ -1078,7 +1078,8 @@ def test_a_pool_does_not_bill_a_call_waiting_for_a_worker_and_times_its_start_ou
     first = pool.members[0]
     assert first.started is not None and first.granted is None and pool.budget.spent_ucr == 0
     names = [e["event"].removeprefix("nc_elastic_") for e in events.events]
-    assert names.count("member_unscheduled") == 1
+    waits = [e["waited_s"] for e in events.events if e["event"].endswith("member_unscheduled")]
+    assert len(waits) == 2 and waits[1] >= 300  # at once, then after unscheduled_alert_s
     for _ in range(4):  # past start_timeout_s: the start ends, the call is cancelled, a new one is ordered
         pool.tick()
         t[0] += 60
@@ -1534,3 +1535,84 @@ def test_a_joined_sampler_resets_the_fatal_start_count(tmp_path):
     assert pool.failed
     pool.retry()
     assert pool.failed is None and pool.fatal_starts == 0 and pool.halted is None
+
+
+def _queued_pool(tmp_path, **elastic):
+    t = [0.0]
+    clock = lambda: t[0]  # noqa: E731
+    ops, client, _store = _ops(tmp_path, client=QueuedClient())
+    ops.provider.clock = clock
+    ops.start_in_background = False
+    events = el.EventLog(log=lambda m: None, clock=clock, run="run-m")
+    lines: list[str] = []
+    pool = IslandPool(PoolConfig(target=1, accounts=[1, 2, 3], shard_base="m", stop_below_ucr=0,
+                                 min_balance_to_order_ucr=0, elastic=el.ElasticConfig(max_orders=5, **elastic)),
+                      ops, clock=clock, log=lines.append, events=events)
+    return pool, events, t, lines
+
+
+def _named(events, name):
+    return [e for e in events.events if e["event"].removeprefix("nc_elastic_") == name]
+
+
+def test_a_long_queue_is_reported_again_and_escalated(tmp_path):
+    """ISSUES 27: a pool queued ~30 min said member_unscheduled once. Now it repeats at
+    doubling intervals with the time waited, and escalates to warning and critical."""
+    pool, events, t, lines = _queued_pool(tmp_path, start_timeout_s=7200, unscheduled_alert_s=300,
+                                          unscheduled_warn_s=1200, unscheduled_critical_s=2400)
+    for _ in range(60):  # 60 min queued
+        pool.tick()
+        t[0] += 60
+    reports = _named(events, "member_unscheduled")
+    waits = [e["waited_s"] for e in reports]
+    assert len(reports) >= 4 and waits == sorted(waits)
+    gaps = [b - a for a, b in zip(waits[1:], waits[2:])]
+    assert gaps == sorted(gaps) and gaps[0] >= 300  # doubling intervals
+    assert {e["level"] for e in reports} == {"info", "warning", "critical"}
+    warns = [e for e in events.events if e.get("event") == "rl_breaker" and e["name"] == "pool.unscheduled_alert"]
+    assert warns and all(e["state"] == "warn" for e in warns)
+    assert any("CRITICAL" in line and "waits to be scheduled" in line for line in lines)
+    assert pool.failed is None and not _named(events, "member_unscheduled_timeout")  # timeout off by default
+
+
+def test_the_unscheduled_timeout_releases_the_member_and_fails_the_pool(tmp_path):
+    pool, events, t, _lines = _queued_pool(tmp_path, unscheduled_timeout_s=900)
+    for _ in range(20):
+        pool.tick()
+        t[0] += 60
+    first = pool.members[0]
+    assert first.state == GONE and first.granted is None and pool.budget.spent_ucr == 0
+    (timeout,) = _named(events, "member_unscheduled_timeout")
+    assert timeout["level"] == "critical" and timeout["limit_s"] == 900
+    assert pool.failed and "not scheduled" in pool.failed and pool.halted
+    assert _named(events, "pool_failed")[0]["reason"] == "unscheduled_timeout"
+    trips = [e for e in events.events if e.get("event") == "rl_breaker" and e["name"] == "pool.unscheduled_timeout"]
+    assert trips[0]["state"] == "trip" and trips[0]["action"] == "halt"
+    assert len([m for m in pool.members]) == 1  # failed: nothing else ordered
+    assert pool.snapshot()["failed"] == pool.failed  # run up reads it (#976 path)
+
+
+@pytest.mark.parametrize("bad", [{"unscheduled_alert_s": 0}, {"unscheduled_timeout_s": 0},
+                                 {"unscheduled_warn_s": 4000, "unscheduled_critical_s": 3600}])
+def test_bad_unscheduled_knobs_are_refused(bad):
+    with pytest.raises(ValueError, match="unscheduled"):
+        el.ElasticConfig.from_dict(bad)
+
+
+def test_a_restored_pool_does_not_repeat_the_unscheduled_reports_already_sent(tmp_path):
+    """The report count is not in the state file (no state format change): a pool restored
+    mid-queue counts the reports already due as sent and goes on with the next interval."""
+    pool, events, t, _lines = _queued_pool(tmp_path, start_timeout_s=7200, unscheduled_alert_s=300)
+    for _ in range(11):  # reports at once, 300 s, 600 s
+        pool.tick()
+        t[0] += 60
+    before = len(_named(events, "member_unscheduled"))
+    assert "unscheduled_reports" not in pool.snapshot()["members"][0]
+    pool._unscheduled_reports.clear()  # what a restore leaves
+    pool.tick()  # 660 s: nothing new is due
+    t[0] += 60
+    assert len(_named(events, "member_unscheduled")) == before
+    while t[0] <= 1260:
+        pool.tick()
+        t[0] += 60
+    assert len(_named(events, "member_unscheduled")) == before + 1  # the next one, at 1200 s
