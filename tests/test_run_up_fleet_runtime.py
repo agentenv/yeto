@@ -159,6 +159,31 @@ def test_an_island_past_its_first_group_timeout_stops_alone(fleet_run, capsys):
     assert any(line.startswith("CRITICAL fleet_island_stop: island 1 (west): run.first_group") for line in _out(capsys))
 
 
+def test_an_island_whose_pools_all_failed_stops_without_waiting_for_the_timeout(fleet_run, capsys):
+    """Island 1's only pool failed for good (deterministic sampler start failures): it is
+    stopped at the next poll, not at run.first_group's timeout; island 0 waits on."""
+    run = fleet_run(first_group={"timeout_s": 3600, "poll_s": 60})
+    _groups(run, 0, "sg-i0-1", 1)
+    doc = {"members": [], "failed": "2 sampler(s) in a row failed their start checks: SamplerLoadFatal"}
+    (run.nc_dir / f"pool-{run.pools[2].load()['shard_base']}.json").write_text(json.dumps(doc))
+    start = run.clock.t
+    assert run.wait_first_group() is None
+    assert run.clock.t - start <= 60  # one poll, not the hour
+    assert run.fleet_rt().stops().stop_reason(1) == "breaker:run.first_group"
+    assert run.fleet_rt().stops().stop_reason(0) is None
+    assert [c[-1] for c in _stops(run)] == [run.pools[2].config]
+    out = _out(capsys)
+    assert any(line.startswith("CRITICAL fleet_island_pools_failed: island 1 (west)") for line in out)
+
+
+def test_an_island_with_one_pool_not_failed_is_not_stopped(fleet_run):
+    run = fleet_run()
+    doc = {"members": [], "failed": "SamplerLoadFatal"}
+    (run.nc_dir / f"pool-{run.pools[0].load()['shard_base']}.json").write_text(json.dumps(doc))
+    run.fleet_rt().pools_failed_check()  # island 0 has two pools, one failed: it runs on
+    assert run.fleet_rt().active() == [0, 1] and not _stops(run)
+
+
 def test_no_island_with_a_group_ends_the_wait_as_before(fleet_run):
     run = fleet_run(first_group={"timeout_s": 120, "poll_s": 60})
     assert run.wait_first_group() == "first group timed out"

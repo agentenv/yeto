@@ -1462,3 +1462,75 @@ def test_the_function_fingerprint_covers_what_the_function_is_built_from():
         assert function_fingerprint({**base, key: value}) != fp, key
     assert function_fingerprint(base, "agentenv") != fp
     assert function_fingerprint({**base, "env": {"A": "2"}, "bucket": "c", "price_usd_h": 3}) == fp
+
+
+FATAL_TAIL = ["yeto.rl.engine.sampler_checks.SamplerLoadFatal: the engine failed its start checks: v0: load failed: "
+              "SamplerEngineError: vllm exited with code 1 during start"]
+
+
+def _failing_pool(tmp_path, tail, *, breaker_failures=2):
+    """A Modal pool whose every sampler ends before it joins with ``tail`` as its stderr."""
+    from yeto.launch.pool.modal_provider import failure_detail  # noqa: PLC0415
+
+    t = [0.0]
+    clock = lambda: t[0]  # noqa: E731
+    client = FakeClient()
+    client.report_ready = lambda: Objects()  # never joins
+    client.failure = lambda call: failure_detail({"rc": 1, "secs": 20, "stderr_tail": tail})
+    ops, client, _ = _ops(tmp_path, client=client)
+    events = el.EventLog(log=lambda m: None, clock=clock, run="run-m")
+    pool = IslandPool(PoolConfig(target=1, accounts=[1, 2, 3], shard_base="m", stop_below_ucr=0,
+                                 min_balance_to_order_ucr=0,
+                                 elastic=el.ElasticConfig(max_orders=3, breaker_failures=breaker_failures)),
+                      ops, clock=clock, log=lambda m: None, events=events)
+    ops.start_in_background = False
+
+    def run(ticks):
+        for _ in range(ticks):
+            pool.tick()
+            for call, state in list(client.states.items()):
+                if state == RUNNING:
+                    client.states[call] = FAILED  # the container exits during its start
+            t[0] += 60
+    return pool, client, events, run
+
+
+def test_deterministic_sampler_start_failures_fail_the_pool(tmp_path):
+    """Every sampler fails its start checks (SamplerLoadFatal) before it joins: at
+    elastic.breaker_failures in a row the pool fails (state ``failed``, pool_failed event)
+    and orders no more, instead of pausing on its order cap with nothing told."""
+    pool, client, events, run = _failing_pool(tmp_path, FATAL_TAIL)
+    run(12)
+    names = [e["event"].removeprefix("nc_elastic_") for e in events.events]
+    assert names.count("sampler_start_fatal") == 2 and "pool_failed" in names
+    assert pool.failed and "SamplerLoadFatal" in pool.failed and pool.halted
+    assert len([x for x in client.log if x[0] == "spawn"]) == 2  # nothing ordered after the failure
+    doc = pool.snapshot()
+    assert doc["failed"] == pool.failed and doc["fatal_starts"] == 2
+    trips = [e for e in events.events if e["event"] == "rl_breaker" and e.get("name") == "pool.provision_breaker"
+             and "deterministic" in str(e.get("detail"))]
+    assert trips
+
+
+def test_infra_losses_before_the_join_do_not_fail_the_pool(tmp_path):
+    """A container lost without a start-check failure (a preempted host, a Modal error) is
+    an infra failure: it is never counted as a deterministic start failure."""
+    pool, client, events, run = _failing_pool(tmp_path, ["Killed"])
+    run(12)
+    names = [e["event"].removeprefix("nc_elastic_") for e in events.events]
+    assert "sampler_start_fatal" not in names and "pool_failed" not in names
+    assert pool.failed is None and pool.fatal_starts == 0 and "failed" not in pool.snapshot()
+
+
+def test_a_joined_sampler_resets_the_fatal_start_count(tmp_path):
+    from yeto.launch.pool.island_pool import Member, is_fatal_start  # noqa: PLC0415
+
+    assert is_fatal_start("sampler exited rc=1; stderr tail: SamplerLoadFatal: x")
+    assert not is_fatal_start("sampler exited rc=1; stderr tail: Killed") and not is_fatal_start(None)
+    pool, client, events, run = _failing_pool(tmp_path, FATAL_TAIL, breaker_failures=3)
+    pool.fatal_starts = 2
+    m = Member(1, "t", shard="m-0")
+    pool._fatal_start(m, 0.0, "SamplerLoadFatal: y")
+    assert pool.failed
+    pool.retry()
+    assert pool.failed is None and pool.fatal_starts == 0 and pool.halted is None

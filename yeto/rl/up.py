@@ -2596,6 +2596,11 @@ class Run:
             why = self.breach(trainer=False)
             if why:
                 return why
+            failed = self.pools_failed()
+            if failed:  # no group can come: fail now, not at the timeout
+                _log(f"CRITICAL first group: {failed}")
+                self.breaker_event("run.first_group", value=time.monotonic() - start, limit=timeout, detail=failed)
+                return f"first group: {failed}"
             time.sleep(float(fg.get("poll_s", 60)))
         _log("first group: timed out")
         self.breaker_event("run.first_group", value=time.monotonic() - start, limit=timeout,
@@ -3226,6 +3231,23 @@ class Run:
                       file=sys.stderr)
             return None
         return doc
+
+    def pools_failed(self, pools: Any = None) -> str | None:
+        """Why every sampler pool (``pools``: those indices; None: every pool) failed for good:
+        each state document says ``failed`` (deterministic sampler start failures,
+        :meth:`yeto.launch.pool.island_pool.IslandPool._fatal_start`). None when there is no
+        pool, a state does not read, or any pool has not failed: no group can come from them."""
+        indices = [i for i in range(len(self.pools)) if pools is None or i in pools]
+        if not indices:
+            return None
+        reasons = []
+        for i in indices:
+            doc = self.pool_doc(i)
+            failed = doc.get("failed") if isinstance(doc, dict) else None
+            if not failed:
+                return None
+            reasons.append(f"{self.pools[i].name}: {failed}")
+        return "every sampler pool failed: " + "; ".join(reasons)
 
     def _members(self, i: int) -> list[dict[str, Any]] | None:
         doc = self.pool_doc(i)
@@ -4182,8 +4204,13 @@ class Run:
         """Alert on a starving trainer; the reason to stop it, else None. A fleet watches
         each island (a stop stops that island; :meth:`fleet_all_stopped` ends the launch)."""
         if self.fleet_plan() is not None:
+            self.fleet_rt().pools_failed_check()
             self.fleet_rt().starvation_check(now)
             return None
+        failed = self.pools_failed()
+        if failed:  # every pool failed for good: no group comes, waiting for starvation.stop_s only bills
+            self._starvation_trip = (None, None)
+            return failed
         from yeto.rl.starvation import ALERT_EVENT, RECOVERED_EVENT, STOP, StarvationWatch  # noqa: PLC0415
 
         cfg = self.starvation_config

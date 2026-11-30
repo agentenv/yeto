@@ -283,6 +283,18 @@ def is_transient_start_error(error: BaseException) -> bool:
     return not isinstance(error, (ValueError, TypeError, LookupError))
 
 
+# a sampler that ends before it joined with one of these in its reason failed its own start
+# checks (``yeto.rl.engine.sampler_checks.SamplerLoadFatal``: e.g. the engine is not in the
+# image, the model does not load): deterministic, it fails the same way on the next node. An
+# eviction, a lost node or a Modal queue says nothing like it and stays an infra failure.
+FATAL_START_MARKERS = ("SamplerLoadFatal",)
+
+
+def is_fatal_start(detail: Any) -> bool:
+    """``detail`` (an end reason, a start error) names a deterministic sampler start failure."""
+    return bool(detail) and any(marker in str(detail) for marker in FATAL_START_MARKERS)
+
+
 START_RETRIES = 3  # transient start failures retried in place before the node is retired
 START_RETRY_S = 30.0  # first retry delay; doubled for every further retry
 
@@ -302,6 +314,10 @@ class IslandPool(PoolMoves):
     stopped: str | None = None
     finished: str | None = None  # a sampler ended normally (data ended): nothing is ordered again
     halted: str | None = None  # a configuration error: no order, restart or fence until retry()
+    # members in a row whose sampler failed its start checks before it joined (is_fatal_start);
+    # a joined sampler resets it. At elastic.breaker_failures the pool fails (``failed``)
+    fatal_starts: int = 0
+    failed: str | None = None  # deterministic start failures: halted for good, run up stops its island
     pending: list[dict[str, Any]] = field(default_factory=list)  # handoffs the next orders continue
     breaker: el.Breaker = field(default_factory=el.Breaker)
     budget: el.Budget = field(default_factory=el.Budget)
@@ -2182,6 +2198,7 @@ class IslandPool(PoolMoves):
                 m.unreachable_since = m.unreachable_seen = None
             if probe.joined and not m.joined:
                 m.joined = True
+                self.fatal_starts = 0  # a sampler of this config started: the earlier failures were not the config
             self._metrics_seen(m, probe)
             self._vram_seen(m, probe)
             self._health_seen(m, probe, now)
@@ -2214,6 +2231,8 @@ class IslandPool(PoolMoves):
                          el.BALANCE: "ended_for_balance"}[kind], ticket=m.ticket, account=m.account,
                         shard=m.shard, end_reason=status.end_reason, state_was=m.state,
                         **({"detail": status.detail} if getattr(status, "detail", None) else {}))
+            if not m.joined and is_fatal_start(getattr(status, "detail", None)):
+                self._fatal_start(m, now, str(status.detail))
             fallback = getattr(self.ops, "has_fallback_offer", None)
             # never granted (e.g. lost in provisioning). A granted member back in PROVISIONING
             # (a start retry, a start rerun after a pool restart) was evicted after its grant:
@@ -2431,9 +2450,35 @@ class IslandPool(PoolMoves):
             self._event("sampler_retry", ticket=m.ticket, shard=m.shard)
             done.append(m.ticket)
         self.halted = None
+        self.failed, self.fatal_starts = None, 0
         return done
 
+    def _fatal_start(self, m: Member, now: float, detail: str) -> None:
+        """``m``'s sampler failed its start checks before it joined (:func:`is_fatal_start`):
+        ``sampler_start_fatal``. ``elastic.breaker_failures`` of them in a row (no sampler
+        joined in between) fail the pool: ``failed`` (halted, no further order; in the state
+        document, where ``yeto run up`` stops the island whose pools all failed), a CRITICAL
+        line, ``pool_failed`` and a ``pool.provision_breaker`` halt trip. Infra ends (an
+        eviction, a lost node, a queue) never count here."""
+        self.fatal_starts += 1
+        limit = self.ecfg.breaker_failures
+        self._event("sampler_start_fatal", ticket=m.ticket, account=m.account, shard=m.shard, state_was=m.state,
+                    count=self.fatal_starts, of=limit, detail=detail[-500:])
+        if self.failed is not None or self.fatal_starts < limit:
+            return
+        self.failed = (f"{self.fatal_starts} sampler(s) in a row failed their start checks before joining "
+                       f"(last {m.ticket}): {detail[-300:]}")
+        self.halted = self.halted or f"pool failed: {self.failed}"
+        self.log(f"pool: CRITICAL: pool failed: {self.failed}; no further order (a deterministic start failure: "
+                 "fix the sampler config / image, then start the run again)")
+        self._event("pool_failed", level="critical", reason="sampler_start_fatal", count=self.fatal_starts,
+                    of=limit, detail=detail[-500:])
+        self._trip("pool.provision_breaker", self.fatal_starts, limit, "halt",
+                   detail=f"pool failed: {self.fatal_starts} deterministic sampler start failures in a row")
+
     def _start_failed(self, m: Member, now: float, error: BaseException) -> None:
+        if not m.joined and is_fatal_start(repr(error)):
+            self._fatal_start(m, now, repr(error)[:1500])
         if is_config_error(error):  # deterministic (setup, image, spec): keep the node, halt until pool-retry
             self._event("start_failed", ticket=m.ticket, shard=m.shard, error=repr(error)[:300], kept=True)
             self._config_error(m, repr(error)[:300])
@@ -2980,7 +3025,9 @@ class IslandPool(PoolMoves):
         self._pool_ended(why)  # retried here when the stop's call failed
 
     def snapshot(self) -> dict:
-        return {"format": STATE_FORMAT, "stopped": self.stopped, "finished": self.finished, "halted": self.halted, "next_shard": self.next_shard,
+        return {"format": STATE_FORMAT, "stopped": self.stopped, "finished": self.finished, "halted": self.halted,
+                **({"failed": self.failed} if self.failed else {}),
+                **({"fatal_starts": self.fatal_starts} if self.fatal_starts else {}), "next_shard": self.next_shard,
                 "target": self.config.target, "scale_seq": self.scale_seq, "shrink": self.shrink,
                 "members": [asdict(m) for m in self.members], "pending": list(self.pending),
                 "breaker": asdict(self.breaker), "budget": asdict(self.budget),
@@ -3022,6 +3069,8 @@ class IslandPool(PoolMoves):
         pool.stopped = doc.get("stopped")
         pool.finished = doc.get("finished")
         pool.halted = doc.get("halted")
+        pool.failed = doc.get("failed")
+        pool.fatal_starts = int(doc.get("fatal_starts") or 0)
         pool.pending = list(doc.get("pending", []))
         pool.breaker = el.Breaker(**doc.get("breaker", {}))
         pool.budget = el.Budget(**doc.get("budget", {}))

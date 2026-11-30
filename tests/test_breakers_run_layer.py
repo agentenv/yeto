@@ -237,6 +237,28 @@ def test_the_first_group_timeout_comes_from_the_section_and_is_reported(make_run
     assert event["name"] == "run.first_group" and event["stop_reason"] == "breaker:run.first_group"
 
 
+def test_the_first_group_wait_ends_at_once_when_every_pool_failed(make_run, monkeypatch):
+    """Every sampler pool failed for good (deterministic start failures): the wait ends at
+    its first poll with the reason and a run.first_group trip, not at the timeout; a pool
+    that did not fail, or a state that does not read, keeps the wait."""
+    run = make_run(budget={"wall_h": None}, first_group={"poll_s": 60},
+                   breakers={"run": {"first_group": {"timeout_s": 3600}}})
+    monkeypatch.setattr(up.Run, "buffer_objects", lambda self: 0)
+    monkeypatch.setattr(up.Run, "spend_usd", lambda self: 0.0)
+    monkeypatch.setattr(up.Run, "pool_doc", lambda self, i=0: {"members": [], "failed": "SamplerLoadFatal x"})
+    t0 = run.clock.t
+    why = run.wait_first_group()
+    assert why.startswith("first group: every sampler pool failed") and "SamplerLoadFatal" in why
+    assert run.clock.t == t0
+    event = _events(run)[-1]
+    assert event["name"] == "run.first_group" and event["stop_reason"] == "breaker:run.first_group"
+    assert run.starvation_check(run.clock.t).startswith("every sampler pool failed")
+    monkeypatch.setattr(up.Run, "pool_doc", lambda self, i=0: {"members": []})
+    assert run.pools_failed() is None
+    monkeypatch.setattr(up.Run, "pool_doc", lambda self, i=0: None)
+    assert run.pools_failed() is None
+
+
 def test_the_forced_pool_stop_factor_is_the_budget_breakers(make_run, monkeypatch):
     run = make_run(budget={"usd": 100, "wall_h": None}, breakers={"run": {"budget": {"force_pools_ratio": 1.5}}})
     spend = {"v": 130.0}
