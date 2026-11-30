@@ -147,6 +147,9 @@ class RoleStream(Protocol):
     #   rebased cut the submission; mark_round_base() pins the next round base.
     # Partial quorum only: apply_staged_broadcast(..., catch_up=True) jumps a
     # fragment to a version whose base it never held (a re-JOIN catch-up).
+    # ``released_round(fragment_id, version)`` (optional, default False): the
+    #   syncer released this island from that round while it was away (its
+    #   lease ran out); the round closes without it (partial quorum only).
     # ``monotonic_broadcasts`` (optional, default False): the stream never
     # delivers a version of a fragment older than one it already delivered,
     # so a staged jump with no older staged version is final.
@@ -310,6 +313,9 @@ class RolePairing:
         # Partial quorum: broadcasts applied without this island's submission
         # (catch-ups included), and the rounds catch-up jumps skipped.
         self.overwritten_rounds = 0
+        # Retained pairs dropped because the syncer released the island from
+        # their round while it was away (_drop_released_pairs).
+        self.released_rounds = 0
         self.caught_up_rounds = 0
         self.caught_up_fragments = 0  # catch-up jumps (one per fragment and jump)
         # Terminal phase: last rounds closed without a trainer apply (_retires).
@@ -461,7 +467,8 @@ class RolePairing:
             if self.profile.partial_quorum:
                 # A round whose broadcast is staged or applied closed without
                 # this island: pushing would only upload a refused delta.
-                shared = [key for key in shared if not self._round_closed(key[1], key[0])]
+                shared = [key for key in shared
+                          if not self._round_closed(key[1], key[0]) and not self._round_released(key[1], key[0])]
             planned = [(key, {role: by_role[role].pop(key) for role in self.streams})
                        for key in shared[: max(0, capacity)]]
             if self._pusher is not None:
@@ -698,6 +705,7 @@ class RolePairing:
         timeout = self.profile.wait_timeout
         if any(now - started >= timeout for started in self._pull_skew_since.values()):
             raise TimeoutError("timed out waiting for a peer role's matching PULL")
+        self._drop_released_pairs()
         self._note_broadcast_progress(now)
         if not self._expired_pairs(now, timeout):
             return
@@ -715,6 +723,32 @@ class RolePairing:
             if pair.complete:
                 raise TimeoutError("timed out waiting for a paired WAN broadcast")
             raise TimeoutError("timed out with a one-sided paired submission in flight")
+
+    def _drop_released_pairs(self) -> None:
+        """Stop waiting for rounds the syncer released this island from.
+
+        After an outage longer than the lease the syncer drops the island
+        from its open rounds and, on the re-JOIN, says which
+        (``released_round``).  Those rounds close on the other islands; the
+        broadcast of their version (or the catch-up) overwrites the fragment
+        like any round closed without this island.  The retained pair is
+        unpinned now instead of timing out the whole island.  A pair whose
+        push is still running is released once harvested."""
+
+        if not self.profile.partial_quorum:
+            return
+        for key, pair in tuple(self.inflight.items()):
+            step, fragment_id, _base = key
+            if not self._round_released(fragment_id, step):
+                continue
+            self.inflight.pop(key)
+            self._release(pair)
+            self.released_rounds += 1
+
+    def _round_released(self, fragment_id: int, version: int) -> bool:
+        return all(callable(getattr(stream, "released_round", None))
+                   and stream.released_round(fragment_id, version)
+                   for stream in self.streams.values())
 
     def _expired_pairs(self, now: float, timeout: float) -> list[tuple[LogicalKey, PairedSubmission]]:
         return [(key, pair) for key, pair in self.inflight.items()

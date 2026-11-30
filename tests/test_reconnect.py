@@ -27,6 +27,7 @@ from yeto.protocol import (
     MSG_HELLO,
     MSG_PULL_REQ,
     MSG_PUSH_FRAGMENT,
+    MSG_SLOTS_RELEASED,
     PROTOCOL_VERSION,
     ProtocolError,
     SyncerClient,
@@ -437,6 +438,38 @@ def test_lease_expired_error_redials_with_new_generation_even_without_reconnect_
             assert time.monotonic() < deadline, "pull on the re-joined generation not received"
             time.sleep(0.01)
         drop_group(socks2)
+    finally:
+        client.close()
+        listener.close()
+
+
+@pytest.mark.timeout(25)
+def test_rejoined_island_learns_the_rounds_it_was_released_from():
+    """After an outage longer than the lease the syncer tells the re-joined
+    generation which rounds it was released from (MSG_SLOTS_RELEASED), so the
+    island stops waiting for their paired broadcast; the connection stays up."""
+    listener = make_listener()
+    port = listener.getsockname()[1]
+    client = SyncerClient(("127.0.0.1", port), LEARNER_ID, make_layout(), dtype=DTYPE_F32,
+                          num_streams=1, connect_timeout=10, max_reconnects=0)
+    try:
+        client.start()
+        _hello, _generation, socks = accept_group(listener, 1)
+        assert not client.released_round(13, 0)
+        write_frame(socks[0], MSG_SLOTS_RELEASED, struct.pack("<I", 1) + struct.pack("<QI", 13, 0))
+        deadline = time.monotonic() + 5
+        while not client.released_round(13, 0):
+            assert time.monotonic() < deadline, "released round not recorded"
+            time.sleep(0.01)
+        assert not client.released_round(14, 0)
+        client.check_health()
+        # A malformed list is a protocol error, not a silent skip.
+        write_frame(socks[0], MSG_SLOTS_RELEASED, struct.pack("<I", 2) + struct.pack("<QI", 15, 0))
+        deadline = time.monotonic() + 5
+        while client._err is None:
+            assert time.monotonic() < deadline, "malformed SLOTS_RELEASED accepted"
+            time.sleep(0.01)
+        drop_group(socks)
     finally:
         client.close()
         listener.close()

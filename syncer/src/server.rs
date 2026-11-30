@@ -5,7 +5,7 @@
 //! `Config::pipeline` fragments are in flight at once (two by default), so
 //! a slow quorum on one fragment never delays pulling the next.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -4182,6 +4182,9 @@ async fn scheduler(
     // after one lease with nothing connected their unanswered slots go.
     let absence_lease = if dynamic { cfg.membership.lease } else { None };
     let mut absent_since: HashMap<u32, Instant> = HashMap::new();
+    // Rounds (step, fragment) each island was released from while it was
+    // away; told to its next generation on HELLO (MSG_SLOTS_RELEASED).
+    let mut released_slots: HashMap<u32, BTreeSet<(u64, u32)>> = HashMap::new();
     // LEAVE reasons of islands whose disconnect has not arrived yet.
     let mut leave_reasons: HashMap<Member, u8> = HashMap::new();
     let checkpoint_each_round = checkpoint_before_broadcast(&cfg);
@@ -4595,9 +4598,10 @@ async fn scheduler(
                 break 'outer;
             }
         }
-        let expired = expire_member_leases(&registry, &mut inflight, &mut step_rates).await;
+        let expired = expire_member_leases(&registry, &mut inflight, &mut step_rates, &mut released_slots).await;
         if let Some(lease) = absence_lease {
             for (id, steps) in release_absent_islands(&registry, &mut inflight, &mut absent_since, lease, Instant::now()) {
+                note_released_slots(&mut released_slots, &inflight, id, &steps);
                 append_slots_released(cfg.event_tape.as_deref(), cfg.syncer_epoch, id, "lease", &steps);
             }
         }
@@ -5436,6 +5440,8 @@ async fn scheduler(
                 Event::Hello { group } => {
                     append_member_record(cfg.event_tape.as_deref(), "member_connected", group.member, "training");
                     if registry.lock().unwrap().is_recovering(group.member) {
+                        // A restarted island holds no open round to release.
+                        released_slots.remove(&group.member.learner_id);
                         // Peer recovery reads the clock only from durable rounds.
                         if let Some(pending) = publishing.take() {
                             settle_pending_publish(
@@ -5472,6 +5478,19 @@ async fn scheduler(
                             "superseded learner reconnect ignored"
                         );
                         continue;
+                    }
+
+                    // A reconnected island stops waiting for the rounds that
+                    // closed (or will close) without it, instead of timing out.
+                    if let Some(slots) = released_slots.remove(&group.member.learner_id) {
+                        info!(
+                            learner_id = group.member.learner_id,
+                            generation = group.member.generation,
+                            slots = ?slots,
+                            "rejoined island told the rounds it was released from"
+                        );
+                        let payload = bytes::Bytes::from(crate::protocol::encode_slots_released(&slots));
+                        let _ = group.send_small(MSG_SLOTS_RELEASED, payload).await;
                     }
 
                     // Rejoining learner: catch it up to the current
@@ -5645,6 +5664,7 @@ async fn scheduler(
                                     let registry = registry.lock().unwrap();
                                     release_island_slots(&registry, &mut inflight, member.learner_id, Some(member))
                                 };
+                                note_released_slots(&mut released_slots, &inflight, member.learner_id, &steps);
                                 append_slots_released(cfg.event_tape.as_deref(), cfg.syncer_epoch, member.learner_id, "left", &steps);
                             } else if absence_lease.is_some() {
                                 // A bare disconnect may be a short outage: its slots go
@@ -7921,15 +7941,18 @@ async fn expire_member_leases(
     registry: &Registry,
     inflight: &mut [Round],
     step_rates: &mut StepRates,
+    released_slots: &mut HashMap<u32, BTreeSet<(u64, u32)>>,
 ) -> Vec<Member> {
     let expired = registry.lock().unwrap().expire_leases(Instant::now());
     let members = expired.iter().map(|(member, _)| *member).collect();
     for (member, group) in expired {
-        let rounds = inflight
-            .iter_mut()
-            .map(|r| r.forget_unanswered(member))
-            .filter(|&forgot| forgot)
-            .count();
+        let mut rounds = 0;
+        for round in inflight.iter_mut() {
+            if round.forget_unanswered(member) {
+                rounds += 1;
+                released_slots.entry(member.learner_id).or_default().insert((round.t, round.p as u32));
+            }
+        }
         step_rates.remove(member);
         warn!(
             learner_id = member.learner_id,
@@ -8000,6 +8023,19 @@ fn release_island_slots(registry: &RegistryState, inflight: &mut [Round], id: u3
         }
     }
     steps
+}
+
+/// Remember the rounds (`steps`, still in `inflight`) island `id` was just
+/// released from, for MSG_SLOTS_RELEASED on its next HELLO.
+fn note_released_slots(
+    released_slots: &mut HashMap<u32, BTreeSet<(u64, u32)>>,
+    inflight: &[Round],
+    id: u32,
+    steps: &[u64],
+) {
+    for round in inflight.iter().filter(|round| steps.contains(&round.t)) {
+        released_slots.entry(id).or_default().insert((round.t, round.p as u32));
+    }
 }
 
 /// `pool_slots_released` tape record (none when no round lost a slot): the
@@ -16780,6 +16816,39 @@ mod tests {
     }
 
     #[test]
+    fn released_slots_are_remembered_per_island_and_encoded_for_its_next_hello() {
+        let (away, other) = (member(0, 10), member(1, 20));
+        let registry = Arc::new(Mutex::new(RegistryState::default()));
+        let start = Instant::now();
+        let lease = Duration::from_secs(5);
+        let mut rounds = vec![test_round(vec![away, other]), test_round(vec![away, other])];
+        rounds[1].t = 8;
+        rounds[1].p = 1;
+        let mut absent = HashMap::from([(0, start)]);
+        let mut released_slots = HashMap::new();
+        for (id, steps) in release_absent_islands(&registry, &mut rounds, &mut absent, lease, start + lease) {
+            note_released_slots(&mut released_slots, &rounds, id, &steps);
+        }
+        let slots = BTreeSet::from([(rounds[0].t, rounds[0].p as u32), (8, 1)]);
+        assert_eq!(released_slots, HashMap::from([(0, slots.clone())]));
+
+        let payload = encode_slots_released(&slots);
+        assert_eq!(payload.len(), 4 + 2 * 12);
+        assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 2);
+        let (first_step, first_fragment) = *slots.iter().next().unwrap();
+        assert_eq!(u64::from_le_bytes(payload[4..12].try_into().unwrap()), first_step);
+        assert_eq!(u32::from_le_bytes(payload[12..16].try_into().unwrap()), first_fragment);
+        assert_eq!(u64::from_le_bytes(payload[16..24].try_into().unwrap()), 8);
+        assert_eq!(u32::from_le_bytes(payload[24..28].try_into().unwrap()), 1);
+
+        // Bounded: only the newest rounds go out.
+        let many: BTreeSet<(u64, u32)> = (0..(MAX_SLOTS_RELEASED as u64 + 3)).map(|t| (t, 0)).collect();
+        let payload = encode_slots_released(&many);
+        assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize, MAX_SLOTS_RELEASED);
+        assert_eq!(u64::from_le_bytes(payload[4..12].try_into().unwrap()), 3);
+    }
+
+    #[test]
     fn an_island_back_before_its_lease_keeps_its_slots() {
         let lease = Duration::from_secs(5);
         let (old, other) = (member(0, 10), member(1, 20));
@@ -16945,8 +17014,11 @@ mod tests {
         let mut rates = StepRates::default();
 
         // Drop: the silent island's lease ran out.
-        expire_member_leases(&registry, &mut rounds, &mut rates).await;
+        let mut released = HashMap::new();
+        expire_member_leases(&registry, &mut rounds, &mut rates, &mut released).await;
         assert_eq!(rounds[0].expected_members, vec![alive]);
+        // Its next generation is told the round it was released from.
+        assert_eq!(released, HashMap::from([(0, BTreeSet::from([(rounds[0].t, rounds[0].p as u32)]))]));
         assert!(!is_current_member(&registry, silent));
         assert!(is_current_member(&registry, alive));
         let frame = rx.recv().await.expect("re-JOIN request");
@@ -17004,7 +17076,9 @@ mod tests {
         // recovery; the next generation asks again (re-JOIN).
         let mut rounds = vec![test_round(vec![donor])];
         let mut rates = StepRates::default();
-        assert_eq!(expire_member_leases(&registry, &mut rounds, &mut rates).await, vec![lost]);
+        let mut released = HashMap::new();
+        assert_eq!(expire_member_leases(&registry, &mut rounds, &mut rates, &mut released).await, vec![lost]);
+        assert!(released.is_empty(), "it held no slot");
         assert_eq!(rounds[0].expected_members, vec![donor]);
         let mut r = registry.lock().unwrap();
         assert!(!r.is_recovering(lost));
