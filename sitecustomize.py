@@ -2,9 +2,27 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
+import sys
 import time
 
+
+def _miles_installed() -> bool:
+    if "miles" in sys.modules:
+        return True
+    try:
+        return importlib.util.find_spec("miles") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+if _miles_installed():
+    # Canonical LoRA on a non-gated linear_fc1 (Nemotron-H relu2 MLP): Miles names it
+    # linear_fc1_up, which Megatron-Bridge adapts whole. Only a target Miles refused changes.
+    from yeto.rl.adapters.miles.lora_non_gated_fc1 import install as _install_non_gated_fc1
+
+    _install_non_gated_fc1()
 
 if os.environ.get("YETO_DSV4_EXPERT_CLONE") == "1":
     from yeto.rl.adapters.miles.models.deepseek_v4.sglang_clone import install

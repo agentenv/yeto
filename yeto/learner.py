@@ -606,6 +606,11 @@ _MOE_CONFIG_MARKERS = ("n_routed_experts", "num_experts", "num_local_experts")
 
 
 def is_moe_config(config) -> bool:
+    pattern = getattr(config, "hybrid_override_pattern", None)
+    if getattr(config, "model_type", None) == "nemotron_h" and isinstance(pattern, str):
+        # Nemotron-H: the layer pattern names the MoE layers ("E"); transformers' native
+        # NemotronHConfig defaults n_routed_experts to 8 on a dense checkpoint (Nano 4B)
+        return "E" in pattern
     return any(getattr(config, a, None) for a in _MOE_CONFIG_MARKERS)
 
 
