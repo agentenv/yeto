@@ -966,6 +966,56 @@ def test_a_missing_broadcast_still_times_out():
     assert actor.closed
 
 
+def test_syncer_progress_on_an_earlier_round_restarts_the_wait():
+    # A fleet run's healthy island: while a peer island was cut off, the
+    # syncer held round 13 for its lease and grace, then round 14 for the
+    # rejoining peer.  Island a pushed both rounds early; round 13's broadcast
+    # came late but well inside the wait, and island a timed out on round 14
+    # although the syncer was committing all along.
+    actor = _ArrivingRole("actor", [_candidate("actor", 1), _candidate("actor", 2)], [])
+    pairing = _timed_pairing(actor, wait_timeout=1.0)
+    assert _submitted(pairing.submit_ready()) == [1, 2]
+    for pair in pairing.inflight.values():
+        pair.retained_at -= 5.0
+    actor.arrived.append(1)  # the syncer commits round 1, still holds round 2
+
+    pairing.submit_ready()  # no TimeoutError: the syncer made progress
+
+    assert actor.staged_fragment_versions == ((0, 1),)
+    assert not actor.closed
+
+
+def test_no_further_syncer_progress_still_times_out():
+    actor = _ArrivingRole("actor", [_candidate("actor", 1), _candidate("actor", 2)], [])
+    pairing = _timed_pairing(actor, wait_timeout=1.0)
+    pairing.submit_ready()
+    for pair in pairing.inflight.values():
+        pair.retained_at -= 5.0
+    actor.arrived.append(1)
+    pairing.submit_ready()
+    # The syncer delivers nothing more for longer than the wait.
+    pairing._broadcast_progress_at -= 5.0
+    with pytest.raises(TimeoutError, match="paired WAN broadcast"):
+        pairing.submit_ready()
+    assert actor.closed
+
+
+@pytest.mark.asyncio
+async def test_a_broadcast_staged_at_commit_counts_as_syncer_progress():
+    actor = _ArrivingRole("actor", [_candidate("actor", 1), _candidate("actor", 2)], [])
+    pairing = _timed_pairing(actor, wait_timeout=1.0)
+    pairing.submit_ready()
+    for pair in pairing.inflight.values():
+        pair.retained_at -= 5.0
+    actor.arrived.append(1)
+
+    await pairing.commit_staged_broadcasts()  # applies round 1
+    pairing.submit_ready()
+
+    assert list(pairing.inflight) == [next(iter(pairing.inflight))]
+    assert next(iter(pairing.inflight))[0] == 2
+
+
 def test_a_replayed_push_restarts_the_wait():
     # The syncer reopened the round under a new attempt (OutOfRound for the
     # old push); the replay is a new push and the wait starts again.

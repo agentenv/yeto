@@ -299,6 +299,14 @@ class RolePairing:
         self.terminal_seen = False
         self.failure: BaseException | None = None
         self._pull_skew_since: dict[LogicalKey, float] = {}
+        # Syncer progress: the newest broadcast version each role has seen per
+        # fragment (applied or staged), and when it last advanced.  A paired
+        # broadcast wait is measured from the later of its push and this, so
+        # a syncer that legitimately holds a round (grace, island lease, a
+        # rejoining peer) while it keeps committing earlier rounds is not
+        # mistaken for a lost syncer; one that delivers nothing still times out.
+        self._broadcast_frontier: tuple[tuple[int, ...], ...] | None = None
+        self._broadcast_progress_at = float("-inf")
         # Partial quorum: broadcasts applied without this island's submission
         # (catch-ups included), and the rounds catch-up jumps skipped.
         self.overwritten_rounds = 0
@@ -690,19 +698,48 @@ class RolePairing:
         timeout = self.profile.wait_timeout
         if any(now - started >= timeout for started in self._pull_skew_since.values()):
             raise TimeoutError("timed out waiting for a peer role's matching PULL")
-        expired = [(key, pair) for key, pair in self.inflight.items() if now - pair.retained_at >= timeout]
-        if not expired:
+        self._note_broadcast_progress(now)
+        if not self._expired_pairs(now, timeout):
             return
         # A broadcast that arrived while this island trained, captured or
         # pushed closes its round; it is applied at the next commit, so it
         # is not a missing broadcast.  Stage what has arrived, then decide.
+        # A newly arrived broadcast of another round is syncer progress and
+        # restarts the wait of the rounds still open.
         self._stage_arrived_broadcasts()
+        self._note_broadcast_progress(time.monotonic())
+        expired = self._expired_pairs(now, timeout)
         for (step, fragment_id, _base), pair in expired:
             if self._round_closed(fragment_id, step):
                 continue
             if pair.complete:
                 raise TimeoutError("timed out waiting for a paired WAN broadcast")
             raise TimeoutError("timed out with a one-sided paired submission in flight")
+
+    def _expired_pairs(self, now: float, timeout: float) -> list[tuple[LogicalKey, PairedSubmission]]:
+        return [(key, pair) for key, pair in self.inflight.items()
+                if now - max(pair.retained_at, self._broadcast_progress_at) >= timeout]
+
+    def _note_broadcast_progress(self, now: float) -> None:
+        """Record ``now`` as the last syncer progress when any role has seen
+        a newer broadcast (staged or applied) since the previous call."""
+        try:
+            frontier = []
+            for stream in self.streams.values():
+                versions = list(stream.fragment_versions)
+                for fragment_id, version in stream.staged_fragment_versions:
+                    if 0 <= fragment_id < len(versions):
+                        versions[fragment_id] = max(versions[fragment_id], version)
+                frontier.append(tuple(versions))
+        except RuntimeError:
+            return  # cut not initialized yet: nothing to compare
+        current = tuple(frontier)
+        previous, self._broadcast_frontier = self._broadcast_frontier, current
+        if previous is not None and any(
+            len(new) != len(old) or any(n > o for n, o in zip(new, old))
+            for new, old in zip(current, previous)
+        ):
+            self._broadcast_progress_at = now
 
     def _stage_arrived_broadcasts(self) -> None:
         """Stage arrived broadcasts now (no apply) on streams that can do it
@@ -730,6 +767,7 @@ class RolePairing:
             # first, so its broadcast is the paired apply, not an overwrite.
             self._harvest_pushes()
             await asyncio.gather(*(stream.stage_available_broadcasts() for stream in self.streams.values()))
+            self._note_broadcast_progress(time.monotonic())
             if self.profile.partial_quorum:
                 await self._commit_partial_quorum(applied)
                 return {role: RoleProgress(applied_fragments=tuple(dict.fromkeys(v)))
