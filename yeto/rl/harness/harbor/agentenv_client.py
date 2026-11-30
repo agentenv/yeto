@@ -33,7 +33,7 @@ import os
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 from yeto.rl.agentic.loop_local import LoopLocal
 
@@ -171,9 +171,10 @@ def key_from_text(text: str) -> str | None:
     return bare[0] if len(bare) == 1 and " " not in bare[0] else None
 
 
-def load_token() -> str:
-    token = os.environ.get(API_KEY_ENV) or os.environ.get(SDK_API_KEY_ENV)
-    if not token and (path := os.environ.get(API_KEY_FILE_ENV, "").strip()):
+def load_token(environ: dict[str, str] | None = None) -> str:
+    env = os.environ if environ is None else environ
+    token = env.get(API_KEY_ENV) or env.get(SDK_API_KEY_ENV)
+    if not token and (path := env.get(API_KEY_FILE_ENV, "").strip()):
         try:
             token = key_from_text(open(path).read())
         except OSError as error:
@@ -617,6 +618,66 @@ class AgentenvQuota:
 
 
 _process_client: SdkAgentenvClient | None = None
+
+
+def has_key(environ: dict[str, str] | None = None) -> bool:
+    """Whether ``environ`` (default: this process's) names an AgentENV key (the key
+    itself, the SDK's name for it, or a key file); the key is not read here."""
+    env = os.environ if environ is None else environ
+    return any((env.get(k) or "").strip() for k in (API_KEY_ENV, SDK_API_KEY_ENV, API_KEY_FILE_ENV))
+
+
+class RestSweepClient:
+    """The control-plane calls a sweep needs (``GET /sandboxes``, ``DELETE
+    /sandboxes/<id>``) over the standard library only: a pool controller sweeps the
+    microVMs of a stopped pool without the ``agentenv`` extra (``e2b``). No proxy from
+    the environment (as :meth:`SdkAgentenvClient.list_sandboxes`); the key is sent in
+    ``X-API-Key`` and never logged or put in an error."""
+
+    def __init__(self, *, api_url: str, api_key: str | None = None, request_timeout_s: float = 20.0,
+                 environ: dict[str, str] | None = None, opener: Any = None) -> None:
+        import urllib.request  # noqa: PLC0415
+
+        if not api_url:
+            raise AgentenvError(f"agentenv sweep needs {API_URL_ENV} or {SDK_API_URL_ENV} (the control-plane URL)")
+        self._base = api_url.rstrip("/")
+        self._api_key = api_key or load_token(environ)
+        self._timeout = float(request_timeout_s)
+        self._opener = opener or urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def _call(self, method: str, path: str) -> Any:
+        import urllib.error  # noqa: PLC0415
+        import urllib.request  # noqa: PLC0415
+
+        req = urllib.request.Request(f"{self._base}{path}", method=method,
+                                     headers={"X-API-Key": self._api_key, "Accept": "application/json"})
+        try:
+            with self._opener.open(req, timeout=self._timeout) as resp:
+                body = resp.read()
+        except urllib.error.HTTPError as exc:
+            if method == "DELETE" and exc.code == 404:
+                return None  # already gone
+            raise AgentenvError(f"agentenv {method} failed: HTTP {exc.code}") from None
+        except (urllib.error.URLError, OSError) as exc:
+            raise AgentenvError(f"agentenv {method} failed: {_error_text(exc)}") from None
+        if not body:
+            return None
+        try:
+            return json.loads(body)
+        except ValueError:
+            raise AgentenvError(f"agentenv {method} failed: not JSON") from None
+
+    def list_sandboxes(self, metadata: dict[str, str]) -> list:
+        from urllib.parse import quote, urlencode  # noqa: PLC0415
+
+        from .agentenv_labels import parse_listing  # noqa: PLC0415
+
+        return parse_listing(self._call("GET", f"/sandboxes?metadata={quote(urlencode(metadata), safe='')}"))
+
+    def delete(self, sandbox_id: str) -> None:
+        from urllib.parse import quote  # noqa: PLC0415
+
+        self._call("DELETE", f"/sandboxes/{quote(str(sandbox_id), safe='')}")
 
 
 def process_client() -> SdkAgentenvClient:

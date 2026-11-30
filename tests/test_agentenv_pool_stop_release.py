@@ -70,6 +70,7 @@ class Gateway:
 
     def delete(self, sandbox_id):
         self.deleted.append(sandbox_id)
+        self.rows = [r for r in self.rows if r.sandbox_id != sandbox_id]
 
 
 def test_a_call_releases_only_its_shards_microvms_of_its_own_incarnations():
@@ -217,15 +218,150 @@ def test_the_pool_end_releases_its_shards_microvms(monkeypatch):
     assert gw.deleted == ["call-a", "call-b", "successor", "pool-shard-1"]
 
 
-def test_without_a_key_here_the_pool_end_says_it_skipped(monkeypatch):
+def test_without_a_key_here_the_pool_end_fails_loudly(monkeypatch, capsys):
     for name in ("AGENTENV_API_KEY", "E2B_API_KEY", "AGENTENV_API_KEY_FILE"):
         monkeypatch.delenv(name, raising=False)
     out = _ops(_Provider()).pool_ended("pool-stop")
-    assert out["sandboxes"] == {"run": "fleet-g3", "shard_base": "p5gs3", "result": "skipped",
-                                "why": "no AgentENV key here"}
+    assert out["sandboxes"]["result"] == "failed" and out["sandboxes"]["why"].startswith("no AgentENV key here")
+    assert "CRITICAL: pool p5gs3: AgentENV microVMs of run fleet-g3 not swept" in capsys.readouterr().err
     boat = _Provider()
     boat.harbor = "boat"
     assert _ops(boat).pool_ended("pool-stop") == {"app": "a", "result": "stopped"}  # unchanged
+
+
+def test_without_a_gateway_url_the_pool_end_fails_loudly(monkeypatch):
+    for name in ("AGENTENV_API_URL", "E2B_API_URL"):
+        monkeypatch.delenv(name, raising=False)
+    out = _real({"run_prefix": "fleet-g3", "shard_base": "p5gs3"}, {"env": {}}, "agentenv",
+                environ={"AGENTENV_API_KEY": "fake-gateway-key"})
+    assert out["result"] == "failed" and "gateway URL" in out["why"]
+
+
+def test_the_pool_end_sweeps_over_rest_without_the_e2b_sdk(monkeypatch):
+    """The controller needs no ``e2b`` (the control host's venv has no agentenv extra)."""
+    import builtins
+
+    real_import = builtins.__import__
+
+    def no_e2b(name, *a, **k):
+        if name == "e2b" or name.startswith("e2b."):
+            raise ModuleNotFoundError(name)
+        return real_import(name, *a, **k)
+
+    gw = Gateway()
+    made = {}
+
+    class Rest:
+        def __init__(self, *, api_url, request_timeout_s, environ):
+            made.update(url=api_url, key=environ["AGENTENV_API_KEY"])
+
+        list_sandboxes, delete = gw.list_sandboxes, gw.delete
+
+    from yeto.rl.harness.harbor import agentenv_client as ac
+    monkeypatch.setattr(builtins, "__import__", no_e2b)
+    monkeypatch.setattr(ac, "RestSweepClient", Rest)
+    out = _real({"run_prefix": "fleet-g3", "shard_base": "p5gs3"}, _Provider().config, "agentenv",
+                environ={"AGENTENV_API_KEY": "fake-gateway-key"})
+    assert out == {"run": "fleet-g3", "shard_base": "p5gs3", "removed": 4, "found": 4, "result": "released"}
+    assert made == {"url": "http://gw.test", "key": "fake-gateway-key"}
+
+
+def test_microvms_still_listed_after_the_sweep_are_named(capsys):
+    class Stuck(Gateway):
+        def delete(self, sandbox_id):
+            if sandbox_id == "successor":
+                raise RuntimeError("gateway refused")
+            super().delete(sandbox_id)
+
+    gw = Stuck()
+    out = _real({"run_prefix": "fleet-g3", "shard_base": "p5gs3"}, {"env": {}}, "agentenv", client=gw)
+    assert out["result"] == "left" and out["left"] == ["successor"] and out["removed"] == 3
+    assert "CRITICAL: pool p5gs3: 1 AgentENV microVM(s) of run fleet-g3 left" in capsys.readouterr().err
+
+
+# -- the REST sweep client (no e2b) ------------------------------------------------------
+
+class _Opener:
+    def __init__(self, listing, missing=()):
+        self.listing, self.missing, self.requests = listing, set(missing), []
+
+    def open(self, req, timeout=None):
+        import io
+        import urllib.error
+
+        self.requests.append((req.get_method(), req.full_url, req.get_header("X-api-key")))
+        if req.get_method() == "DELETE":
+            if req.full_url.rsplit("/", 1)[1] in self.missing:
+                raise urllib.error.HTTPError(req.full_url, 404, "gone", {}, io.BytesIO(b""))
+            return contextlib.nullcontext(io.BytesIO(b""))
+        return contextlib.nullcontext(io.BytesIO(json.dumps(self.listing).encode()))
+
+
+def test_the_rest_sweep_client_lists_by_metadata_and_deletes_by_id():
+    from yeto.rl.harness.harbor.agentenv_client import RestSweepClient
+
+    opener = _Opener([{"sandboxID": "sb1", "metadata": {"yeto_run": "fleet-g3", "yeto_shard": "p5gs3-0"}},
+                      {"sandboxID": "nometa"}], missing={"sb2"})
+    client = RestSweepClient(api_url="http://gw.test/", environ={"AGENTENV_API_KEY": "fake-gateway-key"},
+                             opener=opener)
+    rows = client.list_sandboxes({"yeto_run": "fleet-g3"})
+    assert [r.sandbox_id for r in rows] == ["sb1"]
+    client.delete("sb1")
+    client.delete("sb2")  # already gone: not an error
+    assert opener.requests == [
+        ("GET", "http://gw.test/sandboxes?metadata=yeto_run%3Dfleet-g3", "fake-gateway-key"),
+        ("DELETE", "http://gw.test/sandboxes/sb1", "fake-gateway-key"),
+        ("DELETE", "http://gw.test/sandboxes/sb2", "fake-gateway-key")]
+
+
+# -- the dry run refuses a controller that could not sweep -------------------------------
+
+def test_the_dry_run_asks_for_the_sweep_key_and_url_on_the_controller(tmp_path):
+    def cfg_of(provider):
+        path = tmp_path / f"spec-{provider}.json"
+        path.write_text(json.dumps(_spec(tmp_path, provider)))
+        return {"spec": str(path)}
+
+    cfg = cfg_of("agentenv")
+    with_url = {"env": {"E2B_API_URL": "http://gw.test"}}
+    assert any("AGENTENV_API_KEY" in p for p in mp.sweep_problems(cfg, with_url, environ={}))
+    assert any("gateway URL" in p for p in mp.sweep_problems(cfg, {"env": {}}, environ={"AGENTENV_API_KEY": "k"}))
+    assert mp.sweep_problems(cfg, with_url, environ={"AGENTENV_API_KEY": "k"}) == []
+    assert mp.sweep_problems(cfg_of("boat"), {"env": {}}, environ={}) == []
+
+
+# -- SIGTERM on the container still releases the call's microVMs -------------------------
+
+def test_a_sigterm_on_the_container_runs_the_release(tmp_path, monkeypatch):
+    import os
+    import signal
+
+    payload = mp.agentic_payload(_payload(tmp_path), {})
+    proc = _Running(payload["spec"], stop_after=99)
+    polls = {"n": 0}
+    real_poll = proc.poll
+
+    def poll():
+        polls["n"] += 1
+        if polls["n"] == 3:
+            os.kill(os.getpid(), signal.SIGTERM)  # the app's stop
+        return real_poll()
+
+    proc.poll = poll
+    calls = []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: calls.append(cmd) or
+                        SimpleNamespace(returncode=0, stdout='{"released": 1}\n'))
+    monkeypatch.setenv("AWS_ENDPOINT_URL", "https://e")
+    before = signal.getsignal(signal.SIGTERM)
+    try:
+        mp.rollout_sampler_body(payload, popen=lambda *a, **k: proc, objects=SimpleNamespace(write=lambda k, v: None),
+                                sleep=lambda s: None, root=str(tmp_path / "rollout"), forward=_forward)
+    except mp.ContainerStopped:
+        pass
+    else:
+        raise AssertionError("the stop propagates")
+    assert proc.signals == ["TERM"] and len(calls) == 1 and "release" in calls[0]
+    assert signal.getsignal(signal.SIGTERM) is before  # restored
 
 
 def test_the_pool_label_follows_the_operators_run_label():

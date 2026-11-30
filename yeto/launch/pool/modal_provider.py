@@ -90,9 +90,12 @@ route's), so the function itself carries what the trials need:
   ``run_prefix``, so the owner metadata is set and a restarted shard sweeps what an
   earlier incarnation left. A cancelled or stopped call gets no teardown from its
   sampler, so the call itself, as it ends, deletes the microVMs of its shard made by
-  the incarnations it ran (:func:`release_call_sandboxes`); once the pool's app is
-  stopped, a controller that holds an AgentENV key deletes those of its own shards
-  too (:meth:`ModalPoolOps.pool_ended`; ``yeto.rl.harness.harbor.agentenv_labels``).
+  the incarnations it ran (:func:`release_call_sandboxes`; SIGTERM on the container,
+  the app's stop, raises so that release runs). Once the pool's app is stopped, the
+  controller deletes those of its own shards too over the gateway REST (no ``e2b``
+  on the control host), lists them again and names any left in a CRITICAL line
+  (:meth:`ModalPoolOps.pool_ended`; ``yeto.rl.harness.harbor.agentenv_labels``); the
+  dry run refuses a controller without the AgentENV key or the gateway URL.
 """
 
 from __future__ import annotations
@@ -101,6 +104,7 @@ import contextlib
 import json
 import os
 import re
+import sys
 import threading
 import time
 from pathlib import Path
@@ -1227,11 +1231,38 @@ def _run_sampler(payload: dict[str, Any], env: dict[str, str], out: Path, *, t0:
                                        stderr=subprocess.PIPE, text=True, errors="replace", bufsize=1)
     tail = _StderrTail(getattr(proc, "stderr", None))
     try:
-        reported = _watch_sampler(payload, env, proc, before, t0=t0, objects=objects, poll_s=poll_s, sleep=sleep)
-    finally:  # also on the call's cancel: the sampler's trials leave their microVMs
+        with _term_raises():
+            reported = _watch_sampler(payload, env, proc, before, t0=t0, objects=objects, poll_s=poll_s, sleep=sleep)
+    finally:  # also on the call's cancel and the app's stop: the sampler's trials leave their microVMs
         release_call_sandboxes(payload, env, proc, before)
     return {"rc": proc.returncode, "secs": round(time.time() - t0, 1), "reported_ready": reported,
             "stderr_tail": tail.lines()}
+
+
+class ContainerStopped(SystemExit):
+    """SIGTERM reached the call's container (its app stopped, its input cancelled)."""
+
+
+@contextlib.contextmanager
+def _term_raises():
+    """SIGTERM raises :class:`ContainerStopped` instead of ending the process at once, so
+    the call's ``finally`` releases the microVMs of its trials within the stop grace
+    (Python's default SIGTERM action runs no ``finally``). Only in the main thread
+    (elsewhere a handler cannot be set: nothing changes)."""
+    import signal  # noqa: PLC0415
+
+    def _raise(signum: int, frame: Any) -> None:
+        raise ContainerStopped(128 + signum)
+
+    try:
+        previous = signal.signal(signal.SIGTERM, _raise)
+    except ValueError:  # not the main thread
+        yield
+        return
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 def _watch_sampler(payload: dict[str, Any], env: dict[str, str], proc: Any, before: set[Path], *, t0: float,
@@ -1321,10 +1352,16 @@ def release_pool_sandboxes(cfg: dict[str, Any], section: dict[str, Any], harbor:
                            environ: dict[str, str] | None = None) -> dict[str, Any] | None:
     """Once the pool's app is stopped: delete the AgentENV microVMs of the pool's run
     label on its own shards (``<shard_base>-<n>``, any incarnation;
-    :func:`~yeto.rl.harness.harbor.agentenv_labels.release_pool`). Only for an agentic
-    AgentENV pool (``harbor``: :func:`agentic_provider`), and only with an AgentENV key in this process's environment (the
-    calls' key is in their Secret; a call deletes its own as it ends): otherwise
-    ``skipped``. None when the pool has no AgentENV trials."""
+    :func:`~yeto.rl.harness.harbor.agentenv_labels.release_pool`), then list them again.
+    Only for an agentic AgentENV pool (``harbor``: :func:`agentic_provider`). The
+    controller speaks the control-plane REST itself
+    (:class:`~yeto.rl.harness.harbor.agentenv_client.RestSweepClient`: no ``e2b`` here)
+    with the AgentENV key of its environment and the gateway URL of ``provider.env``
+    (else of its environment). ``result`` is ``released`` only when no microVM of the
+    pool is left; otherwise ``failed`` (no key, no URL, a failed list) or ``left``
+    (the ids still listed), logged as a CRITICAL line that names them. None when the
+    pool has no AgentENV trials."""
+    from yeto.rl.harness.harbor import agentenv_client as ac  # noqa: PLC0415
     from yeto.rl.harness.harbor import agentenv_labels as al  # noqa: PLC0415
 
     env_cfg = {str(k): str(v) for k, v in (section.get("env") or {}).items()}
@@ -1332,24 +1369,42 @@ def release_pool_sandboxes(cfg: dict[str, Any], section: dict[str, Any], harbor:
         return None
     run = al.run_label(env_cfg) or str(cfg.get("run_prefix") or "").strip("/")
     base = str(cfg.get("shard_base") or "")
+    out: dict[str, Any] = {"run": run, "shard_base": base}
     if client is None:
         environ = dict(os.environ if environ is None else environ)
-        from yeto.rl.harness.harbor import agentenv_client as ac  # noqa: PLC0415
-
-        if not any(environ.get(k) for k in (ac.API_KEY_ENV, ac.SDK_API_KEY_ENV, ac.API_KEY_FILE_ENV)):
-            return {"run": run, "shard_base": base, "result": "skipped", "why": "no AgentENV key here"}
+        url = (env_cfg.get(ac.API_URL_ENV) or env_cfg.get(ac.SDK_API_URL_ENV)
+               or environ.get(ac.API_URL_ENV) or environ.get(ac.SDK_API_URL_ENV) or "").strip()
+        if not ac.has_key(environ):
+            return _sweep_failed(out, f"no AgentENV key here ({ac.API_KEY_ENV} or {ac.API_KEY_FILE_ENV})")
+        if not url:
+            return _sweep_failed(out, f"no gateway URL ({ac.API_URL_ENV} / {ac.SDK_API_URL_ENV} in provider.env)")
         try:
-            client = ac.SdkAgentenvClient(
-                api_url=env_cfg.get(ac.API_URL_ENV) or env_cfg.get(ac.SDK_API_URL_ENV) or None,
-                sandbox_url=env_cfg.get(ac.SANDBOX_URL_ENV) or env_cfg.get(ac.SDK_SANDBOX_URL_ENV) or None,
-                request_timeout_s=RELEASE_TIMEOUT_S)  # the stop is not held for a create-sized timeout
-        except Exception as error:  # noqa: BLE001 - no SDK / key here: each call released its own
-            return {"run": run, "shard_base": base, "result": "skipped", "why": type(error).__name__}
-    out = al.release_pool(client, run, base)
-    if out is None:
-        return {"run": run, "shard_base": base, "result": "list failed"}
-    deleted, found = out
-    return {"run": run, "shard_base": base, "result": "released", "removed": len(deleted), "found": found}
+            client = ac.RestSweepClient(api_url=url, request_timeout_s=RELEASE_TIMEOUT_S, environ=environ)
+        except Exception as error:  # noqa: BLE001 - an unreadable key file
+            return _sweep_failed(out, type(error).__name__)
+    done = al.release_pool(client, run, base)
+    if done is None:
+        return _sweep_failed(out, "list failed")
+    deleted, found = done
+    out.update(removed=len(deleted), found=found)
+    left = al.pool_sandboxes(client, run, base)
+    if left is None:
+        return _sweep_failed(out, "list after delete failed")
+    if left:
+        out.update(result="left", left=sorted(left))
+        print(f"CRITICAL: pool {base}: {len(left)} AgentENV microVM(s) of run {run} left after the pool's stop: "
+              f"{', '.join(sorted(left))}", file=sys.stderr, flush=True)
+        return out
+    out["result"] = "released"
+    return out
+
+
+def _sweep_failed(out: dict[str, Any], why: str) -> dict[str, Any]:
+    """A pool's stop sweep that could not check its microVMs: said loudly (they cost
+    gateway room until their TTL and need a hand sweep by run label)."""
+    print(f"CRITICAL: pool {out.get('shard_base')}: AgentENV microVMs of run {out.get('run')} not swept after the "
+          f"pool's stop ({why}); delete them by the yeto_run label", file=sys.stderr, flush=True)
+    return {**out, "result": "failed", "why": why}
 
 
 class _StderrTail:
@@ -1500,9 +1555,32 @@ def offline_problems(cfg: dict[str, Any]) -> list[str]:
     if cfg.get("model_pull") or cfg.get("node_hooks"):
         problems.append("modal provider: model_pull / node_hooks need a node; use a Modal volume (model_volume)")
     problems += agentic_problems(cfg, section)
+    problems += sweep_problems(cfg, section)
     if not sdk_installed():
         problems.append("the 'modal' Python package is not installed")
     return problems
+
+
+def sweep_problems(cfg: dict[str, Any], section: dict[str, Any],
+                   environ: dict[str, str] | None = None) -> list[str]:
+    """An AgentENV Modal pool's controller deletes the pool's microVMs once its app is
+    stopped (:func:`release_pool_sandboxes`): it needs an AgentENV key in its own
+    environment (the calls' key is in their Modal secret, which it cannot read) and the
+    gateway URL. Without them every stop would leave microVMs to a hand sweep."""
+    from yeto.rl.harness.harbor import agentenv_client as ac  # noqa: PLC0415
+
+    if agentic_provider(pool_spec(cfg), section.get("env")) != "agentenv":
+        return []
+    env = os.environ if environ is None else environ
+    pool_env = section.get("env") or {}
+    out = []
+    if not ac.has_key(dict(env)):
+        out.append(f"modal provider: an AgentENV pool's controller deletes the pool's microVMs at its stop: set "
+                   f"{ac.API_KEY_ENV} (or {ac.API_KEY_FILE_ENV}) in this environment too, not only in the Modal secret")
+    if not any(str(pool_env.get(k) or env.get(k) or "").strip() for k in (ac.API_URL_ENV, ac.SDK_API_URL_ENV)):
+        out.append(f"modal provider: an AgentENV pool needs the gateway URL ({ac.SDK_API_URL_ENV}) in provider.env "
+                   "for its stop sweep")
+    return out
 
 
 def sdk_installed() -> bool:
