@@ -549,7 +549,7 @@ Key fields (the complete list is in
 | `shard_base` | Shard prefix: nodes write `<shard_base>-0`, `<shard_base>-1`, ... Also names the pool state file `pool-<shard_base>.json`. |
 | `shard_limit` | How many shard indexes the run may take; set it to the number of shards in the trainer's `--rl-buffer-shards`. The usable range is also bounded by the port range of `agentic.setup.tunnel.listen` (one port per shard). Shard indexes are not reused, so replacements consume new indexes. |
 | `elastic.max_nodes` | Most billed nodes at once (default `2 x target`). |
-| `elastic.max_orders` | Most orders over the whole run, counted cumulatively across every `yeto run up` of the run (the count lives in the pool state, so a restart does not reset it; `max_run_spend_ucr` / `max_run_spend_usd` likewise). |
+| `elastic.max_orders` | Most orders over the whole run, counted cumulatively across every `yeto run up` of the run (the count lives in the pool state, so a restart does not reset it; `max_run_spend_ucr` / `max_run_spend_usd` likewise). A restarting `yeto run up` stops counting the earlier run ups' orders whose node was lost before its sampler was ever ready. |
 | `elastic.engine_stall_s` | Seconds without generated tokens while requests are pending before an engine counts as stalled (default 600). |
 | `elastic.max_sampler_restarts` | In-place restarts of a crashed sampler before its node is replaced (default 2). Restarts during node setup (before the first join) and before a `pool-retry` do not count, and the count starts again after `elastic.sampler_restart_reset_s` (default 1800) of healthy running. |
 | `elastic.scale_down` | `drain` (default) or `fence`: how a scale down removes a node (section 5.1). |

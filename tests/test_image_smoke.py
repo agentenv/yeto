@@ -1773,6 +1773,19 @@ def test_the_smoke_estimates_its_host_memory_and_refuses_a_host_it_would_oom(tmp
     assert plan.data["host_gib"] < 11.2
 
 
+def test_the_smoke_refuses_host_memory_inside_the_oom_margin():
+    """Calibrated on the rehearsal (phase G): LoRA 8-layer DeepSeek-R1-Distill-Llama-8B
+    (5.2 GiB per card, estimated 13.2 of 14.0 usable GiB) was OOM-killed on a 16 GiB
+    g5.xlarge, the 4-layer cut (3.6 GiB per card, 11.6 GiB) trained."""
+    g5 = node(0, card="A10G", hbm_gib=24.0, cards_per_node=1, host_memory_gib=16.0)
+    need, why, refused = sm.smoke_host_memory(5.2, g5)
+    assert (need, refused) == (13.2, True) and "OOM-kill" in why and "refused above 12.6 GiB" in why
+    need, why, refused = sm.smoke_host_memory(3.6, g5)
+    assert (need, refused) == (11.6, False) and why.startswith("WARN: ")
+    assert sm.smoke_host_memory(4.6, g5)[2] is False  # 12.6: on the line, still a warning
+    assert sm.smoke_host_memory(4.7, g5)[2] is True
+
+
 def test_the_smoke_launch_is_not_relaunched_after_a_failure(tmp_path):
     """A failed smoke launch is final: yeto launch's --no-island-relaunch (recover timeout 0)."""
     from yeto.launch.modal_islands import effective_recover_timeout

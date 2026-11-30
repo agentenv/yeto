@@ -1160,7 +1160,7 @@ def scale_refusal(cfg: dict[str, Any], doc: dict[str, Any], target: int, retire:
         if (doc.get("breaker") or {}).get("tripped"):
             return "the pool's order breaker is tripped (provisioning failed repeatedly): no new node is ordered"
         budget = doc.get("budget") or {}
-        orders = int(budget.get("orders", 0))
+        orders = max(0, int(budget.get("orders", 0)) - len(budget.get("forgiven") or []))  # Budget.counted_orders
         if ecfg.max_orders is not None and orders + new > ecfg.max_orders:
             return f"{orders} orders placed + {new} new > elastic.max_orders {ecfg.max_orders}"
         spent = float(budget.get("spent_ucr", 0.0))

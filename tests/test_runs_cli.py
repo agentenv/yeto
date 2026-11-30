@@ -746,6 +746,76 @@ def test_down_multi_node_island_without_a_probe_is_not_confirmed(monkeypatch, ca
     assert "2-node island cannot be cloud-verified" in capsys.readouterr().err
 
 
+class _NodeSsh:
+    """SshOps stand-in: a returncode (or an exception) per node name, the scripts seen."""
+
+    def __init__(self, answers):
+        self.answers, self.seen = answers, []
+
+    def run(self, node, script, *, timeout=300.0):
+        self.seen.append((node.name, script))
+        answer = self.answers[node.name]
+        if isinstance(answer, Exception):
+            raise answer
+        return subprocess.CompletedProcess([], answer, "", "" if answer == 0 else "container(s) left")
+
+
+def _ssh_island_run(tmp_path, name):
+    inventory = tmp_path / "inv.yaml"
+    inventory.write_text("nodes:\n"
+                         "  - {name: a0, host: h0, cards_per_node: 1, card: A10G, hbm_gib: 24, device_family: cuda, cpu_arch: x86_64, host_memory_gib: 16, fabric: tcp, runtime: docker, docker_args: [--gpus, all]}\n"
+                         "  - {name: a1, host: h1, cards_per_node: 1, card: A10G, hbm_gib: 24, device_family: cuda, cpu_arch: x86_64, host_memory_gib: 16, fabric: tcp, runtime: docker, docker_args: [--gpus, all]}\n")
+    args = make_args_dict(name)
+    args.update(gpu="ssh:2x1xa10g", training_mode="rl", rl_node_inventory=str(inventory), rl_sample_role="trainer")
+    runs.create_run(name, args)
+    runs.update_run(name, pid=None, clusters=[f"{name}-l0-ssh"])
+
+
+def test_down_two_node_ssh_island_without_a_journal_is_confirmed_per_node(tmp_path, monkeypatch, capsys):
+    """Phase G: a 2-node ssh: island whose launch failed before its journal (ssh lost in
+    the node preflight) was left NOT confirmed by `yeto down`; each node is asked now."""
+    _ssh_island_run(tmp_path, "s1")
+    ssh = _NodeSsh({"a0": 0, "a1": 0})
+    monkeypatch.setattr(cli, "_ssh_ops", lambda: ssh)
+    monkeypatch.setattr(cli, "_sky_down_cluster", lambda c: pytest.fail("an ssh: island is no sky cluster"))
+    assert cli.main(["down", "s1"]) == 0
+    assert [n for n, _ in ssh.seen] == ["a0", "a1"]
+    script = ssh.seen[0][1]
+    assert "yeto\\-s1\\-s1\\-l0\\-ssh\\-i" in script and "trainer-islands/s1/s1-l0-ssh-i*" in script
+    out = capsys.readouterr().out
+    assert "node a0 confirmed" in out and "node a1 confirmed" in out
+    assert runs.load_run("s1")["state"] == "DOWN"
+
+
+@pytest.mark.parametrize("a1", [1, OSError("ssh: connect to host h1 port 22: timed out")])
+def test_down_ssh_island_with_an_unconfirmed_node_is_incomplete(tmp_path, monkeypatch, capsys, a1):
+    _ssh_island_run(tmp_path, "s2")
+    monkeypatch.setattr(cli, "_ssh_ops", lambda: _NodeSsh({"a0": 0, "a1": a1}))
+    assert cli.main(["down", "s2"]) == 1
+    assert runs.load_run("s2")["state"] == runs.TEARDOWN_INCOMPLETE
+    assert "unconfirmed ssh node(s) a1" in capsys.readouterr().err
+
+
+def test_ssh_island_stop_script_stops_and_verifies_on_a_node(tmp_path):
+    """The script on a node without docker: a live process group of an incarnation is
+    killed and the script exits 0; nothing of the island there: exit 0 too."""
+    home = tmp_path / "home"
+    state = home / ".yeto" / "trainer-islands" / "r" / "r-l0-ssh-i0"
+    state.mkdir(parents=True)
+    env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
+    script = cli.ssh_island_stop_script("r", "r-l0-ssh", grace_s=5)
+    script = script.replace("command -v docker", "false")  # the test host's docker is not the island's
+    assert subprocess.run(["bash", "-c", script], env=env, timeout=30).returncode == 0
+    proc = subprocess.Popen(["sleep", "300"], start_new_session=True)
+    try:
+        (state / "pgid").write_text(str(proc.pid))
+        assert subprocess.run(["bash", "-c", script], env=env, timeout=30).returncode == 0
+        assert proc.wait(timeout=10) is not None
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+
 def test_run_nodes_by_cluster_falls_back_to_single_node(capsys):
     assert cli.run_nodes_by_cluster({"name": "x", "args": {}}) == {}
     assert cli.run_nodes_by_cluster({"name": "x", "args": {"gpu": "nonsense::", "cluster_prefix": "x"}}) == {}

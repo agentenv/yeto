@@ -736,6 +736,60 @@ def test_run_up_refuses_a_restart_that_the_pool_budget_would_refuse(tmp_path):
         up.Run(cfg).start_controller(ops=ops, thread_cls=_NoThread)
 
 
+def test_run_up_forgives_orders_an_earlier_run_up_lost_before_ready(tmp_path, capsys):
+    """Phase G: two failed run ups used up max_orders with orders whose node was lost
+    before the sampler was ever ready, and the third run up was refused. Those orders no
+    longer count at the restart; an order that was ready once still does."""
+    from tests.test_rollout_island_pool import Clock, FakeFencer, FakeProvider, FakeRoute  # noqa: PLC0415
+    from yeto.launch.pool.island_pool import GONE  # noqa: PLC0415
+    from yeto.launch.pool.provider import ProviderPoolOps  # noqa: PLC0415
+
+    run_cfg, _, nc_path = _two_pools(tmp_path)
+    doc = json.loads(open(nc_path).read())
+    doc["elastic"] = {**(doc.get("elastic") or {}), "max_orders": 1}
+    open(nc_path, "w").write(json.dumps(doc))
+    cfg = dict(run_cfg, controller="in_process")
+    clock = Clock()
+    ops = {n: ProviderPoolOps(FakeProvider(n, clock), FakeRoute(), FakeFencer()) for n in ("nc", "modal")}
+    c = up.Run(cfg).start_controller(ops=ops, thread_cls=_NoThread)
+    c.tick()
+    lost = c.slots["nc"].pool.members[0]
+    assert c.slots["nc"].pool.budget.orders == 1 and not lost.ever_ready
+    lost.state, lost.end_reason = GONE, "lost"  # its node went while the sampler started
+    c.stop("process exit")
+    c = up.Run(cfg).start_controller(ops=ops, thread_cls=_NoThread)  # not refused
+    budget = c.slots["nc"].pool.budget
+    assert budget.forgiven == [lost.ticket] and budget.counted_orders == 0
+    printed = capsys.readouterr()
+    assert "not counted against elastic.max_orders" in printed.err + printed.out
+    c.tick()  # the new order counts: the next restart is refused again
+    assert budget.counted_orders == 1
+    c.stop("process exit")
+    with pytest.raises(up.RunUpRefused, match="max_orders.*WHOLE run"):
+        up.Run(cfg).start_controller(ops=ops, thread_cls=_NoThread)
+
+
+def test_budget_forgives_only_orders_lost_before_ready():
+    import dataclasses  # noqa: PLC0415
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from yeto.launch.pool import status as el  # noqa: PLC0415
+
+    def member(ticket, *, state="gone", ever_ready=False, end_reason="lost"):
+        return SimpleNamespace(ticket=ticket, state=state, ever_ready=ever_ready, end_reason=end_reason)
+
+    budget = el.Budget(orders=5)
+    members = [member("lost"), member("ready-once", ever_ready=True), member("stopped", end_reason=None),
+               member("scaled", end_reason="scaled down"), member("live", state="starting")]
+    assert budget.forgive_failed_orders(members) == ["lost"]
+    assert budget.forgive_failed_orders(members) == []  # never twice
+    assert budget.counted_orders == 4
+    cfg = el.ElasticConfig(max_orders=4)
+    why = budget.refusal(cfg, billed_nodes=0, target=1, hourly_ucr=1)
+    assert why.startswith("4 orders placed (+1 forgiven") and "max_orders 4" in why
+    assert el.Budget(**json.loads(json.dumps(dataclasses.asdict(budget)))).counted_orders == 4
+
+
 def test_a_budget_refused_order_is_logged_on_the_console():
     from tests.test_rollout_island_pool import Clock, FakeProvider, make_pool, quiet_elastic  # noqa: PLC0415
 

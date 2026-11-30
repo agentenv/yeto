@@ -435,8 +435,14 @@ def smoke_batch(flags: Sequence[str], dp: int) -> dict[str, Any]:
 # 5.6 GiB offloaded (shmem-rss) while the rest of the island (Ray, the trainer's own
 # 2.2 GiB anon-rss, the launcher's containers) held the other ~8 GiB; the LoRA cut
 # (2 bytes/parameter: 0.7 GiB) trained. HOST_RESERVE_GIB: what the OS keeps (16 -> 14).
+# HOST_REFUSE_FRACTION: the estimate runs low near the limit (phase G, 2026-11-30, same
+# node): the LoRA 8-layer DeepSeek-R1-Distill-Llama-8B cut was estimated at 13.2 of 14.0
+# usable GiB (5.2 GiB per card) and OOM-killed holding 5.4 GiB shmem-rss + 2.2 GiB
+# anon-rss; the 4-layer cut, estimated at 11.6 GiB, trained. The refusal line sits
+# between the two (0.9 x 14.0 = 12.6 GiB); above it the smoke is refused, not warned.
 HOST_BASE_GIB = 8.0
 HOST_RESERVE_GIB = 2.0
+HOST_REFUSE_FRACTION = 0.9
 HOST_WARN_FRACTION = 0.8
 
 
@@ -444,8 +450,9 @@ def smoke_host_memory(state_gib_per_card: float, node: Node) -> tuple[float, str
     """``(need_gib, message, refused)`` of the smoke's host memory on ``node``: the
     trainer state of its cards (offloaded to the host: ``state_gib_per_card`` x cards)
     plus :data:`HOST_BASE_GIB`, against the inventory's ``host_memory_gib`` less
-    :data:`HOST_RESERVE_GIB`. Refused above it, a warning above
-    :data:`HOST_WARN_FRACTION` of it, no message below (or without a host memory)."""
+    :data:`HOST_RESERVE_GIB`. Refused above :data:`HOST_REFUSE_FRACTION` of it, a
+    warning above :data:`HOST_WARN_FRACTION` of it, no message below (or without a host
+    memory)."""
     offload = float(state_gib_per_card) * int(node.cards_per_node)
     need = round(offload + HOST_BASE_GIB, 1)
     have = float(getattr(node, "host_memory_gib", 0.0) or 0.0)
@@ -455,8 +462,9 @@ def smoke_host_memory(state_gib_per_card: float, node: Node) -> tuple[float, str
     what = (f"the smoke's colocated trainer offloads its state to host memory: ~{round(offload, 1)} GiB "
             f"({node.cards_per_node} card(s) x {state_gib_per_card} GiB) + ~{HOST_BASE_GIB:g} GiB for the rest of "
             f"the island = ~{need} GiB of node {node.name}'s {have:g} GiB ({round(usable, 1)} GiB usable)")
-    if need > usable:
-        return need, (what + ": the kernel would OOM-kill the trainer; adopt on a node with more host memory or "
+    if need > HOST_REFUSE_FRACTION * usable:
+        return need, (what + f" (refused above {round(HOST_REFUSE_FRACTION * usable, 1)} GiB)"
+                      ": the kernel would OOM-kill the trainer; adopt on a node with more host memory or "
                       "smoke a smaller state (--smoke-arg=--tuning=lora, --smoke-layers N)"), True
     if need > HOST_WARN_FRACTION * usable:
         return need, f"WARN: {what}: little headroom", False
