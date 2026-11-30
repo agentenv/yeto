@@ -149,6 +149,11 @@ DEFAULT_MIN_HARD_END_S = 2 * (3600 + 600)
 # A restart or replacement spawns on the pool's next tick (60 s by default), after a
 # longer window would mostly have run out anyway; 2 s is the least Modal takes.
 DEFAULT_SCALEDOWN_S = 2
+# the provider keys the deployed function is built from (ModalSdkClient.build_app): a change of
+# any of them needs a new deploy before a call runs on it (``python``: the Harbor layer's
+# interpreter; ``env`` and ``bucket`` travel in each call's payload, not in the function)
+FUNCTION_KEYS = ("app_name", "image", "python", "gpu", "gpus", "cpu", "memory_gib", "timeout_h",
+                 "scaledown_window_s", "model_volume", "model_mount", "secret", "secrets")
 SCALEDOWN_RANGE_S = (2, 3600)
 # the pool's app stop waits this long for a deploy of the same process (image build)
 DEPLOY_WAIT_S = 900.0
@@ -162,6 +167,16 @@ def scaledown_window_s(section: dict[str, Any]) -> int:
             or not lo <= int(value) <= hi:
         raise ValueError(f"modal provider: scaledown_window_s must be whole seconds in {lo}..{hi} (got {value!r})")
     return int(value)
+
+
+def function_fingerprint(section: dict[str, Any], harbor: str | None = None) -> str:
+    """A short digest of what the pool's Modal function is built from (:data:`FUNCTION_KEYS`
+    and the agentic Harbor layer): equal digests, the same deployed function."""
+    import hashlib  # noqa: PLC0415
+
+    doc = {k: section.get(k) for k in FUNCTION_KEYS}
+    doc["harbor"] = harbor
+    return hashlib.sha256(json.dumps(doc, sort_keys=True, default=str).encode()).hexdigest()[:12]
 
 
 def _takes_kwarg(fn: Any, name: str) -> bool:
@@ -434,8 +449,10 @@ class ModalProvider:
         self._note_app()
         with self._locked():
             rows = self._rows()
+            # the function the call runs on (a reconfigured pool's members show which config they run)
             rows[ticket].update(call=call, spawned_at=self.clock(), cancelled=None, scheduled_at=None,
-                                ready_key=payload.get("ready_key"))
+                                ready_key=payload.get("ready_key"), image=self.config.get("image"),
+                                function=function_fingerprint(self.config, self.harbor))
             rows[ticket].setdefault("calls", []).append(call)
             self._save(rows)
         # pending: billed from its scheduled_at (recorded by status once Modal placed it on a worker)
@@ -917,6 +934,7 @@ class ModalSdkClient:
         self.app_name = str(cfg.get("app_name") or f"yeto-rollout-{re.sub(r'[^a-z0-9-]', '-', run_id.lower())}")
         self._modal = modal
         self._deployed = False
+        self.deployed_fingerprint: str | None = None  # function_fingerprint of the deployed function
         self._deploy_lock = threading.Lock()
         self._app: Any = None
         self.app_id: str | None = None
@@ -958,8 +976,17 @@ class ModalSdkClient:
         with self._deploy_lock:
             self._deploy_locked()
 
+    @property
+    def fingerprint(self) -> str:
+        """The digest of the function this client deploys (:func:`function_fingerprint`)."""
+        return function_fingerprint(self.cfg, self.harbor)
+
     def _deploy_locked(self) -> None:
-        if self._deployed:
+        # deployed once per function definition: a config whose function keys changed (the
+        # image, its interpreter, the GPU, a secret, ...) is deployed again before a call
+        # spawns, so no call runs on the function of an earlier config
+        want = self.fingerprint
+        if self._deployed and self.deployed_fingerprint in (None, want):  # None: marked deployed from outside
             return
         app = self.build_app()
         _record_ledger("intent", "modal_app", self.app_name)
@@ -967,7 +994,7 @@ class ModalSdkClient:
         if getattr(app, "app_id", None):
             _record_ledger("created", "modal_app", app.app_id, self.app_name, role="rollout", run=self.run_id)
         self._app, self.app_id = app, getattr(app, "app_id", None)
-        self._deployed = True
+        self._deployed, self.deployed_fingerprint = True, want
 
     def spawn(self, payload: dict[str, Any], *, wanted: Any = None) -> str:
         """Deploy (first spawn) and spawn one call. ``wanted`` () -> bool: is the island
