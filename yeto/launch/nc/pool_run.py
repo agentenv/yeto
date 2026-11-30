@@ -631,6 +631,11 @@ def dry_run(cfg: dict[str, Any], config_path: str) -> int:
             from yeto.launch.agentic_rows import pool_rows_problems  # noqa: PLC0415
 
             problems += pool_rows_problems(cfg, spec)  # each row's own provider against the pool's
+            from yeto.launch.nc import engine_image_check  # noqa: PLC0415
+
+            image_problems, image_notes = engine_image_check.report(cfg, spec)  # the image has the spec's engine
+            problems += image_problems
+            notes += image_notes
         except ValueError as error:
             problems.append(str(error))
         env_file = Path(str(cfg.get("r2_env_file") or "")).expanduser()
