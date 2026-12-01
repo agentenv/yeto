@@ -310,6 +310,11 @@ class RolePairing:
         # mistaken for a lost syncer; one that delivers nothing still times out.
         self._broadcast_frontier: tuple[tuple[int, ...], ...] | None = None
         self._broadcast_progress_at = float("-inf")
+        # The syncer link generation of each role's client: a new one (a
+        # redial, a re-JOIN after the lease) restarts every broadcast wait.
+        # The island's own outage is not syncer silence, and the re-JOIN
+        # catch-up (a full fragment set) starts only now.
+        self._link_generations: dict[str, int] | None = None
         # Partial quorum: broadcasts applied without this island's submission
         # (catch-ups included), and the rounds catch-up jumps skipped.
         self.overwritten_rounds = 0
@@ -707,6 +712,7 @@ class RolePairing:
             raise TimeoutError("timed out waiting for a peer role's matching PULL")
         self._drop_released_pairs()
         self._note_broadcast_progress(now)
+        self._note_link_generation(now)
         if not self._expired_pairs(now, timeout):
             return
         # A broadcast that arrived while this island trained, captured or
@@ -773,6 +779,23 @@ class RolePairing:
             len(new) != len(old) or any(n > o for n, o in zip(new, old))
             for new, old in zip(current, previous)
         ):
+            self._broadcast_progress_at = now
+
+    def _note_link_generation(self, now: float) -> None:
+        """Record ``now`` as syncer progress when any role's client is on a
+        new syncer link generation since the previous call (a redial or a
+        re-JOIN): the time the island was cut off is not a syncer that stopped
+        delivering, and the catch-up it gets on the re-JOIN begins now.  A
+        syncer that delivers nothing after the reconnect still times out one
+        wait later."""
+        links = {}
+        for role, stream in self.streams.items():
+            generation = getattr(getattr(stream, "client", None), "connection_generation", None)
+            if isinstance(generation, int):
+                links[role] = generation
+        previous, self._link_generations = self._link_generations, links
+        if previous is not None and any(previous.get(role) not in (None, generation)
+                                        for role, generation in links.items()):
             self._broadcast_progress_at = now
 
     def _stage_arrived_broadcasts(self) -> None:

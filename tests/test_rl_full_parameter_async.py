@@ -1055,6 +1055,52 @@ def test_no_further_syncer_progress_still_times_out():
     assert actor.closed
 
 
+def test_a_rejoin_on_a_new_link_generation_restarts_the_wait():
+    # A long-run fault at H100 scale: island b was cut off from the syncer for
+    # 12 min (past the lease), re-JOINed on a new link generation and got the
+    # rounds it was released from, but round 8 (pushed and merged just before
+    # the cut, its broadcast lost with the link) was still timed from before
+    # the outage: island b failed with "timed out waiting for a paired WAN
+    # broadcast" 3 min into the 16 GB re-JOIN catch-up that closes it.
+    actor = _ArrivingRole("actor", [_candidate("actor", 1)], [])
+    actor.client = SimpleNamespace(connection_generation=11)
+    pairing = _timed_pairing(actor, wait_timeout=1.0)
+    assert _submitted(pairing.submit_ready()) == [1]
+    (pair,) = pairing.inflight.values()
+    pair.retained_at -= 5.0  # the outage and the catch-up so far
+    actor.client.connection_generation = 12  # the re-JOIN
+
+    pairing.submit_ready()  # no TimeoutError: the catch-up starts now
+
+    assert len(pairing.inflight) == 1
+    assert not actor.closed
+
+
+def test_a_silent_syncer_after_a_rejoin_still_times_out():
+    actor = _ArrivingRole("actor", [_candidate("actor", 1)], [])
+    actor.client = SimpleNamespace(connection_generation=11)
+    pairing = _timed_pairing(actor, wait_timeout=1.0)
+    pairing.submit_ready()
+    next(iter(pairing.inflight.values())).retained_at -= 5.0
+    actor.client.connection_generation = 12
+    pairing.submit_ready()
+    # Nothing arrives on the new link for longer than the wait.
+    pairing._broadcast_progress_at -= 5.0
+    with pytest.raises(TimeoutError, match="paired WAN broadcast"):
+        pairing.submit_ready()
+    assert actor.closed
+
+
+def test_the_same_link_generation_is_not_progress():
+    actor = _ArrivingRole("actor", [_candidate("actor", 1)], [])
+    actor.client = SimpleNamespace(connection_generation=11)
+    pairing = _timed_pairing(actor, wait_timeout=1.0)
+    pairing.submit_ready()
+    next(iter(pairing.inflight.values())).retained_at -= 5.0
+    with pytest.raises(TimeoutError, match="paired WAN broadcast"):
+        pairing.submit_ready()
+
+
 @pytest.mark.asyncio
 async def test_a_broadcast_staged_at_commit_counts_as_syncer_progress():
     actor = _ArrivingRole("actor", [_candidate("actor", 1), _candidate("actor", 2)], [])
