@@ -1624,8 +1624,11 @@ fn carry_only_window(
 /// meanwhile are still queued; without the renewal the first lease check
 /// after the write would expire every online island.
 fn save_checkpoint_renewing_leases(st: &GlobalState, path: &std::path::Path, registry: &Registry) -> Result<()> {
+    let started = Instant::now();
     st.save_checkpoint(path)?;
-    registry.lock().unwrap().membership.renew_all(Instant::now());
+    // Credit the write, not a full lease: an island silent before the write
+    // must still expire, even when a write follows every round.
+    registry.lock().unwrap().membership.credit_pause(started, Instant::now());
     Ok(())
 }
 
@@ -4452,9 +4455,12 @@ async fn scheduler(
                 info!(step = st.global_step, path = %path.display(), "checkpoint committed");
             }
         }
-    } else if save_start_checkpoint(&cfg, &st, resumed, last_step)? && !cfg.background_checkpoint {
-        // A synchronous start checkpoint blocked this loop as well.
-        registry.lock().unwrap().membership.renew_all(Instant::now());
+    } else {
+        let started = Instant::now();
+        if save_start_checkpoint(&cfg, &st, resumed, last_step)? && !cfg.background_checkpoint {
+            // A synchronous start checkpoint blocked this loop as well.
+            registry.lock().unwrap().membership.credit_pause(started, Instant::now());
+        }
     }
     // Send everyone the initial (or resumed) global parameters so all
     // learners start bit-identical (also serves recovery for late joiners).
@@ -16983,17 +16989,25 @@ mod tests {
         let directory = std::env::temp_dir().join(format!("yeto-ckpt-lease-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         let checkpoint = directory.join("state.ckpt");
-        let registry = leased_registry(1);
-        let island = member(0, 10);
-        // Last heard from before a write that outlasted the lease.
-        let before_write = Instant::now() - Duration::from_secs(5);
-        registry.lock().unwrap().register_group(test_group(island), before_write).unwrap();
+        let registry = leased_registry(10);
+        let (online, gone) = (member(0, 10), member(1, 20));
+        // `online` was heard from 5 s before the write; `gone` went silent a
+        // lease and more ago, and the blocked scheduler had not expired it yet.
+        let now = Instant::now();
+        {
+            let mut r = registry.lock().unwrap();
+            r.register_group(test_group(online), now - Duration::from_secs(5)).unwrap();
+            r.register_group(test_group(gone), now - Duration::from_secs(15)).unwrap();
+        }
         save_checkpoint_renewing_leases(&broadcast_test_state(DTYPE_F32), &checkpoint, &registry).unwrap();
         assert!(checkpoint.exists());
-        assert!(registry.lock().unwrap().expire_leases(Instant::now()).is_empty());
-        assert!(registry.lock().unwrap().membership.is_live(island));
-        // A silent island still expires one lease after the write.
-        let expired = registry.lock().unwrap().expire_leases(Instant::now() + Duration::from_secs(2));
+        // The write is credited, not a full lease: the silent island expires
+        // at once (a write every round must not keep it in the rounds) ...
+        let expired = registry.lock().unwrap().expire_leases(Instant::now());
+        assert_eq!(expired.into_iter().map(|(m, _)| m).collect::<Vec<_>>(), vec![gone]);
+        // ... while the online one keeps the rest of its lease.
+        assert!(registry.lock().unwrap().membership.is_live(online));
+        let expired = registry.lock().unwrap().expire_leases(Instant::now() + Duration::from_secs(6));
         assert_eq!(expired.len(), 1);
         std::fs::remove_dir_all(&directory).unwrap();
     }

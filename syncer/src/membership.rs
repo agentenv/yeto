@@ -533,6 +533,20 @@ impl Membership {
         }
     }
 
+    /// Credit every live member's lease with a pause of the syncer itself
+    /// (`paused_since` to `now`, e.g. a blocking checkpoint write): traffic
+    /// queued meanwhile must not count as silence, but the silence a member
+    /// had before the pause still counts. Unlike [`Membership::renew_all`],
+    /// an island already gone before the pause still expires one lease after
+    /// it was last heard from (plus the pause), even when the pauses recur
+    /// faster than the lease (a checkpoint every round).
+    pub fn credit_pause(&mut self, paused_since: Instant, now: Instant) {
+        let pause = now.saturating_duration_since(paused_since);
+        for m in self.live.values_mut() {
+            m.last_seen = (m.last_seen + pause).min(now);
+        }
+    }
+
     /// Live islands as `(id, capacity, lease remaining)`, in id order; the
     /// lease is None without one.
     pub fn live_status(&self, now: Instant) -> Vec<(u32, f64, Option<Duration>)> {
@@ -648,6 +662,47 @@ mod tests {
         assert_eq!(ms.next_expiry(), Some(resumed + Duration::from_secs(10)));
         // A member that stays silent after the pause still expires.
         assert_eq!(ms.expire(resumed + Duration::from_secs(10)).len(), 2);
+    }
+
+    #[test]
+    fn credit_pause_keeps_the_silence_before_the_pause() {
+        let t0 = Instant::now();
+        let mut ms = leased(150);
+        ms.admit(m(0, 11), t0).unwrap();
+        ms.admit(m(1, 21), t0).unwrap();
+        // Island 1 goes silent at t0; island 0 is heard from until the
+        // syncer blocks in a 240 s checkpoint write at t0 + 100 s.
+        let paused = t0 + Duration::from_secs(100);
+        assert!(ms.renew(m(0, 11), paused));
+        let resumed = paused + Duration::from_secs(240);
+        ms.credit_pause(paused, resumed);
+        // Neither expires right after the write: both get the pause credited.
+        assert!(ms.expire(resumed).is_empty());
+        // Island 1 had 100 s of silence before the write: 50 s are left.
+        assert_eq!(ms.expire(resumed + Duration::from_secs(50)), vec![m(1, 21)]);
+        // Island 0 keeps its whole lease.
+        assert!(ms.expire(resumed + Duration::from_secs(149)).is_empty());
+        assert_eq!(ms.expire(resumed + Duration::from_secs(150)), vec![m(0, 11)]);
+    }
+
+    #[test]
+    fn recurring_pauses_do_not_keep_a_silent_island_alive() {
+        // A checkpoint write every round: 240 s writes, 60 s apart. With a
+        // full renewal after each write a silent island never expired.
+        let t0 = Instant::now();
+        let mut ms = leased(150);
+        ms.admit(m(1, 21), t0).unwrap();
+        let mut now = t0;
+        let mut expired = Vec::new();
+        for _ in 0..4 {
+            now += Duration::from_secs(60);
+            expired.extend(ms.expire(now));
+            let paused = now;
+            now += Duration::from_secs(240);
+            ms.credit_pause(paused, now);
+            expired.extend(ms.expire(now));
+        }
+        assert_eq!(expired, vec![m(1, 21)]);
     }
 
     #[test]
