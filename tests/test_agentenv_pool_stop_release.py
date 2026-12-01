@@ -309,7 +309,7 @@ def test_the_rest_sweep_client_lists_by_metadata_and_deletes_by_id():
     client.delete("sb1")
     client.delete("sb2")  # already gone: not an error
     assert opener.requests == [
-        ("GET", "http://gw.test/v2/sandboxes?state=running%2Cpaused&limit=100&metadata=yeto_run%3Dfleet-g3",
+        ("GET", "http://gw.test/v2/sandboxes?state=running&state=paused&limit=100&metadata=yeto_run%3Dfleet-g3",
          "fake-gateway-key"),
         ("DELETE", "http://gw.test/sandboxes/sb1", "fake-gateway-key"),
         ("DELETE", "http://gw.test/sandboxes/sb2", "fake-gateway-key")]
@@ -317,10 +317,13 @@ def test_the_rest_sweep_client_lists_by_metadata_and_deletes_by_id():
 
 class _StatefulGateway:
     """An E2B-style gateway after an aenv restart: ``GET /sandboxes`` lists running
-    sandboxes only; ``GET /v2/sandboxes`` honours ``state`` and pages by ``x-next-token``."""
+    sandboxes only; ``GET /v2/sandboxes`` honours ``state`` and pages by ``x-next-token``.
+    ``forms`` are the ``state`` forms it takes (the AgentENV gateway: repeated only; a
+    comma form is a 400); "none" is a query without ``state`` (running only, as E2B)."""
 
-    def __init__(self, rows, *, v2=True, page=1):
+    def __init__(self, rows, *, v2=True, page=1, forms=("repeated", "none")):
         self.rows, self.v2, self.page, self.requests = {r["sandboxID"]: r for r in rows}, v2, page, []
+        self.forms = set(forms)
 
     def open(self, req, timeout=None):
         import io
@@ -328,7 +331,10 @@ class _StatefulGateway:
         from urllib.parse import parse_qs, urlsplit
 
         url = urlsplit(req.full_url)
-        q = {k: v[0] for k, v in parse_qs(url.query).items()}
+        multi = parse_qs(url.query)
+        q = {k: ",".join(v) if k == "state" else v[0] for k, v in multi.items()}
+        given = multi.get("state", [])
+        q["_form"] = "none" if not given else "comma" if any("," in v for v in given) else "repeated"
         self.requests.append((req.get_method(), url.path, q))
         if req.get_method() == "DELETE":
             sid = url.path.rsplit("/", 1)[1]
@@ -338,7 +344,11 @@ class _StatefulGateway:
         if url.path == "/sandboxes":
             states = {"running"}
         elif url.path == "/v2/sandboxes" and self.v2:
-            states = set(q.get("state", "running,paused").split(","))
+            form = q["_form"]
+            if form not in self.forms:
+                raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", {}, io.BytesIO(b"Bad Request"))
+            states = {"running", "paused"} if form == "none" and "all" in self.forms else (
+                {"running"} if form == "none" else {s for v in given for s in v.split(",")})
         else:
             raise urllib.error.HTTPError(req.full_url, 404, "no route", {}, io.BytesIO(b""))
         rows = [r for r in self.rows.values() if r["state"] in states]
@@ -371,7 +381,7 @@ def test_the_pool_end_deletes_paused_microvms_and_checks_every_state():
     assert out["result"] == "released" and out["removed"] == 3 and out["found"] == 3
     assert sorted(gw.rows) == ["other-pool", "other-run"]  # never another run's or pool's
     lists = [q for m, p, q in gw.requests if m == "GET"]
-    assert lists and all(q["state"] == "running,paused" for q in lists)
+    assert lists and all(q["state"] == "running,paused" and q["_form"] == "repeated" for q in lists)
 
 
 def test_a_paused_microvm_the_delete_misses_is_reported_left(capsys):
@@ -406,6 +416,82 @@ def test_the_incarnation_release_deletes_paused_microvms_of_its_incarnation_only
     deleted, found = al.release_incarnations(_rest(gw), "ocl/trainer1", "ocls-i1-0", ["1c1e6b81"])
     assert sorted(deleted) == ["paused-a", "paused-b", "running-c"] and found == 3
     assert sorted(gw.rows) == ["other-pool", "other-run", "successor"]
+
+
+_OCL = ("ocl/trainer1", "ocls-i1")
+
+
+def test_the_agentenv_gateway_rejects_the_comma_state_form_the_list_repeats_state():
+    gw = _StatefulGateway(_paused_rows())  # AgentENV v0.2.5: comma 400, repeated 200
+    got = _rest(gw).list_sandboxes({"yeto_run": "ocl/trainer1"})
+    assert {r.sandbox_id for r in got} == {r["sandboxID"] for r in _paused_rows()}
+    assert {q["_form"] for m, p, q in gw.requests} == {"repeated"} and len(gw.requests) == 5  # 5 pages
+    assert gw.requests[0][2]["limit"] == "100" and gw.requests[0][2]["metadata"] == "yeto_run=ocl/trainer1"
+
+
+def test_a_gateway_taking_the_comma_form_only_is_listed_after_one_400():
+    gw = _StatefulGateway(_paused_rows(), forms=("comma",), page=2)
+    out = _real({"run_prefix": _OCL[0], "shard_base": _OCL[1]}, {"env": {}}, "agentenv", client=_rest(gw))
+    assert out["result"] == "released" and out["removed"] == 3
+    assert sorted(gw.rows) == ["other-pool", "other-run"]
+    assert [q["_form"] for m, p, q in gw.requests if m == "GET"][:2] == ["repeated", "comma"]
+
+
+def test_a_gateway_rejecting_every_state_form_is_listed_without_state_and_filtered_here():
+    rows = _paused_rows() + [{"sandboxID": "dead", "state": "killed",
+                              "metadata": {"yeto_run": "ocl/trainer1", "yeto_shard": "ocls-i1-0", "yeto_inc": "1c1e6b81"}}]
+    gw = _StatefulGateway(rows, forms=("none", "all"))
+    got = _rest(gw).list_sandboxes({"yeto_run": "ocl/trainer1"})
+    assert sorted(r.sandbox_id for r in got) == sorted(r["sandboxID"] for r in _paused_rows())  # never "dead"
+    assert [q["_form"] for m, p, q in gw.requests][:3] == ["repeated", "comma", "none"]
+    assert {q["_form"] for m, p, q in gw.requests[2:]} == {"none"}
+
+
+def test_a_gateway_rejecting_every_list_query_fails_the_pool_end_critical(caplog):
+    gw = _StatefulGateway(_paused_rows(), forms=())
+    with caplog.at_level("CRITICAL"):
+        out = _real({"run_prefix": _OCL[0], "shard_base": _OCL[1]}, {"env": {}}, "agentenv", client=_rest(gw))
+    assert out["result"] == "failed" and out["why"] == "list failed"
+    assert any(r.levelname == "CRITICAL" and "every /v2/sandboxes state form" in r.getMessage() for r in caplog.records)
+    assert len(gw.rows) == 5 and not [m for m, p, q in gw.requests if m == "DELETE"]
+
+
+def test_the_incarnation_release_and_untracked_sweep_list_through_the_agentenv_gateway():
+    rows = _paused_rows() + [{"sandboxID": "successor", "state": "paused",
+                              "metadata": {"yeto_run": "ocl/trainer1", "yeto_shard": "ocls-i1-0", "yeto_inc": "new"}}]
+    gw = _StatefulGateway(rows)
+    deleted, found = al.release_incarnations(_rest(gw), "ocl/trainer1", "ocls-i1-0", ["1c1e6b81"])
+    assert sorted(deleted) == ["paused-a", "paused-b", "running-c"] and found == 3
+    assert sorted(gw.rows) == ["other-pool", "other-run", "successor"]
+    # the periodic sweep (#984): this incarnation's old untracked microVMs, running and paused
+    meta = {"yeto_run": "ocl/trainer1", "yeto_shard": "ocls-i1-0", "yeto_inc": "cur", "yeto_name": "t"}
+    old = "2026-11-30T00:00:00Z"
+    gw2 = _StatefulGateway([{"sandboxID": "p", "state": "paused", "metadata": dict(meta), "startedAt": old},
+                            {"sandboxID": "r", "state": "running", "metadata": dict(meta), "startedAt": old},
+                            {"sandboxID": "x", "state": "paused", "metadata": {**meta, "yeto_run": "someone-else"},
+                             "startedAt": old}])
+    swept = al.sweep_untracked(_rest(gw2), al.Owner("ocl/trainer1", "ocls-i1-0", "cur"), tracked_ids=(),
+                               creating_names=(), grace_s=900, now=1_900_000_000.0)
+    assert sorted(swept) == ["p", "r"] and sorted(gw2.rows) == ["x"]
+    assert all(q["_form"] == "repeated" for m, p, q in gw2.requests if m == "GET")
+
+
+def test_the_sdk_client_list_falls_back_on_a_400(monkeypatch):
+    from yeto.rl.harness.harbor import agentenv_client as ac
+
+    seen = []
+
+    def fake_get(url, params=None, **kw):
+        seen.append(list(params))
+        code = 400 if any("," in v for k, v in params if k == "state") else 200
+        return httpx.Response(code, json=[{"sandboxID": "p", "state": "paused", "metadata": {}}] if code == 200 else None,
+                              request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+    client = ac.SdkAgentenvClient.__new__(ac.SdkAgentenvClient)
+    client._api_url, client._api_key, client._request_timeout_s = "http://gw.test", "k", 5.0
+    assert [r.sandbox_id for r in client.list_sandboxes({"yeto_run": "r"})] == ["p"]
+    assert seen[0][:2] == [("state", "running"), ("state", "paused")]
 
 
 # -- the dry run refuses a controller that could not sweep -------------------------------

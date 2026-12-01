@@ -378,12 +378,12 @@ class SdkAgentenvClient:
         if not base:
             raise AgentenvError(f"agentenv list needs {API_URL_ENV} (the control-plane base URL)")
 
-        def get(path: str, params: dict[str, str]) -> tuple[int, Any, str]:
+        def get(path: str, params: list[tuple[str, str]]) -> tuple[int, Any, str]:
             try:
                 resp = httpx.get(f"{base.rstrip('/')}{path}", params=params, headers={"X-API-Key": self._api_key},
                                  timeout=self._request_timeout_s, trust_env=False)
-                if resp.status_code == 404:
-                    return 404, None, ""
+                if resp.status_code in LIST_FALLBACK_STATUSES:
+                    return resp.status_code, None, ""
                 resp.raise_for_status()
                 return resp.status_code, resp.json(), str(resp.headers.get(NEXT_TOKEN_HEADER) or "")
             except httpx.HTTPStatusError as exc:
@@ -634,20 +634,46 @@ def has_key(environ: dict[str, str] | None = None) -> bool:
 
 # Listing for the sweeps. The legacy ``GET /sandboxes`` lists running sandboxes only:
 # a paused one (e.g. left by a gateway restart) was never seen, neither by the sweep
-# nor by its check after the delete. ``GET /v2/sandboxes`` (the E2B SDK's list) takes
-# ``state`` (comma separated) and pages with the ``x-next-token`` header; a gateway
-# without it (404) falls back to the legacy list.
+# nor by its check after the delete. ``GET /v2/sandboxes`` takes ``state`` and pages
+# with the ``x-next-token`` header. The AgentENV gateway takes ``state`` repeated
+# (``state=running&state=paused``) and answers 400 to the E2B SDK's comma form;
+# other E2B-style gateways may take only the comma form. The list tries the repeated
+# form, then the comma form, then no ``state`` (filtered here by each row's state),
+# each on a 400; a gateway without ``/v2/sandboxes`` (404) falls back to the legacy list.
 logger = logging.getLogger(__name__)
 LIVE_STATES = ("running", "paused")
 NEXT_TOKEN_HEADER = "x-next-token"
 LIST_PAGE_LIMIT = 100
 LIST_MAX_PAGES = 100
+LIST_FALLBACK_STATUSES = (400, 404)  # a list ``get`` returns these as a status, not an error
+
+
+def _state_params(form: str) -> list[tuple[str, str]]:
+    if form == "repeated":
+        return [("state", s) for s in LIVE_STATES]
+    if form == "comma":
+        return [("state", ",".join(LIVE_STATES))]
+    return []
 
 
 def list_live(get: Any, metadata: dict[str, str]) -> list:
     """Every sandbox in a :data:`LIVE_STATES` state whose metadata the gateway matches
     to ``metadata`` (a hint only: the sweeps check each row again). ``get(path, params)``
-    returns ``(status, body, next token)``, status 404 when the path is unknown."""
+    takes the query as ``(name, value)`` pairs (a name may repeat) and returns
+    ``(status, body, next token)``, status 400 or 404 (body None) for a rejected query
+    or an unknown path."""
+    for form in ("repeated", "comma", "none"):
+        rows = _list_v2(get, metadata, form)
+        if rows is not None:
+            return rows
+    logger.critical("agentenv list: the gateway rejected every /v2/sandboxes state form (HTTP 400); "
+                    "this run's sandboxes cannot be listed or swept")
+    raise AgentenvError("agentenv list failed: HTTP 400 for every state form")
+
+
+def _list_v2(get: Any, metadata: dict[str, str], form: str) -> list | None:
+    """The pages of ``/v2/sandboxes`` with ``state`` in ``form``; None when the gateway
+    rejects the first page's query (400) so the caller tries the next form."""
     from urllib.parse import urlencode  # noqa: PLC0415
 
     from .agentenv_labels import parse_listing  # noqa: PLC0415
@@ -657,21 +683,26 @@ def list_live(get: Any, metadata: dict[str, str]) -> list:
     seen: set[str] = set()
     token = ""
     for page in range(LIST_MAX_PAGES):
-        params = {"state": ",".join(LIVE_STATES), "limit": str(LIST_PAGE_LIMIT)}
+        params = _state_params(form) + [("limit", str(LIST_PAGE_LIMIT))]
         if hint:
-            params["metadata"] = hint
+            params.append(("metadata", hint))
         if token:
-            params["nextToken"] = token
+            params.append(("nextToken", token))
         status, body, token = get("/v2/sandboxes", params)
+        if status in LIST_FALLBACK_STATUSES and page:
+            raise AgentenvError(f"agentenv list failed: HTTP {status} on a later page")
+        if status == 400:
+            logger.warning("agentenv list: the gateway rejected the %s state form (HTTP 400)", form)
+            return None
         if status == 404:
-            if page:
-                raise AgentenvError("agentenv list failed: HTTP 404 on a later page")
             logger.warning("agentenv list: the gateway has no /v2/sandboxes; the legacy list may miss paused sandboxes")
-            status, body, _ = get("/sandboxes", {"metadata": hint} if hint else {})
-            if status == 404:
-                raise AgentenvError("agentenv list failed: HTTP 404")
+            status, body, _ = get("/sandboxes", [("metadata", hint)] if hint else [])
+            if status in LIST_FALLBACK_STATUSES:
+                raise AgentenvError(f"agentenv list failed: HTTP {status}")
             return parse_listing(body)
         for row in parse_listing(body):
+            if form == "none" and row.state and row.state not in LIVE_STATES:
+                continue
             if row.sandbox_id not in seen:
                 seen.add(row.sandbox_id)
                 rows.append(row)
@@ -681,6 +712,11 @@ def list_live(get: Any, metadata: dict[str, str]) -> list:
 
 
 _MISSING = object()
+
+
+class _Status:
+    def __init__(self, code: int) -> None:
+        self.code = code
 
 
 class RestSweepClient:
@@ -701,8 +737,9 @@ class RestSweepClient:
         self._timeout = float(request_timeout_s)
         self._opener = opener or urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-    def _call(self, method: str, path: str, *, missing_ok: bool = False) -> tuple[Any, str]:
-        """``(body, next page token)``; ``(_MISSING, "")`` for a 404 when ``missing_ok``."""
+    def _call(self, method: str, path: str, *, missing_ok: bool = False, list_ok: bool = False) -> tuple[Any, str]:
+        """``(body, next page token)``; ``(_MISSING, "")`` for a 404 when ``missing_ok``;
+        ``(_Status(code), "")`` for a 400 or 404 when ``list_ok``."""
         import urllib.error  # noqa: PLC0415
         import urllib.request  # noqa: PLC0415
 
@@ -716,6 +753,8 @@ class RestSweepClient:
         except urllib.error.HTTPError as exc:
             if missing_ok and exc.code == 404:
                 return _MISSING, ""
+            if list_ok and exc.code in LIST_FALLBACK_STATUSES:
+                return _Status(exc.code), ""
             raise AgentenvError(f"agentenv {method} failed: HTTP {exc.code}") from None
         except (urllib.error.URLError, OSError) as exc:
             raise AgentenvError(f"agentenv {method} failed: {_error_text(exc)}") from None
@@ -730,10 +769,11 @@ class RestSweepClient:
         """Every live sandbox (running and paused) matching the hint (:func:`list_live`)."""
         from urllib.parse import urlencode  # noqa: PLC0415
 
-        def get(path: str, params: dict[str, str]) -> tuple[int, Any, str]:
-            body, token = self._call("GET", f"{path}?{urlencode(params)}", missing_ok=True)
-            if body is _MISSING:
-                return 404, None, ""
+        def get(path: str, params: list[tuple[str, str]]) -> tuple[int, Any, str]:
+            query = f"?{urlencode(params)}" if params else ""
+            body, token = self._call("GET", f"{path}{query}", list_ok=True)
+            if isinstance(body, _Status):
+                return body.code, None, ""
             return 200, body, token
 
         return list_live(get, metadata)
