@@ -475,19 +475,35 @@ def smoke_host_memory(state_gib_per_card: float, node: Node) -> tuple[float, str
     offload = float(state_gib_per_card) * int(node.cards_per_node)
     need = round(offload + HOST_BASE_GIB, 1)
     have = float(getattr(node, "host_memory_gib", 0.0) or 0.0)
-    if have <= 0:
+    usable, verdict = host_memory_verdict(need, have)
+    if verdict is None:
         return need, None, False
-    usable = have - HOST_RESERVE_GIB
     what = (f"the smoke's colocated trainer offloads its state to host memory: ~{round(offload, 1)} GiB "
             f"({node.cards_per_node} card(s) x {state_gib_per_card} GiB) + ~{HOST_BASE_GIB:g} GiB for the rest of "
             f"the island = ~{need} GiB of node {node.name}'s {have:g} GiB ({round(usable, 1)} GiB usable)")
-    if need > HOST_REFUSE_FRACTION * usable:
+    if verdict == "refuse":
         return need, (what + f" (refused above {round(HOST_REFUSE_FRACTION * usable, 1)} GiB)"
                       ": the kernel would OOM-kill the trainer; adopt on a node with more host memory or "
                       "smoke a smaller state (--smoke-arg=--tuning=lora, --smoke-layers N)"), True
-    if need > HOST_WARN_FRACTION * usable:
-        return need, f"WARN: {what}: little headroom", False
-    return need, None, False
+    return need, f"WARN: {what}: little headroom", False
+
+
+def host_memory_verdict(need_gib: float, have_gib: float) -> tuple[float, str | None]:
+    """``(usable_gib, verdict)`` of ``need_gib`` of host memory on a node of ``have_gib``
+    (its inventory ``host_memory_gib``): usable is ``have_gib`` less
+    :data:`HOST_RESERVE_GIB`; the verdict is ``"refuse"`` above
+    :data:`HOST_REFUSE_FRACTION` of it, ``"warn"`` above :data:`HOST_WARN_FRACTION` of it,
+    None below it or without a host memory. The image smoke and the launch's
+    host-memory preflight (``launch_preflight.host_memory_preflight``) share it."""
+    have = float(have_gib or 0.0)
+    if have <= 0:
+        return 0.0, None
+    usable = have - HOST_RESERVE_GIB
+    if need_gib > HOST_REFUSE_FRACTION * usable:
+        return usable, "refuse"
+    if need_gib > HOST_WARN_FRACTION * usable:
+        return usable, "warn"
+    return usable, None
 
 
 def trainer_plan(node: Node, *, model: str, config: Mapping[str, Any], engine: str | None, store: str | None,

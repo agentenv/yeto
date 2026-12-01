@@ -246,6 +246,9 @@ BUILTIN_CONFIGS: dict[str, dict] = {
     "Qwen/Qwen3.5-4B": {"num_hidden_layers": 32, "hidden_size": 2560, "intermediate_size": 9216,
                         "vocab_size": 248320, "num_attention_heads": 16, "num_key_value_heads": 4,
                         "head_dim": 256, "tie_word_embeddings": True},
+    "Qwen/Qwen2.5-0.5B-Instruct": {"num_hidden_layers": 24, "hidden_size": 896, "intermediate_size": 4864,
+                                   "vocab_size": 151936, "num_attention_heads": 14, "num_key_value_heads": 2,
+                                   "head_dim": 64, "tie_word_embeddings": True},
     "Qwen/Qwen3-8B": {"num_hidden_layers": 36, "hidden_size": 4096, "intermediate_size": 12288,
                       "vocab_size": 151936, "num_attention_heads": 32, "num_key_value_heads": 8,
                       "head_dim": 128, "tie_word_embeddings": False},
@@ -405,6 +408,37 @@ def estimate(req: MemoryRequest) -> dict[str, Any]:
     return {"parts_gib": {k: round(v, 3) for k, v in parts.items()},
             "train_phase_gib": round(train_phase, 3), "rollout_phase_gib": round(rollout_phase, 3),
             "peak_gib": round(peak, 3)}
+
+
+# Host memory of a trainer card (the launch's host-memory preflight, which applies the
+# image smoke's line: yeto.launch.image_smoke.host_memory_verdict). A colocated trainer
+# offloads its whole state to the host between rounds (Miles offload_train): weights,
+# grads, masters and moments, the image smoke's 18 B/param. A buffer trainer (decoupled,
+# sampler role trainer) keeps its state on the GPU but holds host copies of what it
+# trains for the releases, the fragment syncs and the syncer push: HOST_COPY_BYTES per
+# trained parameter of the card. Calibrated on the own-cluster long run (2026-12-01,
+# g5.xlarge: 16 GiB in the inventory, 14 usable): a full-parameter Qwen2.5-0.5B buffer
+# trainer (decoupled, 2 fragments, 1 A10G) was OOM-killed by the kernel at about its
+# second step and trained with 16 GiB of swap; 12 B/param (0.51B parameters: 5.7 GiB)
+# puts it at 13.7 GiB, over the 12.6 GiB refusal line of that node.
+HOST_COPY_BYTES = 12.0
+
+
+def host_state_gib_per_card(req: MemoryRequest) -> tuple[float, str]:
+    """``(GiB, basis)``: the host memory one trainer card of ``req`` adds (above)."""
+    if req.colocated and req.offload:
+        state = model_state_bytes(req)
+        return sum(state.values()) / GIB, "offloaded trainer state"
+    a = req.arch
+    if req.tuning != "full":
+        trained = lora_params(a, req.lora_rank, req.lora_targets)
+    elif req.trainable_params is not None:
+        trained = req.trainable_params / (req.ep * req.pp)
+    elif _partial(req):
+        trained = (a.params - req.expert_params) / (req.tp * req.pp) + req.expert_params / (req.ep * req.pp)
+    else:
+        trained = a.params / (req.tp * req.pp)
+    return HOST_COPY_BYTES * trained / GIB, "host copies of the trained parameters"
 
 
 def engine_static_gib(mem_fraction_static: float, gpu_mem_gib: float) -> float:
@@ -701,6 +735,17 @@ def estimate_for_launch(args, spec, *, margin: float) -> dict[str, Any]:
                                          larger_gpus=_larger_gpus())
         _print_parallel_shape_hint(req, margin, rec["suggestions"])
     return rec
+
+
+def host_estimate_for_launch(args, spec) -> tuple[float, str] | None:
+    """:func:`host_state_gib_per_card` of a trainer island of the launch, or None when its
+    GPU memory or model structure is unknown (the GPU record says why)."""
+    if getattr(args, "training_mode", "sft") != "rl" or gpu_capacity_gib(spec.gpu) is None:
+        return None
+    arch, _, _, cfg = _resolve(str(getattr(args, "model", "")))
+    if arch is None:
+        return None
+    return host_state_gib_per_card(request_from_args(args, spec, arch, cfg))
 
 
 SAMPLER = "sampler"
