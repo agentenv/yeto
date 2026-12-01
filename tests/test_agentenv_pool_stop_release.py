@@ -426,7 +426,11 @@ def test_the_agentenv_gateway_rejects_the_comma_state_form_the_list_repeats_stat
     got = _rest(gw).list_sandboxes({"yeto_run": "ocl/trainer1"})
     assert {r.sandbox_id for r in got} == {r["sandboxID"] for r in _paused_rows()}
     assert {q["_form"] for m, p, q in gw.requests} == {"repeated"} and len(gw.requests) == 5  # 5 pages
-    assert gw.requests[0][2]["limit"] == "100" and gw.requests[0][2]["metadata"] == "yeto_run=ocl/trainer1"
+    # metadata is itself a query string (as the E2B SDK sends it): "/" stays encoded after
+    # the query's own decode, and one more decode gives the label back
+    assert gw.requests[0][2]["limit"] == "100" and gw.requests[0][2]["metadata"] == "yeto_run=ocl%2Ftrainer1"
+    from urllib.parse import parse_qs
+    assert parse_qs(gw.requests[0][2]["metadata"]) == {"yeto_run": ["ocl/trainer1"]}
 
 
 def test_a_gateway_taking_the_comma_form_only_is_listed_after_one_400():
