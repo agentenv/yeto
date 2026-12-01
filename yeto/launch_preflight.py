@@ -374,7 +374,71 @@ def memory_preflight(args, specs, *, out=None) -> dict:
             raise PreflightError(text + "\n[preflight]   no cloud resource was created; switch: "
                                  "--preflight-memory {error,warn,off}")
         print(text + "\n[preflight]   --preflight-memory warn: continuing anyway", file=out, flush=True)
+    host_memory_preflight(args, specs, report.islands, mode=mode, out=out)
     return report.to_dict()
+
+
+# A node this small with no host estimate gets a note (a big node, e.g. a 2 TB B300 node,
+# gets none: an unknown model there is not a host-memory risk worth a line).
+HOST_NOTE_BELOW_GIB = 256.0
+
+
+def host_memory_preflight(args, specs, islands: list[dict], *, mode: str, out) -> None:
+    """Host memory of every trainer island whose nodes declare it (the ``ssh:`` islands:
+    the inventory's ``host_memory_gib``): the cards' host share
+    (``memory_estimate.host_state_gib_per_card``) x the island's cards per node plus the
+    rest of the island (``image_smoke.HOST_BASE_GIB``), on the smallest trainer node of
+    the inventory (the islands take their nodes at launch time); an island whose model or
+    GPU the GPU estimate does not know is not estimated (a note on a small node). The image smoke's line
+    (``image_smoke.host_memory_verdict``): above 0.9 of the usable memory the launch is
+    refused (``--preflight-memory warn``: a warning), above 0.8 a warning. Adds
+    ``host_need_gib``/``host_memory_gib``/``host_verdict`` to the island record."""
+    from .launch.image_smoke import HOST_BASE_GIB, HOST_REFUSE_FRACTION, host_memory_verdict
+    from .launch.node_inventory import island_nodes
+    from .memory_estimate import host_estimate_for_launch
+
+    nodes = getattr(args, "rl_node_inventory_nodes", None)
+    if not nodes:
+        return
+    trainers = [n for n in island_nodes(list(nodes), "trainer") if float(n.host_memory_gib or 0) > 0]
+    if not trainers:
+        return
+    node = min(trainers, key=lambda n: float(n.host_memory_gib))
+    refused = []
+    for rec, spec in zip(islands, specs):
+        if getattr(spec, "cloud", None) != "ssh" or rec.get("role") == "sampler":
+            continue
+        have = float(node.host_memory_gib)
+        host = host_estimate_for_launch(args, spec)
+        if host is None:
+            if have < HOST_NOTE_BELOW_GIB:
+                print(f"[preflight] WARNING: host memory not estimated for island {rec['learner_id']} "
+                      f"on {have:g} GiB node {node.name}: {rec.get('reason') or 'no host estimate'}",
+                      file=out, flush=True)
+            continue
+        cards = int(spec.gpus_per_node)
+        per_card, basis = host
+        share = per_card * cards
+        need = round(share + HOST_BASE_GIB, 1)
+        usable, verdict = host_memory_verdict(need, have)
+        rec.update(host_need_gib=need, host_memory_gib=have, host_verdict=verdict or "ok")
+        what = (f"island {rec['learner_id']} host memory: ~{share:.1f} GiB ({cards} card(s) x "
+                f"{per_card:.2f} GiB, {basis}) + ~{HOST_BASE_GIB:g} GiB for "
+                f"Ray, the trainer processes and the launcher's containers = ~{need} GiB of node {node.name}'s "
+                f"{have:g} GiB ({usable:.1f} GiB usable)")
+        if verdict == "refuse":
+            refused.append(f"[preflight] STOP: {what}, over the {HOST_REFUSE_FRACTION:.0%} line "
+                           f"{HOST_REFUSE_FRACTION * usable:.1f} GiB: the kernel would OOM-kill the trainer; "
+                           "use nodes with more host memory, LoRA (--tuning lora), or add swap and pass "
+                           "--preflight-memory warn")
+        elif verdict == "warn":
+            print(f"[preflight] WARNING: {what}: little headroom", file=out, flush=True)
+    if refused:
+        text = "\n".join(refused)
+        if mode == "error":
+            raise PreflightError(text + "\n[preflight]   no cloud resource was created; switch: "
+                                 "--preflight-memory {error,warn,off}")
+        print(text + "\n[preflight]   --preflight-memory warn: continuing anyway", file=out, flush=True)
 
 
 def format_memory_refusal(rec: dict) -> str:
@@ -603,7 +667,12 @@ def dry_run_memory(args, specs) -> list[dict] | None:
     mode, margin = memory_config(args)
     if mode == "off":
         return None
-    return island_memory_estimates(args, specs, margin=margin)
+    islands = island_memory_estimates(args, specs, margin=margin)
+    # the host memory refuses the dry run too (``yeto run up`` checks every island's launch
+    # with a dry run before it orders anything): a node it would OOM is found before the
+    # pools and the syncer are paid for
+    host_memory_preflight(args, specs, islands, mode=mode, out=sys.stderr)
+    return islands
 
 
 def xhw_family_advice(args, specs, *, out=None, environ=None) -> dict | None:
