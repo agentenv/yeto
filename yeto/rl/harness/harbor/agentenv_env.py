@@ -1107,6 +1107,10 @@ class AgentenvEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             await self._box().start(spec)
         try:
             await self.ensure_dirs(self._mount_targets(writable_only=True))
+            # Harbor's separate verifier skips the tests upload and expects
+            # start() to have copied the environment dir (tests/ there) into
+            # the workdir for a prebuilt image, as its own providers do.
+            await self._upload_environment_dir_after_start()
             await self._install_baseline_network()
             await self._network_check()
         except BaseException as exc:
@@ -1200,6 +1204,7 @@ class AgentenvEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                     raise ComposeInfraError(f"cannot create the task workdir in main: {result.stderr}")
             # Services start inside the microVM, so the reachability check runs after.
             await self.ensure_dirs(self._mount_targets(writable_only=True))
+            await self._upload_environment_dir_after_start()
             await self._install_baseline_network()
             await self._network_check()
         except BaseException as exc:

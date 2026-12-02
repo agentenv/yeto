@@ -55,6 +55,31 @@ def _fast_box(env) -> None:
                                    template=env._template(), sleep=_no_sleep, poll_interval_s=0.0)
 
 
+
+@pytest.mark.parametrize("dockerfile", [False, True])
+def test_start_uploads_a_prebuilt_task_dir_like_harbor_providers(tmp_path, dockerfile):
+    """Harbor's separate verifier skips the tests upload: its env dir is ``tests/``
+    and start() must copy it into the workdir when the image is prebuilt and the
+    dir has no build spec (``should_upload_environment_dir``)."""
+    env = _env(tmp_path, docker_image="img:1", workdir="/tests")
+    (env.environment_dir / "test.sh").write_text("echo 1 > /logs/verifier/reward.txt\n")
+    if dockerfile:
+        (env.environment_dir / "Dockerfile").write_text("FROM img:1\n")
+    _fast_box(env)
+    uploads = []
+
+    async def upload_dir(source, target):
+        uploads.append((Path(source), target))
+
+    env.upload_dir = upload_dir
+
+    async def go():
+        await env.start(force_build=False)
+        await env.stop(delete=True)
+
+    asyncio.run(go())
+    assert uploads == ([] if dockerfile else [(env.environment_dir, "/tests")])
+
 PUBLIC = NetworkPolicy(network_mode=NetworkMode.PUBLIC)
 NO_NETWORK = NetworkPolicy(network_mode=NetworkMode.NO_NETWORK)
 
