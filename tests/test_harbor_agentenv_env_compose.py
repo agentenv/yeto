@@ -418,21 +418,74 @@ def test_service_transport_needs_a_compose_run(tmp_path):
         env._compose_service_transport("target")
 
 
-def test_proxied_plan_rewrites_main_target_to_the_proxy(tmp_path):
-    env = _env(tmp_path, docker_image="img:1")
-    env._sandbox = SimpleNamespace(sandbox_id="sb_9")
+def test_service_targets_point_main_loopback_at_the_service(tmp_path):
+    """In the guest main and target share the project network: loopback means the service name."""
     plan = _plan()
-    proxied = agentenv_env._proxied_plan(plan, env._sandbox)
-    main_env = proxied.compose["services"]["main"]["environment"]
-    assert main_env["RLF_TARGET_HOST"] == "31337-sb_9.sandbox.agentenv.internal"
+    targeted = agentenv_env._with_service_targets(plan)
+    main_env = targeted.compose["services"]["main"]["environment"]
+    assert main_env == {"RLF_TARGET_HOST": "target", "RLF_TARGET_PORT": "31337"}
     assert plan.compose["services"]["main"]["environment"]["RLF_TARGET_HOST"] == "127.0.0.1"
 
 
-def test_proxied_plan_leaves_a_targetless_project_alone(tmp_path):
-    env = _env(tmp_path, docker_image="img:1")
-    env._sandbox = SimpleNamespace(sandbox_id="sb_9")
+def test_service_targets_leave_a_targetless_project_alone(tmp_path):
     plan = _plan(published=False)
-    assert agentenv_env._proxied_plan(plan, env._sandbox).compose == plan.compose
+    assert agentenv_env._with_service_targets(plan) is plan
+
+
+def test_plan_rewrites_the_task_env_target_after_publishing_it(tmp_path, monkeypatch):
+    """The task env's ``RLF_TARGET_HOST=127.0.0.1`` reaches main already pointing at the target."""
+    env = _env(tmp_path, compose=True, env={"RLF_TARGET_HOST": "127.0.0.1", "RLF_TARGET_PORT": "31337"})
+    planned = _plan(published=False)
+    seen: dict = {}
+
+    def fake_plan_compose(directory, **kwargs):
+        seen.update(kwargs)
+        return planned
+
+    monkeypatch.setattr(agentenv_env, "plan_compose", fake_plan_compose)
+    plan = env._plan()
+    assert plan.compose["services"]["main"]["environment"] == {
+        "RLF_TARGET_HOST": "target", "RLF_TARGET_PORT": "31337"}
+    assert seen["main_image"] is None and seen["image_map"] == {}
+
+
+def test_aenv_images_kwarg_reaches_the_planner(tmp_path, monkeypatch):
+    env_dir = tmp_path / "environment"
+    env_dir.mkdir()
+    (env_dir / "docker-compose.yaml").write_text("services: {}\n")
+    env = agentenv_env.AgentenvEnvironment(
+        environment_dir=env_dir, environment_name="t1", session_id="t1__x__env",
+        trial_paths=TrialPaths(trial_dir=tmp_path / "trial"),
+        task_env_config=EnvironmentConfig(docker_image="yetalabs/785-agent:20261129"),
+        client=FakeAgentenv(), quota=AgentenvQuota(2, 30), pool=False,
+        aenv_images={"yetalabs/785-agent:20261129": "aenv/docker.io/yetalabs/785-agent:20261129"})
+    seen: dict = {}
+
+    def fake_plan_compose(directory, **kwargs):
+        seen.update(kwargs)
+        return _plan(published=False)
+
+    monkeypatch.setattr(agentenv_env, "plan_compose", fake_plan_compose)
+    env._plan()
+    assert seen["main_image"] == "yetalabs/785-agent:20261129"
+    assert seen["image_map"] == {
+        "yetalabs/785-agent:20261129": "aenv/docker.io/yetalabs/785-agent:20261129"}
+    with pytest.raises(ValueError, match="aenv_images"):
+        agentenv_env.AgentenvEnvironment(
+            environment_dir=env_dir, environment_name="t1", session_id="t1__y__env",
+            trial_paths=TrialPaths(trial_dir=tmp_path / "trial"),
+            task_env_config=EnvironmentConfig(), client=FakeAgentenv(),
+            quota=AgentenvQuota(2, 30), pool=False, aenv_images=["not", "a", "map"])
+
+
+def test_main_env_values_are_escaped_for_the_guest_compose(tmp_path):
+    """The guest's Compose interpolates once more: an added ``$`` must survive as itself."""
+    planned = agentenv_env._with_main_env(_plan(published=False), {"PASS": "a$b", "REF": "${HOME}"})
+    assert planned.compose["services"]["main"]["environment"] == {"PASS": "a$$b", "REF": "$${HOME}"}
+    listed = _plan(published=False)
+    listed.compose["services"]["main"]["environment"] = ["KEEP=$$x"]
+    planned = agentenv_env._with_main_env(listed, {"PASS": "a$b", "KEEP": "ignored"})
+    assert planned.compose["services"]["main"]["environment"] == ["PASS=a$$b", "KEEP=$$x"]
 
 
 def test_startup_env_is_published_into_main(tmp_path):
