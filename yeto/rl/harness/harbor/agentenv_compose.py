@@ -655,6 +655,8 @@ def plan_compose(task_dir: str | Path, *, flag: str | None, env: Mapping[str, st
                     f"services.{name}.ports: port {number} is already published by service {other}")
             published[number] = name
 
+    check_isolation(rendered)
+
     resolved: dict[str, str] = {}
     for entry in services:
         name = entry["name"]
@@ -694,6 +696,54 @@ def plan_compose(task_dir: str | Path, *, flag: str | None, env: Mapping[str, st
     return ComposePlan(
         project_name=project_name, compose=rendered, services=tuple(planned),
         published_ports=tuple(sorted(published)), warnings=warnings)
+
+
+# Escalations that hand ``main`` (where the agent runs) the guest itself: from
+# there it can read the rendered project, which carries the trial's flag.
+_MAIN_HOST_MODES = ("pid", "ipc", "uts", "userns_mode", "cgroup", "network_mode")
+_MAIN_GUEST_CAPS = frozenset({"ALL", "SYS_ADMIN", "SYS_MODULE", "SYS_RAWIO", "SYS_PTRACE", "DAC_READ_SEARCH"})
+
+
+def check_isolation(compose: dict[str, Any]) -> None:
+    """Reject what lets a service see the guest that holds the rendered project.
+
+    The planner accepts bind mounts of guest paths (it only refuses local ones),
+    and the guest keeps the rendered project, flag included, under
+    :data:`GUEST_PROJECT_DIR` for the per-service operations.  So any bind mount,
+    a local volume whose driver binds a guest path, and a privileged or
+    host-namespace ``main`` would let the agent read the flag without solving.
+    """
+    bound = {name for name, body in (compose.get("volumes") or {}).items()
+             if isinstance(body, dict) and _binds_a_path(body)}
+    for name, body in compose["services"].items():
+        for mount in body.get("volumes") or ():
+            kind = mount.get("type") if isinstance(mount, dict) else None
+            source = mount.get("source") if isinstance(mount, dict) else None
+            if kind == "bind" or (kind == "volume" and source in bound):
+                raise ComposeDefinitionError(
+                    f"services.{name}.volumes: {source!r} binds a guest path, which can reach the "
+                    "trial's rendered project and its flag; use a named volume or bake the files "
+                    "into the image")
+        if name != MAIN_SERVICE:
+            continue
+        refused = []
+        if body.get("privileged"):
+            refused.append("privileged")
+        refused += [f"{key}: host" for key in _MAIN_HOST_MODES if body.get(key) == "host"]
+        caps = {str(c).upper().removeprefix("CAP_") for c in body.get("cap_add") or ()}
+        refused += [f"cap_add {c}" for c in sorted(caps & _MAIN_GUEST_CAPS)]
+        if body.get("devices"):
+            refused.append("devices")
+        if refused:
+            raise ComposeDefinitionError(
+                f"services.{MAIN_SERVICE}: {', '.join(refused)} gives the agent the guest, which "
+                "holds the trial's flag; move what needs it into another service")
+
+
+def _binds_a_path(volume: dict[str, Any]) -> bool:
+    options = volume.get("driver_opts") or {}
+    text = " ".join(f"{k}={v}" for k, v in options.items()).lower()
+    return "bind" in text or "device=" in text
 
 
 def _published_port(service: str, item: Any) -> int:

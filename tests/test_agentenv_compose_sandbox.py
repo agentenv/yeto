@@ -649,3 +649,38 @@ def test_preflight_failure_is_infra_error_not_definition_error():
     assert not issubclass(agentenv_compose.ComposeInfraError, ValueError)
     assert issubclass(agentenv_compose.ComposeDefinitionError, ValueError)
     assert not issubclass(agentenv_compose.ComposeDefinitionError, AgentenvError)
+
+
+class _FlakyDelete(ComposeFakeAgentenv):
+    """Deletes fail ``failures`` times (a gateway blip), then succeed."""
+
+    def __init__(self, failures: int, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.failures, self.delete_calls = failures, 0
+
+    def delete(self, sandbox_id: str) -> None:
+        self.delete_calls += 1
+        if self.delete_calls <= self.failures:
+            raise AgentenvError("agentenv delete failed: ConnectError")
+        super().delete(sandbox_id)
+
+
+@pytest.mark.parametrize("failures, deleted", [(2, True), (9, False)])
+def test_close_retries_a_failed_delete(failures, deleted):
+    """A blip during teardown must not leave the microVM billing until its TTL."""
+    from yeto.rl.harness.harbor import agentenv_sandbox
+
+    client = _FlakyDelete(failures)
+    box = AgentenvSandbox(client, AgentenvQuota(2, 30), name="t", template="img:1",
+                          sleep=_no_sleep, poll_interval_s=0.0)
+
+    async def go():
+        await box.start(SandboxSpec(template="img:1"))
+        sandbox_id = box.sandbox_id
+        await box.close()
+        return sandbox_id
+
+    sandbox_id = asyncio.run(go())
+    attempts = len(agentenv_sandbox.DELETE_RETRY_PAUSES_S) + 1
+    assert client.delete_calls == (failures + 1 if deleted else attempts)
+    assert (sandbox_id not in client.live) is deleted

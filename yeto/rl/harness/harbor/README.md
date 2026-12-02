@@ -162,6 +162,12 @@ DinD, not the single-image path. What to know before using it:
   Services with `build:` are built first with `aenv compose build` (once per
   content fingerprint per process) and referenced by digest. The task's Docker
   `image_digest` is never used: AgentENV digests name OverlayBD descriptions.
+- **Guest isolation**: the guest keeps the rendered project (flag included) for
+  the per-service operations, so a plan with any bind mount (guest paths pass
+  the planner), a local volume whose driver binds a path, or a `main` that is
+  privileged, uses a host namespace, adds `SYS_ADMIN`-class caps or devices is
+  refused as a definition error. `main` gets `sleep infinity` only when it
+  declares no `command`; a short `command` there makes `compose up` fail.
 - **Capabilities**: `docker_compose`, `dynamic_network_policy`,
   `disable_internet`, and an allowlist of IPv4 addresses, IPv4 CIDRs and exact
   hostnames. IPv6 and wildcard hostnames are off (the gateway rejects IPv6 CIDRs

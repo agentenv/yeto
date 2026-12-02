@@ -851,3 +851,56 @@ def test_loopback_without_another_service_is_mains_own() -> None:
 def test_rewrite_loopback_without_main_is_a_no_op() -> None:
     compose = {"services": {"web": {"environment": {"A": "127.0.0.1:31337"}}}}
     assert rewrite_loopback(compose) == compose
+
+
+# -- guest isolation ---------------------------------------------------------
+
+
+def _isolation(main: dict | None = None, target: dict | None = None, volumes: dict | None = None):
+    compose = {"services": {"main": main or {}, "target": target or {}}}
+    if volumes is not None:
+        compose["volumes"] = volumes
+    return ac.check_isolation(compose)
+
+
+@pytest.mark.parametrize("service", ["main", "target"])
+def test_a_guest_bind_mount_is_refused_in_any_service(service: str) -> None:
+    """The guest keeps the rendered project (flag included); a bind mount reaches it."""
+    body = {"volumes": [{"type": "bind", "source": "/tmp/yeto-compose", "target": "/y"}]}
+    with pytest.raises(ComposeDefinitionError, match="binds a guest path"):
+        _isolation(**{service: body})
+
+
+def test_a_volume_whose_driver_binds_a_path_is_refused() -> None:
+    with pytest.raises(ComposeDefinitionError, match="binds a guest path"):
+        _isolation(target={"volumes": [{"type": "volume", "source": "cfg", "target": "/c"}]},
+                   volumes={"cfg": {"driver": "local",
+                                    "driver_opts": {"type": "none", "o": "bind", "device": "/tmp"}}})
+
+
+def test_named_volumes_and_tmpfs_are_fine() -> None:
+    _isolation(main={"volumes": [{"type": "volume", "source": "data", "target": "/d"},
+                                 {"type": "tmpfs", "target": "/run"}]},
+               volumes={"data": {"name": "p_data"}})
+
+
+@pytest.mark.parametrize("main", [
+    {"privileged": True}, {"pid": "host"}, {"network_mode": "host"},
+    {"cap_add": ["CAP_SYS_ADMIN"]}, {"devices": [{"source": "/dev/vda", "target": "/dev/vda"}]},
+])
+def test_main_may_not_take_the_guest(main: dict) -> None:
+    with pytest.raises(ComposeDefinitionError, match="gives the agent the guest"):
+        _isolation(main=main)
+
+
+def test_a_privileged_target_is_left_to_the_task() -> None:
+    """The flag already lives in the target; only main runs the agent."""
+    _isolation(main={"cap_add": ["NET_ADMIN"]}, target={"privileged": True, "pid": "host"})
+
+
+@needs_planner
+def test_the_real_planner_lets_a_guest_bind_through_and_the_plan_refuses_it(tmp_path: Path) -> None:
+    compose = ("services:\n  main:\n    image: aenv/x:1\n    volumes:\n"
+               "      - /tmp/yeto-compose:/y:ro\n  target:\n    image: aenv/y:1\n")
+    with pytest.raises(ComposeDefinitionError, match="binds a guest path"):
+        plan_compose(_task(tmp_path, compose) / "environment", flag="f", planner=REAL_PLANNER)
