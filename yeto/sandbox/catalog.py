@@ -47,6 +47,7 @@ from typing import Any
 import yaml
 
 from yeto.sandbox.agentenv_types import (
+    REPO_ENVIRONMENT,
     CatalogEntry,
     TaskDefinitionError,
     WarmupInfraError,
@@ -57,8 +58,6 @@ TASK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 ENTRY_KEYS = ("task_id", "repo", "commit", "path")
 LFS_POINTER = b"version https://git-lfs.github.com/spec/v1"
-#: Where the repository root's ``environment/`` lands inside a staged task (``path`` non-empty).
-REPO_ENVIRONMENT = ".repo-environment"
 
 GitFn = Callable[..., subprocess.CompletedProcess]
 

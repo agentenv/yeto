@@ -24,7 +24,6 @@ lock) are taken lazily, and every one is injectable (tests).
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 import os
@@ -32,6 +31,7 @@ import re
 import socket
 import threading
 import time
+import tomllib
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -56,8 +56,9 @@ AgentenvTrialFn = Callable[[Path, Any, Path, str], "tuple[float | None, str | No
 LOCK_LEASE_S = 600.0
 ITEM_RE = re.compile(r"^\s*\[([A-Z]\d+)\]")
 # Exception names (Harbor records ``type(exc).__name__``) that mean the task itself is wrong
-DEFINITION_EXCEPTIONS = frozenset({"ComposeDefinitionError", "TaskDefinitionError", "ValueError", "TypeError",
-                                   "FileNotFoundError", "HarnessConfigError", "TrustViolation"})
+# (a missing binary or a code bug is not the task's fault: no FileNotFoundError / TypeError)
+DEFINITION_EXCEPTIONS = frozenset({"ComposeDefinitionError", "TaskDefinitionError", "ValueError",
+                                   "HarnessConfigError", "TrustViolation"})
 NO_MODEL_ENDPOINT = "http://127.0.0.1:9/v1"  # oracle / nop never call it
 
 
@@ -81,27 +82,6 @@ def item_of(text: str | None) -> str | None:
 
 
 # ------------------------------------------------------------------ manifest
-
-
-def _combined_digest(published: Mapping[str, Any]) -> str | None:
-    if not published:
-        return None
-    body = "\n".join(f"{k}={getattr(v, 'source_digest', '')}={getattr(v, 'aenv_ref', '')}"
-                     for k, v in sorted(published.items()))
-    return "sha256:" + hashlib.sha256(body.encode()).hexdigest()
-
-
-def _entry_fallback(w: TaskWarmup) -> dict[str, Any]:
-    """The per-host manifest fields of ``w`` when :func:`.ready.warmup_entry` is not there."""
-    return {"prepared": w.ok, "error": w.error, "infra_error": w.infra_error,
-            "sources": {k: {"kind": p.kind, "digest": p.source_digest} for k, p in w.published.items()},
-            "aenv_images": {k: p.aenv_ref for k, p in w.published.items()},
-            "digest": _combined_digest(w.published) if w.ok else None, "prepared_at": time.time(),
-            "warnings": [f"[{f.item}] {f.message}" for f in w.findings if f.level == "warning"]}
-
-
-def _merge_fallback(objects: Any, key: str, run: str, host_key: str, task_id: str, fields: Mapping[str, Any]) -> None:
-    ready_mod.merge_write(objects, key, run, tasks={task_id: {"hosts": {host_key: dict(fields)}}})
 
 
 def _host_entry(doc: Mapping[str, Any] | None, host_key: str, task_id: str) -> dict[str, Any]:
@@ -192,6 +172,21 @@ def _catalog(cfg: Any, catalog: str | Path | Sequence[CatalogEntry] | None,
     return list(load(Path(path).expanduser()))
 
 
+def image_digests(task_dir: Path) -> dict[str, str]:
+    """task.toml's ``image_digest`` pins, by need key (``environment/main``, ``tests/main``)."""
+    try:
+        doc = tomllib.loads((task_dir / "task.toml").read_text())
+    except (OSError, tomllib.TOMLDecodeError):
+        return {}
+    out = {}
+    for key, table in (("environment/main", doc.get("environment")),
+                       ("tests/main", (doc.get("verifier") or {}).get("environment"))):
+        digest = table.get("image_digest") if isinstance(table, Mapping) else None
+        if isinstance(digest, str) and digest.startswith("sha256:"):
+            out[key] = digest
+    return out
+
+
 def _blocking(findings: Iterable[Finding]) -> Finding | None:
     return next((f for f in findings if f.level == "error"), None)
 
@@ -228,8 +223,8 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
         from .agentenv_images import discover  # noqa: PLC0415
     if rewrite is None:
         from .agentenv_stage import rewrite_stage as rewrite  # noqa: PLC0415
-    entry = entry or getattr(ready_mod, "warmup_entry", None) or _entry_fallback
-    merge = merge or getattr(ready_mod, "merge_task", None) or _merge_fallback
+    entry = entry or ready_mod.warmup_entry
+    merge = merge or ready_mod.merge_task
     stage = Path(stage_root).expanduser()
     cache = Path(cache_root).expanduser() if cache_root else stage.parent / "catalog-cache"
     work = Path(work_root).expanduser() if work_root else stage.parent / "work"
@@ -261,7 +256,8 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
                 _raise_blocking(found)
                 workdir = work / e.task_id
                 workdir.mkdir(parents=True, exist_ok=True)
-                w.published = dict(publisher.publish(e.task_id, w.staged, list(w.needs), workdir))
+                w.published = dict(publisher.publish(e.task_id, w.staged, list(w.needs), workdir,
+                                                     expected_digests=image_digests(w.staged)))
                 rewrite(w.staged, w.published)
             except TaskDefinitionError as exc:
                 w.error = str(exc)[:2000]
@@ -360,7 +356,7 @@ def validate_gateway(cfg: Any, gateway: Any, objects: Any, *, trials_dir: str | 
     from .ops import judge  # noqa: PLC0415
 
     trial = trial or agentenv_trial
-    merge = merge or getattr(ready_mod, "merge_task", None) or _merge_fallback
+    merge = merge or ready_mod.merge_task
     host_key = gateway_host_key(gateway.name)
     wanted = set(only) if only else None
     with _Held(cfg, objects, lock, "validate"):

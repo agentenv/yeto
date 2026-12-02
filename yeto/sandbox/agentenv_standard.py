@@ -42,7 +42,7 @@ from yeto.rl.harness.harbor.agentenv_compose import (
     ComposeInfraError,
 )
 
-from .agentenv_types import Finding
+from .agentenv_types import REPO_ENVIRONMENT, Finding
 
 ERROR, WARNING = "error", "warning"
 
@@ -89,8 +89,6 @@ ITEMS: dict[str, tuple[str, str]] = {
 
 REQUIRED_FILES = ("task.toml", "instruction.md", "tests/test.sh", "solution/solve.sh")
 # Compose files Harbor never reads (only environment/ and tests/ are projects).
-#: Where the warm-up stages the repository's ``environment/`` beside a fetched task.
-REPO_ENVIRONMENT = ".repo-environment"
 STRAY_COMPOSE_NAMES = ("docker-compose.yaml", "docker-compose.yml", "compose.yaml", "compose.yml")
 AMD64 = "linux/amd64"
 # A stand-in so a ``${FLAG:?}`` project renders; the value never leaves this process.

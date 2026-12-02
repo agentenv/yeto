@@ -75,6 +75,7 @@ from yeto.sandbox.agentenv_types import (
     BUILD,
     DOCKERFILE,
     REGISTRY,
+    REPO_ENVIRONMENT,
     ArchiveSpec,
     Finding,
     ImageNeed,
@@ -95,7 +96,6 @@ SINGLE_ARCHIVE = "image.tar"
 PART_MARK = ".part-"
 # Where ``fetch_task`` exports the repository root's ``environment/`` beside a
 # task that lives in a subdirectory (``yeto.sandbox.catalog.REPO_ENVIRONMENT``).
-REPO_ENVIRONMENT = ".repo-environment"
 
 # What the gateway accepts for a published image (``src/types/image_tag.rs`` of
 # AgentENV): ``aenv/<name>:<tag>``, the name lowercase alphanumerics joined by

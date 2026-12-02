@@ -18,6 +18,11 @@ SOURCE_KINDS = (REGISTRY, ARCHIVE, DOCKERFILE, BUILD)
 GATEWAY_HOST_PREFIX = "agentenv:"
 
 
+#: Where a staged task keeps its repository root's ``environment/`` (image archives and
+#: manifests shared by a task bank), when the task is not the repository root.
+REPO_ENVIRONMENT = ".repo-environment"
+
+
 def gateway_host_key(name: str) -> str:
     return GATEWAY_HOST_PREFIX + name
 

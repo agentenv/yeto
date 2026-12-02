@@ -82,24 +82,11 @@ def spec_sandbox_store(spec: Mapping[str, Any]) -> str | None:
     return value.strip()
 
 
-def _ready_for_dispatch_fallback(manifest: Mapping[str, Any] | None, host_key: str, task_id: str,
-                                 staged_digest: str | None = None) -> bool:
-    """Prepared without error, validated passed at the entry's digest (and at the staged
-    copy's, when known): the rule of ``ready.ready_for_dispatch``, used until it exists."""
-    e = ((((manifest or {}).get("tasks") or {}).get(task_id) or {}).get("hosts") or {}).get(host_key) or {}
-    if not e.get("prepared") or e.get("error") or e.get("infra_error"):
-        return False
-    v = e.get("validation") or {}
-    if v.get("passed") is not True or (v.get("digest") is not None and v.get("digest") != e.get("digest")):
-        return False
-    return staged_digest is None or staged_digest == e.get("digest")
-
-
 def ready_rule() -> Callable[..., bool]:
-    """`ready.ready_for_dispatch` when present, else the same rule here."""
-    from . import ready as ready_mod  # noqa: PLC0415
+    """The dispatch rule of a gateway's tasks (:func:`.ready.ready_for_dispatch`)."""
+    from .ready import ready_for_dispatch  # noqa: PLC0415
 
-    return getattr(ready_mod, "ready_for_dispatch", None) or _ready_for_dispatch_fallback
+    return ready_for_dispatch
 
 
 class GatewayView:

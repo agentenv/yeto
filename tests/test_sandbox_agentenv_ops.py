@@ -96,7 +96,7 @@ class Calls:
             return [], [Finding("A5", "error", "service web has no image source")]
         return [ImageNeed(scope="environment", service="main", kind="registry", ref="x:1")], []
 
-    def publish(self, task_id, task_dir, needs, workdir):
+    def publish(self, task_id, task_dir, needs, workdir, expected_digests=None):
         self._rec("publish", task_id)
         if task_id in self.infra:
             raise WarmupInfraError("gateway 502")
@@ -164,7 +164,7 @@ def test_a_rerun_skips_the_tasks_prepared_at_their_commit(tmp_path):
     ready_mod.merge_write(objects, KEY, "r1", tasks={"t0": {"hosts": {HK: {"validation": {"passed": True}}}}})
     moved = [CatalogEntry(task_id="t0", repo="https://git.example/t0.git", commit="f" * 40)]
     third = Calls(tmp_path)
-    third.publish = lambda tid, d, n, w: {"environment/main": Published("aenv/t0-main:new", "sha256:new", "registry")}
+    third.publish = lambda tid, d, n, w, **kw: {"environment/main": Published("aenv/t0-main:new", "sha256:new", "registry")}
     out = ao.prepare_gateway(_cfg(), _gw(), objects, stage_root=tmp_path / "stage", catalog=moved, **third.kw())
     assert out["prepared"] == ["t0"]
     e = _host(objects, "t0")
@@ -183,7 +183,7 @@ def test_one_tasks_crash_does_not_stop_the_others(tmp_path):
 def test_a_task_definition_error_from_publish_is_unqualified(tmp_path):
     objects, calls = DirObjects(tmp_path / "store"), Calls(tmp_path)
 
-    def publish(tid, d, needs, w):
+    def publish(tid, d, needs, w, expected_digests=None):
         raise TaskDefinitionError("B3", "no staging registry for archive images")
 
     calls.publish = publish
@@ -217,7 +217,7 @@ def test_prepare_import_parallel_bounds_the_workers(tmp_path):
     live, peak, lk = [0], [0], threading.Lock()
     inner = calls.publish
 
-    def publish(*a):
+    def publish(*a, **kw):
         with lk:
             live[0] += 1
             peak[0] = max(peak[0], live[0])
