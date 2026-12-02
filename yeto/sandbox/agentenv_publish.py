@@ -474,8 +474,13 @@ class Publisher:
         loaded: list[str] = []  # archive images in the local daemon, removed at the end
         restored: dict[ArchiveSpec, list[str]] = {}
         try:
+            same: dict[tuple[str, str], Published] = {}  # one image used by several services
             for need in needs:
                 key = need_key(need.scope, need.service)
+                twin = same.get((need.kind, need.ref or "")) if need.kind in (REGISTRY, ARCHIVE) else None
+                if twin is not None and expected.get(key) in (None, twin.source_digest):
+                    published[key] = twin  # e.g. a target the agent and the separate verifier both run
+                    continue
                 if need.kind == REGISTRY:
                     published[key] = self._publish_registry(task_id, need, workdir)
                 elif need.kind == ARCHIVE:
@@ -483,6 +488,8 @@ class Publisher:
                                                            expected.get(key))
                 elif need.kind == DOCKERFILE:
                     published[key] = self._publish_dockerfile(task_id, need)
+                if need.kind in (REGISTRY, ARCHIVE):
+                    same[(need.kind, need.ref or "")] = published[key]
             builds = [need for need in needs if need.kind == BUILD]
             if builds:
                 published.update(self._publish_builds(task_dir, builds))

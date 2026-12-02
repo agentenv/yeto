@@ -522,3 +522,13 @@ def test_a_builder_that_lost_a_base_layer_is_infra_not_the_task(tmp_path):
     need = ImageNeed(scope="environment", service="main", kind=REGISTRY, ref="python:3.12")
     with pytest.raises(WarmupInfraError):
         make(aenv=aenv).publish("t", tmp_path, [need], tmp_path / "w")
+
+
+def test_one_image_two_services_is_published_once(tmp_path):
+    # 785: the agent's target and the separate verifier's target are the same image.
+    aenv = Runner()
+    needs = [ImageNeed(scope="environment", service="target", kind=REGISTRY, ref="org/web:1"),
+             ImageNeed(scope="tests", service="target", kind=REGISTRY, ref="org/web:1")]
+    out = make(aenv=aenv).publish("t", tmp_path, needs, tmp_path / "w")
+    assert out["tests/target"] == out["environment/target"]
+    assert len([c for c in aenv.calls if c[1] == "build"]) == 1
