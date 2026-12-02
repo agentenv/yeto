@@ -471,3 +471,15 @@ def test_the_cli_store_of_a_gateway_holds_the_store_lock(tmp_path):
     assert first.acquire() and not second.acquire()
     first.release()
     assert second.acquire()
+
+
+def test_a_warning_both_the_check_and_discovery_raise_is_recorded_once(tmp_path):
+    objects, calls = DirObjects(tmp_path / "store"), Calls(tmp_path)
+
+    def discover(task_dir):
+        return ([ImageNeed(scope="environment", service="main", kind="registry", ref="x:1")],
+                [Finding("A12", "warning", "same thing, other words")])
+
+    calls.discover = discover
+    _prepare(tmp_path, objects, calls, ("t0",))
+    assert [w for w in _host(objects, "t0")["warnings"] if w.startswith("[A12]")] == ["[A12] run.sh not declared"]

@@ -252,7 +252,9 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
                 w.findings = list(check(w.staged))
                 _raise_blocking(w.findings)  # an unqualified task goes no further: nothing is built or published
                 w.needs, found = discover(w.staged)
-                w.findings += list(found)
+                # discovery re-notices what the check already warned about (e.g. a stray compose file)
+                warned = {f.item for f in w.findings if f.level == "warning"}
+                w.findings += [f for f in found if f.level != "warning" or f.item not in warned]
                 _raise_blocking(found)
                 workdir = work / e.task_id
                 workdir.mkdir(parents=True, exist_ok=True)
