@@ -546,7 +546,7 @@ def test_drives_force_the_cold_route_when_cold_start_is_off(record_client):
     assert call["body"]["attachedDrives"] == [DRIVE]
     assert call["body"]["cpuCount"] == 4 and call["body"]["memoryMB"] == 8192
     warm.posted.clear()
-    warm.create(template="img:1", ttl_seconds=60, metadata=None, env=None, idempotency_key="i")
+    warm.create(template="img-1", ttl_seconds=60, metadata=None, env=None, idempotency_key="i")
     (plain,) = warm.posted
     assert plain["path"] == "/sandboxes"
     assert "attachedDrives" not in plain["body"] and "cpuCount" not in plain["body"]
@@ -754,3 +754,13 @@ def test_plain_start_refuses_a_spec_with_drives():
     with pytest.raises(AgentenvError, match="start_compose"):
         asyncio.run(_sandbox(fake, quota).start(spec))
     assert fake.created == 0 and quota._active._value == 1
+
+
+def test_an_image_reference_goes_cold_even_with_cold_start_off(record_client):
+    """``/sandboxes`` takes only a template alias; an aenv/ or sha256: image is a cold start."""
+    warm = type(record_client)()
+    warm._cold = False
+    for image in ("aenv/arvo-1:vul", "sha256:" + "a" * 64):
+        warm.create(template=image, ttl_seconds=60, metadata=None, env=None, idempotency_key="i")
+    assert [(c["path"], c["body"]["image"]) for c in warm.posted] == [
+        ("/sandboxes-cold", "aenv/arvo-1:vul"), ("/sandboxes-cold", "sha256:" + "a" * 64)]

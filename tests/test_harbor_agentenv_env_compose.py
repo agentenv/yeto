@@ -150,7 +150,7 @@ def test_single_image_public_golden(tmp_path, monkeypatch, record_client, no_siz
     monkeypatch.setattr(agentenv_env, "plan_compose", no_plan)
     client = _GoldenClient()
     # What Harbor hands a public task: the run's endpoint allowlist is ignored on public.
-    env = _env(tmp_path, docker_image="img:1", client=client, network_policy=PUBLIC,
+    env = _env(tmp_path, docker_image="img-1", client=client, network_policy=PUBLIC,
                phase_network_policies=[PUBLIC, PUBLIC], env={"FOO": "bar"})
     assert env._uses_compose is False and env._pool is None
     _fast_box(env)
@@ -164,7 +164,7 @@ def test_single_image_public_golden(tmp_path, monkeypatch, record_client, no_siz
     assert env._compose_guest is None
     (kwargs,) = client.create_kwargs
     assert set(kwargs) == {"template", "ttl_seconds", "metadata", "env", "idempotency_key"}
-    assert kwargs["template"] == "img:1" and kwargs["env"] == {"FOO": "bar"}
+    assert kwargs["template"] == "img-1" and kwargs["env"] == {"FOO": "bar"}
 
     # The same call through the real client builds the old bodies, both routes.
     record_client.create(**kwargs)
@@ -173,10 +173,10 @@ def test_single_image_public_golden(tmp_path, monkeypatch, record_client, no_siz
     warm.create(**kwargs)
     ttl, metadata = kwargs["ttl_seconds"], kwargs["metadata"]
     assert record_client.posted == [{"path": "/sandboxes-cold", "body": {
-        "image": "img:1", "timeout": ttl, "cpuCount": 2, "memoryMB": 4096, "diskSizeMB": 65536,
+        "image": "img-1", "timeout": ttl, "cpuCount": 2, "memoryMB": 4096, "diskSizeMB": 65536,
         "metadata": metadata, "envVars": {"FOO": "bar"}}}]
     assert warm.posted == [{"path": "/sandboxes", "body": {
-        "templateID": "img:1", "timeout": ttl, "metadata": metadata, "envVars": {"FOO": "bar"}}}]
+        "templateID": "img-1", "timeout": ttl, "metadata": metadata, "envVars": {"FOO": "bar"}}}]
 
 
 def test_single_image_trial_config_golden(tmp_path):
