@@ -66,6 +66,9 @@ HOST_ENV = "YETO_SANDBOX_HOST"
 DEFAULT_TTL_S = 15.0
 # how long a claimed sandbox counts as in flight while its container has not appeared
 DEFAULT_START_GRACE_S = 300.0
+# check_docker on an AgentENV gateway: control-plane reads before the start fails
+GATEWAY_PROBE_ATTEMPTS = 3
+GATEWAY_PROBE_PAUSE_S = 2.0
 #: Sampler spec key: the store holding the readiness manifest when it is not the
 #: sampler's own (a store path or URI; module doc). Only the manifest read moves there.
 SANDBOX_STORE_KEY = "sandbox_store"
@@ -125,9 +128,13 @@ class SandboxGate:
                  provider: str | None = None, docker: DockerHost | None = None,
                  limits: Any = None, ttl_s: float = DEFAULT_TTL_S,
                  clock: Callable[[], float] = time.monotonic, owner: Owner | None = None,
-                 start_grace_s: float = DEFAULT_START_GRACE_S, gateway: Any = None) -> None:
+                 start_grace_s: float = DEFAULT_START_GRACE_S, gateway: Any = None,
+                 gateway_probe: Callable[[], Any] | None = None,
+                 environ: Mapping[str, str] | None = None) -> None:
         self.objects, self.cfg, self.host = objects, cfg, host
         self.gateway = gateway  # an AgentENV gateway entry: host is None, no docker
+        self.gateway_probe = gateway_probe  # check_docker's gateway call (None: the process client)
+        self.environ = environ  # the sampler's environment (None: os.environ)
         self.group_size = max(1, int(group_size))
         self.provider = provider
         self.docker = docker
@@ -253,6 +260,9 @@ class SandboxGate:
         """``docker info`` on the sampler's host once, at sampler start; raise :class:`DockerError`
         with what to fix when it fails. Later probes only warn and count the room as 0, so an
         unreachable daemon would otherwise leave the pool waiting for capacity forever."""
+        if self.gateway is not None:
+            self._check_gateway()
+            return
         if self.docker is None or self.host is None:
             return
         try:
@@ -263,6 +273,38 @@ class SandboxGate:
                 f"sampler ({error}); check that `DOCKER_HOST={self.host.docker_host} docker info` works here "
                 "(for ssh://: the key, known_hosts and user of agentic.setup.sandbox, ssh BatchMode), "
                 "or fix agentic.envs.hosts[].docker_host") from error
+
+    def _check_gateway(self) -> None:
+        """The AgentENV gateway's control plane once, at sampler start (``GET /sandboxes`` with
+        the key): with the gateway down every trial fails as infrastructure within seconds and
+        the dispenser settles each task ``exhausted`` (measured: three tasks in 18 s), so an
+        unreachable gateway fails the start instead. Only when ``AGENTENV_API_URL`` (or
+        ``E2B_API_URL``) names the gateway in this process; ``gateway_probe`` replaces the call."""
+        env = os.environ if self.environ is None else self.environ
+        url = str(env.get("AGENTENV_API_URL") or env.get("E2B_API_URL") or "").strip()
+        if not url and self.gateway_probe is None:
+            return
+        probe = self.gateway_probe
+        if probe is None:
+            from yeto.rl.harness.harbor.agentenv_client import process_client  # noqa: PLC0415
+            from yeto.rl.harness.harbor.agentenv_labels import RUN_KEY as AGENTENV_RUN_KEY  # noqa: PLC0415
+
+            def probe() -> Any:
+                return process_client().list_sandboxes({AGENTENV_RUN_KEY: "yeto-gate-probe"})
+
+        error: BaseException | None = None
+        for attempt in range(GATEWAY_PROBE_ATTEMPTS):
+            try:
+                probe()
+                return
+            except Exception as exc:  # noqa: BLE001 - re-raised with the fix
+                error = exc
+                if attempt + 1 < GATEWAY_PROBE_ATTEMPTS:
+                    time.sleep(GATEWAY_PROBE_PAUSE_S * (2 ** attempt))
+        raise EnvsError(
+            f"AgentENV gateway {self.gateway.name}: the control plane at {url or '(probe)'} does not answer "
+            f"this sampler ({type(error).__name__}: {str(error)[:200]}); check AGENTENV_API_URL and "
+            "AGENTENV_API_KEY here, or wait for the gateway before starting the sampler") from error
 
     def free_groups(self) -> int | None:
         rooms = [r for r in (self._process_free(), self._host_free()) if r is not None]
@@ -328,7 +370,7 @@ def gate_from_spec(spec: Mapping[str, Any], objects: Any, *, environ: Mapping[st
                     f"{gateway.name}: run `yeto sandbox prepare --gateway {gateway.name}` and `yeto sandbox "
                     "validate` on this store first (the sampler dispenses only tasks ready there)")
         return SandboxGate(objects, cfg, host=None, group_size=n, provider=provider, limits=limits,
-                           gateway=gateway)
+                           gateway=gateway, environ=env)
     host = None
     if env.get(HOST_ENV):
         host = cfg.host(str(env[HOST_ENV]))

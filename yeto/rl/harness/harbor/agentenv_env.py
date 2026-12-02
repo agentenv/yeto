@@ -114,9 +114,10 @@ MAX_DRIVES = 24  # agentenv ``/sandboxes-cold`` drive cap; one per compose servi
 # NOTE: the per-trial sampler endpoint (``OPENAI_BASE_URL``) is injected into the
 # *agent process* env by :func:`...trial.agent_env` from the session URL and is
 # not visible to the environment object here, so it is not probed by this hook.
+RECORDS_REACH_NAME = "records-proxy"
 REACH_URL_ENV_VARS: tuple[tuple[str, str], ...] = (
     ("TASK_SERVER_URL", "task-server"),
-    ("YETO_RECORDS_PROXY_PUBLIC_BASE", "records-proxy"),
+    ("YETO_RECORDS_PROXY_PUBLIC_BASE", RECORDS_REACH_NAME),
 )
 # The self-check is the ``harness.reach_check`` breaker (:mod:`.breaker_settings`); these
 # env vars are its aliases.  Skipping it (escape hatch only) re-exposes the
@@ -1246,9 +1247,17 @@ class AgentenvEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         """
         if self._reach_override is not None:
             return dict(self._reach_override)
+        from .verifier_workspace import in_separate_verifier
+
+        # A separate verifier never calls the policy model: its microVM (often no-network,
+        # e.g. a ``[verifier.environment]`` with ``network_mode = "no-network"``) need not
+        # reach the records proxy, and probing it failed every such trial as infrastructure.
+        verifier = in_separate_verifier()
         startup = self._startup_env()
         out: dict[str, str] = {}
         for env_name, logical in REACH_URL_ENV_VARS:
+            if verifier and logical == RECORDS_REACH_NAME:
+                continue
             value = startup.get(env_name) or os.environ.get(env_name)
             if value:
                 out[logical] = value

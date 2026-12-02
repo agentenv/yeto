@@ -175,3 +175,18 @@ def test_resolved_for_real_registry_and_resolved_file(tmp_path):
     path.write_text(__import__("json").dumps(rb.to_json()))
     again = st.resolved_for(env={st.RESOLVED_ENV: str(path)})
     assert again is not None
+
+
+def test_a_frozen_mapping_parameter_is_sent_as_plain_json():
+    """HARBOR_MAX_SANDBOXES resolves to a frozen mapping (MappingProxyType): the snapshot
+    must still serialise, or no agentic sampler with a sandbox cap ever sends one."""
+    import json
+    from types import MappingProxyType
+
+    sent = []
+    resolved = FakeResolved(FakeEntry("harness.sandbox_caps", {"max_sandboxes": MappingProxyType({"agentenv": 2})},
+                                      kind="guard", action=None))
+    em = StatusEmitter(lambda record: sent.append(json.dumps(record)), "harness", resolved=resolved)
+    assert em.poll(force=True) is not None
+    item = json.loads(sent[0])["items"][0]
+    assert item["params"] == {"max_sandboxes": {"agentenv": 2}}

@@ -26,6 +26,12 @@ _SEPARATE: contextvars.ContextVar[bool] = contextvars.ContextVar(
 )
 
 
+def in_separate_verifier() -> bool:
+    """True while Harbor runs a separate verifier (inside ``Trial._run_separate_verifier``,
+    the hook below): its environment never calls the policy model."""
+    return _SEPARATE.get()
+
+
 def task_workdir(verifier_env: Any) -> str | None:
     """Absolute-or-relative workdir from the verifier's task env, or ``None``."""
     config = getattr(verifier_env, "task_env_config", None)
