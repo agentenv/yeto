@@ -608,3 +608,23 @@ def test_docker_hosts_ignore_the_gateway_entries(tmp_path, gateway_envs):
     assert gate.gateway is None and gate.host.name == "h1"
     view = gate.view()
     assert isinstance(view, ReadyView) and view.classify("t3")[0] == "ready"
+
+
+def test_a_gateway_view_dispenses_only_a_staged_copy_on_the_manifests_images(tmp_path):
+    import json
+
+    from yeto.sandbox.agentenv_types import STAGED_MARKER
+    from yeto.sandbox.gate import GatewayView
+
+    store = sd.DirObjects(tmp_path / "store")
+    _gateway_manifest(store)
+    doc = ready_mod.read_manifest(store, "sandbox/ready.json")
+    tasks = tmp_path / "stage"
+    (tasks / "t0").mkdir(parents=True)
+    assert GatewayView(doc, GATEWAY_HK, tasks_dir=tasks).classify("t0")[0] == "pending"  # no marker
+    for digest, want in (("sha256:old", "pending"), ("sha256:d", "ready")):
+        (tasks / "t0" / STAGED_MARKER).write_text(json.dumps({"host": GATEWAY_HK, "digest": digest}))
+        assert GatewayView(doc, GATEWAY_HK, tasks_dir=tasks).classify("t0")[0] == want
+    (tasks / "t0" / STAGED_MARKER).write_text(json.dumps({"host": "agentenv:other", "digest": "sha256:d"}))
+    assert GatewayView(doc, GATEWAY_HK, tasks_dir=tasks).classify("t0")[0] == "pending"
+    assert GatewayView(doc, GATEWAY_HK).classify("t0")[0] == "ready"  # no tasks dir: manifest only

@@ -33,11 +33,13 @@ sampler names it in ``YETO_SANDBOX_HOST`` (``agentenv:<name>`` or the bare name)
 or it is the only gateway and the provider is ``agentenv``. The view then reads
 the manifest under host key ``agentenv:<name>`` and passes only the tasks
 ``ready_for_dispatch`` there (prepared, validated passed at the current digest);
-a task whose validation failed there is settled ``dropped``. The room is the
-gateway's ``max_sandboxes`` (or unknown): no docker probe. The manifest must be
-readable when the gate is built (the sampler start fails otherwise); the sampler
-runs the staged copies ``prepare`` wrote (``HARBOR_TASKS_DIR``). Docker hosts are
-unchanged.
+a task whose validation failed there is settled ``dropped``, and a task whose
+staged copy under ``HARBOR_TASKS_DIR`` carries no ``prepare`` marker for these
+images is held back. The room is the gateway entry's ``max_sandboxes`` (or unknown),
+counted per sampler (the gateway has no shared count; samplers sharing a gateway
+split its capacity between their entries): no docker probe. The manifest must be
+readable when the gate is built (the sampler start fails otherwise). Docker hosts
+are unchanged.
 
 The manifest is read from the sampler's own store, or from the store the spec
 names in ``sandbox_store`` (:func:`spec_sandbox_store`): the pools of an island
@@ -48,13 +50,15 @@ manifest once in the run store, so the fleet compile names the run store there
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import time
 from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import Any
 
-from .agentenv_types import GATEWAY_HOST_PREFIX, gateway_host_key
+from .agentenv_types import GATEWAY_HOST_PREFIX, STAGED_MARKER, gateway_host_key
 from .docker import DockerError, DockerHost
 from .envs import EnvsConfig, EnvsError, HostConfig, parse_envs
 from .ready import ReadyView, read_manifest
@@ -99,9 +103,12 @@ class GatewayView:
     manifest do not count."""
 
     def __init__(self, doc: Mapping[str, Any] | None, host: str,
-                 ready: Callable[..., bool] | None = None) -> None:
+                 ready: Callable[..., bool] | None = None, tasks_dir: str | os.PathLike[str] | None = None) -> None:
         self.doc, self.host = doc, host
         self._ready = ready or ready_rule()
+        # the sampler's staged copies (HARBOR_TASKS_DIR): a task whose copy prepare did not
+        # write for these images (no marker, other digest) is not dispensed
+        self.tasks_dir = None if tasks_dir is None else Path(tasks_dir)
         self._cache: dict[str, tuple[str, str | None, bool]] = {}
 
     def classify(self, task_id: str | None) -> tuple[str, str | None, bool]:
@@ -115,12 +122,23 @@ class GatewayView:
         result: tuple[str, str | None, bool]
         if v.get("passed") is False and (v.get("digest") is None or v.get("digest") == entry.get("digest")):
             result = ("failed", f"validate_failed: {self.host}:{v.get('reason') or 'failed'}", False)
-        elif self._ready(self.doc, self.host, task_id):
+        elif self._ready(self.doc, self.host, task_id, staged_digest=self._staged_digest(task_id)):
             result = ("ready", None, True)
         else:
             result = ("pending", None, False)
         self._cache[task_id] = result
         return result
+
+    def _staged_digest(self, task_id: str) -> str | None:
+        if self.tasks_dir is None:
+            return None
+        try:
+            marker = json.loads((self.tasks_dir / task_id / STAGED_MARKER).read_text())
+        except (OSError, ValueError):
+            return ""  # never prepared here: matches no digest
+        if not isinstance(marker, Mapping) or marker.get("host") != self.host:
+            return ""
+        return str(marker.get("digest") or "")
 
 
 class SandboxGate:
@@ -162,7 +180,8 @@ class SandboxGate:
             logger.warning("sandbox gate: manifest read failed: %r", error)
             doc = None
         if self.gateway is not None:
-            return GatewayView(doc, gateway_host_key(self.gateway.name))
+            env = os.environ if self.environ is None else self.environ
+            return GatewayView(doc, gateway_host_key(self.gateway.name), tasks_dir=env.get("HARBOR_TASKS_DIR"))
         return ReadyView(doc, host=self.host_name, require_validation=self.cfg.require_validation,
                          affinity=self.cfg.affinity)
 

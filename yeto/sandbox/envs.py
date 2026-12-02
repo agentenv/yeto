@@ -31,6 +31,8 @@ rewritten to them) and records them under the readiness host key
 ``agentenv:<name>``. ``api_key_env`` names the environment variable holding the
 gateway key (the key itself never sits in the file); ``staging_registry`` is where
 images restored from archive parts are pushed before the gateway pulls them.
+A gateway's ``max_sandboxes`` caps the microVMs of each sampler on it (unlike a
+docker host's, it is not counted across samplers).
 
 Several hosts: with ``agentic.setup.sandbox.docker_host`` set to ``"envs"`` each
 sampler drives one host of ``hosts``, picked by its shard index (:func:`assign_host`:

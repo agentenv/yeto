@@ -24,6 +24,7 @@ lock) are taken lazily, and every one is injectable (tests).
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -38,6 +39,7 @@ from typing import Any
 
 from . import ready as ready_mod
 from .agentenv_types import (
+    STAGED_MARKER,
     CatalogEntry,
     Finding,
     TaskDefinitionError,
@@ -281,6 +283,9 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
                 fields["validation"] = None  # new images need a new check
             if w.error or w.infra_error:
                 logger.warning("sandbox prepare %s/%s: %s", host_key, e.task_id, w.error or w.infra_error)
+            if w.ok and w.staged is not None:
+                (w.staged / STAGED_MARKER).write_text(json.dumps(
+                    {"task_id": e.task_id, "host": host_key, "digest": fields.get("digest")}, sort_keys=True))
             with write_lock:
                 merge(objects, cfg.ready_key, cfg.run, host_key, e.task_id, fields)
                 if w.error:

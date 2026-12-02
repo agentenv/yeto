@@ -503,3 +503,13 @@ def test_holder_dead_only_for_a_gone_process_of_this_host(monkeypatch):
 
     monkeypatch.setattr(os, "kill", gone)
     assert ao.holder_dead({"holder": f"{host}:4242"})
+
+
+def test_prepare_marks_the_staged_copy_with_its_digest(tmp_path):
+    from yeto.sandbox.agentenv_types import STAGED_MARKER
+
+    objects, calls = DirObjects(tmp_path / "store"), Calls(tmp_path, bad={"t1"})
+    _prepare(tmp_path, objects, calls, ("t0", "t1"))
+    marker = json.loads((tmp_path / "stage" / "t0" / STAGED_MARKER).read_text())
+    assert marker == {"task_id": "t0", "host": HK, "digest": _host(objects, "t0")["digest"]}
+    assert not (tmp_path / "stage" / "t1" / STAGED_MARKER).exists()  # unqualified: no marker

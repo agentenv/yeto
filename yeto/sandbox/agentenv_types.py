@@ -23,6 +23,11 @@ GATEWAY_HOST_PREFIX = "agentenv:"
 REPO_ENVIRONMENT = ".repo-environment"
 
 
+#: Written into a staged copy by ``prepare``: the gateway and the image digest the copy
+#: runs, so a sampler dispenses a task only when its copy matches the manifest.
+STAGED_MARKER = ".yeto-warmup.json"
+
+
 def gateway_host_key(name: str) -> str:
     return GATEWAY_HOST_PREFIX + name
 
