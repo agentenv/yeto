@@ -15,9 +15,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.test_harbor_agentenv import FakeAgentenv, _no_sleep
-from yeto.rl.harness.harbor import agentenv_env, agentenv_sizing
-
 pytest.importorskip("harbor")
 from harbor.environments.base import ServiceOperationsUnsupportedError  # noqa: E402
 from harbor.models.task.config import (  # noqa: E402
@@ -27,6 +24,8 @@ from harbor.models.task.config import (  # noqa: E402
 )
 from harbor.models.trial.paths import TrialPaths  # noqa: E402
 
+from tests.test_harbor_agentenv import FakeAgentenv, _no_sleep  # noqa: E402
+from yeto.rl.harness.harbor import agentenv_env, agentenv_sizing  # noqa: E402
 from yeto.rl.harness.harbor.agentenv_client import AgentenvQuota  # noqa: E402
 from yeto.rl.harness.harbor.agentenv_sandbox import AgentenvSandbox, SandboxSpec  # noqa: E402
 

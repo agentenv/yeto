@@ -21,8 +21,8 @@ class VmFake(FakeAgentenv):
         self.dirty: set[str] = set()
         self.owner: dict[int, str] = {}
 
-    def start_command(self, sandbox_id: str, command: str, *, cwd, env, user) -> int:
-        process_id = super().start_command(sandbox_id, command, cwd=cwd, env=env, user=user)
+    def start_command(self, sandbox_id: str, command: str, *, cwd, env, user, shell=None) -> int:
+        process_id = super().start_command(sandbox_id, command, cwd=cwd, env=env, user=user, shell=shell)
         self.owner[process_id] = sandbox_id
         return process_id
 

@@ -143,6 +143,7 @@ class AgentenvSandbox:
         self._sleep = sleep
         self._holds_slot = False
         self._workdir = DEFAULT_WORKDIR
+        self._command_shell: list[str] | None = None
         self.sandbox_id: str | None = None
         self.usage_seconds: float | None = None
         # ``template`` labels the current/last microVM image for pool pairing.
@@ -533,7 +534,7 @@ class AgentenvSandbox:
         env_dict = dict(env) if env else None
         start = asyncio.ensure_future(asyncio.to_thread(
             self._client.start_command, sandbox_id, command, cwd=cwd, env=env_dict, user=user,
-            shell=getattr(self, "_command_shell", None)))
+            shell=self._command_shell))
         try:
             process_id = await asyncio.shield(start)
         except asyncio.CancelledError:

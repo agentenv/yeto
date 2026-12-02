@@ -16,33 +16,19 @@ import pytest
 
 from tests.test_harbor_agentenv import FakeAgentenv, _no_sleep
 
-try:  # teammate B owns this module; stub it until it lands so C can run alone
-    from yeto.rl.harness.harbor import agentenv_compose  # noqa: F401
-except ImportError:
-    import sys
-    import types
+pytest.importorskip("harbor")
+from harbor.models.task.config import EnvironmentConfig  # noqa: E402
+from harbor.models.trial.paths import TrialPaths  # noqa: E402
 
-    agentenv_compose = types.ModuleType("yeto.rl.harness.harbor.agentenv_compose")
-    agentenv_compose.GUEST_COMPOSE_PATH = "/tmp/yeto-compose/compose.json"
-    agentenv_compose.GUEST_PROJECT_DIR = "/tmp/yeto-compose"
-    agentenv_compose.ComposeDefinitionError = type("ComposeDefinitionError", (ValueError,), {})
-    agentenv_compose.ComposeInfraError = type("ComposeInfraError", (RuntimeError,), {})
-    sys.modules[agentenv_compose.__name__] = agentenv_compose
-    import yeto.rl.harness.harbor as _harbor_pkg
-    from yeto.rl.harness.harbor import __dict__ as _harbor_ns  # noqa: F401
-    setattr(_harbor_pkg, "agentenv_compose", agentenv_compose)
-from yeto.rl.harness.harbor.agentenv_client import (
+from yeto.rl.harness.harbor import agentenv_compose  # noqa: E402
+from yeto.rl.harness.harbor.agentenv_client import (  # noqa: E402
     AgentenvError,
     AgentenvQuota,
     CommandStatus,
 )
-from yeto.rl.harness.harbor.agentenv_env import AgentenvEnvironment
-from yeto.rl.harness.harbor.agentenv_guest import ComposeGuest
-from yeto.rl.harness.harbor.agentenv_sandbox import AgentenvSandbox, SandboxSpec
-
-pytest.importorskip("harbor")
-from harbor.models.task.config import EnvironmentConfig  # noqa: E402
-from harbor.models.trial.paths import TrialPaths  # noqa: E402
+from yeto.rl.harness.harbor.agentenv_env import AgentenvEnvironment  # noqa: E402
+from yeto.rl.harness.harbor.agentenv_guest import ComposeGuest  # noqa: E402
+from yeto.rl.harness.harbor.agentenv_sandbox import AgentenvSandbox, SandboxSpec  # noqa: E402
 
 
 class FakeKernel:
