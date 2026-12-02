@@ -1,0 +1,106 @@
+"""Shared types of the AgentENV task warm-up (``yeto sandbox`` with an AgentENV gateway).
+
+A task is made dispensable on a gateway in three layers, each item with a stable
+id that every report names (``A*`` the task as authored, ``B*`` what ``prepare``
+publishes, ``C*`` what ``validate`` runs): see :mod:`.agentenv_standard`.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+#: Source kinds of a service image.
+REGISTRY, ARCHIVE, DOCKERFILE, BUILD = "registry", "archive", "dockerfile", "build"
+SOURCE_KINDS = (REGISTRY, ARCHIVE, DOCKERFILE, BUILD)
+
+#: Readiness host key of a gateway in the readiness manifest.
+GATEWAY_HOST_PREFIX = "agentenv:"
+
+
+def gateway_host_key(name: str) -> str:
+    return GATEWAY_HOST_PREFIX + name
+
+
+class TaskDefinitionError(ValueError):
+    """The task itself is wrong; retrying cannot help. ``item`` is a standard id."""
+
+    def __init__(self, item: str, message: str) -> None:
+        super().__init__(f"[{item}] {message}")
+        self.item = item
+        self.detail = message
+
+
+class WarmupInfraError(RuntimeError):
+    """Infrastructure failed (gateway, registry, network); the next run retries."""
+
+
+@dataclass(frozen=True)
+class Finding:
+    """One standard item's verdict on a task. ``level``: ``error`` or ``warning``."""
+
+    item: str
+    level: str
+    message: str
+    fix: str = ""
+
+
+@dataclass(frozen=True)
+class CatalogEntry:
+    task_id: str
+    repo: str
+    commit: str  # full 40-hex SHA
+    path: str = ""  # task directory inside the repository ("" = repository root)
+
+
+@dataclass(frozen=True)
+class ArchiveSpec:
+    """Image archive parts shipped in a task repository, with their checksum list."""
+
+    parts: tuple[Path, ...]
+    sha256: str  # of the concatenated archive
+    images: tuple[str, ...]  # name:tag of every image inside
+
+
+@dataclass(frozen=True)
+class ImageNeed:
+    """One image a task runs. ``service`` is the compose service (``main`` for task.toml's
+    image); ``scope`` is ``environment`` or ``tests`` (the separate verifier's project)."""
+
+    scope: str
+    service: str
+    kind: str  # one of SOURCE_KINDS
+    ref: str | None = None  # declared reference (registry / archive image name)
+    context: Path | None = None  # Dockerfile or build context directory
+    archive: ArchiveSpec | None = None
+    compose_file: Path | None = None  # None: task.toml's [environment].docker_image
+
+
+@dataclass(frozen=True)
+class Published:
+    """Where one image now lives on the gateway."""
+
+    aenv_ref: str  # aenv/... or sha256:...
+    source_digest: str  # what the name was derived from (registry/image/context digest)
+    kind: str
+
+
+@dataclass
+class TaskWarmup:
+    """Everything ``prepare`` learned about one task on one gateway."""
+
+    task_id: str
+    staged: Path | None = None
+    needs: list[ImageNeed] = field(default_factory=list)
+    published: dict[str, Published] = field(default_factory=dict)  # key "<scope>/<service>"
+    findings: list[Finding] = field(default_factory=list)
+    error: str | None = None  # "[item] message" when the task is not qualified
+    infra_error: str | None = None  # retried next run
+
+    @property
+    def ok(self) -> bool:
+        return self.error is None and self.infra_error is None
+
+
+def need_key(scope: str, service: str) -> str:
+    return f"{scope}/{service}"
