@@ -117,3 +117,14 @@ def test_refuses_a_store_without_atomic_create(tmp_path):
     lock = StoreLock(objects, KEY, holder="a", lease_s=60)
     with pytest.raises(StoreLockError):
         lock.acquire()
+
+
+def test_a_holder_known_dead_is_taken_over_before_its_lease_ends(objects):
+    first = StoreLock(objects, "locks/prep", holder="h:1", lease_s=600)
+    assert first.acquire()
+    alive = StoreLock(objects, "locks/prep", holder="h:2", lease_s=600, dead=lambda record: False)
+    assert not alive.acquire()
+    taker = StoreLock(objects, "locks/prep", holder="h:2", lease_s=600,
+                      dead=lambda record: record["holder"] == "h:1")
+    assert taker.acquire()
+    assert first.lost()

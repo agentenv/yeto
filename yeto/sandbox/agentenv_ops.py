@@ -24,7 +24,6 @@ lock) are taken lazily, and every one is injectable (tests).
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 import re
@@ -95,26 +94,33 @@ def _holder() -> str:
     return f"{socket.gethostname()}:{os.getpid()}"
 
 
+def holder_dead(record: Mapping[str, Any]) -> bool:
+    """Whether the lock's holder is a process of this host that no longer runs (a killed
+    prepare need not keep the store locked for a whole lease)."""
+    host, _, pid = str(record.get("holder") or "").rpartition(":")
+    if host != socket.gethostname() or not pid.isdigit():
+        return False
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return True
+    except OSError:  # alive, owned by someone else
+        return False
+    return False
+
+
 def _default_lock(objects: Any, key: str, holder: str) -> Any:
     from .store_lock import StoreLock  # noqa: PLC0415
 
-    return StoreLock(objects, key, holder=holder, lease_s=LOCK_LEASE_S, clock=time.time)
+    return StoreLock(objects, key, holder=holder, lease_s=LOCK_LEASE_S, clock=time.time, dead=holder_dead)
 
 
-def _lock_holder(objects: Any, key: str) -> str:
+def _lock_holder(lock: Any) -> str:
     try:
-        raw = objects.read(key)
+        record = lock.current()
     except Exception:  # noqa: BLE001 - only for the message
         return "unknown"
-    if not raw:
-        return "unknown"
-    try:
-        doc = json.loads(raw)
-    except ValueError:
-        return raw.decode(errors="replace")[:200]
-    if isinstance(doc, Mapping):
-        return str(doc.get("holder") or doc)[:200]
-    return str(doc)[:200]
+    return str((record or {}).get("holder") or "unknown")[:200]
 
 
 class _Held:
@@ -131,7 +137,7 @@ class _Held:
     def __enter__(self) -> _Held:
         if not self.lock.acquire():
             raise GatewayLockedError(
-                f"{self.what}: the store lock {self.key} is held by {_lock_holder(self.objects, self.key)}; "
+                f"{self.what}: the store lock {self.key} is held by {_lock_holder(self.lock)}; "
                 "another yeto sandbox prepare/validate is running on this store (wait for it, or for its "
                 f"lease of {LOCK_LEASE_S:.0f} s to expire if it died)")
         lease = float(getattr(self.lock, "lease_s", LOCK_LEASE_S) or LOCK_LEASE_S)

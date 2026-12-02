@@ -60,6 +60,10 @@ class FakeLock:
     def renew(self) -> None:
         pass
 
+    def current(self):
+        raw = self.objects.read(self.key)
+        return json.loads(raw) if raw else None
+
     def release(self) -> None:
         (self.objects.root / self.key).unlink(missing_ok=True)
 
@@ -483,3 +487,19 @@ def test_a_warning_both_the_check_and_discovery_raise_is_recorded_once(tmp_path)
     calls.discover = discover
     _prepare(tmp_path, objects, calls, ("t0",))
     assert [w for w in _host(objects, "t0")["warnings"] if w.startswith("[A12]")] == ["[A12] run.sh not declared"]
+
+
+def test_holder_dead_only_for_a_gone_process_of_this_host(monkeypatch):
+    import os
+    import socket
+
+    host = socket.gethostname()
+    assert not ao.holder_dead({"holder": f"{host}:{os.getpid()}"})
+    assert not ao.holder_dead({"holder": "another-host:1"})
+    assert not ao.holder_dead({"holder": "garbage"})
+
+    def gone(pid, sig):
+        raise ProcessLookupError
+
+    monkeypatch.setattr(os, "kill", gone)
+    assert ao.holder_dead({"holder": f"{host}:4242"})

@@ -57,7 +57,8 @@ class StoreLock:
     """An exclusive, leased lock under ``key`` (module doc)."""
 
     def __init__(self, objects: Any, key: str, *, holder: str, lease_s: float,
-                 clock: Callable[[], float] = time.time) -> None:
+                 clock: Callable[[], float] = time.time,
+                 dead: Callable[[dict[str, Any]], bool] | None = None) -> None:
         if not lease_s > 0:
             raise ValueError(f"lease_s must be > 0 (got {lease_s!r})")
         self.objects = objects
@@ -65,6 +66,9 @@ class StoreLock:
         self.holder = str(holder)
         self.lease_s = float(lease_s)
         self.clock = clock
+        # ``dead(record)``: the holder is known to be gone (e.g. a dead pid on this host),
+        # so its lease need not run out before the lock is taken over.
+        self.dead = dead
         self.generation: int | None = None  # held generation
         self._nonce: str | None = None
         self._stop = threading.Event()
@@ -116,6 +120,8 @@ class StoreLock:
             raise StoreLockError(f"lock record under {self.key}/ has schema {record.get('schema')!r}, "
                                  f"this yeto reads {SCHEMA!r}")
         if record.get("released"):
+            return True
+        if self.dead is not None and self.dead(record):
             return True
         try:
             return float(record["expires_at"]) <= self.clock()
