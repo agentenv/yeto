@@ -686,7 +686,7 @@ def test_refused_create_carries_the_gateway_text(record_client, monkeypatch):
     assert not err.value.missing_image("aenv/aenv-compose:0000000000000000")
 
 
-def test_refused_create_text_is_cut(monkeypatch):
+def test_refused_create_text_is_cut(record_client, monkeypatch):
     client = _RefusingClient(500, "x" * 5000)
     monkeypatch.setattr(httpx, "post", client.post)
     with pytest.raises(AgentenvError) as err:
@@ -695,7 +695,7 @@ def test_refused_create_text_is_cut(monkeypatch):
     assert len(said) <= agentenv_client.GATEWAY_TEXT_MAX and said.endswith("...")
 
 
-def test_quota_refusal_keeps_its_class(monkeypatch):
+def test_quota_refusal_keeps_its_class(record_client, monkeypatch):
     client = _RefusingClient(429, '{"message":"rate limited"}')
     monkeypatch.setattr(httpx, "post", client.post)
     with pytest.raises(agentenv_client.AgentenvQuotaError, match="HTTP 429: rate limited"):
