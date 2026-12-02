@@ -1,0 +1,505 @@
+"""AgentENV image publishing (:mod:`yeto.sandbox.agentenv_publish`): fake runners, fake registry."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import threading
+import time
+import types
+from pathlib import Path
+
+import pytest
+
+from yeto.sandbox import agentenv_publish as pub
+from yeto.sandbox.agentenv_types import (
+    ARCHIVE,
+    BUILD,
+    DOCKERFILE,
+    REGISTRY,
+    ArchiveSpec,
+    ImageNeed,
+    TaskDefinitionError,
+    WarmupInfraError,
+)
+
+D1 = "sha256:" + "1" * 64
+D2 = "sha256:" + "2" * 64
+IMG_ID = "sha256:" + "a" * 64
+
+
+def gateway(**kw):
+    base = {"name": "g1", "api_url": "https://gw.example", "api_key_env": "AGENTENV_API_KEY",
+            "import_parallel": 4, "build_parallel": 2, "staging_registry": "stage.example:5000"}
+    base.update(kw)
+    return types.SimpleNamespace(**base)
+
+
+def fake_name(task_id, scope, service, digest):
+    return f"aenv/{task_id}-{scope}-{service}:{digest.split(':')[1][:12]}"
+
+
+class Runner:
+    """Records argv; ``rules`` map a predicate on argv to ``(returncode, stdout, stderr)``."""
+
+    def __init__(self, rules=None, delay=0.0):
+        self.calls: list[list[str]] = []
+        self.rules = rules or []
+        self.delay = delay
+        self.lock = threading.Lock()
+        self.active = 0
+        self.peak = 0
+
+    def __call__(self, argv, **kwargs):
+        with self.lock:
+            self.calls.append(list(argv))
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+        try:
+            if self.delay:
+                time.sleep(self.delay)
+            for match, answer in self.rules:
+                if match(argv):
+                    if isinstance(answer, BaseException):
+                        raise answer
+                    code, out, err = answer
+                    return subprocess.CompletedProcess(argv, code, out, err)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        finally:
+            with self.lock:
+                self.active -= 1
+
+
+def docker_runner(**kw):
+    return Runner([(lambda a: a[:3] == ["docker", "image", "inspect"],
+                    (0, f'"{IMG_ID}" []\n', ""))], **kw)
+
+
+def make(gw=None, *, aenv=None, docker=None, digest=None, exists=None, restore=None, build=None, **kw):
+    return pub.Publisher(
+        gw or gateway(), aenv=aenv or Runner(), docker=docker or docker_runner(),
+        registry_digest=digest or (lambda ref: D1), exists=exists or (lambda ref: False),
+        build_services=build or (lambda *a, **k: {}), name=fake_name,
+        restore=restore or (lambda spec, workdir, docker: list(spec.images)),
+        planner="aenv-compose-plan", env={}, **kw)
+
+
+# -- registry digest ------------------------------------------------------------------
+
+
+class FakeRegistry:
+    def __init__(self, answers):
+        self.answers = answers  # list of (status, headers, body), consumed in order
+        self.requests = []
+
+    def __call__(self, request, timeout):
+        self.requests.append(request)
+        return self.answers.pop(0)
+
+
+def test_pinned_reference_skips_http():
+    http = FakeRegistry([])
+    assert pub.registry_digest(f"yetalab/papers-2156@{D2}", http=http, env={}) == D2
+    assert http.requests == []
+
+
+def test_docker_hub_anonymous_token_flow():
+    http = FakeRegistry([
+        (401, {"WWW-Authenticate": 'Bearer realm="https://auth.docker.io/token",'
+                                   'service="registry.docker.io",scope="repository:library/python:pull"'}, b""),
+        (200, {}, json.dumps({"token": "T"}).encode()),
+        (200, {"Docker-Content-Digest": D1}, b""),
+    ])
+    assert pub.registry_digest("python:3.12", http=http, env={}) == D1
+    first, token, manifest = http.requests
+    assert first.full_url == "https://registry-1.docker.io/v2/library/python/manifests/3.12"
+    assert first.get_method() == "HEAD"
+    accept = first.get_header("Accept")
+    assert "application/vnd.oci.image.index.v1+json" in accept
+    assert "application/vnd.docker.distribution.manifest.list.v2+json" in accept
+    assert token.full_url.startswith("https://auth.docker.io/token?")
+    assert "scope=repository%3Alibrary%2Fpython%3Apull" in token.full_url
+    assert token.get_header("Authorization") is None
+    assert manifest.get_header("Authorization") == "Bearer T"
+
+
+def test_docker_hub_private_uses_credentials_env():
+    http = FakeRegistry([
+        (401, {"www-authenticate": 'Bearer realm="https://auth.docker.io/token",service="registry.docker.io"'}, b""),
+        (200, {}, json.dumps({"access_token": "P"}).encode()),
+        (200, {"Docker-Content-Digest": D2}, b""),
+    ])
+    env = {"HUB_USER": "yetalab", "HUB_TOKEN": "secret"}
+    got = pub.registry_digest("yetalab/papers-2156:target-x", http=http, env=env,
+                              user_env="HUB_USER", token_env="HUB_TOKEN")
+    assert got == D2
+    token = http.requests[1]
+    assert token.get_header("Authorization").startswith("Basic ")
+    assert "scope=repository%3Ayetalab%2Fpapers-2156%3Apull" in token.full_url
+
+
+def test_private_registry_basic_auth_and_body_hash():
+    http = FakeRegistry([
+        (401, {"WWW-Authenticate": 'Basic realm="r"'}, b""),
+        (200, {}, b""),  # HEAD without a digest header
+        (200, {}, b'{"schemaVersion":2}'),
+    ])
+    env = {pub.REGISTRY_AUTH_ENV: json.dumps({"ghcr.io": "u:p"})}
+    got = pub.registry_digest("ghcr.io/org/img:1", http=http, env=env)
+    import hashlib
+    assert got == "sha256:" + hashlib.sha256(b'{"schemaVersion":2}').hexdigest()
+    assert http.requests[2].get_header("Authorization").startswith("Basic ")
+    assert http.requests[2].get_method() == "GET"
+
+
+@pytest.mark.parametrize("status,error", [(404, TaskDefinitionError), (500, WarmupInfraError),
+                                          (429, WarmupInfraError), (403, WarmupInfraError)])
+def test_registry_failures_classified(status, error):
+    http = FakeRegistry([(status, {}, b"")])
+    with pytest.raises(error) as info:
+        pub.registry_digest("ghcr.io/org/img:1", http=http, env={})
+    if error is TaskDefinitionError:
+        assert info.value.item == "B2"
+    if status == 403:
+        assert "private registry auth" in str(info.value)
+
+
+def test_registry_unreachable_is_infra():
+    def http(request, timeout):
+        raise OSError("connection refused")
+    with pytest.raises(WarmupInfraError, match="unreachable"):
+        pub.registry_digest("ghcr.io/org/img:1", http=http, env={})
+
+
+# -- context digest --------------------------------------------------------------------
+
+
+def test_context_digest_honours_dockerignore_and_mode(tmp_path):
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    (ctx / "Dockerfile").write_text("FROM x\n")
+    (ctx / "app.py").write_text("print(1)\n")
+    (ctx / ".dockerignore").write_text("logs\n*.tmp\n")
+    base = pub.context_digest(ctx, ctx / "Dockerfile")
+    (ctx / "logs").mkdir()
+    (ctx / "logs" / "a.txt").write_text("noise")
+    (ctx / "x.tmp").write_text("noise")
+    assert pub.context_digest(ctx, ctx / "Dockerfile") == base
+    (ctx / "app.py").chmod(0o755)
+    changed_mode = pub.context_digest(ctx, ctx / "Dockerfile")
+    assert changed_mode != base
+    (ctx / "app.py").write_text("print(2)\n")
+    assert pub.context_digest(ctx, ctx / "Dockerfile") != changed_mode
+
+
+# -- the four sources -----------------------------------------------------------------
+
+
+def test_registry_imports_under_the_task_name(tmp_path):
+    aenv = Runner()
+    p = make(aenv=aenv)
+    need = ImageNeed(scope="environment", service="main", kind=REGISTRY, ref="python:3.12")
+    out = p.publish("t1", tmp_path / "task", [need], tmp_path / "work")
+    ref = fake_name("t1", "environment", "main", D1)
+    assert out["environment/main"].aenv_ref == ref
+    assert out["environment/main"].source_digest == D1
+    assert out["environment/main"].kind == REGISTRY
+    (argv,) = aenv.calls
+    assert argv[:5] == ["aenv", "build", "--image", "--name", ref.removeprefix("aenv/")]
+    context = Path(argv[-1])
+    assert context.joinpath("Dockerfile").read_text() == f"FROM python:3.12@{D1}\n"
+
+
+def test_aenv_reference_only_checked(tmp_path):
+    aenv = Runner()
+    p = make(aenv=aenv, exists=lambda ref: ref == "aenv/web:v1",
+             digest=lambda ref: pytest.fail("no digest for an aenv/ ref"))
+    need = ImageNeed(scope="environment", service="web", kind=REGISTRY, ref="aenv/web:v1")
+    out = p.publish("t1", tmp_path, [need], tmp_path / "w")
+    assert out["environment/web"].aenv_ref == "aenv/web:v1"
+    assert out["environment/web"].source_digest == "aenv/web:v1"
+    assert aenv.calls == []
+    missing = ImageNeed(scope="environment", service="web", kind=REGISTRY, ref="aenv/gone:v1")
+    with pytest.raises(TaskDefinitionError) as info:
+        p.publish("t1", tmp_path, [missing], tmp_path / "w")
+    assert info.value.item == "B2"
+
+
+def test_archive_restores_once_and_goes_through_staging(tmp_path):
+    aenv, docker = Runner(), docker_runner()
+    restores = []
+
+    def restore(spec, workdir, docker):
+        restores.append(spec)
+        return list(spec.images)
+
+    spec = ArchiveSpec(parts=(tmp_path / "images.tar.gz.part-aa",), sha256="0" * 64,
+                       images=("target:1", "agent:1", "verifier:1"))
+    needs = [ImageNeed(scope="environment", service="target", kind=ARCHIVE, ref="target:1", archive=spec),
+             ImageNeed(scope="environment", service="main", kind=ARCHIVE, ref="agent:1", archive=spec),
+             ImageNeed(scope="tests", service="main", kind=ARCHIVE, ref="verifier:1", archive=spec)]
+    p = make(aenv=aenv, docker=docker, restore=restore)
+    out = p.publish("t785", tmp_path, needs, tmp_path / "w")
+    assert len(restores) == 1
+    assert set(out) == {"environment/target", "environment/main", "tests/main"}
+    assert all(item.source_digest == IMG_ID and item.kind == ARCHIVE for item in out.values())
+    target = fake_name("t785", "environment", "target", IMG_ID)
+    staged = "stage.example:5000/" + target.removeprefix("aenv/")
+    first = [c for c in docker.calls if "target:1" in c or staged in c]
+    assert first == [
+        ["docker", "image", "inspect", "--format", "{{json .Id}} {{json .RepoDigests}}", "target:1"],
+        ["docker", "tag", "target:1", staged],
+        ["docker", "push", staged],
+        ["docker", "rmi", staged],
+        ["docker", "rmi", "target:1"],
+    ]
+    # Loaded images removed at the end, once each.
+    assert [c[2] for c in docker.calls if c[:2] == ["docker", "rmi"] and ":5000/" not in c[2]] == \
+        ["target:1", "agent:1", "verifier:1"]
+    imported = next(c for c in aenv.calls if c[4] == target.removeprefix("aenv/"))
+    assert Path(imported[-1]).joinpath("Dockerfile").read_text() == f"FROM {staged}\n"
+    assert len(aenv.calls) == 3
+
+
+def test_archive_without_staging_is_b3_and_runs_nothing(tmp_path):
+    aenv, docker = Runner(), Runner()
+    spec = ArchiveSpec(parts=(), sha256="0" * 64, images=("x:1",))
+    need = ImageNeed(scope="environment", service="main", kind=ARCHIVE, ref="x:1", archive=spec)
+    p = make(gateway(staging_registry=None), aenv=aenv, docker=docker,
+             restore=lambda *a, **k: pytest.fail("restored without staging"))
+    with pytest.raises(TaskDefinitionError) as info:
+        p.publish("t", tmp_path, [need], tmp_path / "w")
+    assert info.value.item == "B3"
+    assert "staging" in str(info.value)
+    assert aenv.calls == [] and docker.calls == []
+
+
+def test_archive_digest_pin_mismatch_is_b3(tmp_path):
+    spec = ArchiveSpec(parts=(), sha256="0" * 64, images=("x:1",))
+    need = ImageNeed(scope="environment", service="main", kind=ARCHIVE, ref="x:1", archive=spec)
+    aenv = Runner()
+    p = make(aenv=aenv)
+    with pytest.raises(TaskDefinitionError) as info:
+        p.publish("t", tmp_path, [need], tmp_path / "w", expected_digests={"environment/main": D2})
+    assert info.value.item == "B3"
+    assert aenv.calls == []
+    # The image ID as the pin passes.
+    out = p.publish("t", tmp_path, [need], tmp_path / "w", expected_digests={"environment/main": IMG_ID})
+    assert out["environment/main"].source_digest == IMG_ID
+
+
+def test_archive_push_failure_is_infra(tmp_path):
+    docker = Runner([(lambda a: a[:3] == ["docker", "image", "inspect"], (0, f'"{IMG_ID}" []', "")),
+                     (lambda a: a[:2] == ["docker", "push"], (1, "", "unknown blob"))])
+    spec = ArchiveSpec(parts=(), sha256="0" * 64, images=("x:1",))
+    need = ImageNeed(scope="environment", service="main", kind=ARCHIVE, ref="x:1", archive=spec)
+    with pytest.raises(WarmupInfraError):
+        make(docker=docker).publish("t", tmp_path, [need], tmp_path / "w")
+    assert ["docker", "rmi", "x:1"] in docker.calls  # cleaned up despite the failure
+
+
+def test_dockerfile_builds_on_gateway(tmp_path):
+    env_dir = tmp_path / "task" / "environment"
+    env_dir.mkdir(parents=True)
+    (env_dir / "Dockerfile").write_text("FROM ubuntu\n")
+    aenv = Runner()
+    need = ImageNeed(scope="environment", service="main", kind=DOCKERFILE, context=env_dir)
+    out = make(aenv=aenv).publish("t2", tmp_path / "task", [need], tmp_path / "w")
+    digest = pub.context_digest(env_dir, env_dir / "Dockerfile")
+    ref = fake_name("t2", "environment", "main", digest)
+    assert out["environment/main"].aenv_ref == ref and out["environment/main"].source_digest == digest
+    assert aenv.calls == [["aenv", "build", "--image", "--name", ref.removeprefix("aenv/"),
+                           "-f", str(env_dir / "Dockerfile"), "--progress", "plain", str(env_dir)]]
+
+
+def test_build_services_reused_once_per_compose_file(tmp_path):
+    env_dir = tmp_path / "task" / "environment"
+    (env_dir / "web").mkdir(parents=True)
+    compose = env_dir / "docker-compose.yaml"
+    compose.write_text("services:\n  main:\n    image: python:3.12\n  web:\n    build: ./web\n  db:\n    build: ./db\n")
+    calls = []
+
+    def build(planner, planner_file, compose_path, stem, child_env, *, runner, aenv):
+        calls.append((planner, compose_path, stem))
+        return {"web": D1, "db": D2}
+
+    needs = [ImageNeed(scope="environment", service="web", kind=BUILD, context=env_dir / "web", compose_file=compose),
+             ImageNeed(scope="environment", service="db", kind=BUILD, context=env_dir / "db", compose_file=compose)]
+    out = make(build=build).publish("t3", tmp_path / "task", needs, tmp_path / "w")
+    assert calls == [("aenv-compose-plan", compose, "task")]
+    assert out["environment/web"].aenv_ref == D1 and out["environment/db"].aenv_ref == D2
+    assert out["environment/web"].source_digest == pub.context_digest(env_dir / "web")
+    assert out["environment/db"].kind == BUILD
+
+
+def test_build_failure_classified(tmp_path):
+    from yeto.rl.harness.harbor.agentenv_compose import ComposeInfraError
+
+    compose = tmp_path / "task" / "environment" / "docker-compose.yaml"
+    compose.parent.mkdir(parents=True)
+    compose.write_text("services:\n  main:\n    build: .\n")
+    need = ImageNeed(scope="environment", service="main", kind=BUILD, compose_file=compose)
+
+    def failing(message):
+        def build(*a, **k):
+            raise ComposeInfraError(message)
+        return build
+
+    with pytest.raises(TaskDefinitionError) as info:
+        make(build=failing("x: `aenv compose build` failed (1) for services main; ... "
+                           "RUN apt-get install nope: exit code 100")).publish("t", tmp_path / "task", [need], tmp_path / "w")
+    assert info.value.item == "B3"
+    with pytest.raises(WarmupInfraError):
+        make(build=failing("x: `aenv compose build` failed (1) for services main; HTTP 503: busy")) \
+            .publish("t", tmp_path / "task", [need], tmp_path / "w")
+    with pytest.raises(WarmupInfraError):
+        make(build=failing("x: `aenv compose build` timed out after 4200 s")) \
+            .publish("t", tmp_path / "task", [need], tmp_path / "w")
+
+
+# -- skipping, classification ----------------------------------------------------------
+
+
+def test_already_published_skips_every_command(tmp_path):
+    env_dir = tmp_path / "environment"
+    env_dir.mkdir()
+    (env_dir / "Dockerfile").write_text("FROM ubuntu\n")
+    spec = ArchiveSpec(parts=(), sha256="0" * 64, images=("x:1",))
+    needs = [ImageNeed(scope="environment", service="main", kind=REGISTRY, ref="python:3.12"),
+             ImageNeed(scope="environment", service="side", kind=DOCKERFILE, context=env_dir),
+             ImageNeed(scope="tests", service="main", kind=ARCHIVE, ref="x:1", archive=spec)]
+    aenv, docker = Runner(), docker_runner()
+    out = make(aenv=aenv, docker=docker, exists=lambda ref: True).publish("t", tmp_path, needs, tmp_path / "w")
+    assert len(out) == 3
+    assert aenv.calls == []
+    assert not any(c[:2] in (["docker", "push"], ["docker", "tag"]) for c in docker.calls)
+
+
+@pytest.mark.parametrize("stderr,error,item", [
+    ("Error: HTTP 404: image 'x' not found", TaskDefinitionError, "B2"),
+    ("Error: HTTP 500: pull and publish image 'x': boom", WarmupInfraError, None),
+    ("Error: transport error: Connection refused", WarmupInfraError, None),
+    ("failed to resolve source metadata: pull access denied, repository does not exist", WarmupInfraError, None),
+    ("authentication failed (HTTP 401 Unauthorized); run `aenv auth` to update your API key",
+     WarmupInfraError, None),
+])
+def test_import_failure_classified(tmp_path, stderr, error, item):
+    aenv = Runner([(lambda a: True, (1, "", stderr))])
+    need = ImageNeed(scope="environment", service="main", kind=REGISTRY, ref="python:3.12")
+    with pytest.raises(error) as info:
+        make(aenv=aenv).publish("t", tmp_path, [need], tmp_path / "w")
+    if item:
+        assert info.value.item == item
+    if "denied" in stderr:
+        assert "private registry auth" in str(info.value)
+
+
+def test_missing_cli_and_timeout_are_infra(tmp_path):
+    need = ImageNeed(scope="environment", service="main", kind=REGISTRY, ref="python:3.12")
+    with pytest.raises(WarmupInfraError, match="not installed"):
+        make(aenv=Runner([(lambda a: True, FileNotFoundError())])).publish("t", tmp_path, [need], tmp_path / "w")
+    with pytest.raises(WarmupInfraError, match="timed out"):
+        make(aenv=Runner([(lambda a: True, subprocess.TimeoutExpired("aenv", 1))])) \
+            .publish("t", tmp_path, [need], tmp_path / "w")
+
+
+def test_aenv_env_points_at_the_gateway(tmp_path):
+    p = pub.Publisher(gateway(), env={"AGENTENV_API_KEY": "k"}, name=fake_name)
+    env = p.aenv_env()
+    text = (Path(env["XDG_CONFIG_HOME"]) / "aenv" / "credentials").read_text()
+    assert text == 'url = "https://gw.example"\napi_key = "k"\n'
+    assert p.aenv_env() is env
+    assert "XDG_CONFIG_HOME" not in pub.Publisher(gateway(), env={}, name=fake_name).aenv_env()
+
+
+# -- concurrency ----------------------------------------------------------------------
+
+
+def test_import_and_build_limits_hold_across_threads(tmp_path):
+    aenv = Runner(delay=0.05)
+    imports = []
+    builds = []
+    lock = threading.Lock()
+    active = {"import": 0, "build": 0}
+
+    def tracking(argv, **kwargs):
+        kind = "build" if "-f" in argv else "import"
+        with lock:
+            active[kind] += 1
+            (builds if kind == "build" else imports).append(active[kind])
+        try:
+            return aenv(argv, **kwargs)
+        finally:
+            with lock:
+                active[kind] -= 1
+
+    p = make(gateway(import_parallel=3, build_parallel=1), aenv=tracking)
+    errors = []
+
+    def one(i):
+        env_dir = tmp_path / f"t{i}" / "environment"
+        env_dir.mkdir(parents=True)
+        (env_dir / "Dockerfile").write_text(f"FROM ubuntu:{i}\n")
+        needs = [ImageNeed(scope="environment", service="main", kind=REGISTRY, ref=f"img{i}:1"),
+                 ImageNeed(scope="environment", service="side", kind=DOCKERFILE, context=env_dir)]
+        try:
+            p.publish(f"t{i}", tmp_path / f"t{i}", needs, tmp_path / f"w{i}")
+        except (TaskDefinitionError, WarmupInfraError) as exc:  # pragma: no cover - reported below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=one, args=(i,)) for i in range(10)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == []
+    assert max(imports) == 3
+    assert max(builds) == 1
+    assert len(aenv.calls) == 20
+
+
+def test_archive_local_work_limited(tmp_path):
+    lock = threading.Lock()
+    state = {"active": 0, "peak": 0}
+
+    def restore(spec, workdir, docker):
+        with lock:
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+        time.sleep(0.05)
+        with lock:
+            state["active"] -= 1
+        return list(spec.images)
+
+    p = make(restore=restore, archive_parallel=2)
+    threads = []
+    for i in range(6):
+        spec = ArchiveSpec(parts=(), sha256=str(i) * 64, images=(f"x{i}:1",))
+        need = ImageNeed(scope="environment", service="main", kind=ARCHIVE, ref=f"x{i}:1", archive=spec)
+        threads.append(threading.Thread(target=p.publish, args=(f"t{i}", tmp_path, [need], tmp_path / f"w{i}")))
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert state["peak"] == 2
+
+
+def test_one_task_failing_leaves_the_others(tmp_path):
+    aenv = Runner([(lambda a: "bad-environment-main" in a[4], (1, "", "HTTP 404: image not found"))], delay=0.01)
+    p = make(aenv=aenv)
+    results, failures = {}, {}
+
+    def one(task):
+        need = ImageNeed(scope="environment", service="main", kind=REGISTRY, ref=f"{task}:1")
+        try:
+            results[task] = p.publish(task, tmp_path, [need], tmp_path / task)
+        except TaskDefinitionError as exc:
+            failures[task] = exc.item
+
+    threads = [threading.Thread(target=one, args=(t,)) for t in ("a", "bad", "c", "d")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert failures == {"bad": "B2"}
+    assert set(results) == {"a", "c", "d"}
