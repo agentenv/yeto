@@ -25,7 +25,7 @@ def _warmup(task_id: str = "t785", digest: str = "sha256:" + "a" * 64, **kw) -> 
     staged = Path("/stage") / task_id
     return TaskWarmup(
         task_id=task_id, staged=staged,
-        needs=[ImageNeed("environment", "main", REGISTRY, ref="ghcr.io/acme/t:1"),
+        needs=[ImageNeed("environment", "main", REGISTRY, ref="registry.example/acme/t:1"),
                ImageNeed("environment", "target", BUILD, context=staged / "environment" / "target")],
         published={"environment/main": Published("aenv/t-main-1111111111111111", digest, REGISTRY),
                    "environment/target": Published("aenv/t-target-2222222222222222", "c" * 16, BUILD)},
@@ -38,7 +38,7 @@ def test_warmup_entry_fields():
     entry = ready.warmup_entry(_warmup())
     assert entry["prepared"] is True and entry["error"] is None and entry["infra_error"] is None
     assert entry["sources"] == {
-        "environment/main": {"kind": "registry", "ref": "ghcr.io/acme/t:1", "source_digest": "sha256:" + "a" * 64},
+        "environment/main": {"kind": "registry", "ref": "registry.example/acme/t:1", "source_digest": "sha256:" + "a" * 64},
         "environment/target": {"kind": "build", "ref": "environment/target", "source_digest": "c" * 16},
     }
     assert entry["aenv_images"] == {"environment/main": "aenv/t-main-1111111111111111",

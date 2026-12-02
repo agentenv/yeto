@@ -1,4 +1,4 @@
-"""Rewrite a staged task copy to run from the images ``prepare`` published (design D6).
+"""Rewrite a staged task copy to run from the images ``prepare`` published.
 
 ``prepare`` works on its own copy of each task (``<stage>/<task_id>``); once every
 image is published to the gateway the copy is rewritten in place so the AgentENV

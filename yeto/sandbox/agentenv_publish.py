@@ -2,7 +2,7 @@
 
 Every image a task runs (:class:`.agentenv_types.ImageNeed`, found by
 :mod:`.agentenv_images`) ends up under a name the gateway resolves, derived from
-the task, the service and the source's content digest (D4), so two tasks that
+the task, the service and the source's content digest, so two tasks that
 both say ``web:latest`` never share an image and an unchanged source is never
 published twice:
 

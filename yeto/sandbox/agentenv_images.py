@@ -1,7 +1,7 @@
 """Which images a task runs, where each comes from, and the name it is published under.
 
 Used by ``yeto sandbox prepare`` on an AgentENV gateway, before anything is
-published (D3/D4 of the task warm-up):
+published:
 
 * :func:`discover` reads the task as authored -- ``task.toml``, the
   ``environment/`` compose project and a separate verifier's ``tests/`` project,

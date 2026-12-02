@@ -1,4 +1,4 @@
-"""One writer at a time on a run store: an exclusive lock with a lease (design D7).
+"""One writer at a time on a run store: an exclusive lock with a lease.
 
 ``yeto sandbox prepare`` / ``validate`` read, merge and write the readiness manifest
 once per task; two of them on the same store would lose each other's entries.

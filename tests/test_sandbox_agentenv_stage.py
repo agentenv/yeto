@@ -28,7 +28,7 @@ difficulty = "hard"  # stays
 
 [environment]
 build_timeout_sec = 600.0
-docker_image = "ghcr.io/acme/t785:latest"  # main image
+docker_image = "registry.example/acme/t785:latest"  # main image
 cpus = 4
 
 [verifier]
@@ -75,8 +75,8 @@ def task_paper(root: Path) -> tuple[Path, dict[str, Published]]:
     task = root / "paper"
     _write(task / "task.toml", '[environment]\ncpus = 2\n\n[verifier.environment]\ncpus = 1\n')
     _compose(task / "environment" / "docker-compose.yaml",
-             {"main": {"image": "ghcr.io/acme/paper:1", "command": ["sleep", "infinity"]}})
-    _compose(task / "tests" / "docker-compose.yaml", {"main": {"image": "ghcr.io/acme/paper-verifier:1"}})
+             {"main": {"image": "registry.example/acme/paper:1", "command": ["sleep", "infinity"]}})
+    _compose(task / "tests" / "docker-compose.yaml", {"main": {"image": "registry.example/acme/paper-verifier:1"}})
     return task, {
         "environment/main": _pub("aenv/paper-main-4444444444444444"),
         "tests/main": _pub("aenv/paper-verifier-5555555555555555"),
@@ -102,7 +102,7 @@ def test_785_rewrite(tmp_path):
     rewrite_stage(task, published)
     text = (task / "task.toml").read_text()
     # one line changed, the rest (comments included) kept
-    assert text == TOML_785.replace('"ghcr.io/acme/t785:latest"', '"aenv/t785-main-1111111111111111"')
+    assert text == TOML_785.replace('"registry.example/acme/t785:latest"', '"aenv/t785-main-1111111111111111"')
     services = _services(task / "environment" / "docker-compose.yaml")
     assert "image" not in services["main"]  # main runs task.toml's image
     assert services["main"]["environment"]["FLAG"] == "${FLAG:?}"
@@ -197,7 +197,7 @@ def test_already_resolvable_image_needs_no_publication(tmp_path):
     task = tmp_path / "pre"
     _write(task / "task.toml", '[environment]\ndocker_image = "aenv/pre-main"\n')
     _compose(task / "environment" / "docker-compose.yaml",
-             {"main": {}, "db": {"image": "aenv/ghcr.io/acme/db:1"}})
+             {"main": {}, "db": {"image": "aenv/registry.example/acme/db:1"}})
     before = _snapshot(task)
     rewrite_stage(task, {})
     assert _snapshot(task) == before
