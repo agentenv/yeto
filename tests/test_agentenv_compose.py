@@ -419,6 +419,14 @@ def test_exit_65_is_a_definition_error_other_codes_are_infra(tmp_path: Path) -> 
         plan_compose(task, flag="f", planner=crashed)
 
 
+def test_a_stdin_protocol_planner_is_named_as_too_old(tmp_path: Path) -> None:
+    # AgentENV 0.2.5's release planner reads a JSON request on stdin and fails on EOF.
+    task = _task(tmp_path, "services: {}\n")
+    old = _planner(tmp_path, "echo 'decode planner request: EOF' >&2", exit_code=1)
+    with pytest.raises(ComposeInfraError, match=">= 0.2.6"):
+        plan_compose(task, flag="f", planner=old)
+
+
 def test_non_object_stdout_is_infra(tmp_path: Path) -> None:
     task = _task(tmp_path, "services: {}\n")
     planner = _planner(tmp_path, "echo '[1, 2]'")
