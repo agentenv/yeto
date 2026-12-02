@@ -417,8 +417,8 @@ def status_gateway(cfg: Any, gateway: Any, objects: Any, *,
                            "unqualified": {}, "undetermined": [], "unprocessed": [], "warnings": {}}
     for tid in ids:
         e = _host_entry(doc, host_key, tid)
-        for w in e.get("warnings") or []:
-            out["warnings"].setdefault(item_of(w) or "other", []).append(tid)
+        for item in dict.fromkeys(item_of(w) or "other" for w in e.get("warnings") or []):
+            out["warnings"].setdefault(item, []).append(tid)
         v = e.get("validation") or {}
         if not e:
             out["unprocessed"].append(tid)
