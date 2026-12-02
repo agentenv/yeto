@@ -55,7 +55,7 @@ T = TypeVar("T")
 # The guest paths the task owns; recycle wipes these and checks them empty.
 STAGING_DIR = "/tmp/yeto-xfer"
 DEFAULT_WORKDIR = "/home/user"
-DELETE_RETRY_PAUSES_S = (1.0, 2.0, 4.0)  # between delete attempts
+DELETE_RETRY_PAUSES_S = (2.0, 4.0, 8.0, 15.0, 30.0, 60.0, 60.0, 60.0, 60.0)  # ~5 min: outages seen last 3-5 min
 
 # Compose guest plumbing (mirrors aenv's crates/aenv/src/commands/compose/guest.rs).
 # Commands run with a clean environment so sandbox/envd variables cannot steer
@@ -587,7 +587,8 @@ class AgentenvSandbox:
         except Exception:  # usage is a metric; never block the delete
             logger.warning("agentenv usage read failed for %s", sandbox_id)
         # A failed delete leaves the microVM billing until its TTL (hours for a long
-        # agent budget); the usual cause is a short gateway blip, so retry it.
+        # agent budget); gateway outages seen in practice last minutes, so keep
+        # retrying across one.
         for pause in (*DELETE_RETRY_PAUSES_S, None):
             try:
                 await asyncio.to_thread(self._client.delete, sandbox_id)

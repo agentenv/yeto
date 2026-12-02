@@ -665,7 +665,7 @@ class _FlakyDelete(ComposeFakeAgentenv):
         super().delete(sandbox_id)
 
 
-@pytest.mark.parametrize("failures, deleted", [(2, True), (9, False)])
+@pytest.mark.parametrize("failures, deleted", [(2, True), (99, False)])
 def test_close_retries_a_failed_delete(failures, deleted):
     """A blip during teardown must not leave the microVM billing until its TTL."""
     from yeto.rl.harness.harbor import agentenv_sandbox
