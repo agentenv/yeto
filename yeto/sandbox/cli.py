@@ -63,6 +63,10 @@ def add_parser(sub: Any) -> None:
                          "standard (no gateway, credentials or docker needed)",
                          epilog=_items_epilog(), formatter_class=argparse.RawDescriptionHelpFormatter)
     ck.add_argument("task_dirs", nargs="+", metavar="TASK_DIR", help="a Harbor task directory (repeatable)")
+    ck.add_argument("--repo-root", default=None,
+                    help="the task bank repository holding the tasks; its environment/ is searched for image "
+                         "manifests and archives (default: <task>/.repo-environment, else the nearest parent "
+                         "with .git or environment/**/manifest.md)")
     ck.add_argument("--json", action="store_true", help="print JSON")
 
 
@@ -92,7 +96,8 @@ def check_main(args: argparse.Namespace) -> int:
         return 2
     rows = []
     for d in args.task_dirs:
-        findings = list(check(Path(d).expanduser()))
+        root = Path(args.repo_root).expanduser() if args.repo_root else None
+        findings = list(check(Path(d).expanduser(), repo_root=root))
         rows.append({"dir": str(d), "ok": not any(f.level == "error" for f in findings),
                      "findings": [{"item": f.item, "level": f.level, "message": f.message, "fix": f.fix}
                                   for f in findings]})
