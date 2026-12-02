@@ -9,11 +9,12 @@ published twice:
 * registry reference: the manifest digest comes from the registry's HTTP API
   (Docker Hub's anonymous or credentialed token flow, Basic auth elsewhere); the
   image is imported with ``aenv build --image --name <name:tag>`` from a
-  one-line ``FROM <ref>@<digest>`` context.  ``aenv pull --name`` makes a
+  ``FROM <ref>@<digest>`` context with one no-op ``RUN`` (:data:`IMPORT_DOCKERFILE`).  ``aenv pull --name`` makes a
   *template*, not an image, and ``aenv pull --image`` can only publish under the
   source's own mutable ``aenv/<host>/<path>:<tag>`` (``crates/aenv/src/commands/pull.rs``),
   so neither can carry a per-task name.  A reference that already is
-  ``aenv/...`` is only checked for presence.
+  ``aenv/...`` is taken as published (the gateway has no image lookup; the
+  first validation trial is where a missing one shows).
 * image archive in the repository: restored and loaded (once per task), its image
   ID is the digest; tagged and pushed to the gateway's staging registry, imported
   from there like a registry image, then removed from the local daemon.
@@ -94,6 +95,8 @@ REGISTRY_AUTH_ENV = "YETO_REGISTRY_AUTH"
 # Failure text that says the gateway, a registry or the network failed rather
 # than the task: worth a retry on the next run.
 _INFRA_RE = re.compile(
+    # The gateway builder lost a layer it never fetched (see IMPORT_DOCKERFILE): its fault.
+    r"wait for copied layer|content digest sha256:[0-9a-f]+: not found|"
     r"timed? ?out|timeout|connection (?:refused|reset|closed|aborted)|could not connect|"
     r"error sending request|transport error|name resolution|no such host|temporary failure|"
     r"network is unreachable|no route to host|broken pipe|unexpected eof|tls handshake|"
@@ -350,9 +353,12 @@ def _default_build_services(*args: Any, **kwargs: Any) -> dict[str, str]:
     return build_services(*args, **kwargs)
 
 
-def _never_known(aenv_ref: str) -> bool:
-    """The gateway has no image lookup endpoint; the caller injects what it knows."""
-    return False
+#: The import context of a registry image. A ``FROM``-only build exports the base
+#: layers without ever fetching them, and the gateway's publish step then fails with
+#: "wait for copied layer N ... content digest ... not found" (seen on agentenv 0.2.5);
+#: one exec-form no-op ``RUN`` makes the builder unpack, so fetch, every base layer.
+#: Exec form needs ``true`` in the image, not a shell.
+IMPORT_DOCKERFILE = 'FROM {source}\nRUN ["true"]\n'
 
 
 def _aenv_ref(name: str) -> str:
@@ -375,9 +381,9 @@ class Publisher:
 
     ``aenv`` / ``docker`` run commands (``subprocess.run``'s signature);
     ``registry_digest(ref)`` resolves a manifest digest; ``exists(aenv_ref)``
-    says whether the gateway already has a name (the gateway has no lookup API,
-    so the default knows nothing and the readiness manifest's names are the
-    caller's to pass); ``name`` / ``restore`` / ``build_services`` are
+    says whether the gateway already has a name (the gateway has no lookup API:
+    without it every image is published, and ``aenv/...`` references are taken
+    on trust); ``name`` / ``restore`` / ``build_services`` are
     :func:`.agentenv_images.publish_name`, :func:`.agentenv_images.restore_archive`
     and :func:`..agentenv_compose.build_services`.
     """
@@ -385,7 +391,7 @@ class Publisher:
     def __init__(self, gateway: AgentenvGateway, *, aenv: Runner = subprocess.run,
                  docker: Runner = subprocess.run,
                  registry_digest: Callable[[str], str] = registry_digest,
-                 exists: Callable[[str], bool] = _never_known,
+                 exists: Callable[[str], bool] | None = None,
                  build_services: Callable[..., dict[str, str]] = _default_build_services,
                  name: Callable[[str, str, str, str], str] = _default_publish_name,
                  restore: Callable[..., list[str]] = _default_restore,
@@ -495,22 +501,25 @@ class Publisher:
             raise TaskDefinitionError("B2", f"service {need.service}: registry source without a reference")
         if ref.startswith(AENV_PREFIX):
             # Already a gateway image: nothing to publish, but it must be there.
-            if not self._exists(ref):
+            if self._exists is not None and not self._exists(ref):
                 raise TaskDefinitionError(
                     "B2", f"service {need.service}: {ref} is not published on gateway {self.gateway.name}")
             return Published(aenv_ref=ref, source_digest=ref, kind=REGISTRY)
         digest = self._registry_digest(ref)
         target = _aenv_ref(self._name(task_id, need.scope, need.service, digest))
-        if not self._exists(target):
+        if not self._known(target):
             source = f"{ref.partition('@')[0]}@{digest}"
             self._import(target, source, workdir, need, item="B2")
         return Published(aenv_ref=target, source_digest=digest, kind=REGISTRY)
+
+    def _known(self, aenv_ref: str) -> bool:
+        return self._exists is not None and self._exists(aenv_ref)
 
     def _import(self, target: str, source: str, workdir: Path, need: ImageNeed, *, item: str) -> None:
         """``target`` on the gateway from the registry image ``source`` (one ``FROM`` line)."""
         context = workdir / f"import-{need.scope}-{need.service}"
         context.mkdir(parents=True, exist_ok=True)
-        (context / "Dockerfile").write_text(f"FROM {source}\n", encoding="utf-8")
+        (context / "Dockerfile").write_text(IMPORT_DOCKERFILE.format(source=source), encoding="utf-8")
         argv = [self._aenv_binary, "build", "--image", "--name", target[len(AENV_PREFIX):],
                 "--progress", "plain", str(context)]
         with self._imports:
@@ -543,7 +552,7 @@ class Publisher:
                     "B3", f"service {need.service}: archive image {need.ref} is {image_id}, but task.toml "
                           f"pins image_digest {expected}")
             target = _aenv_ref(self._name(task_id, need.scope, need.service, image_id))
-            if self._exists(target):
+            if self._known(target):
                 return Published(aenv_ref=target, source_digest=image_id, kind=ARCHIVE)
             staged = f"{staging.rstrip('/')}/{target[len(AENV_PREFIX):]}"
             what = f"stage {need.ref} as {staged}"
@@ -594,7 +603,7 @@ class Publisher:
             raise TaskDefinitionError("B3", f"service {need.service}: no Dockerfile at {dockerfile}")
         digest = context_digest(context, dockerfile)
         target = _aenv_ref(self._name(task_id, need.scope, need.service, digest))
-        if not self._exists(target):
+        if not self._known(target):
             argv = [self._aenv_binary, "build", "--image", "--name", target[len(AENV_PREFIX):],
                     "-f", str(dockerfile), "--progress", "plain", str(context)]
             with self._builds:

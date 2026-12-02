@@ -207,7 +207,7 @@ def test_registry_imports_under_the_task_name(tmp_path):
     (argv,) = aenv.calls
     assert argv[:5] == ["aenv", "build", "--image", "--name", ref.removeprefix("aenv/")]
     context = Path(argv[-1])
-    assert context.joinpath("Dockerfile").read_text() == f"FROM python:3.12@{D1}\n"
+    assert context.joinpath("Dockerfile").read_text() == f"FROM python:3.12@{D1}\nRUN [\"true\"]\n"
 
 
 def test_aenv_reference_only_checked(tmp_path):
@@ -257,7 +257,7 @@ def test_archive_restores_once_and_goes_through_staging(tmp_path):
     assert [c[2] for c in docker.calls if c[:2] == ["docker", "rmi"] and ":5000/" not in c[2]] == \
         ["target:1", "agent:1", "verifier:1"]
     imported = next(c for c in aenv.calls if c[4] == target.removeprefix("aenv/"))
-    assert Path(imported[-1]).joinpath("Dockerfile").read_text() == f"FROM {staged}\n"
+    assert Path(imported[-1]).joinpath("Dockerfile").read_text() == f"FROM {staged}\nRUN [\"true\"]\n"
     assert len(aenv.calls) == 3
 
 
@@ -503,3 +503,22 @@ def test_one_task_failing_leaves_the_others(tmp_path):
         thread.join()
     assert failures == {"bad": "B2"}
     assert set(results) == {"a", "c", "d"}
+
+
+def test_without_a_lookup_an_aenv_reference_is_taken_as_published(tmp_path):
+    # The gateway has no image lookup; the first validation trial catches a missing one.
+    aenv = Runner()
+    p = pub.Publisher(gateway(), aenv=aenv, docker=docker_runner(), registry_digest=lambda ref: D1,
+                      name=fake_name, env={})
+    need = ImageNeed(scope="environment", service="main", kind=REGISTRY, ref="aenv/arvo:vul")
+    out = p.publish("t", tmp_path, [need], tmp_path / "w")
+    assert out["environment/main"].aenv_ref == "aenv/arvo:vul" and aenv.calls == []
+
+
+def test_a_builder_that_lost_a_base_layer_is_infra_not_the_task(tmp_path):
+    lost = ("Publishing image to the shared repository...\nError: build failed: wait for copied layer 4 "
+            "(sha256:349d): rpc error: code = NotFound desc = content digest sha256:349dad: not found")
+    aenv = Runner([(lambda a: a[1] == "build", (1, "", lost))])
+    need = ImageNeed(scope="environment", service="main", kind=REGISTRY, ref="python:3.12")
+    with pytest.raises(WarmupInfraError):
+        make(aenv=aenv).publish("t", tmp_path, [need], tmp_path / "w")
