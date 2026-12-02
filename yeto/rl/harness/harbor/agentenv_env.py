@@ -27,7 +27,14 @@ Two task shapes:
   (:func:`build_compose_guest_image`) and the start retried.
 
 Refused before any microVM starts: tasks with neither an image nor compose, and
--- via the base capabilities -- GPUs/TPUs, Windows and non-public networks.
+-- via the base capabilities -- GPUs/TPUs, Windows, IPv6 and wildcard allowlist
+entries.
+
+Network policy: public / allowlist / no-network map onto AgentENV's ``/network``
+egress fields (:meth:`AgentenvEnvironment._apply_network_policy`).  A task whose
+policies are all public never touches ``/network`` (the pre-compose behaviour);
+any non-public baseline or phase makes the environment own its microVM, so the
+policy is applied on start and on each Harbor phase switch.
 
 ``stop`` always deletes the microVM, also for ``delete=False`` (a stopped
 microVM keeps nothing worth paying for without a snapshot).  With ``pool`` on
@@ -35,12 +42,15 @@ microVM keeps nothing worth paying for without a snapshot).  With ``pool`` on
 task, unless an exec or file transfer failed on it; then it is deleted.  A
 compose microVM is never pooled (``_pool`` stays ``None``): a cold create is
 the only path whose correctness does not depend on forking the inner docker.
+Nor is a microVM with a non-public policy: its egress would carry over to the
+next task, and the pool has no reset for it.
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import concurrent.futures
 import fnmatch
 import ipaddress
 import json
@@ -51,6 +61,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import threading
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from types import SimpleNamespace
@@ -802,6 +813,62 @@ def build_compose_guest_image(context: Path, *, runner: Callable[..., Any] | Non
     logger.info("built compose guest image %s", compose_guest_image())
 
 
+def is_missing_guest_image(exc: BaseException, image: str) -> bool:
+    """``exc`` says the gateway has no compose guest image ``image``.
+
+    The gateway names the tag (``image tag 'aenv-compose:<fp>' was not found``)
+    and the client hint the full reference (``aenv/aenv-compose:<fp>``); both
+    carry ``aenv-compose:<fp>``, so that and "not found" are what is matched.
+    """
+    text = str(exc)
+    return image.removeprefix("aenv/") in text and "not found" in text.lower()
+
+
+# One build per guest image per process: concurrent trials that all miss the
+# image wait on the first one's build instead of each running ``aenv build``.
+# A ``concurrent.futures.Future`` rather than an ``asyncio.Lock``: trials run on
+# several event loops (one per worker thread) and an asyncio lock binds to one.
+_GUEST_BUILDS: dict[str, concurrent.futures.Future[None]] = {}
+_GUEST_BUILDS_LOCK = threading.Lock()
+
+
+def _build_guest_image_now() -> None:
+    context = Path(tempfile.mkdtemp(prefix="yeto-compose-image-"))
+    try:
+        _build_context(context)
+        build_compose_guest_image(context)
+    finally:
+        shutil.rmtree(context, ignore_errors=True)
+
+
+async def ensure_compose_guest_image(image: str) -> None:
+    """Build ``image`` once for the process; later callers await that build.
+
+    A finished build is cached, so a miss after it does not build again; a
+    failed one is forgotten and the next miss retries.  The build runs in its
+    own thread and is marked running before anyone awaits it: a cancelled
+    trial stops waiting, never the build the other trials share.
+    """
+    with _GUEST_BUILDS_LOCK:
+        build = _GUEST_BUILDS.get(image)
+        if build is None or (build.done() and build.exception() is not None):
+            build = concurrent.futures.Future()
+            build.set_running_or_notify_cancel()
+            _GUEST_BUILDS[image] = build
+            logger.info("compose guest image %s is not published; building it once", image)
+
+            def run(build: concurrent.futures.Future[None] = build) -> None:
+                try:
+                    _build_guest_image_now()
+                except BaseException as exc:  # noqa: BLE001  handed to every waiter
+                    build.set_exception(exc)
+                else:
+                    build.set_result(None)
+
+            threading.Thread(target=run, name="yeto-compose-guest-build", daemon=True).start()
+    await asyncio.wrap_future(build)
+
+
 def _proxied_plan(plan: Any, box: Any) -> Any:
     """Point ``main``'s loopback target at this microVM's proxy host.
 
@@ -931,6 +998,11 @@ class AgentenvEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         if pool is None:
             pool = os.environ.get(POOL_ENV, "").strip() == "1"
         self._pool: AgentenvSandboxPool | None = process_pool() if pool is True else (pool or None)
+        if self._pool is not None and self._restricted_network:
+            # A pooled microVM is recycled for the next task with whatever egress
+            # it was left on, and the pool cannot set one: own the microVM instead.
+            logger.info("agentenv %s: non-public network policy, not pooled", self.session_id)
+            self._pool = None
         self._sandbox: AgentenvSandbox | None = None
         self._failed_io = False
         self._compose_guest: Any = None  # a ComposeGuest while a compose project runs
@@ -955,13 +1027,21 @@ class AgentenvEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
     @property
     def capabilities(self) -> EnvironmentCapabilities:
         # Egress is AgentENV's ``/network`` egress fields (:meth:`_apply_network_policy`):
-        # public / allowlist / no-network, switchable at runtime.  IPv6 and wildcard
-        # hostnames stay off -- the gateway rejects IPv6 CIDRs and its domain rules are
-        # exact, so advertising them would pass validation the gateway then refuses.
+        # public / allowlist / no-network, switchable at runtime.  Every restricted
+        # policy is enforceable because a restricted environment is never pooled
+        # (``__init__``), so it always holds a client.  IPv6 and wildcard hostnames
+        # stay off -- the gateway rejects IPv6 CIDRs and its domain rules are exact,
+        # so advertising them would pass validation the gateway then refuses.
         return EnvironmentCapabilities(
             docker_compose=True, dynamic_network_policy=True, disable_internet=True,
             network_allowlist=True, network_allowlist_hostnames=True,
             network_allowlist_ipv4_addresses=True, network_allowlist_ipv4_cidrs=True)
+
+    @property
+    def _restricted_network(self) -> bool:
+        """The baseline or any planned phase is allowlist / no-network."""
+        policies = [self._network_policy, *self._phase_network_policies]
+        return any(policy.network_mode != NetworkMode.PUBLIC for policy in policies)
 
     def _template(self) -> str:
         """The AgentENV template / OCI image the microVM boots from.
@@ -1059,11 +1139,13 @@ class AgentenvEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         """Put the task's baseline egress on the sandbox. Harbor only calls
         ``set_network_policy`` when a later phase differs, so an allowlist or
         no-network baseline would otherwise stay at the gateway default (open).
+
+        A public baseline is the gateway default and sends nothing: a public
+        single-image task makes exactly the calls it made before compose.
         """
-        policy = getattr(self, "_network_policy", None)
-        if policy is None or self._client is None or self._sandbox is None:
+        if self._network_policy.network_mode == NetworkMode.PUBLIC:
             return
-        await self._apply_network_policy(policy)
+        await self._apply_network_policy(self._network_policy)
 
     # -- compose -------------------------------------------------------------
 
@@ -1103,9 +1185,10 @@ class AgentenvEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         cpus, memory_mb = agentenv_sizing.compose_sizes(
             declared_cpus=self._effective_cpus, declared_memory_mb=self._effective_memory_mb,
             service_count=len(plan.services))
+        disk_size_mb = agentenv_sizing.compose_disk_size_mb(declared_storage_mb=self._effective_storage_mb)
         spec = SandboxSpec(
             template=compose_guest_image(), workdir=self.task_env_config.workdir,
-            cpus=cpus, memory_mb=memory_mb, env=self._startup_env(),
+            cpus=cpus, memory_mb=memory_mb, disk_size_mb=disk_size_mb, env=self._startup_env(),
             drives=tuple({"driveID": service.drive_id, "readOnly": False,
                           "mountPath": service.mount_path, "source": {"image": service.image}}
                          for service in plan.services))
@@ -1161,21 +1244,16 @@ class AgentenvEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
 
         ``attempt`` builds the plan itself (the proxy host needs the sandbox id,
         which exists only after a create).  A guest-image miss is the one failure
-        retried: the reference is the fingerprint of what we just built.
+        retried: the reference is the fingerprint of what was built.  The build
+        is shared by the process (:func:`ensure_compose_guest_image`).
         """
-        tag = compose_guest_image().removeprefix("aenv/")  # the gateway names the tag, not the ref
+        image = compose_guest_image()
         try:
             return await attempt()
         except Exception as exc:
-            if tag not in str(exc) or "was not found" not in str(exc).lower():
+            if not is_missing_guest_image(exc, image):
                 raise
-            logger.info("compose guest image %s is not published; building it once", compose_guest_image())
-            context = Path(tempfile.mkdtemp(prefix="yeto-compose-image-"))
-            try:
-                _build_context(context)
-                await asyncio.to_thread(build_compose_guest_image, context)
-            finally:
-                shutil.rmtree(context, ignore_errors=True)
+        await ensure_compose_guest_image(image)
         return await attempt()
 
     def _compose_service_transport(self, service: str | None) -> Any:
@@ -1264,12 +1342,20 @@ class AgentenvEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
     async def _apply_network_policy(self, network_policy: NetworkPolicy) -> None:
         """Map a Harbor policy onto the AgentENV egress fields (``PUT /network``).
 
-        public / no-network toggle ``allowInternetAccess`` alone; an allowlist
-        becomes ``allowOut`` (IPv4 literals as ``/32``, names as-is) plus a
-        catch-all ``denyOut`` -- a domain rule only takes effect over a deny-all
-        base (``docs/src/concepts/sandboxes/networking.md``).  Phase switches call
-        this per agent / verifier phase.
+        public / no-network toggle internet access alone; an allowlist becomes
+        allowed destinations (IPv4 literals as ``/32``, names as-is) plus a
+        catch-all deny -- a domain rule only takes effect over a deny-all base
+        (``docs/src/concepts/sandboxes/networking.md``).  Only the meaning is
+        passed; the client owns the wire field names.  Harbor's
+        ``set_network_policy`` calls this per agent / verifier phase; the
+        baseline is installed at start (:meth:`_install_baseline_network`).
         """
+        if self._client is None or self._pool is not None:
+            # Pooled: only an all-public task is pooled, so a restricted policy
+            # here was never planned.  Refuse rather than leave egress open.
+            raise RuntimeError(
+                f"agentenv {self.session_id}: cannot apply network_mode="
+                f"{network_policy.network_mode.value!r} to a pooled microVM (no phase planned it)")
         allow_out, deny_out = egress_rules(network_policy)
         await asyncio.to_thread(
             self._client.set_network, self._box().sandbox_id,

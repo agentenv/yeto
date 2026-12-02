@@ -143,7 +143,7 @@ endpoint (`oracle` scores 1, `nop` scores 0 on a solvable task).
 
 `provider: agentenv` runs on AgentENV firecracker microVMs. A task with
 `environment/docker-compose.yaml` is a **compose** task: it runs under native
-DinD, not the single-image path. Git facts to know before using it:
+DinD, not the single-image path. What to know before using it:
 
 - **Docker compose is DinD.** The microVM boots a guest image (inner dockerd,
   containerd plain snapshotter) and the project runs inside it, one writable
@@ -151,37 +151,55 @@ DinD, not the single-image path. Git facts to know before using it:
   compose network; a target behind `127.0.0.1` / `${RLF_TARGET_HOST}` in
   `main` is rewritten to the sandbox proxy (`{port}-{sandbox_id}.{domain}`,
   `YETO_AGENTENV_PROXY_DOMAIN` to override the domain). The guest image is
-  named by a source fingerprint (`aenv/aenv-compose:<16 hex>`) and is built
-  once with `aenv build --image` when the gateway does not have it (`aenv` on
-  PATH).
-- **Capabilities are compose-shaped**: `docker_compose`, `dynamic_network_policy`,
+  named by a source fingerprint (`aenv/aenv-compose:<16 hex>`). When the gateway
+  does not have it, the first trial that misses it builds it with
+  `aenv build --image` (`aenv` on PATH); concurrent trials in the process wait
+  for that one build.
+- **Capabilities**: `docker_compose`, `dynamic_network_policy`,
   `disable_internet`, and an allowlist of IPv4 addresses, IPv4 CIDRs and exact
   hostnames. IPv6 and wildcard hostnames are off (the gateway rejects IPv6 CIDRs
-  and its domain rules are exact).
+  and its domain rules are exact), so such a task is refused before start.
 - **Egress is agentenv's fields, not Harbor's sidecar.** `network_mode` maps to
-  `allowInternetAccess` / `allowOut` / `denyOut` per phase; an allowlist sends
-  IPv4 literals as `/32`, names verbatim, and always appends
-  `denyOut: ["0.0.0.0/0"]` (a domain rule needs the deny-all base). Those fields
-  are the gateway's egress policy, applied outside the guest. A DinD guest has
-  no `CAP_NET_ADMIN`, so Harbor's `docker-egress-control` sidecar does not run
-  and is not why a compose trial fails. Preflight checks the guest kernel's
-  bridge, netfilter, and free disk, which the inner dockerd needs.
+  agentenv's internet-access switch and its allow / deny lists, applied by the
+  gateway outside the guest. An allowlist sends IPv4 literals as `/32`, names
+  verbatim, and always adds a deny-all `0.0.0.0/0` (a domain rule needs the
+  deny-all base). Harbor's `docker-egress-control` sidecar (an overlay of
+  Harbor's own docker provider: nftables + a gost proxy in `main`'s network
+  namespace) is not added and would not take effect under DinD: the guest
+  image does not ship it, and the policy that binds the microVM is the
+  gateway's. The guest kernel does have netfilter -- the inner dockerd
+  programs its own iptables for the compose networks -- so this is not a
+  missing `CAP_NET_ADMIN`.
+  Preflight checks the guest kernel's bridge, netfilter, and free disk, which
+  the inner dockerd needs.
+- **When a policy is applied.** A task whose baseline and every phase are
+  `public` never calls the network endpoint, single-image or compose: such a
+  single-image trial makes exactly the calls it made before compose support.
+  A non-public baseline is installed right after start; agent / verifier phases
+  that differ are switched through Harbor's `set_network_policy` and restored
+  after. A task with any non-public policy is not pooled (the pool would hand
+  its egress to the next task); it gets its own microVM.
 - **Limits:** at most 24 services (one image drive each, `compose_N` at
   `/mnt/compose_N`); guest control-plane port `49983` (envd) may not be
   published; every service image must already be resolvable (`sha256:<digest>`
   or `aenv/<name>:<tag>`) -- build or `aenv pull --image` it first, a bare
   `registry/name:tag` is refused. CPU/memory take the larger of the declaration
   and the inner-docker floor (4 vCPU / 8 GiB for the daemon, plus 1 vCPU / 2 GiB
-  for each service after the first).
+  for each service after the first). Disk takes `[environment].storage_mb`
+  (or `storage`) when declared, never below the `YETO_AGENTENV_DISK_SIZE_MB`
+  default, and at most 256 GiB; undeclared keeps the default.
 - **Ingress stays public.** Proxied service ports keep AgentENV's
   `allowPublicTraffic: true` (the create default), so an agent or verifier hits
   `{port}-{sandbox_id}.{domain}` with no traffic token -- required for an IP
   target the task expects to reach directly.
 - **Not pooled:** a compose microVM is always cold-created; single-image agentenv
-  tasks keep the reuse pool.
+  tasks with an all-public policy keep the reuse pool.
 - **FLAG:** each trial gets its own `FLAG`, passed to compose interpolation
   through `compose_interpolation_env` (verifier and target only, never the agent
-  env). A `${FLAG:?}` in the project is thus satisfied.
+  env). A `${FLAG:?}` in the project is thus satisfied. A single-image agentenv
+  trial gets no interpolation slot.
+- **A bad compose definition is not retried** (`ComposeDefinitionError` is in the
+  setup-retry deny list): another sandbox would fail the same way.
 
 ## Codex + records proxy
 

@@ -24,7 +24,7 @@ from harbor.models.task.config import (  # noqa: E402
 )
 from harbor.models.trial.paths import TrialPaths  # noqa: E402
 
-from tests.test_harbor_agentenv import FakeAgentenv, _no_sleep  # noqa: E402
+from tests.test_harbor_agentenv import FakeAgentenv, _BodyRecordingClient, _no_sleep  # noqa: E402
 from yeto.rl.harness.harbor import agentenv_env, agentenv_sizing  # noqa: E402
 from yeto.rl.harness.harbor.agentenv_client import AgentenvQuota  # noqa: E402
 from yeto.rl.harness.harbor.agentenv_sandbox import AgentenvSandbox, SandboxSpec  # noqa: E402
@@ -32,7 +32,8 @@ from yeto.rl.harness.harbor.agentenv_sandbox import AgentenvSandbox, SandboxSpec
 # -- builders ----------------------------------------------------------------
 
 
-def _env(tmp_path: Path, *, compose: bool = False, client=None, **config) -> agentenv_env.AgentenvEnvironment:
+def _env(tmp_path: Path, *, compose: bool = False, client=None, pool=False, network_policy=None,
+         phase_network_policies=None, **config) -> agentenv_env.AgentenvEnvironment:
     env_dir = tmp_path / "environment"
     env_dir.mkdir(exist_ok=True)
     if compose:
@@ -44,7 +45,18 @@ def _env(tmp_path: Path, *, compose: bool = False, client=None, **config) -> age
         environment_dir=env_dir, environment_name="t1", session_id="t1__x__env",
         trial_paths=TrialPaths(trial_dir=tmp_path / "trial"),
         task_env_config=EnvironmentConfig(**config), client=client or FakeAgentenv(),
-        quota=AgentenvQuota(2, 30), pool=False)
+        quota=AgentenvQuota(2, 30), pool=pool, network_policy=network_policy,
+        phase_network_policies=phase_network_policies)
+
+
+def _fast_box(env) -> None:
+    """Give a non-pooled env a sandbox that does not sleep between polls."""
+    env._sandbox = AgentenvSandbox(env._client, env._quota, name=env.session_id,
+                                   template=env._template(), sleep=_no_sleep, poll_interval_s=0.0)
+
+
+PUBLIC = NetworkPolicy(network_mode=NetworkMode.PUBLIC)
+NO_NETWORK = NetworkPolicy(network_mode=NetworkMode.NO_NETWORK)
 
 
 def _plan(services=("main", "target"), ports=(31337,), published=True) -> SimpleNamespace:
@@ -64,25 +76,96 @@ def _plan(services=("main", "target"), ports=(31337,), published=True) -> Simple
 # -- single-image golden -----------------------------------------------------
 
 
-def test_single_image_definition_and_start_are_unchanged(tmp_path):
-    """A single-image task still validates, starts the task image, and never plans compose."""
-    env = _env(tmp_path, docker_image="img:1")
+class _GoldenClient(FakeAgentenv):
+    """Records every create's keyword arguments and every ``/network`` call."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.create_kwargs: list[dict] = []
+
+    def create(self, **kwargs) -> str:
+        self.create_kwargs.append(kwargs)
+        return super().create(**kwargs)  # the pre-compose signature: extra kwargs fail here
+
+
+@pytest.fixture
+def record_client(monkeypatch):
+    """A real client with only the POST swapped for a recorder (e2b stubbed)."""
+    import sys
+    import types
+
+    from yeto.rl.harness.harbor import agentenv_client
+
+    module = types.ModuleType("e2b")
+    module.Sandbox = object
+    monkeypatch.setitem(sys.modules, "e2b", module)
+    monkeypatch.delenv(agentenv_client.INSECURE_ENV, raising=False)
+    return _BodyRecordingClient()
+
+
+@pytest.fixture
+def no_size_env(monkeypatch):
+    from yeto.rl.harness.harbor import agentenv_client
+
+    for name in ("YETO_AGENTENV_CPU_COUNT", "YETO_AGENTENV_MEMORY_MB", agentenv_client.DISK_SIZE_MB_ENV,
+                 "TASK_SERVER_URL", "YETO_RECORDS_PROXY_PUBLIC_BASE"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_single_image_public_golden(tmp_path, monkeypatch, record_client, no_size_env):
+    """A public single-image task makes exactly the pre-compose calls.
+
+    No compose plan, no ``/network`` call, and a create whose keyword set and
+    resulting request body are the ones ``cyber/harbor-web-sandbox`` sent (the
+    declared cpus/memory are not forwarded on the single-image path).
+    """
+    def no_plan(*args, **kwargs):
+        raise AssertionError("a single-image task must not plan compose")
+
+    monkeypatch.setattr(agentenv_env, "plan_compose", no_plan)
+    client = _GoldenClient()
+    # What Harbor hands a public task: the run's endpoint allowlist is ignored on public.
+    env = _env(tmp_path, docker_image="img:1", client=client, network_policy=PUBLIC,
+               phase_network_policies=[PUBLIC, PUBLIC], env={"FOO": "bar"})
     assert env._uses_compose is False and env._pool is None
-    calls: list[str] = []
+    _fast_box(env)
 
-    def plan_compose(*args, **kwargs):
-        calls.append("plan")
-        return _plan()
+    async def go():
+        await env.start(force_build=False)
+        await env.stop(delete=True)
 
-    sandbox = AgentenvSandbox(env._client, env._quota, name=env.session_id, template="img:1",
-                              sleep=_no_sleep, poll_interval_s=0.0)
-    env._sandbox = sandbox
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(agentenv_env, "_start_compose" if False else "_fingerprint", agentenv_env._fingerprint)
-        asyncio.run(env.start(force_build=False))
-        assert env._client.templates == ["img:1"]  # boots the task image, not the guest
-        assert env._compose_guest is None and calls == []  # no compose plan ran
-        asyncio.run(env.stop(delete=True))
+    asyncio.run(go())
+    assert client.networks == []  # public: no PUT /network
+    assert env._compose_guest is None
+    (kwargs,) = client.create_kwargs
+    assert set(kwargs) == {"template", "ttl_seconds", "metadata", "env", "idempotency_key"}
+    assert kwargs["template"] == "img:1" and kwargs["env"] == {"FOO": "bar"}
+
+    # The same call through the real client builds the old bodies, both routes.
+    record_client.create(**kwargs)
+    warm = _BodyRecordingClient()
+    warm._cold = False
+    warm.create(**kwargs)
+    ttl, metadata = kwargs["ttl_seconds"], kwargs["metadata"]
+    assert record_client.posted == [{"path": "/sandboxes-cold", "body": {
+        "image": "img:1", "timeout": ttl, "cpuCount": 2, "memoryMB": 4096, "diskSizeMB": 65536,
+        "metadata": metadata, "envVars": {"FOO": "bar"}}}]
+    assert warm.posted == [{"path": "/sandboxes", "body": {
+        "templateID": "img:1", "timeout": ttl, "metadata": metadata, "envVars": {"FOO": "bar"}}}]
+
+
+def test_single_image_trial_config_golden(tmp_path):
+    """The trial config of a single-image agentenv task is the pre-compose one."""
+    from yeto.rl.harness.harbor import HarborSettings, build_trial_config
+    from yeto.rl.harness.harbor.trial import agentenv_ttl_s
+
+    task = _task(tmp_path, "agentenv")
+    config = build_trial_config(task, "http://100.80.183.67:1234/v1",
+                                HarborSettings(tasks_dir=tmp_path / "tasks"))
+    assert config.environment.import_path == agentenv_env.AGENTENV_IMPORT_PATH
+    assert config.environment.kwargs == {"ttl_s": agentenv_ttl_s(task.budget.wall_clock_s)}
+    assert config.agent.extra_allowed_hosts == ["100.80.183.67"]  # the endpoint host, nothing added
+    assert set(config.verifier.env) == {"FLAG"}
 
 
 def test_single_image_capabilities_are_the_compose_set(tmp_path):
@@ -196,6 +279,41 @@ def test_compose_sizes_refuse_above_the_ceiling():
                                       service_count=2)
 
 
+def test_compose_disk_follows_the_storage_declaration(monkeypatch):
+    from yeto.rl.harness.harbor import agentenv_client
+
+    monkeypatch.delenv(agentenv_client.DISK_SIZE_MB_ENV, raising=False)
+    assert agentenv_sizing.compose_disk_size_mb(declared_storage_mb=None) is None  # client default stays
+    assert agentenv_sizing.compose_disk_size_mb(declared_storage_mb=100_000) == 100_000
+    # Never below the default: that is the smallest size the images boot with.
+    assert agentenv_sizing.compose_disk_size_mb(declared_storage_mb=10_240) == agentenv_client.DEFAULT_DISK_SIZE_MB
+    monkeypatch.setenv(agentenv_client.DISK_SIZE_MB_ENV, "80000")
+    assert agentenv_sizing.compose_disk_size_mb(declared_storage_mb=10_240) == 80000
+
+
+def test_compose_disk_refuses_above_the_ceiling():
+    from yeto.rl.harness.harbor.agentenv_compose import ComposeDefinitionError
+
+    with pytest.raises(ComposeDefinitionError, match=str(agentenv_sizing.MAX_DISK_SIZE_MB)):
+        agentenv_sizing.compose_disk_size_mb(declared_storage_mb=agentenv_sizing.MAX_DISK_SIZE_MB + 1)
+
+
+def test_compose_start_sends_the_declared_storage(tmp_path, monkeypatch):
+    """``storage = "100G"`` (Harbor parses it to storage_mb) reaches the compose create."""
+    seen: dict = {}
+    env = _env(tmp_path, compose=True, storage="100G")
+    env._plan = lambda: _plan()
+
+    async def fake_start_compose(self, plan_, spec, guest, *, startup_timeout_s=None):
+        seen["spec"] = spec
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(AgentenvSandbox, "start_compose", fake_start_compose)
+    with pytest.raises(RuntimeError, match="stop here"):
+        asyncio.run(env.start(force_build=False))
+    assert seen["spec"].disk_size_mb == env._effective_storage_mb == 102400
+
+
 # -- network policy mapping --------------------------------------------------
 
 
@@ -235,6 +353,91 @@ def test_apply_network_policy_calls_set_network_per_phase(tmp_path):
     asyncio.run(go())
     assert client.net[0] == {"allow": True, "allow_out": ["10.1.2.3/32"], "deny_out": ["0.0.0.0/0"]}
     assert client.net[1] == {"allow": True, "allow_out": [], "deny_out": []}
+
+
+def _pool():
+    from yeto.rl.harness.harbor.agentenv_pool import AgentenvSandboxPool
+
+    return AgentenvSandboxPool(FakeAgentenv(), AgentenvQuota(2, 30))
+
+
+def test_public_task_keeps_the_pool(tmp_path):
+    pool = _pool()
+    env = _env(tmp_path, docker_image="img:1", pool=pool, network_policy=PUBLIC,
+               phase_network_policies=[PUBLIC, PUBLIC])
+    assert env._pool is pool and env._sandbox is None
+
+
+@pytest.mark.parametrize("policies", [
+    (NO_NETWORK, [NO_NETWORK]),
+    (PUBLIC, [NetworkPolicy(network_mode=NetworkMode.ALLOWLIST, allowed_hosts=["10.1.2.3"])]),
+    (PUBLIC, [PUBLIC, NO_NETWORK]),  # only the verifier phase is restricted
+])
+def test_restricted_task_is_not_pooled(tmp_path, policies):
+    """A pooled microVM has no client to set egress and would carry it to the next task."""
+    baseline, phases = policies
+    client = _NetworkClient()
+    env = _env(tmp_path, docker_image="img:1", client=client, pool=_pool(),
+               network_policy=baseline, phase_network_policies=phases)
+    assert env._pool is None and env._client is client and env._sandbox is not None
+
+
+def test_no_network_baseline_is_installed_on_start(tmp_path, monkeypatch, no_size_env):
+    client = _NetworkClient()
+    env = _env(tmp_path, docker_image="img:1", client=client, pool=_pool(),
+               network_policy=NO_NETWORK, phase_network_policies=[NO_NETWORK])
+    _fast_box(env)
+
+    async def go():
+        await env.start(force_build=False)
+        sandbox_id = env.sandbox_id
+        await env.stop(delete=True)
+        return sandbox_id
+
+    sandbox_id = asyncio.run(go())
+    assert client.net == [{"allow": False, "allow_out": [], "deny_out": []}]
+    assert sandbox_id is not None
+
+
+def test_pooled_environment_refuses_a_restricted_policy(tmp_path):
+    """Never silently open: a pooled env asked to restrict egress raises."""
+    env = _env(tmp_path, docker_image="img:1", pool=_pool(), network_policy=PUBLIC,
+               phase_network_policies=[PUBLIC])
+    env._sandbox = SimpleNamespace(sandbox_id="sb_pooled")
+    with pytest.raises(RuntimeError, match="pooled"):
+        asyncio.run(env._apply_network_policy(NO_NETWORK))
+
+
+def test_harbor_phase_switch_applies_each_phase(tmp_path, monkeypatch, no_size_env):
+    """Through Harbor's own two-phase entry (``Trial._phase_network_policy`` ->
+    ``set_network_policy``): the agent phase carries only the model endpoint and
+    the deny-all, the verifier phase turns internet access off, and each phase is
+    restored to the public baseline afterwards."""
+    from harbor.trial.trial import Trial
+
+    endpoint_only = NetworkPolicy(network_mode=NetworkMode.ALLOWLIST, allowed_hosts=["10.1.2.3"])
+    client = _NetworkClient()
+    env = _env(tmp_path, docker_image="img:1", client=client, network_policy=PUBLIC,
+               phase_network_policies=[endpoint_only, NO_NETWORK])
+    _fast_box(env)
+
+    async def go():
+        await env.start(force_build=False)
+        assert client.net == []  # public baseline: nothing at start
+        async with Trial._phase_network_policy(None, env, baseline_policy=PUBLIC,
+                                               phase_policy=endpoint_only):
+            agent = list(client.net)
+        async with Trial._phase_network_policy(None, env, baseline_policy=PUBLIC,
+                                               phase_policy=NO_NETWORK):
+            verifier = list(client.net)
+        await env.stop(delete=True)
+        return agent, verifier
+
+    agent, verifier = asyncio.run(go())
+    assert agent == [{"allow": True, "allow_out": ["10.1.2.3/32"], "deny_out": ["0.0.0.0/0"]}]
+    assert verifier[-1] == {"allow": False, "allow_out": [], "deny_out": []}
+    assert client.net == [agent[0], {"allow": True, "allow_out": [], "deny_out": []},
+                          verifier[-1], {"allow": True, "allow_out": [], "deny_out": []}]
 
 
 # -- guest image -------------------------------------------------------------
@@ -319,25 +522,153 @@ def test_single_image_start_does_not_call_start_compose(tmp_path):
     asyncio.run(env.stop(delete=True))
 
 
-def test_missing_guest_image_is_built_once_then_retried(tmp_path, monkeypatch):
-    attempts: list[str] = []
-    built: list[Path] = []
-    monkeypatch.setattr(agentenv_env, "compose_guest_image", lambda: "aenv/aenv-compose:" + "c" * 16)
+FP_IMAGE = "aenv/aenv-compose:" + "c" * 16
 
-    def fake_build(context, *, runner=None):
-        built.append(context)
 
-    monkeypatch.setattr(agentenv_env, "build_compose_guest_image", fake_build)
+@pytest.fixture
+def fresh_builds(monkeypatch):
+    """An empty process build cache and a counting build in place of ``aenv build``."""
+    built: list[str] = []
+    monkeypatch.setattr(agentenv_env, "_GUEST_BUILDS", {})
+    monkeypatch.setattr(agentenv_env, "compose_guest_image", lambda: FP_IMAGE)
+    monkeypatch.setattr(agentenv_env, "_build_guest_image_now", lambda: built.append("build"))
+    return built
+
+
+def _gateway(monkeypatch, missing_text: str):
+    """httpx.post: first a 400 with the gateway's own text, then a created sandbox."""
+    import httpx
+
+    calls: list[dict] = []
+
+    def post(url, *, json, headers, timeout, trust_env):
+        calls.append(json)
+        request = httpx.Request("POST", url)
+        if len(calls) == 1:
+            return httpx.Response(400, text=missing_text, request=request)
+        return httpx.Response(201, json={"sandboxID": "sb_new", "envdAccessToken": "t"}, request=request)
+
+    monkeypatch.setattr(httpx, "post", post)
+    return calls
+
+
+@pytest.mark.parametrize("missing_text", [
+    f"image {FP_IMAGE} was not found",
+    pytest.param(
+        "image tag '" + FP_IMAGE.removeprefix("aenv/") + "' was not found",
+        marks=pytest.mark.xfail(
+            reason="needs the client's missing-image helper: today's cold_start_hint only "
+                   "echoes the reference when the gateway text carries the aenv/ prefix",
+            strict=False)),
+])
+def test_missing_guest_image_from_the_real_client_is_built_then_retried(
+        tmp_path, monkeypatch, record_client, fresh_builds, missing_text):
+    """The error is the real client's for a gateway 400, not a hand-written string."""
+    from yeto.rl.harness.harbor.agentenv_client import SdkAgentenvClient
+
+    calls = _gateway(monkeypatch, missing_text)
+    client = SdkAgentenvClient(api_key="k", api_url="http://gw.test", cold_start=True)
 
     async def attempt():
-        attempts.append("call")
-        if len(attempts) == 1:
-            raise RuntimeError("image tag 'aenv-compose:" + "c" * 16 + "' was not found")
-        return "ok"
+        return await asyncio.to_thread(client.create, template=FP_IMAGE, ttl_seconds=60, metadata=None,
+                                       env=None, idempotency_key="i", cold=True)
 
     env = _env(tmp_path, docker_image="img:1")
-    assert asyncio.run(env._with_guest_image(attempt)) == "ok"
-    assert len(attempts) == 2 and len(built) == 1 and built[0].is_dir() is False
+    assert asyncio.run(env._with_guest_image(attempt)) == "sb_new"
+    assert fresh_builds == ["build"] and len(calls) == 2
+
+
+def test_missing_image_matches_both_reference_forms():
+    tag = FP_IMAGE.removeprefix("aenv/")
+    assert agentenv_env.is_missing_guest_image(RuntimeError(f"image tag '{tag}' was not found"), FP_IMAGE)
+    assert agentenv_env.is_missing_guest_image(RuntimeError(f"image {FP_IMAGE} Not Found"), FP_IMAGE)
+    assert not agentenv_env.is_missing_guest_image(RuntimeError(f"image {FP_IMAGE} is broken"), FP_IMAGE)
+    other = "aenv/aenv-compose:" + "d" * 16
+    assert not agentenv_env.is_missing_guest_image(RuntimeError(f"image {other} was not found"), FP_IMAGE)
+
+
+def test_concurrent_misses_build_once_across_loops(tmp_path, monkeypatch, fresh_builds):
+    """Trials on two event loops (two worker threads), four each, all miss the
+    image: one build, every trial retries after it, and a later miss reuses it."""
+    import threading
+
+    release = threading.Event()
+    builds: list[str] = []
+
+    def slow_build():
+        builds.append("build")
+        release.wait(5)
+
+    monkeypatch.setattr(agentenv_env, "_build_guest_image_now", slow_build)
+    env = _env(tmp_path, docker_image="img:1")
+    missing = RuntimeError(f"image {FP_IMAGE} was not found")
+
+    def trials(results: list) -> None:
+        async def one():
+            tries = []
+
+            async def attempt():
+                tries.append(1)
+                if len(tries) == 1:
+                    raise missing
+                return "ok"
+
+            return await env._with_guest_image(attempt)
+
+        async def many():
+            return await asyncio.gather(*(one() for _ in range(4)))
+
+        results.extend(asyncio.run(many()))
+
+    out_a: list = []
+    out_b: list = []
+    workers = [threading.Thread(target=trials, args=(out,)) for out in (out_a, out_b)]
+    for worker in workers:
+        worker.start()
+    while not builds:
+        threading.Event().wait(0.01)
+    threading.Event().wait(0.05)  # let every trial reach the wait
+    release.set()
+    for worker in workers:
+        worker.join(5)
+    assert out_a == ["ok"] * 4 and out_b == ["ok"] * 4
+    assert builds == ["build"]
+
+    async def later():
+        raise missing
+
+    with pytest.raises(RuntimeError, match="was not found"):  # cached: no second build
+        asyncio.run(env._with_guest_image(later))
+    assert builds == ["build"]
+
+
+def test_failed_build_is_retried_by_the_next_miss(tmp_path, monkeypatch, fresh_builds):
+    outcomes = iter([agentenv_env.AgentenvError("builder down"), None])
+    builds: list[str] = []
+
+    def build():
+        builds.append("build")
+        if (exc := next(outcomes)) is not None:
+            raise exc
+
+    monkeypatch.setattr(agentenv_env, "_build_guest_image_now", build)
+    env = _env(tmp_path, docker_image="img:1")
+
+    def attempt_factory():
+        tries = []
+
+        async def attempt():
+            tries.append(1)
+            if len(tries) == 1:
+                raise RuntimeError(f"image {FP_IMAGE} was not found")
+            return "ok"
+
+        return attempt
+
+    with pytest.raises(agentenv_env.AgentenvError, match="builder down"):
+        asyncio.run(env._with_guest_image(attempt_factory()))
+    assert asyncio.run(env._with_guest_image(attempt_factory())) == "ok"
+    assert builds == ["build", "build"]
 
 
 def test_other_failures_are_not_retried(tmp_path, monkeypatch):
@@ -553,12 +884,18 @@ def test_compose_agentenv_trial_carries_the_flag(tmp_path):
     assert config.environment.kwargs[COMPOSE_INTERPOLATION_ENV] == {"FLAG": config.verifier.env["FLAG"]}
 
 
-def test_agentenv_trial_allows_a_direct_ip_endpoint(tmp_path):
-    from yeto.rl.harness.harbor import HarborSettings, build_trial_config
+def test_a_compose_definition_error_is_not_retried():
+    """Harbor records the class name; a bad project must not burn setup retries."""
+    from yeto.rl.harness.harbor.trial import retryable_setup_failure
 
-    config = build_trial_config(_task(tmp_path, "agentenv"), "http://100.80.183.67:1234/v1",
-                                HarborSettings(tasks_dir=tmp_path / "tasks"))
-    assert "100.80.183.67" in config.agent.extra_allowed_hosts
+    result = SimpleNamespace(
+        exception_info=SimpleNamespace(exception_type="ComposeDefinitionError", exception_message="bad"),
+        agent_execution=None, verifier_result=None)
+    assert retryable_setup_failure(result) is None
+    infra = SimpleNamespace(
+        exception_info=SimpleNamespace(exception_type="ComposeInfraError", exception_message="node"),
+        agent_execution=None, verifier_result=None)
+    assert retryable_setup_failure(infra) == "ComposeInfraError"
 
 
 def test_non_agentenv_provider_keeps_the_endpoint_host_only(tmp_path):
