@@ -31,7 +31,7 @@ import collections
 import json
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -80,6 +80,8 @@ DEFAULT_REQUEST_TIMEOUT_S = 120.0  # cold creates take tens of seconds
 # AgentENV REST allows a fork fan-out of 1-100; the SDK caps it at 20.  Take
 # the stricter bound.  TODO(verify on hardware): the real per-call limit.
 MAX_FORK_COUNT = 20
+# AgentENV ``/sandboxes-cold`` accepts at most this many ``attachedDrives``.
+MAX_EXTRA_DRIVES = 24
 
 
 def _body_text(response) -> str:
@@ -97,8 +99,18 @@ def cold_start_hint(status: int, text: str, body: dict[str, object]) -> str:
     The gateway's text only picks the hint (raise vs lower); it is not echoed."""
     if status in (401, 403, 402, 429):
         return ""
-    disk = body.get("diskSizeMB")
+    # A drive's image is built lazily on the node, so "not found" there means the
+    # image was never published, not that the node is broken.
     low = text.lower()
+    image = body.get("image")
+    if isinstance(image, str) and image in text and "was not found" in low:
+        return (f" (image {image} was not found: build it with `aenv build --image`)")
+    for drive in body.get("attachedDrives") or ():
+        image = (drive.get("source") or {}).get("image") if isinstance(drive, dict) else None
+        if image and image in text and "was not found" in low:
+            return (f" (drive image {image} is not on the node: build it with `aenv build --image` "
+                    "or pin it by digest)")
+    disk = body.get("diskSizeMB")
     if "base virtual size" in low or "shrink" in low:
         return (f" (the gateway says diskSizeMB {disk} is below the image's base size: raise {DISK_SIZE_MB_ENV}, "
                 "e.g. 65536 for an overlaybd image that reports 64 GiB)")
@@ -132,7 +144,12 @@ class AgentenvClient(Protocol):
     """
 
     def create(self, *, template: str, ttl_seconds: int, metadata: dict[str, str] | None,
-               env: dict[str, str] | None, idempotency_key: str) -> str: ...
+               env: dict[str, str] | None, idempotency_key: str,
+               cpus: int | None = None, memory_mb: int | None = None,
+               disk_size_mb: int | None = None,
+               drives: Sequence[dict[str, Any]] | None = None) -> str: ...
+    def set_network(self, sandbox_id: str, *, allow_internet_access: bool,
+                    allow_out: Sequence[str] = (), deny_out: Sequence[str] = ()) -> None: ...
     def fork(self, sandbox_id: str, count: int, *, ttl_seconds: int) -> list[str]: ...
     def start_command(self, sandbox_id: str, command: str, *, cwd: str | None,
                       env: dict[str, str] | None, user: str | int | None) -> int: ...
@@ -190,6 +207,13 @@ def _env_url(primary: str, fallback: str) -> str | None:
     return (os.environ.get(primary) or os.environ.get(fallback) or "").strip() or None
 
 
+def _check_sizes(cpus: int | None, memory_mb: int | None) -> None:
+    if cpus is not None and cpus <= 0:
+        raise AgentenvError(f"agentenv create needs cpus > 0, got {cpus}")
+    if memory_mb is not None and memory_mb <= 0:
+        raise AgentenvError(f"agentenv create needs memory_mb > 0, got {memory_mb}")
+
+
 def _sdk_user(user: str | int | None) -> str | None:
     """Map a resolved user onto the E2B ``user`` argument (``None`` = image default).
 
@@ -236,6 +260,11 @@ class SdkAgentenvClient:
         self._api_url = api_url if api_url is not None else _env_url(API_URL_ENV, SDK_API_URL_ENV)
         self._sandbox_url = (sandbox_url if sandbox_url is not None
                              else _env_url(SANDBOX_URL_ENV, SDK_SANDBOX_URL_ENV))
+        # AgentENV serves the envd data plane on the same gateway as the API.
+        # Leaving this unset sends process and file calls to the public E2B
+        # cloud, which answers "Invalid sandbox ID" for an AgentENV id.
+        if self._sandbox_url is None and self._api_url:
+            self._sandbox_url = self._api_url
         if request_timeout_s is None:
             request_timeout_s = float(_cap("create_timeout_s"))
         self._request_timeout_s = request_timeout_s
@@ -294,9 +323,19 @@ class SdkAgentenvClient:
     # -- lifecycle ------------------------------------------------------------
 
     def create(self, *, template: str, ttl_seconds: int, metadata: dict[str, str] | None,
-               env: dict[str, str] | None, idempotency_key: str) -> str:
-        if self._cold:
-            return self._create_cold(template, ttl_seconds, metadata, env)
+               env: dict[str, str] | None, idempotency_key: str,
+               cpus: int | None = None, memory_mb: int | None = None,
+               disk_size_mb: int | None = None,
+               drives: Sequence[dict[str, Any]] | None = None,
+               cold: bool | None = None) -> str:
+        _check_sizes(cpus, memory_mb)
+        if drives and len(drives) > MAX_EXTRA_DRIVES:
+            raise AgentenvError(f"agentenv create takes at most {MAX_EXTRA_DRIVES} drives, got {len(drives)}")
+        # Drives exist only on ``/sandboxes-cold``. A compose guest is an OCI image,
+        # not a template, so the probe VM (no drives yet) opts in with ``cold``.
+        if self._cold or cold or drives:
+            return self._create_cold(template, ttl_seconds, metadata, env,
+                                     cpus=cpus, memory_mb=memory_mb, disk_size_mb=disk_size_mb, drives=drives)
         body: dict[str, object] = {"templateID": template, "timeout": ttl_seconds}
         if metadata:
             body["metadata"] = metadata
@@ -306,21 +345,30 @@ class SdkAgentenvClient:
                                  headers={"Idempotency-Key": idempotency_key} if idempotency_key else None)
 
     def _create_cold(self, image: str, ttl_seconds: int, metadata: dict[str, str] | None,
-                     env: dict[str, str] | None) -> str:
+                     env: dict[str, str] | None, *, cpus: int | None = None,
+                     memory_mb: int | None = None, disk_size_mb: int | None = None,
+                     drives: Sequence[dict[str, Any]] | None = None) -> str:
         """Build a microVM from a raw OCI image via the control plane ``/sandboxes-cold``.
 
         The SDK exposes no cold-start method; the body is AgentENV's
         ``NewColdSandbox`` (verified on a real gateway).  The returned id is
         handed to ``Sandbox.connect`` for the data plane on the first exec/file call.
+
+        Sizes and drives default to the pre-compose shape so a caller that passes
+        none sends the exact body it always did.
         """
-        body: dict[str, object] = {"image": image, "timeout": ttl_seconds,
-                                   "cpuCount": int(os.environ.get("YETO_AGENTENV_CPU_COUNT", "2")),
-                                   "memoryMB": int(os.environ.get("YETO_AGENTENV_MEMORY_MB", "4096")),
-                                   "diskSizeMB": int(os.environ.get(DISK_SIZE_MB_ENV, DEFAULT_DISK_SIZE_MB))}
+        body: dict[str, object] = {
+            "image": image, "timeout": ttl_seconds,
+            "cpuCount": cpus if cpus is not None else int(os.environ.get("YETO_AGENTENV_CPU_COUNT", "2")),
+            "memoryMB": memory_mb if memory_mb is not None else int(os.environ.get("YETO_AGENTENV_MEMORY_MB", "4096")),
+            "diskSizeMB": disk_size_mb if disk_size_mb is not None
+            else int(os.environ.get(DISK_SIZE_MB_ENV, DEFAULT_DISK_SIZE_MB))}
         if metadata:
             body["metadata"] = metadata
         if env:
             body["envVars"] = env
+        if drives:
+            body["attachedDrives"] = list(drives)
         return self._rest_create("/sandboxes-cold", body, "cold start")
 
     def _rest_create(self, path: str, body: dict[str, object], op: str, *,
@@ -371,8 +419,9 @@ class SdkAgentenvClient:
         """The running sandboxes of this API key with their metadata (control plane
         ``GET /sandboxes``, ``?metadata=`` as a filter hint: the caller checks every
         row's metadata again, :func:`.agentenv_labels.sweep_stale`)."""
-        import httpx
         from urllib.parse import urlencode
+
+        import httpx
 
         from .agentenv_labels import parse_listing
 
@@ -388,6 +437,34 @@ class SdkAgentenvClient:
             raise AgentenvError(f"agentenv list failed: HTTP {exc.response.status_code}") from None
         except (httpx.HTTPError, json.JSONDecodeError) as exc:
             raise AgentenvError(f"agentenv list failed: {_error_text(exc)}") from None
+
+    def set_network(self, sandbox_id: str, *, allow_internet_access: bool,
+                    allow_out: Sequence[str] = (), deny_out: Sequence[str] = ()) -> None:
+        """Replace a sandbox's egress policy (AgentENV ``PUT /sandboxes/{id}/network``).
+
+        Empty allow/deny lists are omitted so the gateway keeps its default for
+        that direction; ``allowInternetAccess`` always goes so a toggle is never
+        silently dropped.  401/403 are not retried (the credential, not a transient).
+        """
+        import httpx
+
+        base = self._api_url
+        if not base:
+            raise AgentenvError(f"agentenv set_network needs {API_URL_ENV} (the control-plane base URL)")
+        body: dict[str, object] = {"allowInternetAccess": bool(allow_internet_access)}
+        if allow_out:
+            body["allowOut"] = list(allow_out)
+        if deny_out:
+            body["denyOut"] = list(deny_out)
+        try:
+            resp = httpx.put(f"{base.rstrip('/')}/sandboxes/{sandbox_id}/network", json=body,
+                             headers={"X-API-Key": self._api_key},
+                             timeout=self._request_timeout_s, trust_env=False)
+            resp.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            raise AgentenvError(f"agentenv set_network failed: HTTP {exc.response.status_code}") from None
+        except httpx.HTTPError as exc:
+            raise AgentenvError(f"agentenv set_network failed: {_error_text(exc)}") from None
 
     def _kill_quietly(self, sandbox_id: str) -> None:
         try:
@@ -407,7 +484,6 @@ class SdkAgentenvClient:
         if count < 1:
             return []
         count = min(count, MAX_FORK_COUNT)
-        from e2b import Sandbox
         from e2b.exceptions import SandboxException
 
         try:
@@ -464,13 +540,15 @@ class SdkAgentenvClient:
     # -- exec (background + poll, so cancel/timeout can kill the command) -----
 
     def start_command(self, sandbox_id: str, command: str, *, cwd: str | None,
-                      env: dict[str, str] | None, user: str | int | None) -> int:
+                      env: dict[str, str] | None, user: str | int | None,
+                      shell: Sequence[str] | None = None) -> int:
         # timeout=0: the e2b background stream defaults to 60s total; the sandbox
         # layer enforces timeouts/cancel itself (it kills the command), so the
         # stream must not cap long agent (2400s) / verifier (300s) runs.
+        # The SDK default shell is bash. The compose guest image has only ``sh``.
         handle = self._box(sandbox_id).commands.run(
             command, background=True, cwd=cwd, envs=env or None, user=_sdk_user(user),
-            timeout=0)
+            timeout=0, shell=list(shell) if shell else None)
         pid = int(handle.pid)
         self._handles[(sandbox_id, pid)] = handle
         return pid

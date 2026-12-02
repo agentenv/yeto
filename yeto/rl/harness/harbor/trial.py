@@ -19,6 +19,7 @@ Harbor is imported lazily: the yeto core and CPU tests do not need it.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import os
@@ -39,9 +40,10 @@ from yeto.rl.agentic.trust import check_agent_env, task_dir
 from ...agentic.outcome import POLICY_LIMIT_EXCEPTIONS
 from . import breaker_settings
 from .capacity import SandboxLimits, process_limits
-from .pins import CODEX_VERSION, PI_VERSION
 from .codex_provider import use_yeto_codex
-from .pi_config import PI_PROCESS_ENV, PROVIDER_ID as PI_PROVIDER_ID, use_yeto_pi
+from .pi_config import PI_PROCESS_ENV, use_yeto_pi
+from .pi_config import PROVIDER_ID as PI_PROVIDER_ID
+from .pins import CODEX_VERSION, PI_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -219,6 +221,11 @@ def bind_trial_runtime(config: Any, endpoint: str) -> str | None:
     return flag
 
 
+def task_has_compose(tasks_dir: Path, task: AgentTask) -> bool:
+    """The task carries an ``environment/docker-compose.yaml`` (a compose task)."""
+    return (task_dir(tasks_dir, task) / "environment" / "docker-compose.yaml").is_file()
+
+
 def _compose_interpolation_env(env_kwargs: dict[str, Any], flag: str) -> None:
     """Put ``FLAG`` on the compose-only kwargs slot, not the container env."""
     raw = env_kwargs.get(COMPOSE_INTERPOLATION_ENV)
@@ -230,6 +237,35 @@ def _compose_interpolation_env(env_kwargs: dict[str, Any], flag: str) -> None:
         raise HarnessConfigError(f"{COMPOSE_INTERPOLATION_ENV} must be a mapping")
     slot["FLAG"] = flag
     env_kwargs[COMPOSE_INTERPOLATION_ENV] = slot
+
+
+def _allow_direct_endpoint(agent: Any, endpoint: str) -> None:
+    """Add an IP-literal model endpoint to the agent allowlist when it is not loopback.
+
+    A fake sampler on a tailnet / LAN IP (validation, 6.1b) is reached from the
+    sandbox over that address, not the loopback the local proxy would use.  The
+    allowlist takes only host entries; the agentenv provider then turns an IPv4
+    literal into a ``/32`` egress rule.  The loopback case keeps its bare host.
+    """
+    from harbor.models.task.config import normalize_allowed_hosts
+
+    host = urlparse(endpoint).hostname
+    if not host or ":" in host or _is_loopback(host):
+        return
+    try:
+        entry = normalize_allowed_hosts([host])[0]
+    except ValueError:
+        return
+    hosts = list(agent.extra_allowed_hosts or [])
+    if entry not in hosts:
+        agent.extra_allowed_hosts = [*hosts, entry]
+
+
+def _is_loopback(host: str) -> bool:
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host in ("localhost", "localhost.localdomain")
 
 
 def agent_env(agent: str, endpoint: str) -> dict[str, str]:
@@ -264,7 +300,11 @@ def build_trial_config(task: AgentTask, endpoint: str, settings: HarborSettings)
     """
     from harbor.models.environment_type import EnvironmentType
     from harbor.models.trial.config import (
-        AgentConfig, EnvironmentConfig, TaskConfig, TrialConfig, VerifierConfig,
+        AgentConfig,
+        EnvironmentConfig,
+        TaskConfig,
+        TrialConfig,
+        VerifierConfig,
     )
 
     try:
@@ -306,8 +346,14 @@ def build_trial_config(task: AgentTask, endpoint: str, settings: HarborSettings)
     flag = secrets.token_hex(16)
     # Shallow-copy the operator slot before writing FLAG: provider_kwargs is
     # shared by every trial in the process.
-    if task.provider == "docker" or import_path == CUSTOM_PROVIDERS["remote-docker"]:
+    compose_interpolates = (task.provider == "docker"
+                            or import_path in (CUSTOM_PROVIDERS["remote-docker"],
+                                               CUSTOM_PROVIDERS["agentenv"]))
+    if compose_interpolates and (import_path != CUSTOM_PROVIDERS["agentenv"]
+                                 or task_has_compose(settings.tasks_dir, task)):
         _compose_interpolation_env(env_kwargs, flag)
+    if import_path == CUSTOM_PROVIDERS["agentenv"]:
+        _allow_direct_endpoint(agent, endpoint)
     return TrialConfig(
         task=TaskConfig(path=path),
         agent=agent,

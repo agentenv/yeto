@@ -9,6 +9,7 @@ import tarfile
 import threading
 from pathlib import Path
 
+import httpx
 import pytest
 
 from tests.sleep_fakes import fake_module_sleep
@@ -17,6 +18,7 @@ from yeto.rl.harness.harbor.agentenv_client import (
     AgentenvError,
     AgentenvQuota,
     CommandStatus,
+    SdkAgentenvClient,
     check_in_flight_cap,
 )
 from yeto.rl.harness.harbor.agentenv_sandbox import AgentenvSandbox, SandboxSpec, wrap_bash
@@ -59,6 +61,7 @@ class FakeAgentenv:
         self.templates: list[str] = []
         self.forks: list[str] = []
         self.created = 0
+        self.networks: list[dict] = []
 
     def create(self, *, template: str, ttl_seconds: int, metadata, env, idempotency_key: str) -> str:
         if self.create_raises:
@@ -80,7 +83,7 @@ class FakeAgentenv:
             ids.append(fid)
         return ids
 
-    def start_command(self, sandbox_id: str, command: str, *, cwd, env, user) -> int:
+    def start_command(self, sandbox_id: str, command: str, *, cwd, env, user, shell=None) -> int:
         assert sandbox_id in self.live
         self.commands.append(command)
         self.command_user.append(user)
@@ -116,6 +119,10 @@ class FakeAgentenv:
 
     def usage_seconds(self, sandbox_id: str) -> float | None:
         return None
+
+    def set_network(self, sandbox_id, *, allow_internet_access, allow_out=(), deny_out=()):
+        self.networks.append({"id": sandbox_id, "allow": allow_internet_access,
+                              "allow_out": list(allow_out), "deny_out": list(deny_out)})
 
     def set_ttl(self, sandbox_id: str, ttl_seconds: int) -> None:
         assert sandbox_id in self.live
@@ -215,11 +222,11 @@ def test_cancel_while_the_command_starts_still_stops_it():
     started, release = threading.Event(), threading.Event()
     real_start = fake.start_command
 
-    def slow_start(sandbox_id, command, *, cwd, env, user):
+    def slow_start(sandbox_id, command, *, cwd, env, user, shell=None):
         if "agent-run" in command:
             started.set()
             release.wait(5)
-        return real_start(sandbox_id, command, cwd=cwd, env=env, user=user)
+        return real_start(sandbox_id, command, cwd=cwd, env=env, user=user, shell=shell)
 
     fake.start_command = slow_start
 
@@ -469,3 +476,139 @@ def test_agentenv_network_check_noop_without_endpoints(tmp_path: Path, monkeypat
 
     asyncio.run(go())
     assert not any("curl" in c for c in fake.commands)  # nothing to probe, no probe ran
+
+
+# -- create body passthrough (compose: sizes + drives) and set_network ----------
+
+
+class _BodyRecordingClient(SdkAgentenvClient):
+    """A real client with only the POST/PUT swapped for a recorder, so the body
+    building under test (not a reimplementation of it) is what gets asserted."""
+
+    def __init__(self) -> None:
+        super().__init__(api_key="k", api_url="http://gw.test", cold_start=True)
+        self.posted: list[dict] = []
+        self.puts: list[dict] = []
+        self.fail_status: int | None = None
+
+    def _rest_create(self, path, body, op, *, headers=None) -> str:
+        self.posted.append({"path": path, "body": body})
+        return "sb_body"
+
+    def _put(self, url, *, json, headers, timeout, trust_env):
+        self.puts.append({"url": url, "json": json, "headers": headers})
+        if self.fail_status is not None:
+            return httpx.Response(self.fail_status, json={"message": "nope"},
+                                  request=httpx.Request("PUT", url))
+        return httpx.Response(200, json={}, request=httpx.Request("PUT", url))
+
+
+@pytest.fixture
+def record_client(monkeypatch):
+    import sys
+    import types
+
+    # The constructor imports e2b's Sandbox; the data plane is never touched here.
+    module = types.ModuleType("e2b")
+    module.Sandbox = object
+    monkeypatch.setitem(sys.modules, "e2b", module)
+    monkeypatch.delenv(agentenv_client.INSECURE_ENV, raising=False)
+    return _BodyRecordingClient()
+
+
+DRIVE = {"driveID": "compose_0", "readOnly": False, "mountPath": "/mnt/compose_0",
+         "source": {"image": "sha256:" + "a" * 64}}
+
+
+def test_create_body_without_drives_keeps_the_old_shape(record_client, monkeypatch):
+    """Golden: a plain create (no sizes, no drives) must send exactly the body it
+    always did. The recorder sits at ``_rest_create``, so ``secure`` is not in the
+    captured body; any other drift here changes every task's create."""
+    monkeypatch.delenv("YETO_AGENTENV_CPU_COUNT", raising=False)
+    monkeypatch.delenv("YETO_AGENTENV_MEMORY_MB", raising=False)
+    monkeypatch.delenv(agentenv_client.DISK_SIZE_MB_ENV, raising=False)
+    record_client.create(template="img:1", ttl_seconds=60, metadata=None, env=None, idempotency_key="i")
+    (call,) = record_client.posted
+    assert call["path"] == "/sandboxes-cold"
+    assert call["body"] == {"image": "img:1", "timeout": 60, "cpuCount": 2,
+                            "memoryMB": 4096, "diskSizeMB": agentenv_client.DEFAULT_DISK_SIZE_MB}
+    assert "attachedDrives" not in call["body"]
+
+
+def test_drives_force_the_cold_route_when_cold_start_is_off(record_client):
+    """A compose create carries drives. The template route drops them, so it must go cold."""
+    warm = type(record_client)()
+    warm._cold = False
+    warm.create(template="aenv/aenv-compose:abc", ttl_seconds=60, metadata=None, env=None,
+                idempotency_key="i", cpus=4, memory_mb=8192, drives=[DRIVE])
+    (call,) = warm.posted
+    assert call["path"] == "/sandboxes-cold"
+    assert call["body"]["attachedDrives"] == [DRIVE]
+    assert call["body"]["cpuCount"] == 4 and call["body"]["memoryMB"] == 8192
+    warm.posted.clear()
+    warm.create(template="img:1", ttl_seconds=60, metadata=None, env=None, idempotency_key="i")
+    (plain,) = warm.posted
+    assert plain["path"] == "/sandboxes"
+    assert "attachedDrives" not in plain["body"] and "cpuCount" not in plain["body"]
+
+
+def test_create_body_with_drives_and_sizes(record_client):
+    record_client.create(template="img:1", ttl_seconds=60, metadata=None, env=None, idempotency_key="i",
+                         cpus=8, memory_mb=16384, disk_size_mb=32768, drives=[DRIVE])
+    (call,) = record_client.posted
+    body = call["body"]
+    assert body["cpuCount"] == 8 and body["memoryMB"] == 16384 and body["diskSizeMB"] == 32768
+    assert body["attachedDrives"] == [DRIVE]
+
+
+def test_create_rejects_bad_sizes_and_too_many_drives(record_client):
+    for kwargs in ({"cpus": 0}, {"memory_mb": 0}, {"cpus": -1}):
+        with pytest.raises(AgentenvError, match="> 0"):
+            record_client.create(template="img:1", ttl_seconds=60, metadata=None, env=None,
+                                idempotency_key="i", **kwargs)
+    too_many = [DRIVE] * (agentenv_client.MAX_EXTRA_DRIVES + 1)
+    with pytest.raises(AgentenvError, match="at most 24 drives"):
+        record_client.create(template="img:1", ttl_seconds=60, metadata=None, env=None,
+                             idempotency_key="i", drives=too_many)
+    assert record_client.posted == []
+
+
+def test_set_network_puts_only_non_empty_fields(record_client, monkeypatch):
+    monkeypatch.setattr(httpx, "put", record_client._put)
+    record_client.set_network("sb_1", allow_internet_access=False)
+    (call,) = record_client.puts
+    assert call["url"] == "http://gw.test/sandboxes/sb_1/network"
+    assert call["json"] == {"allowInternetAccess": False}
+    assert call["headers"]["X-API-Key"] == "k"
+
+    record_client.set_network("sb_1", allow_internet_access=True,
+                              allow_out=["api.example:443"], deny_out=["0.0.0.0/0"])
+    assert record_client.puts[1]["json"] == {"allowInternetAccess": True,
+                                             "allowOut": ["api.example:443"],
+                                             "denyOut": ["0.0.0.0/0"]}
+
+
+@pytest.mark.parametrize("status", [401, 403, 500])
+def test_set_network_errors_are_agentenv_errors(record_client, monkeypatch, status):
+    monkeypatch.setattr(httpx, "put", record_client._put)
+    record_client.fail_status = status
+    with pytest.raises(AgentenvError, match=f"HTTP {status}"):
+        record_client.set_network("sb_1", allow_internet_access=True)
+
+
+def test_cold_start_hint_names_a_missing_boot_image():
+    image = "aenv/aenv-compose:145c3cdcf7574251"
+    hint = agentenv_client.cold_start_hint(
+        400, f"image {image} was not found", {"image": image, "diskSizeMB": 65536})
+    assert image in hint and "was not found" in hint and "aenv build --image" in hint
+
+
+def test_cold_start_hint_names_a_missing_drive_image():
+    image = "aenv/target:20261201"
+    body = {"diskSizeMB": 65536,
+            "attachedDrives": [{"driveID": "compose_1", "source": {"image": image}}]}
+    hint = agentenv_client.cold_start_hint(400, f"drive image {image} was not found", body)
+    assert "aenv build --image" in hint and image in hint
+    # A different mirror image name does not steal the generic disk hint.
+    other = agentenv_client.cold_start_hint(400, "the node is out of space", body)
+    assert "diskSizeMB" in other

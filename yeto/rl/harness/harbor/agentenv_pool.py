@@ -45,7 +45,12 @@ from dataclasses import dataclass
 
 from yeto.rl.agentic.loop_local import LoopLocal
 
-from .agentenv_client import AgentenvClient, AgentenvQuota, process_client, process_quota
+from .agentenv_client import (
+    AgentenvClient,
+    AgentenvQuota,
+    process_client,
+    process_quota,
+)
 from .agentenv_sandbox import AgentenvSandbox, SandboxSpec
 from .boat_pool import close_pools_now, register_for_exit  # shared exit cleanup
 
@@ -62,8 +67,14 @@ POOL_IDLE_VM_TTL_ENV = "YETO_AGENTENV_POOL_IDLE_VM_TTL_S"
 POOL_FORK_ENV = "YETO_AGENTENV_FORK"
 DEFAULT_IDLE_VM_TTL_S = 10 * 60
 
-__all__ = ["AgentenvSandboxPool", "PoolStats", "POOL_ENV", "process_pool",
-           "close_pools_now", "register_for_exit"]
+__all__ = [
+    "POOL_ENV",
+    "AgentenvSandboxPool",
+    "PoolStats",
+    "close_pools_now",
+    "process_pool",
+    "register_for_exit",
+]
 
 
 @dataclass
@@ -120,6 +131,11 @@ class AgentenvSandboxPool:
         if self._closed:
             raise RuntimeError("agentenv sandbox pool is closed")
         await self._expire()
+        if getattr(spec, "drives", ()):
+            # A compose task: an idle microVM has no service image drives, so it
+            # cannot host one.  Always cold create (pooling such microVMs is a
+            # later optimization; see the module docstring of agentenv_env).
+            return await self._create(spec, name, sandbox_kwargs)
         if self._use_fork:
             forked = await self._acquire_by_fork(spec, name, sandbox_kwargs)
             if forked is not None:
@@ -138,6 +154,10 @@ class AgentenvSandboxPool:
             self._counts["reused"] += 1
             self._leased.add(idle)
             return idle
+        return await self._create(spec, name, sandbox_kwargs)
+
+    async def _create(self, spec: SandboxSpec, name: str,
+                      sandbox_kwargs: dict[str, object]) -> AgentenvSandbox:
         sandbox = self._factory(self._client, self._quota, name=name, template=spec.template,
                                 **sandbox_kwargs)
         self._leased.add(sandbox)  # before start: a microVM being created is deleted at exit too

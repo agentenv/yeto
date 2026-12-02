@@ -139,6 +139,50 @@ Code: `boat_client.py` (official `boat-sdk`, quota guard), `boat_sandbox.py`
 `scripts/harbor_boat_trial.py` runs Harbor trials on boat without a model
 endpoint (`oracle` scores 1, `nop` scores 0 on a solvable task).
 
+## agentenv sandbox provider (compose tasks)
+
+`provider: agentenv` runs on AgentENV firecracker microVMs. A task with
+`environment/docker-compose.yaml` is a **compose** task: it runs under native
+DinD, not the single-image path. Git facts to know before using it:
+
+- **Docker compose is DinD.** The microVM boots a guest image (inner dockerd,
+  containerd plain snapshotter) and the project runs inside it, one writable
+  image drive per service. Agents reach services by name through `main`'s
+  compose network; a target behind `127.0.0.1` / `${RLF_TARGET_HOST}` in
+  `main` is rewritten to the sandbox proxy (`{port}-{sandbox_id}.{domain}`,
+  `YETO_AGENTENV_PROXY_DOMAIN` to override the domain). The guest image is
+  named by a source fingerprint (`aenv/aenv-compose:<16 hex>`) and is built
+  once with `aenv build --image` when the gateway does not have it (`aenv` on
+  PATH).
+- **Capabilities are compose-shaped**: `docker_compose`, `dynamic_network_policy`,
+  `disable_internet`, and an allowlist of IPv4 addresses, IPv4 CIDRs and exact
+  hostnames. IPv6 and wildcard hostnames are off (the gateway rejects IPv6 CIDRs
+  and its domain rules are exact).
+- **Egress is agentenv's fields, not Harbor's sidecar.** `network_mode` maps to
+  `allowInternetAccess` / `allowOut` / `denyOut` per phase; an allowlist sends
+  IPv4 literals as `/32`, names verbatim, and always appends
+  `denyOut: ["0.0.0.0/0"]` (a domain rule needs the deny-all base). Those fields
+  are the gateway's egress policy, applied outside the guest. A DinD guest has
+  no `CAP_NET_ADMIN`, so Harbor's `docker-egress-control` sidecar does not run
+  and is not why a compose trial fails. Preflight checks the guest kernel's
+  bridge, netfilter, and free disk, which the inner dockerd needs.
+- **Limits:** at most 24 services (one image drive each, `compose_N` at
+  `/mnt/compose_N`); guest control-plane port `49983` (envd) may not be
+  published; every service image must already be resolvable (`sha256:<digest>`
+  or `aenv/<name>:<tag>`) -- build or `aenv pull --image` it first, a bare
+  `registry/name:tag` is refused. CPU/memory take the larger of the declaration
+  and the inner-docker floor (4 vCPU / 8 GiB for the daemon, plus 1 vCPU / 2 GiB
+  for each service after the first).
+- **Ingress stays public.** Proxied service ports keep AgentENV's
+  `allowPublicTraffic: true` (the create default), so an agent or verifier hits
+  `{port}-{sandbox_id}.{domain}` with no traffic token -- required for an IP
+  target the task expects to reach directly.
+- **Not pooled:** a compose microVM is always cold-created; single-image agentenv
+  tasks keep the reuse pool.
+- **FLAG:** each trial gets its own `FLAG`, passed to compose interpolation
+  through `compose_interpolation_env` (verifier and target only, never the agent
+  env). A `${FLAG:?}` in the project is thus satisfied.
+
 ## Codex + records proxy
 
 The pinned Codex build refuses `wire_api = "chat"`: it only speaks the
