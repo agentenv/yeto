@@ -205,6 +205,12 @@ def _raise_blocking(findings: Iterable[Finding]) -> None:
         raise TaskDefinitionError(bad.item, bad.message + (f" (fix: {bad.fix})" if bad.fix else ""))
 
 
+def _mark(staged: Path, task_id: str, host_key: str, digest: Any) -> None:
+    """The staged copy's marker: the images it runs (:data:`.agentenv_types.STAGED_MARKER`)."""
+    (staged / STAGED_MARKER).write_text(json.dumps({"task_id": task_id, "host": host_key, "digest": digest},
+                                                   sort_keys=True))
+
+
 def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | Path,
                     only: Sequence[str] | None = None, catalog: str | Path | Sequence[CatalogEntry] | None = None,
                     cache_root: str | Path | None = None, work_root: str | Path | None = None,
@@ -251,6 +257,9 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
             old = _host_entry(previous, host_key, e.task_id)
             if (old.get("prepared") and not old.get("error") and not old.get("infra_error")
                     and old.get("commit") == e.commit):
+                staged = Path(str(old.get("staged") or stage / e.task_id))
+                if staged.is_dir() and not (staged / STAGED_MARKER).is_file():
+                    _mark(staged, e.task_id, host_key, old.get("digest"))  # a copy staged before markers
                 with write_lock:
                     out["skipped"].append(e.task_id)
                 return
@@ -284,8 +293,7 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
             if w.error or w.infra_error:
                 logger.warning("sandbox prepare %s/%s: %s", host_key, e.task_id, w.error or w.infra_error)
             if w.ok and w.staged is not None:
-                (w.staged / STAGED_MARKER).write_text(json.dumps(
-                    {"task_id": e.task_id, "host": host_key, "digest": fields.get("digest")}, sort_keys=True))
+                _mark(w.staged, e.task_id, host_key, fields.get("digest"))
             with write_lock:
                 merge(objects, cfg.ready_key, cfg.run, host_key, e.task_id, fields)
                 if w.error:
