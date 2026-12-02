@@ -401,8 +401,11 @@ def _run_planner(planner: str, planner_file: Path, compose_path: Path, project_n
             f"{compose_path} is not a runnable sandbox Compose project: {reason}" if reason
             else f"{compose_path} is not a runnable sandbox Compose project")
     if completed.returncode != 0:
-        raise ComposeInfraError(
-            f"Compose planner failed ({completed.returncode}): {sanitize_stderr(completed.stderr)}")
+        reason = sanitize_stderr(completed.stderr)
+        if "decode planner request" in reason:
+            # AgentENV <= 0.2.5 shipped a planner that reads a JSON request on stdin.
+            reason += f"; {planner} predates the flag interface (-f/-p), install aenv-compose-plan >= 0.2.6"
+        raise ComposeInfraError(f"Compose planner failed ({completed.returncode}): {reason}")
     try:
         document = json.loads(completed.stdout or "")
     except ValueError as exc:

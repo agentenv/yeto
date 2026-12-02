@@ -95,6 +95,17 @@ def resolved_for(*, argv: Sequence[str] | None = None, spec: Mapping[str, Any] |
         return None
 
 
+def _plain(value: Any) -> Any:
+    """``value`` with every mapping a plain dict: a resolved mapping parameter is frozen
+    (``resolve`` makes it a ``MappingProxyType``, e.g. ``harness.sandbox_caps.max_sandboxes``
+    from ``HARBOR_MAX_SANDBOXES``), which the event's JSON cannot carry."""
+    if isinstance(value, Mapping):
+        return {k: _plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    return value
+
+
 def _source(entry: Any) -> dict[str, str] | None:
     src = getattr(entry, "source", None)
     if src is None:
@@ -187,7 +198,7 @@ class StatusEmitter:
             if limit is None and e.enabled:
                 limit = primary_limit(e.params, e.spec)
             extra: dict[str, Any] = {"layer": e.spec.layer, "kind": e.spec.kind, "enabled": bool(e.enabled),
-                                     "action": e.action, "params": dict(e.params), "source": _source(e)}
+                                     "action": e.action, "params": _plain(e.params), "source": _source(e)}
             if e.spec.implicit and (_source(e) or {}).get("kind") == "default":
                 extra["implicit"] = True
             if name in self.last_trip:

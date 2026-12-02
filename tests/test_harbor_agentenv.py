@@ -461,6 +461,44 @@ def test_agentenv_network_check_discovers_records_proxy_from_process_env(tmp_pat
         asyncio.run(env.start(force_build=False))
 
 
+def test_a_separate_verifier_does_not_probe_the_records_proxy(tmp_path: Path, monkeypatch):
+    """A separate verifier never calls the model; its microVM is often no-network
+    (papers-eprint-2026-2156's ``[verifier.environment]``), so the records proxy is not a
+    required sidecar there. Seen on Modal: every trial whose agent finished failed as
+    NetworkError at the verifier's start. The judge (task-server) is still probed."""
+    pytest.importorskip("harbor")
+    from yeto.rl.harness.harbor import verifier_workspace
+    from yeto.rl.harness.harbor.agentenv_network import NetworkError
+
+    monkeypatch.setenv(REACH_TRIES_ENV, "1")
+    monkeypatch.setenv("YETO_RECORDS_PROXY_PUBLIC_BASE", "http://records.invalid:9000")
+    monkeypatch.delenv("TASK_SERVER_URL", raising=False)
+    fake = FakeAgentenv(curl_exit=7)  # unreachable from the verifier microVM
+
+    async def verifier_start():
+        token = verifier_workspace._SEPARATE.set(True)
+        try:
+            env = _reach_env(tmp_path, fake)
+            await env.start(force_build=False)
+            await env.stop(delete=True)
+        finally:
+            verifier_workspace._SEPARATE.reset(token)
+
+    asyncio.run(verifier_start())
+    assert not any("curl" in c for c in fake.commands)
+    monkeypatch.setenv("TASK_SERVER_URL", "http://judge.invalid:8000")
+
+    async def judged():
+        token = verifier_workspace._SEPARATE.set(True)
+        try:
+            await _reach_env(tmp_path, fake).start(force_build=False)
+        finally:
+            verifier_workspace._SEPARATE.reset(token)
+
+    with pytest.raises(NetworkError, match="task-server"):
+        asyncio.run(judged())
+
+
 def test_agentenv_network_check_noop_without_endpoints(tmp_path: Path, monkeypatch):
     """A self-contained task (no judge/records endpoint set) skips the probe cleanly."""
     pytest.importorskip("harbor")
@@ -546,7 +584,7 @@ def test_drives_force_the_cold_route_when_cold_start_is_off(record_client):
     assert call["body"]["attachedDrives"] == [DRIVE]
     assert call["body"]["cpuCount"] == 4 and call["body"]["memoryMB"] == 8192
     warm.posted.clear()
-    warm.create(template="img:1", ttl_seconds=60, metadata=None, env=None, idempotency_key="i")
+    warm.create(template="img-1", ttl_seconds=60, metadata=None, env=None, idempotency_key="i")
     (plain,) = warm.posted
     assert plain["path"] == "/sandboxes"
     assert "attachedDrives" not in plain["body"] and "cpuCount" not in plain["body"]
@@ -754,3 +792,13 @@ def test_plain_start_refuses_a_spec_with_drives():
     with pytest.raises(AgentenvError, match="start_compose"):
         asyncio.run(_sandbox(fake, quota).start(spec))
     assert fake.created == 0 and quota._active._value == 1
+
+
+def test_an_image_reference_goes_cold_even_with_cold_start_off(record_client):
+    """``/sandboxes`` takes only a template alias; an aenv/ or sha256: image is a cold start."""
+    warm = type(record_client)()
+    warm._cold = False
+    for image in ("aenv/arvo-1:vul", "sha256:" + "a" * 64):
+        warm.create(template=image, ttl_seconds=60, metadata=None, env=None, idempotency_key="i")
+    assert [(c["path"], c["body"]["image"]) for c in warm.posted] == [
+        ("/sandboxes-cold", "aenv/arvo-1:vul"), ("/sandboxes-cold", "sha256:" + "a" * 64)]

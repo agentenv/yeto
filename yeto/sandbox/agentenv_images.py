@@ -1,0 +1,571 @@
+"""Which images a task runs, where each comes from, and the name it is published under.
+
+Used by ``yeto sandbox prepare`` on an AgentENV gateway, before anything is
+published:
+
+* :func:`discover` reads the task as authored -- ``task.toml``, the
+  ``environment/`` compose project and a separate verifier's ``tests/`` project,
+  Dockerfiles, and the image manifests a task repository ships -- and says, per
+  ``(scope, service)``, which of the four source kinds the image has.  A service
+  whose image cannot be traced to a source is a finding (standard item A5).
+* :func:`restore_archive` rejoins an archive's parts, checks them against their
+  manifest and ``docker load``\\ s them (item A6).
+* :func:`publish_name` is the ``aenv/...`` reference an image is published under.
+
+Image manifests
+---------------
+
+Looked up, in this order, in the task's ``environment/``, its ``tests/``, the
+task directory, and the repository's ``environment/`` (``repo_root``; a catalog
+task may live at ``tasks/<id>`` of a repository that ships its images at the
+root), each with its immediate subdirectories.  The first manifest naming an
+image wins.  Three forms:
+
+``image-archive.json`` (the form a new task should ship)::
+
+    {"schema": "yeto-image-archive/1",
+     "archive": "images.tar.gz",                  # parts are images.tar.gz.part-*
+     "parts": ["images.tar.gz.part-00", ...],     # optional; default: every part, sorted
+     "sha256": "<64 hex>",                        # of the joined archive
+     "images": ["yetalabs/785:20261129", ...]}    # name:tag of every image inside
+
+``manifest.md`` with an image list (task 785: an archive in parts, with a
+``sha256sum`` file ``<archive>.sha256`` beside it)::
+
+    image:tag list:
+      yetalabs/785:20261129  digest sha256:...  (task root)
+      ...
+    registry: none
+    stream sha256: <64 hex>          # optional when <archive>.sha256 is there
+    parts: 2                         # optional; must match the parts present
+
+``manifest.md`` with a field table (the paper tasks: one directory per image,
+the image itself on a registry under another name)::
+
+    | name:tag | `rlfactory-target:papers-...` |
+    | registry | `yetalab/papers-2156:target-...` (private; ...) |
+    | registry digest | `sha256:...` |
+
+which maps the task's local name to ``<registry>@<registry digest>``.  When
+``<dir>/image.tar`` is present and listed in the parent's
+``image-archives.sha256``, that file is the image's (one-part) archive instead.
+
+An archive is restored by joining its parts in order and ``docker load``-ing
+the result.  Parts with no manifest naming their images are a finding (A6).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import subprocess
+import tomllib
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any
+
+from yeto.rl.harness.harbor.agentenv_compose import (
+    HARBOR_SERVICES,
+    MAIN_SERVICE,
+    RESOLVABLE_IMAGE_RE,
+)
+from yeto.sandbox.agentenv_types import (
+    ARCHIVE,
+    BUILD,
+    DOCKERFILE,
+    REGISTRY,
+    REPO_ENVIRONMENT,
+    ArchiveSpec,
+    Finding,
+    ImageNeed,
+    TaskDefinitionError,
+    WarmupInfraError,
+)
+
+ENVIRONMENT, TESTS = "environment", "tests"
+SCOPES = (ENVIRONMENT, TESTS)
+
+# Harbor's file name first; ``.yml`` is the legacy spelling some tasks still use.
+COMPOSE_NAMES = ("docker-compose.yaml", "docker-compose.yml")
+ARCHIVE_MANIFEST = "image-archive.json"
+ARCHIVE_SCHEMA = "yeto-image-archive/1"
+LEGACY_MANIFEST = "manifest.md"
+ARCHIVE_SUMS = "image-archives.sha256"
+SINGLE_ARCHIVE = "image.tar"
+PART_MARK = ".part-"
+# Where ``fetch_task`` exports the repository root's ``environment/`` beside a
+# task that lives in a subdirectory (``yeto.sandbox.catalog.REPO_ENVIRONMENT``).
+
+# What the gateway accepts for a published image (``src/types/image_tag.rs`` of
+# AgentENV): ``aenv/<name>:<tag>``, the name lowercase alphanumerics joined by
+# single ``.``/``_``/``-`` and at most 128 characters, no ``/``.
+NAME_MAX = 128
+DIGEST_CHARS = 12
+_HASH_CHARS = 8
+
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_LEGACY_IMAGE_RE = re.compile(r"^\s+(\S+:\S+)\s+digest\s+sha256:[0-9a-f]{64}\b")
+_LEGACY_SHA_RE = re.compile(r"^\s*stream sha256:\s*([0-9a-fA-F]{64})\s*$", re.MULTILINE)
+_LEGACY_PARTS_RE = re.compile(r"^\s*parts:\s*(\d+)\s*$", re.MULTILINE)
+_TABLE_ROW_RE = re.compile(r"^\|\s*([^|]+?)\s*\|\s*`([^`]+)`")
+_LOADED_RE = re.compile(r"^Loaded image:\s*(\S+)\s*$", re.MULTILINE)
+# ``${VAR:-default}`` / ``${VAR-default}``: the default is the image the task
+# runs whenever nobody exports VAR, which a warm-up never does.
+_DEFAULTED_RE = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*:?-([^}]*)\}$")
+
+Runner = Callable[..., subprocess.CompletedProcess]
+
+
+# -- naming --------------------------------------------------------------------
+
+
+def _component(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+
+
+def publish_name(task_id: str, scope: str, service: str, digest: str) -> str:
+    """``aenv/<task>-<service>:<digest12>`` (a separate verifier's: ``<task>-tests-<service>``).
+
+    ``aenv build --image --name`` takes ``NAME[:TAG]``, so the source digest is
+    the tag and one name owns every content version of a service.  Task id and
+    service are lowercased with every other run of characters made one ``-``;
+    when that changed anything, or the name exceeds the gateway's 128
+    characters (then cut), an 8-hex hash of the raw triple is appended, so two
+    spellings that fold to the same text still get different names.  The
+    digest (``sha256:<hex>`` or bare hex) must have at least 12 hex digits.
+    """
+    if scope not in SCOPES:
+        raise ValueError(f"publish_name: scope must be one of {SCOPES}, not {scope!r}")
+    hex_digest = digest.split(":", 1)[1] if ":" in digest else digest
+    hex_digest = hex_digest.lower()
+    if len(hex_digest) < DIGEST_CHARS or not re.fullmatch(r"[0-9a-f]+", hex_digest):
+        raise ValueError(f"publish_name: {digest!r} is not a digest of at least {DIGEST_CHARS} hex digits")
+    parts = [task_id] + ([TESTS] if scope == TESTS else []) + [service]
+    folded = [_component(part) for part in parts]
+    if not all(folded):
+        raise ValueError(f"publish_name: task id {task_id!r} and service {service!r} need a letter or digit")
+    name = "-".join(folded)
+    lossy = any(fold != part for fold, part in zip(folded, parts))
+    if lossy or len(name) > NAME_MAX:
+        tail = hashlib.sha256(f"{task_id}\0{scope}\0{service}".encode()).hexdigest()[:_HASH_CHARS]
+        name = f"{name[:NAME_MAX - _HASH_CHARS - 1].rstrip('-')}-{tail}"
+    return f"aenv/{name}:{hex_digest[:DIGEST_CHARS]}"
+
+
+# -- archives ------------------------------------------------------------------
+
+
+def _parts_of(directory: Path, archive: str) -> list[Path]:
+    return sorted(directory.glob(f"{_glob_escape(archive)}{PART_MARK}*"))
+
+
+def _glob_escape(text: str) -> str:
+    return re.sub(r"([*?\[])", r"[\1]", text)
+
+
+def _bare_sha(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    return text.split(":", 1)[1] if text.startswith("sha256:") else text
+
+
+def _read_json_manifest(directory: Path) -> ArchiveSpec:
+    path = directory / ARCHIVE_MANIFEST
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise TaskDefinitionError("A6", f"{path.name}: cannot read the archive manifest: {exc}") from None
+    if not isinstance(document, dict) or document.get("schema") != ARCHIVE_SCHEMA:
+        raise TaskDefinitionError("A6", f"{path.name}: schema must be {ARCHIVE_SCHEMA!r}")
+    archive = str(document.get("archive") or "")
+    if not archive or "/" in archive:
+        raise TaskDefinitionError("A6", f"{path.name}: 'archive' must name the archive file")
+    if document.get("parts") is not None:
+        names = document["parts"]
+        if not isinstance(names, list) or not names or not all(isinstance(n, str) and "/" not in n for n in names):
+            raise TaskDefinitionError("A6", f"{path.name}: 'parts' must list part file names")
+        parts = [directory / name for name in names]
+    else:
+        parts = _parts_of(directory, archive)
+    images = document.get("images")
+    if not isinstance(images, list) or not images or not all(isinstance(i, str) and i for i in images):
+        raise TaskDefinitionError("A6", f"{path.name}: 'images' must list the name:tag of every image inside")
+    return _checked_spec(path, parts, _bare_sha(document.get("sha256")), images)
+
+
+def _read_legacy_manifest(directory: Path) -> ArchiveSpec:
+    path = directory / LEGACY_MANIFEST
+    text = path.read_text(encoding="utf-8", errors="replace")
+    images = [m.group(1) for line in text.splitlines() if (m := _LEGACY_IMAGE_RE.match(line))]
+    if not images:
+        raise TaskDefinitionError("A6", f"{path.name}: lists no '<name:tag>  digest sha256:...' image lines")
+    sha = ""
+    match = _LEGACY_SHA_RE.search(text)
+    if match:
+        sha = match.group(1).lower()
+    archive = ""
+    for sums in sorted(directory.glob("*.sha256")):
+        fields = sums.read_text(encoding="utf-8", errors="replace").split()
+        if len(fields) >= 2 and _SHA256_RE.match(fields[0].lower()):
+            archive = fields[1].lstrip("*")
+            if sha and sha != fields[0].lower():
+                raise TaskDefinitionError("A6", f"{path.name} and {sums.name} disagree on the archive sha256")
+            sha = sha or fields[0].lower()
+            break
+    if not archive:
+        stems = {p.name.split(PART_MARK, 1)[0] for p in directory.glob(f"*{PART_MARK}*")}
+        if len(stems) != 1:
+            raise TaskDefinitionError("A6", f"{path.name}: cannot tell which parts form the archive")
+        archive = stems.pop()
+    parts = _parts_of(directory, archive)
+    count = _LEGACY_PARTS_RE.search(text)
+    if count and int(count.group(1)) != len(parts):
+        raise TaskDefinitionError(
+            "A6", f"{path.name} declares {count.group(1)} parts of {archive}, {len(parts)} are present")
+    return _checked_spec(path, parts, sha, images)
+
+
+def _checked_spec(manifest: Path, parts: list[Path], sha: str, images: list[str]) -> ArchiveSpec:
+    if not _SHA256_RE.match(sha):
+        raise TaskDefinitionError("A6", f"{manifest.name}: no sha256 of the joined archive")
+    if not parts:
+        raise TaskDefinitionError("A6", f"{manifest.name}: no archive parts beside it")
+    missing = [part.name for part in parts if not part.is_file()]
+    if missing:
+        raise TaskDefinitionError("A6", f"{manifest.name}: missing archive parts {missing}")
+    return ArchiveSpec(parts=tuple(parts), sha256=sha, images=tuple(images))
+
+
+def _table_fields(text: str) -> dict[str, str]:
+    """``{field: first backquoted value}`` of a markdown field table."""
+    fields: dict[str, str] = {}
+    for line in text.splitlines():
+        match = _TABLE_ROW_RE.match(line.strip())
+        if match:
+            fields.setdefault(match.group(1).strip().lower(), match.group(2).strip())
+    return fields
+
+
+def _listed_sums(path: Path) -> dict[str, str]:
+    """``{relative file: sha256}`` of a ``sha256sum`` file; empty when unreadable."""
+    sums: dict[str, str] = {}
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return sums
+    for line in lines:
+        fields = line.split(None, 1)
+        if len(fields) == 2 and _SHA256_RE.match(fields[0].lower()):
+            sums[fields[1].strip().lstrip("*")] = fields[0].lower()
+    return sums
+
+
+def read_image_manifest(directory: Path) -> tuple[ArchiveSpec | None, dict[str, str]]:
+    """``(archive, {local name: registry ref})`` that ``directory`` ships; ``(None, {})`` for none.
+
+    A manifest that cannot be read, or parts no manifest names, raise
+    ``TaskDefinitionError("A6", ...)``.
+    """
+    has_parts = any(directory.glob(f"*{PART_MARK}*"))
+    if (directory / ARCHIVE_MANIFEST).is_file():
+        return _read_json_manifest(directory), {}
+    legacy = directory / LEGACY_MANIFEST
+    text = legacy.read_text(encoding="utf-8", errors="replace") if legacy.is_file() else ""
+    if "image:tag list:" in text:
+        return _read_legacy_manifest(directory), {}
+    fields = _table_fields(text)
+    if fields.get("name:tag"):
+        name = fields["name:tag"]
+        archive = directory / SINGLE_ARCHIVE
+        listed = _listed_sums(directory.parent / ARCHIVE_SUMS).get(f"{directory.name}/{SINGLE_ARCHIVE}")
+        if archive.is_file() and listed:
+            return ArchiveSpec(parts=(archive,), sha256=listed, images=(name,)), {}
+        registry = fields.get("registry", "").split()[0] if fields.get("registry") else ""
+        if registry and registry.lower() != "none":
+            digest = _bare_sha(fields.get("registry digest"))
+            pinned = f"{registry}@sha256:{digest}" if _SHA256_RE.match(digest) and "@" not in registry else registry
+            return None, {name: pinned}
+        if has_parts:
+            raise TaskDefinitionError("A6", f"{directory.name}/{LEGACY_MANIFEST}: names no archive or registry")
+        return None, {}
+    if has_parts:
+        raise TaskDefinitionError(
+            "A6", f"{directory.name}/ has image archive parts but no {ARCHIVE_MANIFEST} listing "
+                  "the images inside, the parts and the archive sha256")
+    return None, {}
+
+
+def read_archive_manifest(directory: Path) -> ArchiveSpec | None:
+    """The archive shipped in ``directory`` (see :func:`read_image_manifest`)."""
+    return read_image_manifest(directory)[0]
+
+
+def restore_archive(spec: ArchiveSpec, workdir: Path, *, docker: Runner = subprocess.run) -> list[str]:
+    """Join ``spec``'s parts, check their sha256 and ``docker load`` them; the loaded ``name:tag``\\ s.
+
+    A missing part or manifest field, a checksum mismatch, or a load that does
+    not yield exactly the declared images is the task's fault (A6); a docker
+    that cannot run or fails is infrastructure.  The joined file is removed.
+    """
+    if not spec.parts or not _SHA256_RE.match(_bare_sha(spec.sha256)) or not spec.images:
+        raise TaskDefinitionError("A6", "image archive manifest is missing its parts, sha256 or images")
+    missing = [str(part) for part in spec.parts if not Path(part).is_file()]
+    if missing:
+        raise TaskDefinitionError("A6", f"image archive parts are missing: {missing}")
+    workdir.mkdir(parents=True, exist_ok=True)
+    joined = workdir / f"{Path(spec.parts[0]).name.split(PART_MARK, 1)[0]}.joined"
+    try:
+        digest = hashlib.sha256()
+        with open(joined, "wb") as out:
+            for part in spec.parts:
+                with open(part, "rb") as handle:
+                    while chunk := handle.read(1 << 20):
+                        digest.update(chunk)
+                        out.write(chunk)
+        actual = digest.hexdigest()
+        if actual != _bare_sha(spec.sha256):
+            raise TaskDefinitionError(
+                "A6", f"image archive sha256 mismatch: manifest {_bare_sha(spec.sha256)}, parts join to {actual}")
+        try:
+            done = docker(["docker", "load", "-i", str(joined)], capture_output=True, text=True)
+        except OSError as exc:
+            raise WarmupInfraError(f"docker load: {exc}") from None
+        if done.returncode != 0:
+            raise WarmupInfraError(f"docker load failed ({done.returncode}): {(done.stderr or '').strip()[-500:]}")
+        loaded = list(dict.fromkeys(_LOADED_RE.findall(done.stdout or "")))
+        if {_canonical(ref) for ref in loaded} != {_canonical(ref) for ref in spec.images}:
+            raise TaskDefinitionError(
+                "A6", f"the archive loads {sorted(loaded)}, its manifest declares {sorted(spec.images)}")
+        return loaded
+    finally:
+        joined.unlink(missing_ok=True)
+
+
+# -- discovery -----------------------------------------------------------------
+
+
+def _canonical(ref: str) -> str:
+    """``ref`` the way Docker resolves it, so ``python`` and ``docker.io/library/python:latest`` meet."""
+    name, at, pinned = ref.partition("@")
+    first, slash, _rest = name.partition("/")
+    if not (slash and ("." in first or ":" in first or first == "localhost")):
+        name = f"docker.io/{name}" if slash else f"docker.io/library/{name}"
+    if not at and ":" not in name.rsplit("/", 1)[-1]:
+        name += ":latest"
+    return name + at + pinned
+
+
+def _load_toml(task_dir: Path) -> tuple[dict[str, Any], Finding | None]:
+    try:
+        with open(task_dir / "task.toml", "rb") as handle:
+            return tomllib.load(handle), None
+    except FileNotFoundError:
+        return {}, Finding("A1", "error", "task.toml is missing", "Add task.toml at the task root.")
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        return {}, Finding("A2", "error", f"task.toml cannot be parsed: {exc}", "Fix the TOML syntax.")
+
+
+def _table(document: Mapping[str, Any], *path: str) -> dict[str, Any]:
+    node: Any = document
+    for key in path:
+        node = node.get(key) if isinstance(node, Mapping) else None
+    return node if isinstance(node, dict) else {}
+
+
+def _compose_file(directory: Path) -> Path | None:
+    return next((directory / n for n in COMPOSE_NAMES if (directory / n).is_file()), None)
+
+
+def _inside(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+    except ValueError:
+        return False
+    return True
+
+
+class _Collector:
+    def __init__(self, task_dir: Path, archived: Mapping[str, ArchiveSpec], aliases: Mapping[str, str]) -> None:
+        self.task_dir = task_dir
+        self.archived = archived
+        self.aliases = aliases
+        self.needs: list[ImageNeed] = []
+        self.findings: list[Finding] = []
+
+    def fail(self, item: str, message: str, fix: str) -> None:
+        self.findings.append(Finding(item, "error", message, fix))
+
+    def image(self, scope: str, service: str, image: Any, compose_file: Path | None, where: str) -> None:
+        """One declared image reference (see :func:`discover` for the order)."""
+        ref = str(image).strip()
+        defaulted = _DEFAULTED_RE.match(ref)
+        if defaulted:
+            ref = defaulted.group(1).strip()
+        if not ref or "$" in ref:
+            self.fail("A5", f"{where}: image {str(image)!r} depends on a variable with no default",
+                      "Write the image reference out, or give the variable a default (${VAR:-image:tag}).")
+            return
+        if RESOLVABLE_IMAGE_RE.match(ref):
+            self.needs.append(ImageNeed(scope, service, REGISTRY, ref=ref, compose_file=compose_file))
+            return
+        canonical = _canonical(ref)
+        spec = self.archived.get(canonical)
+        if spec is not None:
+            self.needs.append(ImageNeed(scope, service, ARCHIVE, ref=ref, archive=spec, compose_file=compose_file))
+            return
+        ref = self.aliases.get(canonical, ref)
+        self.needs.append(ImageNeed(scope, service, REGISTRY, ref=ref, compose_file=compose_file))
+
+    def build(self, scope: str, service: str, build: Any, image: Any, compose_file: Path) -> None:
+        context = build.get("context", ".") if isinstance(build, dict) else build
+        if not isinstance(context, str) or "://" in context or context.startswith("git@"):
+            self.fail("A5", f"{compose_file.name}: services.{service}.build context {context!r} is not a "
+                            "directory in the repository", "Point build.context at a directory of the task.")
+            return
+        directory = (compose_file.parent / context)
+        if not _inside(directory, self.task_dir) or not directory.is_dir():
+            self.fail("A5", f"{compose_file.name}: services.{service}.build context {context!r} is not a "
+                            "directory inside the task", "Move the build context into the task directory.")
+            return
+        ref = str(image) if isinstance(image, str) and image else None
+        self.needs.append(ImageNeed(scope, service, BUILD, ref=ref, context=directory, compose_file=compose_file))
+
+    def main_fallback(self, scope: str, declared: Any, directory: Path, where: str) -> None:
+        """Main without a compose image: the task.toml image, else ``<directory>/Dockerfile``."""
+        if declared:
+            self.image(scope, MAIN_SERVICE, declared, None, where)
+        elif (directory / "Dockerfile").is_file():
+            self.needs.append(ImageNeed(scope, MAIN_SERVICE, DOCKERFILE, context=directory))
+        else:
+            self.fail("A5", f"{scope}: main has no image: no {where}, no compose image and no "
+                            f"{directory.name}/Dockerfile",
+                      f"Set {where} or add {directory.name}/Dockerfile.")
+
+    def compose(self, scope: str, compose_file: Path, declared: Any, toml_where: str) -> None:
+        import yaml
+
+        try:
+            document = yaml.safe_load(compose_file.read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError) as exc:
+            self.fail("A4", f"{compose_file.name}: cannot be parsed: {exc}", "Fix the YAML syntax.")
+            return
+        services = document.get("services") if isinstance(document, dict) else None
+        if not isinstance(services, dict):
+            self.fail("A4", f"{scope}/{compose_file.name}: has no services mapping", "Declare services:.")
+            return
+        if MAIN_SERVICE not in services:
+            services = {MAIN_SERVICE: {}, **services}  # Harbor's overlay defines main
+        for name, service in services.items():
+            name = str(name)
+            if name in HARBOR_SERVICES:
+                continue  # dropped before planning; AgentENV does its job itself
+            service = service if isinstance(service, dict) else {}
+            where = f"{scope}/{compose_file.name}: services.{name}"
+            if service.get("build") is not None:
+                self.build(scope, name, service["build"], service.get("image"), compose_file)
+            elif service.get("image"):
+                self.image(scope, name, service["image"], compose_file, where)
+            elif name == MAIN_SERVICE:
+                self.main_fallback(scope, declared, compose_file.parent, toml_where)
+            else:
+                self.fail("A5", f"{where} has neither image nor build",
+                          f"Give services.{name} an image reference or a build context in the task.")
+
+
+def _manifest_dirs(task_dir: Path, repo_root: Path | None) -> list[Path]:
+    roots = [task_dir / ENVIRONMENT, task_dir / TESTS, task_dir]
+    roots.append(Path(repo_root) / ENVIRONMENT if repo_root is not None else task_dir / REPO_ENVIRONMENT)
+    seen: set[Path] = set()
+    ordered: list[Path] = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        # The task directory's own subdirectories are the task (solution/, app/ ...).
+        children = [] if root == task_dir else sorted(c for c in root.iterdir() if c.is_dir())
+        for directory in (root, *children):
+            key = directory.resolve()
+            if key not in seen:
+                seen.add(key)
+                ordered.append(directory)
+    return ordered
+
+
+def _sources(task_dir: Path, repo_root: Path | None) -> tuple[dict[str, ArchiveSpec], dict[str, str], list[Finding]]:
+    """``(archived, aliases, findings)``: canonical name -> archive / registry ref."""
+    archived: dict[str, ArchiveSpec] = {}
+    aliases: dict[str, str] = {}
+    findings: list[Finding] = []
+    for directory in _manifest_dirs(task_dir, repo_root):
+        try:
+            spec, mapped = read_image_manifest(directory)
+        except TaskDefinitionError as exc:
+            findings.append(Finding("A6", "error", exc.detail,
+                                    f"Ship {ARCHIVE_MANIFEST} (schema {ARCHIVE_SCHEMA}) beside the parts."))
+            continue
+        for image in spec.images if spec is not None else ():
+            archived.setdefault(_canonical(image), spec)
+        for name, ref in mapped.items():
+            aliases.setdefault(_canonical(name), ref)
+    return archived, aliases, findings
+
+
+def is_prepublished(need: ImageNeed) -> bool:
+    """The task already names an AgentENV image (``aenv/...`` / ``sha256:...``): nothing to
+    publish, the gateway only has to have it."""
+    return need.kind == REGISTRY and bool(need.ref) and bool(RESOLVABLE_IMAGE_RE.match(need.ref or ""))
+
+
+def discover(task_dir: Path, *, repo_root: Path | None = None) -> tuple[list[ImageNeed], list[Finding]]:
+    """Every image ``task_dir`` runs, one :class:`ImageNeed` per ``(scope, service)``, and the findings.
+
+    ``environment`` is the agent's project (``[environment].docker_image``,
+    ``environment/docker-compose.yaml``, ``environment/Dockerfile``); ``tests``
+    exists for a separate verifier (``[verifier].environment_mode = "separate"``)
+    that declares its own image, ``tests/docker-compose.yaml`` or
+    ``tests/Dockerfile`` -- otherwise Harbor runs it from the agent's image.  A
+    declared image wins over a Dockerfile beside it (Harbor does not build then).
+
+    A declared reference becomes, in this order: a pre-published ``registry``
+    need when it is already an AgentENV reference (see :func:`is_prepublished`);
+    an ``archive`` need when an archive in the task or repository carries it
+    (it may not be pullable at all: ``registry: none``); a ``registry`` need on
+    the registry reference an image manifest maps the local name to; else a
+    ``registry`` need on the reference itself.  ``repo_root`` is the checkout
+    the task directory lives in (its ``environment/`` is searched for
+    manifests); without it, ``<task>/.repo-environment`` is.  The
+    same image used by two services yields two needs; the publisher shares
+    the work.
+    """
+    task_dir = Path(task_dir)
+    document, broken = _load_toml(task_dir)
+    if broken is not None:
+        return [], [broken]
+    archived, aliases, findings = _sources(task_dir, repo_root)
+    collector = _Collector(task_dir, archived, aliases)
+    collector.findings.extend(findings)
+
+    stray = _compose_file(task_dir)
+    if stray is not None:
+        collector.findings.append(Finding(
+            "A3", "warning", f"{stray.name} at the task root is ignored: Harbor reads "
+                             f"environment/{COMPOSE_NAMES[0]} (and tests/ for a separate verifier)",
+            "Delete it, or move it to environment/."))
+
+    declared = _table(document, "environment").get("docker_image")
+    environment_dir = task_dir / ENVIRONMENT
+    compose = _compose_file(environment_dir)
+    if compose is not None:
+        collector.compose(ENVIRONMENT, compose, declared, "[environment].docker_image")
+    else:
+        collector.main_fallback(ENVIRONMENT, declared, environment_dir, "[environment].docker_image")
+
+    if _table(document, "verifier").get("environment_mode") == "separate":
+        tests_dir = task_dir / TESTS
+        verifier_image = _table(document, "verifier", "environment").get("docker_image")
+        compose = _compose_file(tests_dir)
+        where = "[verifier.environment].docker_image"
+        if compose is not None:
+            collector.compose(TESTS, compose, verifier_image, where)
+        elif verifier_image or (tests_dir / "Dockerfile").is_file():
+            collector.main_fallback(TESTS, verifier_image, tests_dir, where)
+    return collector.needs, collector.findings

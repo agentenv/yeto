@@ -28,6 +28,19 @@ asks before a claim pass:
 * ``sweep_shard(shard)``: remove every container of a predecessor shard this
   sampler continues (:func:`.trial_labels.sweep_shard`).
 
+AgentENV gateway (``agentic.envs.agentenv_gateways``, :mod:`.agentenv_ops`): the
+sampler names it in ``YETO_SANDBOX_HOST`` (``agentenv:<name>`` or the bare name),
+or it is the only gateway and the provider is ``agentenv``. The view then reads
+the manifest under host key ``agentenv:<name>`` and passes only the tasks
+``ready_for_dispatch`` there (prepared, validated passed at the current digest);
+a task whose validation failed there is settled ``dropped``, and a task whose
+staged copy under ``HARBOR_TASKS_DIR`` carries no ``prepare`` marker for these
+images is held back. The room is the gateway entry's ``max_sandboxes`` (or unknown),
+counted per sampler (the gateway has no shared count; samplers sharing a gateway
+split its capacity between their entries): no docker probe. The manifest must be
+readable when the gate is built (the sampler start fails otherwise). Docker hosts
+are unchanged.
+
 The manifest is read from the sampler's own store, or from the store the spec
 names in ``sandbox_store`` (:func:`spec_sandbox_store`): the pools of an island
 fleet write ``<run store>/trainer<k>`` while ``yeto sandbox prepare`` writes the
@@ -37,14 +50,17 @@ manifest once in the run store, so the fleet compile names the run store there
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import time
 from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import Any
 
+from .agentenv_types import GATEWAY_HOST_PREFIX, STAGED_MARKER, gateway_host_key
 from .docker import DockerError, DockerHost
-from .envs import EnvsConfig, HostConfig, parse_envs
+from .envs import EnvsConfig, EnvsError, HostConfig, parse_envs
 from .ready import ReadyView, read_manifest
 from .trial_labels import OWNER_KEYS, RUN_KEY, Owner, owner_from_env, sweep_shard, sweep_stale
 
@@ -54,6 +70,9 @@ HOST_ENV = "YETO_SANDBOX_HOST"
 DEFAULT_TTL_S = 15.0
 # how long a claimed sandbox counts as in flight while its container has not appeared
 DEFAULT_START_GRACE_S = 300.0
+# check_docker on an AgentENV gateway: control-plane reads before the start fails
+GATEWAY_PROBE_ATTEMPTS = 3
+GATEWAY_PROBE_PAUSE_S = 2.0
 #: Sampler spec key: the store holding the readiness manifest when it is not the
 #: sampler's own (a store path or URI; module doc). Only the manifest read moves there.
 SANDBOX_STORE_KEY = "sandbox_store"
@@ -70,13 +89,70 @@ def spec_sandbox_store(spec: Mapping[str, Any]) -> str | None:
     return value.strip()
 
 
+def ready_rule() -> Callable[..., bool]:
+    """The dispatch rule of a gateway's tasks (:func:`.ready.ready_for_dispatch`)."""
+    from .ready import ready_for_dispatch  # noqa: PLC0415
+
+    return ready_for_dispatch
+
+
+class GatewayView:
+    """:class:`.ready.ReadyView`'s interface for a sampler on an AgentENV gateway: a task is
+    ``ready`` when ``ready_for_dispatch`` passes it under ``host`` (``agentenv:<name>``),
+    ``failed`` when its validation there failed, else ``pending``. Other hosts of the
+    manifest do not count."""
+
+    def __init__(self, doc: Mapping[str, Any] | None, host: str,
+                 ready: Callable[..., bool] | None = None, tasks_dir: str | os.PathLike[str] | None = None) -> None:
+        self.doc, self.host = doc, host
+        self._ready = ready or ready_rule()
+        # the sampler's staged copies (HARBOR_TASKS_DIR): a task whose copy prepare did not
+        # write for these images (no marker, other digest) is not dispensed
+        self.tasks_dir = None if tasks_dir is None else Path(tasks_dir)
+        self._cache: dict[str, tuple[str, str | None, bool]] = {}
+
+    def classify(self, task_id: str | None) -> tuple[str, str | None, bool]:
+        if task_id is None or self.doc is None:
+            return "pending", None, False
+        hit = self._cache.get(task_id)
+        if hit is not None:
+            return hit
+        entry = ((((self.doc.get("tasks") or {}).get(task_id) or {}).get("hosts") or {}).get(self.host) or {})
+        v = entry.get("validation") or {}
+        result: tuple[str, str | None, bool]
+        if v.get("passed") is False and (v.get("digest") is None or v.get("digest") == entry.get("digest")):
+            result = ("failed", f"validate_failed: {self.host}:{v.get('reason') or 'failed'}", False)
+        elif self._ready(self.doc, self.host, task_id, staged_digest=self._staged_digest(task_id)):
+            result = ("ready", None, True)
+        else:
+            result = ("pending", None, False)
+        self._cache[task_id] = result
+        return result
+
+    def _staged_digest(self, task_id: str) -> str | None:
+        if self.tasks_dir is None:
+            return None
+        try:
+            marker = json.loads((self.tasks_dir / task_id / STAGED_MARKER).read_text())
+        except (OSError, ValueError):
+            return ""  # never prepared here: matches no digest
+        if not isinstance(marker, Mapping) or marker.get("host") != self.host:
+            return ""
+        return str(marker.get("digest") or "")
+
+
 class SandboxGate:
     def __init__(self, objects: Any, cfg: EnvsConfig, *, host: HostConfig | None, group_size: int,
                  provider: str | None = None, docker: DockerHost | None = None,
                  limits: Any = None, ttl_s: float = DEFAULT_TTL_S,
                  clock: Callable[[], float] = time.monotonic, owner: Owner | None = None,
-                 start_grace_s: float = DEFAULT_START_GRACE_S) -> None:
+                 start_grace_s: float = DEFAULT_START_GRACE_S, gateway: Any = None,
+                 gateway_probe: Callable[[], Any] | None = None,
+                 environ: Mapping[str, str] | None = None) -> None:
         self.objects, self.cfg, self.host = objects, cfg, host
+        self.gateway = gateway  # an AgentENV gateway entry: host is None, no docker
+        self.gateway_probe = gateway_probe  # check_docker's gateway call (None: the process client)
+        self.environ = environ  # the sampler's environment (None: os.environ)
         self.group_size = max(1, int(group_size))
         self.provider = provider
         self.docker = docker
@@ -93,14 +169,19 @@ class SandboxGate:
 
     @property
     def host_name(self) -> str | None:
+        if self.gateway is not None:
+            return gateway_host_key(self.gateway.name)
         return None if self.host is None else self.host.name
 
-    def view(self) -> ReadyView:
+    def view(self) -> ReadyView | GatewayView:
         try:
             doc = read_manifest(self.objects, self.cfg.ready_key)
         except Exception as error:  # noqa: BLE001 - an unreadable manifest dispenses nothing this scan
             logger.warning("sandbox gate: manifest read failed: %r", error)
             doc = None
+        if self.gateway is not None:
+            env = os.environ if self.environ is None else self.environ
+            return GatewayView(doc, gateway_host_key(self.gateway.name), tasks_dir=env.get("HARBOR_TASKS_DIR"))
         return ReadyView(doc, host=self.host_name, require_validation=self.cfg.require_validation,
                          affinity=self.cfg.affinity)
 
@@ -116,6 +197,9 @@ class SandboxGate:
         return None if slots is None else max(0, slots.limit - slots.held)
 
     def _host_free(self) -> int | None:
+        if self.gateway is not None:  # no probe of the gateway: its cap, or unknown
+            cap = getattr(self.gateway, "max_sandboxes", None)
+            return None if cap is None else int(cap)
         if self.host is None or self.host.max_sandboxes is None or self.docker is None:
             return None
         now = self.clock()
@@ -195,6 +279,9 @@ class SandboxGate:
         """``docker info`` on the sampler's host once, at sampler start; raise :class:`DockerError`
         with what to fix when it fails. Later probes only warn and count the room as 0, so an
         unreachable daemon would otherwise leave the pool waiting for capacity forever."""
+        if self.gateway is not None:
+            self._check_gateway()
+            return
         if self.docker is None or self.host is None:
             return
         try:
@@ -205,6 +292,38 @@ class SandboxGate:
                 f"sampler ({error}); check that `DOCKER_HOST={self.host.docker_host} docker info` works here "
                 "(for ssh://: the key, known_hosts and user of agentic.setup.sandbox, ssh BatchMode), "
                 "or fix agentic.envs.hosts[].docker_host") from error
+
+    def _check_gateway(self) -> None:
+        """The AgentENV gateway's control plane once, at sampler start (``GET /sandboxes`` with
+        the key): with the gateway down every trial fails as infrastructure within seconds and
+        the dispenser settles each task ``exhausted`` (measured: three tasks in 18 s), so an
+        unreachable gateway fails the start instead. Only when ``AGENTENV_API_URL`` (or
+        ``E2B_API_URL``) names the gateway in this process; ``gateway_probe`` replaces the call."""
+        env = os.environ if self.environ is None else self.environ
+        url = str(env.get("AGENTENV_API_URL") or env.get("E2B_API_URL") or "").strip()
+        if not url and self.gateway_probe is None:
+            return
+        probe = self.gateway_probe
+        if probe is None:
+            from yeto.rl.harness.harbor.agentenv_client import process_client  # noqa: PLC0415
+            from yeto.rl.harness.harbor.agentenv_labels import RUN_KEY as AGENTENV_RUN_KEY  # noqa: PLC0415
+
+            def probe() -> Any:
+                return process_client().list_sandboxes({AGENTENV_RUN_KEY: "yeto-gate-probe"})
+
+        error: BaseException | None = None
+        for attempt in range(GATEWAY_PROBE_ATTEMPTS):
+            try:
+                probe()
+                return
+            except Exception as exc:  # noqa: BLE001 - re-raised with the fix
+                error = exc
+                if attempt + 1 < GATEWAY_PROBE_ATTEMPTS:
+                    time.sleep(GATEWAY_PROBE_PAUSE_S * (2 ** attempt))
+        raise EnvsError(
+            f"AgentENV gateway {self.gateway.name}: the control plane at {url or '(probe)'} does not answer "
+            f"this sampler ({type(error).__name__}: {str(error)[:200]}); check AGENTENV_API_URL and "
+            "AGENTENV_API_KEY here, or wait for the gateway before starting the sampler") from error
 
     def free_groups(self) -> int | None:
         rooms = [r for r in (self._process_free(), self._host_free()) if r is not None]
@@ -253,6 +372,24 @@ def gate_from_spec(spec: Mapping[str, Any], objects: Any, *, environ: Mapping[st
         return None
     env = os.environ if environ is None else environ
     cfg = parse_envs(section, run=str(section.get("run") or spec.get("run_prefix") or "run"))
+    provider = ((agentic.get("task_defaults") or {}).get("provider")
+                or str(env.get("HARBOR_ENV_TYPE", "") or "").strip().lower() or None)
+    n = int((spec.get("sampling") or {}).get("n") or 1)
+    gateway = _gateway_of(cfg, env, provider)
+    if gateway is not None:
+        if objects is not None:  # the sweep-only gate reads no manifest
+            try:
+                doc = read_manifest(objects, cfg.ready_key)
+            except Exception as error:  # noqa: BLE001 - re-raised with the fix
+                raise EnvsError(f"sandbox gate: the readiness manifest {cfg.ready_key} of AgentENV gateway "
+                                f"{gateway.name} is unreadable ({error!r})") from error
+            if doc is None:
+                raise EnvsError(
+                    f"sandbox gate: no readable readiness manifest at {cfg.ready_key} for AgentENV gateway "
+                    f"{gateway.name}: run `yeto sandbox prepare --gateway {gateway.name}` and `yeto sandbox "
+                    "validate` on this store first (the sampler dispenses only tasks ready there)")
+        return SandboxGate(objects, cfg, host=None, group_size=n, provider=provider, limits=limits,
+                           gateway=gateway, environ=env)
     host = None
     if env.get(HOST_ENV):
         host = cfg.host(str(env[HOST_ENV]))
@@ -265,12 +402,30 @@ def gate_from_spec(spec: Mapping[str, Any], objects: Any, *, environ: Mapping[st
         host = cfg.host_of_docker(dh)
         if host is None and len(cfg.hosts) == 1:
             host = cfg.hosts[0]
-    provider = ((agentic.get("task_defaults") or {}).get("provider")
-                or str(env.get("HARBOR_ENV_TYPE", "") or "").strip().lower() or None)
-    n = int((spec.get("sampling") or {}).get("n") or 1)
     owner = owner_from_env(env)
     docker = None
     if host is not None and (host.max_sandboxes is not None or owner is not None):
         docker = (docker_factory or (lambda h: DockerHost(h.docker_host)))(host)
     return SandboxGate(objects, cfg, host=host, group_size=n, provider=provider, docker=docker,
                        limits=limits, owner=owner)
+
+
+def _gateway_of(cfg: EnvsConfig, env: Mapping[str, str], provider: str | None) -> Any:
+    """The AgentENV gateway entry this sampler runs on (None: a docker host, as before):
+    ``YETO_SANDBOX_HOST`` = ``agentenv:<name>`` (or a gateway's bare name that is no
+    docker host's), else the only gateway when the provider is ``agentenv``."""
+    gateways = list(getattr(cfg, "gateways", None) or [])
+    if not gateways:
+        return None
+    named = str(env.get(HOST_ENV) or "").strip()
+    if named:
+        name = named.removeprefix(GATEWAY_HOST_PREFIX)
+        hit = next((g for g in gateways if g.name == name), None)
+        if hit is None and named.startswith(GATEWAY_HOST_PREFIX):
+            raise EnvsError(f"{HOST_ENV}={named}: no such gateway in agentic.envs.agentenv_gateways")
+        if hit is not None and (named.startswith(GATEWAY_HOST_PREFIX) or name not in {h.name for h in cfg.hosts}):
+            return hit
+        return None
+    if provider == "agentenv" and len(gateways) == 1:
+        return gateways[0]
+    return None

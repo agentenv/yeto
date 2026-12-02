@@ -76,14 +76,14 @@ def _client(**kw) -> ac.SdkAgentenvClient:
 def test_create_requests_secure_and_keeps_the_token(fake_e2b, posts, cold):
     calls, _ = posts
     client = _client(cold_start=cold)
-    sid = client.create(template="img:1", ttl_seconds=60, metadata={"k": "v"}, env=None, idempotency_key="idem")
+    sid = client.create(template="img-1", ttl_seconds=60, metadata={"k": "v"}, env=None, idempotency_key="idem")
     assert sid == "sb-1"
     (call,) = calls
     assert call["json"]["secure"] is True
     assert call["url"].endswith("/sandboxes-cold" if cold else "/sandboxes")
     assert call["headers"]["X-API-Key"] == API_KEY
     if not cold:
-        assert call["json"]["templateID"] == "img:1"
+        assert call["json"]["templateID"] == "img-1"
         assert call["headers"]["Idempotency-Key"] == "idem"
     assert client._tokens["sb-1"] == TOKEN
 

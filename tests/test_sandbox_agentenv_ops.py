@@ -1,0 +1,527 @@
+"""``yeto sandbox`` on an AgentENV gateway: prepare / validate / status / check (fakes only)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from yeto.rl.engine.store_dispense import DirObjects
+from yeto.sandbox import agentenv_ops as ao
+from yeto.sandbox import cli as sandbox_cli
+from yeto.sandbox import ready as ready_mod
+from yeto.sandbox.agentenv_types import (
+    CatalogEntry,
+    Finding,
+    ImageNeed,
+    Published,
+    TaskDefinitionError,
+    WarmupInfraError,
+)
+from yeto.sandbox.envs import EnvsConfig, EnvsError
+
+KEY = "sandbox/ready.json"
+HK = "agentenv:gw1"
+SHA = {t: (str(i) * 40)[:40] for i, t in enumerate(("t0", "t1", "t2", "t3"), start=1)}
+
+
+def _gw(**kw) -> SimpleNamespace:
+    base = dict(name="gw1", api_url="https://gw.example/api", api_key_env="GW1_KEY", sandbox_url=None,
+                import_parallel=3, build_parallel=2, validate_parallel=2, staging_registry=None, max_sandboxes=40)
+    base.update(kw)
+    return SimpleNamespace(**base)
+
+
+def _cfg(catalog=None) -> EnvsConfig:
+    cfg = EnvsConfig(run="r1", hosts=[], tasksets=[])
+    cfg.gateways = [_gw()]
+    cfg.catalog = catalog
+    return cfg
+
+
+def _entries(*ids: str) -> list[CatalogEntry]:
+    return [CatalogEntry(task_id=t, repo=f"https://git.example/{t}.git", commit=SHA[t]) for t in ids]
+
+
+class FakeLock:
+    """StoreLock's interface over the object store's exclusive create."""
+
+    def __init__(self, objects, key, holder):
+        self.objects, self.key, self.holder = objects, key, holder
+        self.lease_s = 600.0
+
+    def acquire(self) -> bool:
+        return self.objects.create(self.key, json.dumps({"holder": self.holder}).encode())
+
+    def renew(self) -> None:
+        pass
+
+    def current(self):
+        raw = self.objects.read(self.key)
+        return json.loads(raw) if raw else None
+
+    def release(self) -> None:
+        (self.objects.root / self.key).unlink(missing_ok=True)
+
+
+class Calls:
+    """Fake check / fetch / discover / publisher / rewrite recording every call."""
+
+    def __init__(self, tmp: Path, *, bad=(), infra=(), crash=(), discover_bad=()):
+        self.tmp, self.bad, self.infra, self.crash, self.discover_bad = tmp, set(bad), set(infra), set(crash), set(discover_bad)
+        self.log: list[tuple[str, str]] = []
+        self.lock = threading.Lock()
+
+    def _rec(self, what, tid):
+        with self.lock:
+            self.log.append((what, tid))
+
+    def fetch(self, entry, stage_root, *, cache_root):
+        self._rec("fetch", entry.task_id)
+        d = stage_root / entry.task_id
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "task.toml").write_text("[environment]\ndocker_image = 'x:1'\n")
+        return d
+
+    def check(self, task_dir, **_):
+        self._rec("check", task_dir.name)
+        if task_dir.name in self.bad:
+            return [Finding("A8", "error", "main is privileged", "drop privileged"),
+                    Finding("A12", "warning", "run.sh not declared")]
+        return [Finding("A12", "warning", "run.sh not declared")]
+
+    def discover(self, task_dir):
+        self._rec("discover", task_dir.name)
+        if task_dir.name in self.discover_bad:
+            return [], [Finding("A5", "error", "service web has no image source")]
+        return [ImageNeed(scope="environment", service="main", kind="registry", ref="x:1")], []
+
+    def publish(self, task_id, task_dir, needs, workdir, expected_digests=None):
+        self._rec("publish", task_id)
+        if task_id in self.infra:
+            raise WarmupInfraError("gateway 502")
+        if task_id in self.crash:
+            raise RuntimeError("boom")
+        return {"environment/main": Published(aenv_ref=f"aenv/{task_id}-main:abc", source_digest=f"sha256:{task_id}",
+                                              kind="registry")}
+
+    def rewrite(self, task_dir, published):
+        self._rec("rewrite", task_dir.name)
+
+    def kw(self):
+        return dict(check=self.check, fetch=self.fetch, discover=self.discover,
+                    publisher=SimpleNamespace(publish=self.publish), rewrite=self.rewrite,
+                    lock=FakeLock)
+
+    def of(self, tid):
+        return [w for w, t in self.log if t == tid]
+
+
+def _prepare(tmp_path, objects, calls, ids, **kw):
+    return ao.prepare_gateway(_cfg(), _gw(), objects, stage_root=tmp_path / "stage", catalog=_entries(*ids),
+                              **calls.kw(), **kw)
+
+
+def _host(objects, tid):
+    return ready_mod.read_manifest(objects, KEY)["tasks"][tid]["hosts"][HK]
+
+
+# ------------------------------------------------------------------ prepare
+
+
+def test_an_unqualified_task_is_never_discovered_published_or_rewritten(tmp_path):
+    objects, calls = DirObjects(tmp_path / "store"), Calls(tmp_path, bad={"t1"})
+    out = _prepare(tmp_path, objects, calls, ("t0", "t1"))
+    assert calls.of("t1") == ["fetch", "check"], "no image discovery, no aenv/docker/registry call"
+    assert calls.of("t0") == ["fetch", "check", "discover", "publish", "rewrite"]
+    assert out["prepared"] == ["t0"] and not out["ok"]
+    assert out["unqualified"][0]["task_id"] == "t1" and out["unqualified"][0]["error"].startswith("[A8] ")
+    e = _host(objects, "t1")
+    assert e["prepared"] is False and e["error"].startswith("[A8] main is privileged (fix: drop privileged)")
+    assert e["commit"] == SHA["t1"]
+    good = _host(objects, "t0")
+    assert good["prepared"] is True and good["aenv_images"] == {"environment/main": "aenv/t0-main:abc"}
+    assert good["digest"] and good["staged"].endswith("/stage/t0") and good["validation"] is None
+    assert good["warnings"] == ["[A12] run.sh not declared"]
+
+
+def test_a_discovery_error_stops_before_publish(tmp_path):
+    objects, calls = DirObjects(tmp_path / "store"), Calls(tmp_path, discover_bad={"t0"})
+    out = _prepare(tmp_path, objects, calls, ("t0",))
+    assert calls.of("t0") == ["fetch", "check", "discover"]
+    assert out["unqualified"][0]["error"].startswith("[A5] ")
+
+
+def test_a_rerun_skips_the_tasks_prepared_at_their_commit(tmp_path):
+    objects = DirObjects(tmp_path / "store")
+    first = Calls(tmp_path, infra={"t2"})
+    _prepare(tmp_path, objects, first, ("t0", "t1", "t2"))
+    again = Calls(tmp_path)
+    out = _prepare(tmp_path, objects, again, ("t0", "t1", "t2"))
+    assert out["skipped"] == ["t0", "t1"] and out["prepared"] == ["t2"], "the infra failure is retried"
+    assert again.of("t0") == [] and again.of("t1") == []
+    # a new commit is prepared again, and the old verdict is dropped with the old digest
+    ready_mod.merge_write(objects, KEY, "r1", tasks={"t0": {"hosts": {HK: {"validation": {"passed": True}}}}})
+    moved = [CatalogEntry(task_id="t0", repo="https://git.example/t0.git", commit="f" * 40)]
+    third = Calls(tmp_path)
+    third.publish = lambda tid, d, n, w, **kw: {"environment/main": Published("aenv/t0-main:new", "sha256:new", "registry")}
+    out = ao.prepare_gateway(_cfg(), _gw(), objects, stage_root=tmp_path / "stage", catalog=moved, **third.kw())
+    assert out["prepared"] == ["t0"]
+    e = _host(objects, "t0")
+    assert e["commit"] == "f" * 40 and e["validation"] is None
+
+
+def test_one_tasks_crash_does_not_stop_the_others(tmp_path):
+    objects, calls = DirObjects(tmp_path / "store"), Calls(tmp_path, infra={"t1"}, crash={"t2"})
+    out = _prepare(tmp_path, objects, calls, ("t0", "t1", "t2", "t3"))
+    assert out["prepared"] == ["t0", "t3"]
+    assert {r["task_id"]: r["error"] for r in out["infra"]} == {"t1": "gateway 502", "t2": "RuntimeError: boom"}
+    assert _host(objects, "t2")["infra_error"] == "RuntimeError: boom"
+    assert _host(objects, "t2")["error"] is None
+
+
+def test_a_task_definition_error_from_publish_is_unqualified(tmp_path):
+    objects, calls = DirObjects(tmp_path / "store"), Calls(tmp_path)
+
+    def publish(tid, d, needs, w, expected_digests=None):
+        raise TaskDefinitionError("B3", "no staging registry for archive images")
+
+    calls.publish = publish
+    out = _prepare(tmp_path, objects, calls, ("t0",))
+    assert out["unqualified"] == [{"task_id": "t0", "error": "[B3] no staging registry for archive images"}]
+
+
+def test_prepare_refuses_while_another_holds_the_store_lock(tmp_path):
+    objects, calls = DirObjects(tmp_path / "store"), Calls(tmp_path)
+    objects.create(KEY + ".lock", json.dumps({"holder": "ctl-7:4242"}).encode())
+    with pytest.raises(ao.GatewayLockedError, match="held by ctl-7:4242"):
+        _prepare(tmp_path, objects, calls, ("t0",))
+    assert calls.log == []
+    with pytest.raises(ao.GatewayLockedError):
+        ao.validate_gateway(_cfg(), _gw(), objects, trial=lambda *a: (1.0, None, False), lock=FakeLock)
+
+
+def test_the_lock_is_released_after_prepare(tmp_path):
+    objects, calls = DirObjects(tmp_path / "store"), Calls(tmp_path)
+    _prepare(tmp_path, objects, calls, ("t0",))
+    assert objects.read(KEY + ".lock") is None
+
+
+def test_prepare_without_a_catalog_says_so(tmp_path):
+    with pytest.raises(EnvsError, match="no task catalog"):
+        ao.prepare_gateway(_cfg(), _gw(), DirObjects(tmp_path), stage_root=tmp_path / "s", lock=FakeLock)
+
+
+def test_prepare_import_parallel_bounds_the_workers(tmp_path):
+    objects, calls = DirObjects(tmp_path / "store"), Calls(tmp_path)
+    live, peak, lk = [0], [0], threading.Lock()
+    inner = calls.publish
+
+    def publish(*a, **kw):
+        with lk:
+            live[0] += 1
+            peak[0] = max(peak[0], live[0])
+        import time
+        time.sleep(0.05)
+        with lk:
+            live[0] -= 1
+        return inner(*a)
+
+    calls.publish = publish
+    ao.prepare_gateway(_cfg(), _gw(import_parallel=2), objects, stage_root=tmp_path / "stage",
+                       catalog=_entries("t0", "t1", "t2", "t3"), **calls.kw())
+    assert peak[0] <= 2
+
+
+# ----------------------------------------------------------------- validate
+
+
+def _seed(objects, tid, **fields):
+    entry = {"prepared": True, "error": None, "infra_error": None, "digest": f"sha256:{tid}",
+             "staged": f"/stage/{tid}", "validation": None}
+    entry.update(fields)
+    ready_mod.merge_write(objects, KEY, "r1", tasks={tid: {"hosts": {HK: entry}}})
+
+
+def test_validate_four_outcomes_written_back(tmp_path):
+    objects = DirObjects(tmp_path)
+    for t in ("ok", "orc", "nop", "infra", "defn"):
+        _seed(objects, t)
+    plan = {"ok": {"oracle": (1.0, None, False), "nop": (0.0, None, False)},
+            "orc": {"oracle": (0.0, None, False), "nop": (0.0, None, False)},
+            "nop": {"oracle": (1.0, None, False), "nop": (1.0, None, False)},
+            "infra": {"oracle": (None, "AgentenvError: 503", False), "nop": (0.0, None, False)},
+            "defn": {"oracle": (None, "ComposeDefinitionError: bind mount", True)}}
+    seen = []
+
+    def trial(task_dir, gateway, trials_dir, agent):
+        seen.append((task_dir.name, agent))
+        assert gateway.name == "gw1"
+        return plan[task_dir.name][agent]
+
+    out = ao.validate_gateway(_cfg(), _gw(), objects, trial=trial, lock=FakeLock)
+    got = {r["task_id"]: (r["passed"], r["reason"]) for r in out["results"]}
+    assert got == {"ok": (True, None), "orc": (False, "[C2] oracle_reward=0.0"),
+                   "nop": (False, "[C3] nop_reward=1.0"), "infra": (None, "infra: AgentenvError: 503"),
+                   "defn": (False, "[C1] ComposeDefinitionError: bind mount")}
+    assert ("defn", "nop") not in seen, "a definition error does not run nop"
+    assert out["passed"] == ["ok"]
+    v = _host(objects, "ok")["validation"]
+    assert v["passed"] is True and v["digest"] == "sha256:ok"
+    # rerun: only the infra one (passed None) is checked again
+    seen.clear()
+    plan["infra"] = {"oracle": (1.0, None, False), "nop": (0.0, None, False)}
+    out = ao.validate_gateway(_cfg(), _gw(), objects, trial=trial, lock=FakeLock)
+    assert [r["task_id"] for r in out["results"]] == ["infra"]
+    assert sorted(out["passed"]) == ["infra", "ok"]
+
+
+def test_validate_skips_unprepared_and_rechecks_a_changed_digest(tmp_path):
+    objects = DirObjects(tmp_path)
+    _seed(objects, "a", prepared=False, error="[A8] privileged")
+    _seed(objects, "b", infra_error="502", prepared=False)
+    _seed(objects, "c", validation={"passed": True, "digest": "sha256:old"})
+    _seed(objects, "d", validation={"passed": True, "digest": "sha256:d"})
+    out = ao.validate_gateway(_cfg(), _gw(), objects, trial=lambda *a: (1.0 if a[3] == "oracle" else 0.0, None, False),
+                              lock=FakeLock)
+    assert [r["task_id"] for r in out["results"]] == ["c"]
+    out = ao.validate_gateway(_cfg(), _gw(), objects, trial=lambda *a: (1.0 if a[3] == "oracle" else 0.0, None, False),
+                              lock=FakeLock, force=True)
+    assert [r["task_id"] for r in out["results"]] == ["c", "d"]
+
+
+def test_agentenv_trial_classifies_with_a_fake_harness_and_no_model(tmp_path, monkeypatch):
+    from yeto.rl.harness.harbor.agentenv_compose import ComposeDefinitionError
+
+    monkeypatch.setenv("GW1_KEY", "k-secret")
+    for name in ("AGENTENV_API_URL", "AGENTENV_API_KEY", "AGENTENV_SANDBOX_URL"):
+        monkeypatch.delenv(name, raising=False)
+    task = tmp_path / "stage" / "t0"
+    task.mkdir(parents=True)
+    calls = []
+
+    def harness_of(result):
+        class H:
+            async def run(self, item, endpoint):
+                calls.append((item.task_id, item.agent, item.provider, endpoint))
+                if isinstance(result, Exception):
+                    raise result
+                return result
+        return lambda settings: (calls.append(settings.tasks_dir) or H())
+
+    ok = SimpleNamespace(rewards={"reward": 1.0}, exception_type=None, exception_message="")
+    assert ao.agentenv_trial(task, _gw(), tmp_path / "trials", "oracle", harness=harness_of(ok)) == (1.0, None, False)
+    assert calls[0] == tmp_path / "stage"
+    assert calls[1] == ("t0", "oracle", "agentenv", ao.NO_MODEL_ENDPOINT)
+    import os
+    assert os.environ["AGENTENV_API_URL"] == "https://gw.example/api" and os.environ["AGENTENV_API_KEY"] == "k-secret"
+    failed = SimpleNamespace(rewards=None, exception_type="ComposeDefinitionError", exception_message="bad")
+    r = ao.agentenv_trial(task, _gw(), tmp_path, "nop", harness=harness_of(failed))
+    assert r[0] is None and r[2] is True
+    r = ao.agentenv_trial(task, _gw(), tmp_path, "nop", harness=harness_of(ComposeDefinitionError("port clash")))
+    assert r == (None, "ComposeDefinitionError: port clash", True)
+    infra = SimpleNamespace(rewards=None, exception_type="AgentenvError", exception_message="503")
+    assert ao.agentenv_trial(task, _gw(), tmp_path, "nop", harness=harness_of(infra))[2] is False
+    monkeypatch.delenv("GW1_KEY")
+    r = ao.agentenv_trial(task, _gw(), tmp_path, "nop", harness=harness_of(ok))
+    assert r == (None, "no AgentENV key: GW1_KEY is not set", False)
+
+
+# ------------------------------------------------------------------- status
+
+
+def test_status_groups_by_item(tmp_path):
+    objects = DirObjects(tmp_path)
+    _seed(objects, "t0", validation={"passed": True, "digest": "sha256:t0"})
+    _seed(objects, "t1", prepared=False, error="[A8] privileged", warnings=["[A12] run.sh"])
+    _seed(objects, "t2", validation={"passed": False, "reason": "[C2] oracle_reward=0.0", "digest": "sha256:t2"})
+    _seed(objects, "t3", validation={"passed": None, "reason": "infra: 503"})
+    ready_mod.merge_write(objects, KEY, "r1", tasks={"t4": {"hosts": {HK: {"prepared": False, "infra_error": "x"}}},
+                                                     "t5": {"hosts": {"agentenv:other": {"prepared": True}}}})
+    catalog = [CatalogEntry(t, "r", "a" * 40) for t in ("t0", "t1", "t2", "t3", "t4", "t5", "t6")]
+    out = ao.status_gateway(_cfg(), _gw(), objects, catalog=catalog)
+    assert out["ready"] == ["t0"]
+    assert out["unqualified"] == {"A8": ["t1"], "C2": ["t2"]}
+    assert out["undetermined"] == ["t3", "t4"] and out["unprocessed"] == ["t5", "t6"]
+    assert out["warnings"] == {"A12": ["t1"]}
+    assert out["counts"] == {"ready": 1, "unqualified": 2, "undetermined": 2, "unprocessed": 2}
+    no_catalog = ao.status_gateway(_cfg(), _gw(), objects)
+    assert no_catalog["total"] == 5 and no_catalog["unprocessed"] == []
+
+
+def test_item_of():
+    assert ao.item_of("[A7] bind mount") == "A7" and ao.item_of("infra: x") is None and ao.item_of(None) is None
+
+
+# ---------------------------------------------------------------------- CLI
+
+
+def _parser():
+    parser = argparse.ArgumentParser()
+    sandbox_cli.add_parser(parser.add_subparsers(dest="command"))
+    return parser
+
+
+def test_cli_gateway_and_host_are_exclusive(tmp_path, monkeypatch, capsys):
+    import yeto.sandbox.envs as envs_mod
+
+    monkeypatch.setattr(envs_mod, "load_envs", lambda path, run=None: _cfg())
+    args = _parser().parse_args(["sandbox", "status", "--envs", "e.json", "--store", str(tmp_path),
+                                 "--gateway", "gw1", "--host", "h1"])
+    assert sandbox_cli.main(args) == 2
+    assert "exclusive" in capsys.readouterr().err
+    args = _parser().parse_args(["sandbox", "status", "--envs", "e.json", "--store", str(tmp_path),
+                                 "--gateway", "nope"])
+    assert sandbox_cli.main(args) == 2
+    assert "no agentenv gateway 'nope'" in capsys.readouterr().err
+    args = _parser().parse_args(["sandbox", "status", "--envs", "e.json", "--store", str(tmp_path),
+                                 "--catalog", "c.json"])
+    assert sandbox_cli.main(args) == 2
+
+
+def test_cli_status_and_validate_with_gateway(tmp_path, monkeypatch, capsys):
+    import yeto.sandbox.envs as envs_mod
+
+    monkeypatch.setattr(envs_mod, "load_envs", lambda path, run=None: _cfg())
+    objects = DirObjects(tmp_path / "store")
+    _seed(objects, "t0", validation={"passed": True, "digest": "sha256:t0"})
+    _seed(objects, "t1", prepared=False, error="[A8] privileged")
+    args = _parser().parse_args(["sandbox", "status", "--envs", "e.json", "--store", str(tmp_path / "store"),
+                                 "--gateway", "gw1", "--json"])
+    assert sandbox_cli.main(args) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["counts"]["ready"] == 1 and doc["unqualified"] == {"A8": ["t1"]}
+    seen = {}
+
+    def validate(cfg, gw, objects, **kw):
+        seen.update(kw, gw=gw.name)
+        return {"host": HK, "results": [{"task_id": "t0", "passed": True}], "passed": ["t0"]}
+
+    monkeypatch.setattr(ao, "validate_gateway", validate)
+    out = tmp_path / "passed.txt"
+    args = _parser().parse_args(["sandbox", "validate", "--envs", "e.json", "--store", str(tmp_path / "store"),
+                                 "--gateway", "gw1", "--task", "t0", "--out", str(out)])
+    assert sandbox_cli.main(args) == 0
+    assert seen["gw"] == "gw1" and seen["only"] == ["t0"] and out.read_text() == "t0\n"
+
+
+def test_cli_prepare_with_gateway_passes_the_catalog(tmp_path, monkeypatch, capsys):
+    import yeto.sandbox.envs as envs_mod
+
+    monkeypatch.setattr(envs_mod, "load_envs", lambda path, run=None: _cfg())
+    monkeypatch.setenv("YETO_SANDBOX_DIR", str(tmp_path / "state"))
+    seen = {}
+
+    def prepare(cfg, gw, objects, **kw):
+        seen.update(kw)
+        return {"host": HK, "total": 1, "prepared": [], "skipped": [], "infra": [],
+                "unqualified": [{"task_id": "t1", "error": "[A8] privileged"}], "ok": False}
+
+    monkeypatch.setattr(ao, "prepare_gateway", prepare)
+    args = _parser().parse_args(["sandbox", "prepare", "--envs", "e.json", "--store", str(tmp_path / "store"),
+                                 "--gateway", "gw1", "--catalog", str(tmp_path / "cat.json")])
+    assert sandbox_cli.main(args) == 1
+    assert seen["catalog"] == tmp_path / "cat.json"
+    assert seen["stage_root"] == tmp_path / "state" / "r1" / "agentenv" / "gw1" / "stage"
+    assert "UNQUALIFIED t1: [A8] privileged" in capsys.readouterr().out
+
+
+def test_cli_check_json_and_exit_code(tmp_path, monkeypatch, capsys):
+    good, bad = tmp_path / "good", tmp_path / "bad"
+
+    def check(task_dir, **_):
+        return [Finding("A8", "error", "main is privileged", "drop it")] if task_dir.name == "bad" else []
+
+    monkeypatch.setattr(sandbox_cli, "_check_task", lambda: check)
+    args = _parser().parse_args(["sandbox", "check", str(good), "--json"])
+    assert sandbox_cli.main(args) == 0
+    assert json.loads(capsys.readouterr().out) == {"ok": True, "tasks": [{"dir": str(good), "findings": [],
+                                                                          "ok": True}]}
+    args = _parser().parse_args(["sandbox", "check", str(good), str(bad)])
+    assert sandbox_cli.main(args) == 1
+    text = capsys.readouterr().out
+    assert f"{bad}: NOT QUALIFIED (1 errors, 0 warnings)" in text and "ERROR [A8] main is privileged" in text
+    assert "fix: drop it" in text
+
+
+def test_cli_check_help_lists_the_items_or_degrades(monkeypatch, capsys):
+    import sys
+    import types
+
+    fake = types.ModuleType("yeto.sandbox.agentenv_standard")
+    fake.format_items_help = lambda: "  A1  task files exist\n  C4  no microVM left behind"
+    monkeypatch.setitem(sys.modules, "yeto.sandbox.agentenv_standard", fake)
+    with pytest.raises(SystemExit):
+        _parser().parse_args(["sandbox", "check", "--help"])
+    out = capsys.readouterr().out
+    assert "A1  task files exist" in out and "C4  no microVM left behind" in out
+    broken = types.ModuleType("yeto.sandbox.agentenv_standard")
+    monkeypatch.setitem(sys.modules, "yeto.sandbox.agentenv_standard", broken)
+    parser = _parser()  # no format_items_help: the CLI still builds
+    assert parser.parse_args(["sandbox", "check", "x"]).task_dirs == ["x"]
+
+
+def test_the_cli_store_of_a_gateway_holds_the_store_lock(tmp_path):
+    # The dispenser's DirObjects has no list(); the gateway path must open the full store.
+    from yeto.sandbox.store_lock import StoreLock
+
+    objects = sandbox_cli._gateway_objects(str(tmp_path / "store"))
+    first = StoreLock(objects, "sandbox/ready.json.lock", holder="a", lease_s=60)
+    second = StoreLock(objects, "sandbox/ready.json.lock", holder="b", lease_s=60)
+    assert first.acquire() and not second.acquire()
+    first.release()
+    assert second.acquire()
+
+
+def test_a_warning_both_the_check_and_discovery_raise_is_recorded_once(tmp_path):
+    objects, calls = DirObjects(tmp_path / "store"), Calls(tmp_path)
+
+    def discover(task_dir):
+        return ([ImageNeed(scope="environment", service="main", kind="registry", ref="x:1")],
+                [Finding("A12", "warning", "same thing, other words")])
+
+    calls.discover = discover
+    _prepare(tmp_path, objects, calls, ("t0",))
+    assert [w for w in _host(objects, "t0")["warnings"] if w.startswith("[A12]")] == ["[A12] run.sh not declared"]
+
+
+def test_holder_dead_only_for_a_gone_process_of_this_host(monkeypatch):
+    import os
+    import socket
+
+    host = socket.gethostname()
+    assert not ao.holder_dead({"holder": f"{host}:{os.getpid()}"})
+    assert not ao.holder_dead({"holder": "another-host:1"})
+    assert not ao.holder_dead({"holder": "garbage"})
+
+    def gone(pid, sig):
+        raise ProcessLookupError
+
+    monkeypatch.setattr(os, "kill", gone)
+    assert ao.holder_dead({"holder": f"{host}:4242"})
+
+
+def test_prepare_marks_the_staged_copy_with_its_digest(tmp_path):
+    from yeto.sandbox.agentenv_types import STAGED_MARKER
+
+    objects, calls = DirObjects(tmp_path / "store"), Calls(tmp_path, bad={"t1"})
+    _prepare(tmp_path, objects, calls, ("t0", "t1"))
+    marker = json.loads((tmp_path / "stage" / "t0" / STAGED_MARKER).read_text())
+    assert marker == {"task_id": "t0", "host": HK, "digest": _host(objects, "t0")["digest"]}
+    assert not (tmp_path / "stage" / "t1" / STAGED_MARKER).exists()  # unqualified: no marker
+
+
+def test_a_rerun_marks_a_copy_staged_before_markers(tmp_path):
+    from yeto.sandbox.agentenv_types import STAGED_MARKER
+
+    objects, calls = DirObjects(tmp_path / "store"), Calls(tmp_path)
+    _prepare(tmp_path, objects, calls, ("t0",))
+    marker = tmp_path / "stage" / "t0" / STAGED_MARKER
+    before = marker.read_text()
+    marker.unlink()
+    out = _prepare(tmp_path, objects, calls, ("t0",))
+    assert out["skipped"] == ["t0"] and marker.read_text() == before

@@ -49,6 +49,9 @@ SDK_SANDBOX_URL_ENV = "E2B_SANDBOX_URL"
 # "1": build microVMs from raw OCI images via the control plane /sandboxes-cold
 # REST (the SDK has no cold-start method); default is prebuilt templates.
 COLD_START_ENV = "YETO_AGENTENV_COLD_START"
+#: What ``/sandboxes`` takes as ``templateID`` (AgentENV: "snapshot alias only supports
+#: ASCII letters, digits, hyphens, and underscores"); anything else is an image.
+TEMPLATE_ALIAS_RE = re.compile(r"[A-Za-z0-9_-]+")
 REQUEST_TIMEOUT_ENV = "YETO_AGENTENV_REQUEST_TIMEOUT_S"
 # Cold-start root disk (sparse). Task images converted to overlaybd can report a
 # base virtual size of 64 GiB; the gateway's default diskSizeMB (8 GiB) is then
@@ -410,8 +413,10 @@ class SdkAgentenvClient:
         if drives and len(drives) > MAX_EXTRA_DRIVES:
             raise AgentenvError(f"agentenv create takes at most {MAX_EXTRA_DRIVES} drives, got {len(drives)}")
         # Drives exist only on ``/sandboxes-cold`` (a compose guest is an OCI image
-        # booted with its service drives), so a create with drives always goes cold.
-        if self._cold or drives:
+        # booted with its service drives), so a create with drives always goes cold;
+        # so does an image reference (``aenv/name:tag``, ``sha256:...``), which
+        # ``/sandboxes`` refuses as a template alias.
+        if self._cold or drives or not TEMPLATE_ALIAS_RE.fullmatch(template):
             return self._create_cold(template, ttl_seconds, metadata, env,
                                      cpus=cpus, memory_mb=memory_mb, disk_size_mb=disk_size_mb, drives=drives)
         body: dict[str, object] = {"templateID": template, "timeout": ttl_seconds}
