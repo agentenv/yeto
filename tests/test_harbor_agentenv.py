@@ -573,42 +573,184 @@ def test_create_rejects_bad_sizes_and_too_many_drives(record_client):
     assert record_client.posted == []
 
 
-def test_set_network_puts_only_non_empty_fields(record_client, monkeypatch):
+def test_set_network_body_matches_the_upstream_update_schema(record_client, monkeypatch):
+    """AgentENV ``SandboxNetworkUpdateConfig``: ``allowOut`` / ``denyOut`` camelCase,
+    ``allow_internet_access`` snake_case (openapi.yml, models.rs serde rename). The PUT
+    replaces the whole policy, so every body states all three fields."""
     monkeypatch.setattr(httpx, "put", record_client._put)
     record_client.set_network("sb_1", allow_internet_access=False)
     (call,) = record_client.puts
     assert call["url"] == "http://gw.test/sandboxes/sb_1/network"
-    assert call["json"] == {"allowInternetAccess": False}
+    assert call["json"] == {"allow_internet_access": False, "allowOut": [], "denyOut": []}
+    assert "allowInternetAccess" not in call["json"]  # unknown to the gateway: no-network would open up
     assert call["headers"]["X-API-Key"] == "k"
 
     record_client.set_network("sb_1", allow_internet_access=True,
-                              allow_out=["api.example:443"], deny_out=["0.0.0.0/0"])
-    assert record_client.puts[1]["json"] == {"allowInternetAccess": True,
-                                             "allowOut": ["api.example:443"],
+                              allow_out=["api.example", "10.0.0.5/32"], deny_out=["0.0.0.0/0"])
+    assert record_client.puts[1]["json"] == {"allow_internet_access": True,
+                                             "allowOut": ["api.example", "10.0.0.5/32"],
                                              "denyOut": ["0.0.0.0/0"]}
+    assert all(set(put["json"]) == {"allowOut", "denyOut", "allow_internet_access"}
+               for put in record_client.puts)
+
+
+def test_set_network_back_to_public_clears_the_allowlist(record_client, monkeypatch):
+    """Agent phase on an allowlist, then public again: the second body carries empty
+    lists and the toggle on, so the deny-all and the allowOut of the first are gone."""
+    monkeypatch.setattr(httpx, "put", record_client._put)
+    record_client.set_network("sb_1", allow_internet_access=True,
+                              allow_out=["10.0.0.5/32"], deny_out=["0.0.0.0/0"])
+    record_client.set_network("sb_1", allow_internet_access=True, allow_out=[], deny_out=[])
+    record_client.set_network("sb_1", allow_internet_access=True)  # the defaults say the same
+    first, public, default = (put["json"] for put in record_client.puts)
+    assert first["denyOut"] == ["0.0.0.0/0"] and first["allowOut"] == ["10.0.0.5/32"]
+    assert public == default == {"allow_internet_access": True, "allowOut": [], "denyOut": []}
 
 
 @pytest.mark.parametrize("status", [401, 403, 500])
 def test_set_network_errors_are_agentenv_errors(record_client, monkeypatch, status):
     monkeypatch.setattr(httpx, "put", record_client._put)
     record_client.fail_status = status
-    with pytest.raises(AgentenvError, match=f"HTTP {status}"):
+    with pytest.raises(AgentenvError, match=f"HTTP {status}: nope") as err:
         record_client.set_network("sb_1", allow_internet_access=True)
+    assert err.value.status == status
 
 
 def test_cold_start_hint_names_a_missing_boot_image():
     image = "aenv/aenv-compose:145c3cdcf7574251"
-    hint = agentenv_client.cold_start_hint(
-        400, f"image {image} was not found", {"image": image, "diskSizeMB": 65536})
-    assert image in hint and "was not found" in hint and "aenv build --image" in hint
+    # The gateway names the tag without ``aenv/`` (agentenv src/image/resolver.rs).
+    for text in ("image tag 'aenv-compose:145c3cdcf7574251' was not found", f"image {image} was not found"):
+        hint = agentenv_client.cold_start_hint(400, text, {"image": image, "diskSizeMB": 65536})
+        assert image in hint and "was not found" in hint and "aenv build --image" in hint
 
 
 def test_cold_start_hint_names_a_missing_drive_image():
     image = "aenv/target:20261201"
     body = {"diskSizeMB": 65536,
             "attachedDrives": [{"driveID": "compose_1", "source": {"image": image}}]}
-    hint = agentenv_client.cold_start_hint(400, f"drive image {image} was not found", body)
+    hint = agentenv_client.cold_start_hint(400, "image tag 'target:20261201' was not found", body)
     assert "aenv build --image" in hint and image in hint
     # A different mirror image name does not steal the generic disk hint.
     other = agentenv_client.cold_start_hint(400, "the node is out of space", body)
     assert "diskSizeMB" in other
+
+
+FP = "aenv-compose:145c3cdcf7574251"
+
+
+@pytest.mark.parametrize("text,image,expected", [
+    (f"image tag '{FP}' was not found", f"aenv/{FP}", True),       # upstream wording, ref with prefix
+    (f"image tag '{FP}' was not found", FP, True),                 # bare tag on both sides
+    (f"image aenv/{FP} was not found.", FP, True),                 # prefixed text, bare query
+    (f"HTTP 400: Image Tag '{FP}' Was Not Found", f"aenv/{FP}", True),
+    ("image tag 'aenv-compose:0000000000000000' was not found", f"aenv/{FP}", False),  # another fingerprint
+    (f"image tag '{FP}0' was not found", FP, False),               # a longer tag is not this one
+    (f"image tag 'x{FP}' was not found", FP, False),
+    (f"HTTP 500: {FP}", FP, False),                                # named but not missing
+    ("image tag 'target:1' was not found", FP, False),
+])
+def test_is_missing_image_matches_the_tag_with_or_without_the_prefix(text, image, expected):
+    assert agentenv_client.text_names_missing_image(text, image) is expected
+    error = AgentenvError("agentenv cold start failed: HTTP 400", status=400, gateway_text=text)
+    assert error.missing_image(image) is expected
+    assert agentenv_client.is_missing_image(error, image) is expected
+    assert agentenv_client.is_missing_image(RuntimeError(text), image) is expected
+
+
+class _RefusingClient(SdkAgentenvClient):
+    """A real client whose control-plane POST answers ``status`` with ``text``."""
+
+    def __init__(self, status: int, text: str) -> None:
+        super().__init__(api_key="secret-key-1", api_url="http://gw.test", cold_start=True)
+        self.status, self.text = status, text
+
+    def post(self, url, *, json, headers, timeout, trust_env):
+        return httpx.Response(self.status, text=self.text, request=httpx.Request("POST", url))
+
+
+def test_refused_create_carries_the_gateway_text(record_client, monkeypatch):
+    """The error says what the gateway said (redacted, cut) and keeps the raw text for
+    :func:`is_missing_image`; request env values and the key never appear in it."""
+    text = ('{"code":400,"message":"image tag \'aenv-compose:145c3cdcf7574251\' was not found '
+            'for env FLAG=flag{s3cr3t-value} key secret-key-1"}')
+    client = _RefusingClient(400, text)
+    monkeypatch.setattr(httpx, "post", client.post)
+    with pytest.raises(AgentenvError) as err:
+        client.create(template="aenv/aenv-compose:145c3cdcf7574251", ttl_seconds=60, metadata=None,
+                      env={"FLAG": "flag{s3cr3t-value}"}, idempotency_key="i", drives=[DRIVE])
+    message = str(err.value)
+    assert message.startswith("agentenv cold start failed: HTTP 400: image tag 'aenv-compose:")
+    assert "was not found" in message and "aenv build --image" in message
+    assert "s3cr3t" not in message and "secret-key-1" not in message
+    assert err.value.status == 400 and err.value.missing_image("aenv/aenv-compose:145c3cdcf7574251")
+    assert not err.value.missing_image("aenv/aenv-compose:0000000000000000")
+
+
+def test_refused_create_text_is_cut(monkeypatch):
+    client = _RefusingClient(500, "x" * 5000)
+    monkeypatch.setattr(httpx, "post", client.post)
+    with pytest.raises(AgentenvError) as err:
+        client.create(template="img:1", ttl_seconds=60, metadata=None, env=None, idempotency_key="i")
+    said = str(err.value).split("HTTP 500: ", 1)[1].split(" (", 1)[0]
+    assert len(said) <= agentenv_client.GATEWAY_TEXT_MAX and said.endswith("...")
+
+
+def test_quota_refusal_keeps_its_class(monkeypatch):
+    client = _RefusingClient(429, '{"message":"rate limited"}')
+    monkeypatch.setattr(httpx, "post", client.post)
+    with pytest.raises(agentenv_client.AgentenvQuotaError, match="HTTP 429: rate limited"):
+        client.create(template="img:1", ttl_seconds=60, metadata=None, env=None, idempotency_key="i")
+
+
+class _RunRecorder:
+    """Stands in for ``e2b.Sandbox``: records the kwargs of ``commands.run``."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+        self.commands = self
+
+    def run(self, command, **kwargs):
+        self.calls.append({"command": command, **kwargs})
+        return type("Handle", (), {"pid": len(self.calls)})()
+
+
+def test_start_command_passes_shell_only_when_given(record_client):
+    box = _RunRecorder()
+    record_client._boxes["sb_1"] = box
+    record_client.start_command("sb_1", "echo hi", cwd=None, env=None, user=None)
+    record_client.start_command("sb_1", "docker info", cwd=None, env=None, user=None,
+                                shell=("/bin/sh", "-c"))
+    plain, compose = box.calls
+    # Single-image exec: ``run`` gets exactly the arguments it always did.
+    assert plain == {"command": "echo hi", "background": True, "cwd": None, "envs": None,
+                     "user": None, "timeout": 0}
+    assert compose["shell"] == ["/bin/sh", "-c"]
+
+
+def test_single_image_exec_sends_no_shell_and_create_no_extras():
+    """Golden: a single-image sandbox calls ``create`` and ``start_command`` with the
+    pre-compose arguments only (the strict fake signature refuses anything else)."""
+
+    class Strict(FakeAgentenv):
+        def start_command(self, sandbox_id, command, *, cwd, env, user):
+            return super().start_command(sandbox_id, command, cwd=cwd, env=env, user=user)
+
+    fake = Strict()
+    sandbox = _sandbox(fake)
+
+    async def go():
+        await sandbox.start(SPEC)
+        await sandbox.exec("true", timeout_s=10)
+        await sandbox.close()
+
+    asyncio.run(go())
+    assert fake.templates == ["ubuntu:22.04"] and fake.deleted == ["sb_1"]
+
+
+def test_plain_start_refuses_a_spec_with_drives():
+    fake = FakeAgentenv()
+    spec = SandboxSpec(template="aenv/aenv-compose:145c3cdcf7574251", drives=(DRIVE,))
+    quota = AgentenvQuota(1, 30)
+    with pytest.raises(AgentenvError, match="start_compose"):
+        asyncio.run(_sandbox(fake, quota).start(spec))
+    assert fake.created == 0 and quota._active._value == 1

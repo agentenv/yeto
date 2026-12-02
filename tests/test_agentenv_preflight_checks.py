@@ -108,7 +108,24 @@ def test_a_refused_cold_start_names_the_disk_and_the_variable(monkeypatch, fake_
         client._create_cold("img:1", 60, None, None)
     msg = str(info.value)
     assert f"HTTP {status}" in msg and "131072" in msg and expect in msg
-    assert "secret-key" not in msg and text not in msg  # the gateway's text picks the hint, it is not echoed
+    # The gateway's own words are in the error (they say what was refused); the key never is.
+    assert "secret-key" not in msg and f"HTTP {status}: {text}" in msg
+
+
+def test_a_refused_cold_start_masks_an_echoed_key_and_env(monkeypatch, fake_e2b):  # noqa: F811
+    def post(url, *, json, headers, timeout, trust_env):
+        echo = f"bad request: key={headers['X-API-Key']} env={json['envVars']['FLAG']}"
+        return httpx.Response(400, json={"message": echo}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx, "post", post)
+    client = ac.SdkAgentenvClient(api_key="secret-key", api_url="http://gw.test", sandbox_url="http://gw.test",
+                                  cold_start=True)
+    with pytest.raises(ac.AgentenvError) as info:
+        client._create_cold("img:1", 60, None, {"FLAG": "flag{hidden-1}"})
+    msg = str(info.value)
+    assert "bad request: key=*** env=***" in msg
+    assert "secret-key" not in msg and "hidden-1" not in msg
+    assert "hidden-1" not in info.value.gateway_text and "secret-key" not in info.value.gateway_text
 
 
 def test_a_refused_key_gets_no_disk_hint(monkeypatch, fake_e2b):  # noqa: F811

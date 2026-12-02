@@ -587,26 +587,6 @@ def test_pool_is_cleared_for_a_compose_task_even_when_passed(tmp_path):
 # -- pool --------------------------------------------------------------------
 
 
-def test_pool_cold_creates_a_drive_spec_twice(tmp_path):
-    from yeto.rl.harness.harbor.agentenv_pool import AgentenvSandboxPool
-
-    fake = FakeAgentenv()
-    pool = AgentenvSandboxPool(fake, AgentenvQuota(4, 60),
-                               sandbox_factory=lambda *a, **k: AgentenvSandbox(
-                                   *a, sleep=_no_sleep, poll_interval_s=0.0, **k))
-    spec = SandboxSpec(template="g:1", workdir="/app",
-                       drives=(DRIVE,))
-
-    async def go():
-        for name in ("a", "b"):
-            await pool.acquire(spec, name=name)
-        await pool.release(await pool.acquire(spec, name="c"), reusable=True)
-        await pool.close()
-
-    asyncio.run(go())
-    assert pool.stats.created == 3 and pool.stats.reused == 0
-
-
 async def _aw():
     return None
 

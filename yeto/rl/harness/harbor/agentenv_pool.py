@@ -47,6 +47,7 @@ from yeto.rl.agentic.loop_local import LoopLocal
 
 from .agentenv_client import (
     AgentenvClient,
+    AgentenvError,
     AgentenvQuota,
     process_client,
     process_quota,
@@ -130,12 +131,13 @@ class AgentenvSandboxPool:
         """A started microVM running ``spec``'s template, ready for the task ``name``."""
         if self._closed:
             raise RuntimeError("agentenv sandbox pool is closed")
-        await self._expire()
         if getattr(spec, "drives", ()):
-            # A compose task: an idle microVM has no service image drives, so it
-            # cannot host one.  Always cold create (pooling such microVMs is a
-            # later optimization; see the module docstring of agentenv_env).
-            return await self._create(spec, name, sandbox_kwargs)
+            # A compose task boots through ``start_compose`` (DinD, service drives,
+            # ``up``); a pooled ``start`` would drop its drives and sizes.  Compose
+            # environments never hold a pool (agentenv_env), so this is a caller bug.
+            raise AgentenvError("agentenv pool does not serve compose specs (image drives); "
+                                "start them with AgentenvSandbox.start_compose")
+        await self._expire()
         if self._use_fork:
             forked = await self._acquire_by_fork(spec, name, sandbox_kwargs)
             if forked is not None:
@@ -154,10 +156,6 @@ class AgentenvSandboxPool:
             self._counts["reused"] += 1
             self._leased.add(idle)
             return idle
-        return await self._create(spec, name, sandbox_kwargs)
-
-    async def _create(self, spec: SandboxSpec, name: str,
-                      sandbox_kwargs: dict[str, object]) -> AgentenvSandbox:
         sandbox = self._factory(self._client, self._quota, name=name, template=spec.template,
                                 **sandbox_kwargs)
         self._leased.add(sandbox)  # before start: a microVM being created is deleted at exit too

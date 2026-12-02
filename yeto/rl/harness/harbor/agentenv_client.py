@@ -30,6 +30,7 @@ import asyncio
 import collections
 import json
 import os
+import re
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -84,30 +85,82 @@ MAX_FORK_COUNT = 20
 MAX_EXTRA_DRIVES = 24
 
 
+# How much of a refused call's gateway text goes into the error (after redaction).
+GATEWAY_TEXT_MAX = 300
+
+
 def _body_text(response) -> str:
-    """The response text for keyword matching only: it is never put in a message
-    (a gateway may echo request or token fields)."""
+    """The response text for keyword matching (:func:`cold_start_hint`, :func:`is_missing_image`)."""
     try:
         return str(response.text or "")[:4000]
     except Exception:  # noqa: BLE001  the hint is best effort
         return ""
 
 
+def mask_secrets(text: str, secrets: Sequence[str]) -> str:
+    """``text`` with every value of ``secrets`` (4+ characters) replaced by ``***``."""
+    for secret in sorted({s for s in secrets if isinstance(s, str) and len(s) >= 4}, key=len, reverse=True):
+        text = text.replace(secret, "***")
+    return text
+
+
+def gateway_message(text: str, *, secrets: Sequence[str] = ()) -> str:
+    """The gateway's own error text, fit for an exception message: the ``message`` of a
+    JSON error body (else the raw text), with every value in ``secrets`` (the request's
+    env values, the key) masked, then redacted and cut to :data:`GATEWAY_TEXT_MAX`
+    (:func:`yeto.rl.engine.init_from_release.redact_detail`: no URL path or query).
+    A gateway may echo request fields, so nothing unmasked from the request goes out."""
+    message = text
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = None
+    if isinstance(data, dict) and isinstance(data.get("message"), str):
+        message = data["message"]
+    message = mask_secrets(message, secrets)
+    try:
+        from yeto.rl.engine.init_from_release import redact_detail  # noqa: PLC0415
+
+        return redact_detail(message, limit=GATEWAY_TEXT_MAX)
+    except Exception:  # noqa: BLE001 - fall back to a plain cut
+        message = " ".join(message.split())
+        return message if len(message) <= GATEWAY_TEXT_MAX else message[:GATEWAY_TEXT_MAX - 3] + "..."
+
+
+def _bare_tag(image: str) -> str:
+    """``aenv/<name>:<tag>`` -> ``<name>:<tag>``: the gateway names an AgentENV
+    published image by its tag (``image tag 'aenv-compose:<fp>' was not found``,
+    agentenv ``src/image/resolver.rs``) while a create sends the ``aenv/`` reference."""
+    return image.removeprefix("aenv/")
+
+
+def text_names_missing_image(text: str, image: str) -> bool:
+    """Whether ``text`` says ``image`` (with or without the ``aenv/`` prefix) was not
+    found. The tag must stand alone: ``aenv-compose:ab`` does not match a message
+    about ``aenv-compose:abc``."""
+    bare = _bare_tag(image)
+    if not bare or "was not found" not in text.lower():
+        return False
+    pattern = rf"(?<![\w./:@-])(?:aenv/)?{re.escape(bare)}(?![\w/:@-]|\.\w)"
+    return re.search(pattern, text) is not None
+
+
 def cold_start_hint(status: int, text: str, body: dict[str, object]) -> str:
     """What to change after a refused cold start, unless the refusal is about the key
-    or the quota: the disk size the create asked for and the variable that sets it.
-    The gateway's text only picks the hint (raise vs lower); it is not echoed."""
+    or the quota: build a missing image, or the disk size the create asked for and the
+    variable that sets it. The gateway's text picks the hint; the error carries a
+    redacted copy of it (:func:`gateway_message`)."""
     if status in (401, 403, 402, 429):
         return ""
     # A drive's image is built lazily on the node, so "not found" there means the
     # image was never published, not that the node is broken.
     low = text.lower()
     image = body.get("image")
-    if isinstance(image, str) and image in text and "was not found" in low:
+    if isinstance(image, str) and text_names_missing_image(text, image):
         return (f" (image {image} was not found: build it with `aenv build --image`)")
     for drive in body.get("attachedDrives") or ():
         image = (drive.get("source") or {}).get("image") if isinstance(drive, dict) else None
-        if image and image in text and "was not found" in low:
+        if isinstance(image, str) and text_names_missing_image(text, image):
             return (f" (drive image {image} is not on the node: build it with `aenv build --image` "
                     "or pin it by digest)")
     disk = body.get("diskSizeMB")
@@ -120,11 +173,36 @@ def cold_start_hint(status: int, text: str, body: dict[str, object]) -> str:
 
 
 class AgentenvError(RuntimeError):
-    """An AgentENV API call failed; Harbor reports it as the trial exception (ABORTED)."""
+    """An AgentENV API call failed; Harbor reports it as the trial exception (ABORTED).
+
+    A refused REST call keeps its HTTP ``status`` and the gateway's error text
+    (``gateway_text``: up to 4000 characters with the key and the request's env
+    values masked, for matching only) so callers can judge the refusal
+    structurally (:meth:`missing_image`).
+    """
+
+    def __init__(self, *args: object, status: int | None = None, gateway_text: str = "") -> None:
+        super().__init__(*args)
+        self.status = status
+        self.gateway_text = gateway_text
+
+    def missing_image(self, image: str) -> bool:
+        """Whether the gateway refused because ``image`` (``aenv/<name>:<tag>`` or
+        ``<name>:<tag>``) is not published."""
+        return text_names_missing_image(self.gateway_text or str(self), image)
 
 
 class AgentenvQuotaError(AgentenvError):
     """The account limit refused a create / fork (rate limited) after the retries."""
+
+
+def is_missing_image(error: BaseException, image: str) -> bool:
+    """Whether ``error`` says ``image`` was not found (``aenv/`` prefix optional on
+    either side). An :class:`AgentenvError` is judged on the gateway's own text; any
+    other exception on its message."""
+    if isinstance(error, AgentenvError):
+        return error.missing_image(image)
+    return text_names_missing_image(str(error), image)
 
 
 @dataclass(frozen=True)
@@ -327,14 +405,13 @@ class SdkAgentenvClient:
                env: dict[str, str] | None, idempotency_key: str,
                cpus: int | None = None, memory_mb: int | None = None,
                disk_size_mb: int | None = None,
-               drives: Sequence[dict[str, Any]] | None = None,
-               cold: bool | None = None) -> str:
+               drives: Sequence[dict[str, Any]] | None = None) -> str:
         _check_sizes(cpus, memory_mb)
         if drives and len(drives) > MAX_EXTRA_DRIVES:
             raise AgentenvError(f"agentenv create takes at most {MAX_EXTRA_DRIVES} drives, got {len(drives)}")
-        # Drives exist only on ``/sandboxes-cold``. A compose guest is an OCI image,
-        # not a template, so the probe VM (no drives yet) opts in with ``cold``.
-        if self._cold or cold or drives:
+        # Drives exist only on ``/sandboxes-cold`` (a compose guest is an OCI image
+        # booted with its service drives), so a create with drives always goes cold.
+        if self._cold or drives:
             return self._create_cold(template, ttl_seconds, metadata, env,
                                      cpus=cpus, memory_mb=memory_mb, disk_size_mb=disk_size_mb, drives=drives)
         body: dict[str, object] = {"templateID": template, "timeout": ttl_seconds}
@@ -399,8 +476,16 @@ class SdkAgentenvClient:
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
             cls = AgentenvQuotaError if status in (402, 429) else AgentenvError
-            hint = cold_start_hint(status, _body_text(exc.response), body) if path == "/sandboxes-cold" else ""
-            raise cls(f"agentenv {op} failed: HTTP {status}{hint}") from None
+            # The gateway's own words say what was wrong (e.g. ``image tag '...' was
+            # not found``); request env values and the key are masked out of them,
+            # in the message and in the text kept for matching alike.
+            env = body.get("envVars")
+            secrets = [*(env.values() if isinstance(env, dict) else ()), self._api_key]
+            text = mask_secrets(_body_text(exc.response), secrets)
+            hint = cold_start_hint(status, text, body) if path == "/sandboxes-cold" else ""
+            said = gateway_message(text)
+            raise cls(f"agentenv {op} failed: HTTP {status}" + (f": {said}" if said else "") + hint,
+                      status=status, gateway_text=text) from None
         except (httpx.HTTPError, json.JSONDecodeError) as exc:
             raise AgentenvError(f"agentenv {op} failed: {_error_text(exc)}") from None
         sandbox_id = data.get("sandboxID") or data.get("sandbox_id") if isinstance(data, dict) else None
@@ -443,27 +528,36 @@ class SdkAgentenvClient:
                     allow_out: Sequence[str] = (), deny_out: Sequence[str] = ()) -> None:
         """Replace a sandbox's egress policy (AgentENV ``PUT /sandboxes/{id}/network``).
 
-        Empty allow/deny lists are omitted so the gateway keeps its default for
-        that direction; ``allowInternetAccess`` always goes so a toggle is never
-        silently dropped.  401/403 are not retried (the credential, not a transient).
+        The body is AgentENV's ``SandboxNetworkUpdateConfig``: ``allowOut`` /
+        ``denyOut`` (camelCase) and ``allow_internet_access`` (snake_case; the
+        gateway ignores an unknown ``allowInternetAccess``).  The update *replaces*
+        the whole policy (``replace_sandbox_network_policy``; an omitted field is
+        cleared).  All three fields always go, empty lists included, so every call
+        states the full policy: going back to public after an allowlist phase
+        visibly clears its ``allowOut`` and ``0.0.0.0/0`` deny.
+        ``allow_internet_access`` false denies all egress (as ``denyOut:
+        ["0.0.0.0/0"]``); an ``allowOut`` entry beats a ``denyOut`` one; a domain
+        entry needs an explicit ``0.0.0.0/0`` deny.  401/403 are not retried (the
+        credential, not a transient).
         """
         import httpx
 
         base = self._api_url
         if not base:
             raise AgentenvError(f"agentenv set_network needs {API_URL_ENV} (the control-plane base URL)")
-        body: dict[str, object] = {"allowInternetAccess": bool(allow_internet_access)}
-        if allow_out:
-            body["allowOut"] = list(allow_out)
-        if deny_out:
-            body["denyOut"] = list(deny_out)
+        body: dict[str, object] = {"allow_internet_access": bool(allow_internet_access),
+                                   "allowOut": list(allow_out), "denyOut": list(deny_out)}
         try:
             resp = httpx.put(f"{base.rstrip('/')}/sandboxes/{sandbox_id}/network", json=body,
                              headers={"X-API-Key": self._api_key},
                              timeout=self._request_timeout_s, trust_env=False)
             resp.raise_for_status()
         except httpx.HTTPStatusError as exc:
-            raise AgentenvError(f"agentenv set_network failed: HTTP {exc.response.status_code}") from None
+            status = exc.response.status_code
+            text = mask_secrets(_body_text(exc.response), [self._api_key])
+            said = gateway_message(text)
+            raise AgentenvError(f"agentenv set_network failed: HTTP {status}" + (f": {said}" if said else ""),
+                                status=status, gateway_text=text) from None
         except httpx.HTTPError as exc:
             raise AgentenvError(f"agentenv set_network failed: {_error_text(exc)}") from None
 
@@ -546,10 +640,14 @@ class SdkAgentenvClient:
         # timeout=0: the e2b background stream defaults to 60s total; the sandbox
         # layer enforces timeouts/cancel itself (it kills the command), so the
         # stream must not cap long agent (2400s) / verifier (300s) runs.
-        # The SDK default shell is bash. The compose guest image has only ``sh``.
+        # The SDK default shell is ``/bin/bash -l -c``; the compose guest image has
+        # only ``sh``, so its commands pass ``shell``.  It is sent only when given:
+        # ``shell=`` exists only in newer SDKs, and a single-image exec must call
+        # ``run`` exactly as before.
+        extra: dict[str, Any] = {"shell": list(shell)} if shell else {}
         handle = self._box(sandbox_id).commands.run(
             command, background=True, cwd=cwd, envs=env or None, user=_sdk_user(user),
-            timeout=0, shell=list(shell) if shell else None)
+            timeout=0, **extra)
         pid = int(handle.pid)
         self._handles[(sandbox_id, pid)] = handle
         return pid

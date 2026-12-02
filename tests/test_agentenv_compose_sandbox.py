@@ -32,10 +32,14 @@ from yeto.rl.harness.harbor.agentenv_sandbox import AgentenvSandbox, SandboxSpec
 
 
 class FakeKernel:
-    """What the guest node reports for the preflight probes."""
+    """What the guest node reports for the kernel probes.
 
-    def __init__(self, *, bridge: bool = True, netfilter: bool = True, free_mb: int = 8192) -> None:
-        self.bridge, self.netfilter, self.free_mb = bridge, netfilter, free_mb
+    ``after_docker``: the bridge and the legacy iptables tables show up only once
+    dockerd has initialized (it creates docker0 and its chains), as on a real guest.
+    """
+
+    def __init__(self, *, bridge: bool = True, netfilter: bool = True, after_docker: bool = True) -> None:
+        self.bridge, self.netfilter, self.after_docker = bridge, netfilter, after_docker
 
 
 class ComposeFakeAgentenv(FakeAgentenv):
@@ -46,19 +50,24 @@ class ComposeFakeAgentenv(FakeAgentenv):
         self.drives: list[list[dict]] = []
         self.created_ids: list[str] = []
         self.kernel = FakeKernel()
-        # Every command the sandbox ran, in order, with its sandbox id.
+        # Every command the sandbox ran, in order, with its sandbox id and shell.
         self.trace: list[tuple[str, str]] = []
+        self.shells: list[list[str] | None] = []
         self.unhealthy: tuple[str, ...] = ()
         self.docker_ready = True
+        self.docker_ready_after = 0  # failed ``docker info`` polls before it answers
+        self.docker_polls = 0
+        self.docker_up = False  # dockerd has initialized (docker0, iptables chains)
         self.driver = "plain"
         self.image_configs: dict[str, dict] = {}
         self.up_raises_envd = False
         self.mmds_ok = True
+        self.register_fails = False
         self.down_fails = False
         self.ups: list[str] = []
         self.deleted_after: list[int] = []
 
-    def create(self, *, drives=None, cpus=None, memory_mb=None, disk_size_mb=None, cold=None, **kwargs) -> str:
+    def create(self, *, drives=None, cpus=None, memory_mb=None, disk_size_mb=None, **kwargs) -> str:
         sandbox_id = super().create(**kwargs)
         self.drives.append(list(drives or []))
         self.created_ids.append(sandbox_id)
@@ -71,27 +80,29 @@ class ComposeFakeAgentenv(FakeAgentenv):
     def start_command(self, sandbox_id: str, command: str, *, cwd, env, user, shell=None) -> int:
         pid = super().start_command(sandbox_id, command, cwd=cwd, env=env, user=user)
         self.trace.append((sandbox_id, command))
+        self.shells.append(shell)
         if " compose " in command and " up " in command:
             self.ups.append(command)
         return pid
 
+    def _present(self, feature: bool) -> bool:
+        return feature and (self.docker_up or not self.kernel.after_docker)
+
     def command_status(self, sandbox_id: str, process_id: int) -> CommandStatus:
         command = self.commands[process_id - 1]
-        sandbox = self.created_ids.index(sandbox_id) if sandbox_id in self.created_ids else -1
-        # The DinD preflight only matters when the *probe* is the current VM.
-        is_probe = sandbox_id in self.created_ids[:-1] or len(self.created_ids) == 1
-        if "bridge" in command or command.startswith("test -d /sys/class/net"):
-            ok = is_probe and self.kernel.bridge
+        if self.hang_on and self.hang_on in command:
+            return CommandStatus(running=True, exit_code=None, stdout="", stderr="")
+        if "/sys/module/bridge" in command:
+            ok = self._present(self.kernel.bridge)
             return CommandStatus(running=False, exit_code=0 if ok else 1, stdout="", stderr="")
         if "/proc/net/ip_tables_names" in command:
-            ok = is_probe and self.kernel.netfilter
-            return CommandStatus(running=False, exit_code=0 if ok else 1, stdout="", stderr="")
-        if "df -Pk /mnt" in command:
-            ok = is_probe and self.kernel.free_mb >= 1024
+            ok = self._present(self.kernel.netfilter)
             return CommandStatus(running=False, exit_code=0 if ok else 1, stdout="", stderr="")
         if "docker info" in command:
-            if not self.docker_ready:
+            self.docker_polls += 1
+            if not self.docker_ready or self.docker_polls <= self.docker_ready_after:
                 return CommandStatus(running=False, exit_code=1, stdout="", stderr="daemon down")
+            self.docker_up = True
             return CommandStatus(running=False, exit_code=0, stdout=self.driver + "\n", stderr="")
         if "imageConfigs" in command:
             if not self.mmds_ok:
@@ -99,6 +110,8 @@ class ComposeFakeAgentenv(FakeAgentenv):
             body = json.dumps([{"driveId": k, "config": v} for k, v in self.image_configs.items()])
             return CommandStatus(running=False, exit_code=0, stdout=body, stderr="")
         if "plain-snapshotter" in command:
+            if self.register_fails:
+                return CommandStatus(running=False, exit_code=1, stdout="", stderr="mapping busy")
             return CommandStatus(running=False, exit_code=0, stdout="registered", stderr="")
         if " up " in command:
             if self.up_raises_envd:
@@ -166,11 +179,11 @@ def test_each_service_gets_its_own_drive_in_planner_order():
     plan = _plan(("main", "target", "third"))
     _seed_configs(fake, plan)
     _start(fake, plan)
-    # Two creates: the probe VM gets none, the real VM gets one drive per service.
-    assert fake.drives == [[], [{"driveID": s.drive_id, "readOnly": False,
-                                 "mountPath": s.mount_path,
-                                 "source": {"image": s.image}} for s in plan.services]]
-    assert [d["driveID"] for d in fake.drives[1]] == ["compose_0", "compose_1", "compose_2"]
+    # One create (no probe VM): the task's VM gets one drive per service.
+    assert fake.drives == [[{"driveID": s.drive_id, "readOnly": False,
+                             "mountPath": s.mount_path,
+                             "source": {"image": s.image}} for s in plan.services]]
+    assert [d["driveID"] for d in fake.drives[0]] == ["compose_0", "compose_1", "compose_2"]
 
 
 def test_compose_file_is_created_before_it_is_written():
@@ -230,8 +243,11 @@ def test_unhealthy_service_deletes_the_sandbox_and_never_runs_the_agent():
 
     asyncio.run(go())
     assert sandbox.sandbox_id is None
-    assert fake.deleted == fake.created_ids and not fake.live  # probe VM + real VM
+    assert len(fake.created_ids) == 1 and fake.deleted == fake.created_ids and not fake.live
     assert not [c for c in fake.commands if "exec -T" in c]  # the agent never ran
+    # ``up`` was tried, so the project goes down before the delete.
+    downs = [i for i, c in enumerate(fake.commands) if " compose " in c and " down " in c]
+    assert len(downs) == 1 and fake.deleted_after == [len(fake.commands)]
 
 
 def test_failed_up_collects_ps_and_logs_in_its_error():
@@ -284,7 +300,7 @@ def test_missing_image_config_names_the_service():
         asyncio.run(_sandbox(fake).start_compose(plan, SPEC, GUEST, startup_timeout_s=60))
 
 
-def test_env_override_rides_on_both_creates():
+def test_env_override_rides_on_the_create():
     fake = ComposeFakeAgentenv()
     plan = _plan(("main", "target"))
     _seed_configs(fake, plan)
@@ -303,10 +319,10 @@ def test_env_override_rides_on_both_creates():
                                     startup_timeout_s=60)
 
     asyncio.run(go())
-    assert envs == [{"FLAG": "F-1"}, {"FLAG": "F-1"}]
+    assert envs == [{"FLAG": "F-1"}]
 
 
-def test_spec_sizes_go_to_the_real_create_only():
+def test_spec_sizes_and_drives_go_to_the_one_create():
     fake = ComposeFakeAgentenv()
     plan = _plan(("main", "target"))
     _seed_configs(fake, plan)
@@ -314,27 +330,25 @@ def test_spec_sizes_go_to_the_real_create_only():
     real_create = fake.create
 
     def capture(**kwargs):
-        seen.append({k: kwargs.get(k) for k in ("drives", "cpus", "memory_mb", "disk_size_mb")})
+        seen.append({k: kwargs.get(k) for k in ("drives", "cpus", "memory_mb", "disk_size_mb", "cold")})
         return real_create(**kwargs)
 
     fake.create = capture
     sandbox = _sandbox(fake)
     _start(fake, plan, sandbox)
-    assert seen[0]["drives"] is None and seen[0]["cpus"] is None
-    assert (seen[1]["cpus"], seen[1]["memory_mb"], seen[1]["disk_size_mb"]) == (8, 16384, 32768)
-    # The probe is gone, but its quota slot stayed with the real VM.
+    (only,) = seen
+    assert (only["cpus"], only["memory_mb"], only["disk_size_mb"]) == (8, 16384, 32768)
+    assert [d["driveID"] for d in only["drives"]] == ["compose_0", "compose_1"] and only["cold"] is None
     assert sandbox._holds_slot and sandbox._quota._active._value == 1
-    assert sandbox.usage_seconds is None
 
 
 # -- preflight ---------------------------------------------------------------
 
 
-@pytest.mark.parametrize("flag,needle", [("bridge", "bridge"), ("netfilter", "netfilter"),
-                                         ("free_mb", "free under /mnt")])
-def test_preflight_missing_feature_creates_no_real_sandbox(flag, needle):
+@pytest.mark.parametrize("flag,needle", [("bridge", "bridge"), ("netfilter", "netfilter")])
+def test_preflight_missing_feature_deletes_the_vm_before_any_register(flag, needle):
     fake = ComposeFakeAgentenv()
-    setattr(fake.kernel, flag, False if flag != "free_mb" else 512)
+    setattr(fake.kernel, flag, False)
     plan = _plan(("main", "target"))
     _seed_configs(fake, plan)
     sandbox = _sandbox(fake)
@@ -344,17 +358,18 @@ def test_preflight_missing_feature_creates_no_real_sandbox(flag, needle):
             await sandbox.start_compose(plan, SPEC, GUEST, startup_timeout_s=60)
 
     asyncio.run(go())
-    # Only the probe VM was built and it is gone again.
+    # The task's own VM is the only one built, and it is gone again.
     assert len(fake.created_ids) == 1 and fake.deleted == fake.created_ids and not fake.live
-    assert not fake.ups
+    assert not fake.ups and not [c for c in fake.commands if "plain-snapshotter" in c]
+    assert sandbox.sandbox_id is None and sandbox._quota._active._value == 2
 
 
 def test_preflight_reports_every_missing_item_at_once():
     fake = ComposeFakeAgentenv()
-    fake.kernel = FakeKernel(bridge=False, netfilter=False, free_mb=10)
+    fake.kernel = FakeKernel(bridge=False, netfilter=False)
     with pytest.raises(agentenv_compose.ComposeInfraError) as err:
         asyncio.run(_start_probe(fake))
-    for needle in ("bridge", "netfilter", "free under /mnt"):
+    for needle in ("bridge", "netfilter"):
         assert needle in str(err.value)
 
 
@@ -362,6 +377,101 @@ async def _start_probe(fake):
     sandbox = _sandbox(fake)
     await sandbox.start_compose(_plan(), SPEC, GUEST, startup_timeout_s=60)
     return sandbox
+
+
+def test_preflight_waits_for_docker_so_a_late_bridge_is_not_a_failure():
+    """dockerd creates docker0 and its iptables chains during its init: checked as soon
+    as envd answers they are absent. The kernel probes run only after Docker answers."""
+    fake = ComposeFakeAgentenv()
+    fake.docker_ready_after = 3  # dockerd still initializing for three polls
+    plan = _plan(("main", "target"))
+    _seed_configs(fake, plan)
+    _start(fake, plan)
+    commands = _commands(fake)
+    ready = max(i for i, c in enumerate(commands) if "docker info" in c)
+    probes = [i for i, c in enumerate(commands) if "/sys/module/bridge" in c or "ip_tables_names" in c]
+    assert fake.docker_polls == 4 and probes and min(probes) > ready
+    assert len(fake.ups) == 1
+
+
+def test_docker_never_ready_names_a_missing_kernel_feature_too():
+    fake = ComposeFakeAgentenv()
+    fake.docker_ready = False
+    fake.kernel = FakeKernel(bridge=False, after_docker=False)
+    plan = _plan(("main", "target"))
+    _seed_configs(fake, plan)
+    with pytest.raises(agentenv_compose.ComposeInfraError, match="did not become ready") as err:
+        asyncio.run(_sandbox(fake).start_compose(plan, SPEC, GUEST, startup_timeout_s=0))
+    assert "bridge" in str(err.value) and "netfilter" not in str(err.value)
+    assert fake.deleted == fake.created_ids and not fake.live
+
+
+@pytest.mark.parametrize("count", [0, 25])
+def test_drive_slots_are_checked_before_any_vm(count):
+    fake = ComposeFakeAgentenv()
+    plan = _plan(tuple(f"s{i}" for i in range(count)))
+    quota = AgentenvQuota(1, 30)
+    sandbox = _sandbox(fake, quota=quota)
+    with pytest.raises(agentenv_compose.ComposeDefinitionError, match="drive"):
+        asyncio.run(sandbox.start_compose(plan, SPEC, GUEST, startup_timeout_s=60))
+    assert fake.created == 0 and not sandbox._holds_slot and quota._active._value == 1
+
+
+def test_twenty_four_services_fit():
+    fake = ComposeFakeAgentenv()
+    plan = _plan(tuple(f"s{i}" for i in range(24)))
+    _seed_configs(fake, plan)
+    _start(fake, plan)
+    assert len(fake.drives[0]) == 24
+
+
+# -- registration --------------------------------------------------------------
+
+
+def test_mmds_read_sends_accept_json_with_a_v2_token():
+    fake = ComposeFakeAgentenv()
+    plan = _plan(("main", "target"))
+    _seed_configs(fake, plan)
+    _start(fake, plan)
+    (read,) = [c for c in fake.commands if "imageConfigs" in c]
+    assert "Accept: application/json" in read
+    assert "X-metadata-token-ttl-seconds" in read and "X-metadata-token: $token" in read
+
+
+def test_register_failure_is_compose_infra_error():
+    fake = ComposeFakeAgentenv()
+    fake.register_fails = True
+    plan = _plan(("main", "target"))
+    _seed_configs(fake, plan)
+    sandbox = _sandbox(fake)
+    with pytest.raises(agentenv_compose.ComposeInfraError, match="register service main image failed"):
+        asyncio.run(sandbox.start_compose(plan, SPEC, GUEST, startup_timeout_s=60))
+    assert fake.deleted == fake.created_ids and not fake.live and not fake.ups
+
+
+def test_register_is_bounded_by_the_startup_budget():
+    fake = ComposeFakeAgentenv(hang_on="plain-snapshotter register")
+    plan = _plan(("main", "target"))
+    _seed_configs(fake, plan)
+    sandbox = _sandbox(fake)
+
+    async def go():
+        with pytest.raises(agentenv_compose.ComposeInfraError, match="startup budget"):
+            await asyncio.wait_for(sandbox.start_compose(plan, SPEC, GUEST, startup_timeout_s=0.2),
+                                   timeout=10)
+
+    asyncio.run(go())
+    assert fake.stopped and fake.deleted == fake.created_ids and not fake.ups
+
+
+def test_every_guest_command_runs_under_bin_sh():
+    """The compose guest has no bash: every command (start, up, down) asks for /bin/sh."""
+    fake = ComposeFakeAgentenv()
+    plan = _plan(("main", "target"))
+    _seed_configs(fake, plan)
+    sandbox = _start(fake, plan)
+    asyncio.run(sandbox.stop_compose(plan))
+    assert fake.shells and all(shell == ["/bin/sh", "-c"] for shell in fake.shells)
 
 
 # -- teardown ----------------------------------------------------------------
@@ -390,7 +500,7 @@ def test_stop_compose_deletes_even_when_down_fails():
     fake.down_fails = True
     real = sandbox.sandbox_id
     asyncio.run(sandbox.stop_compose(plan))
-    assert fake.deleted == [fake.created_ids[0], real] and sandbox.sandbox_id is None
+    assert fake.deleted == [real] and sandbox.sandbox_id is None and not fake.live
 
 
 # -- per-service operations --------------------------------------------------
@@ -461,15 +571,15 @@ def test_download_dir_from_a_sidecar_goes_through_compose_cp(tmp_path: Path):
     assert (tmp_path / "out").is_dir()
 
 
-def test_cancelled_start_still_deletes_the_probe_vm():
-    fake = ComposeFakeAgentenv()
+def test_cancelled_start_still_deletes_the_vm_without_a_down():
+    fake = ComposeFakeAgentenv(hang_on=" up ")
     plan = _plan(("main", "target"))
     _seed_configs(fake, plan)
     sandbox = _sandbox(fake)
 
     async def go():
         task = asyncio.create_task(sandbox.start_compose(plan, SPEC, GUEST, startup_timeout_s=60))
-        while not fake.created_ids:
+        while not fake.ups:
             await asyncio.sleep(0)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -477,6 +587,46 @@ def test_cancelled_start_still_deletes_the_probe_vm():
 
     asyncio.run(go())
     assert fake.deleted == fake.created_ids and not fake.live
+    assert not [c for c in fake.commands if " down " in c]  # a cancel deletes at once
+    assert sandbox._quota._active._value == 2
+
+
+def test_cancelled_stop_compose_still_deletes_the_vm():
+    fake = ComposeFakeAgentenv()
+    plan = _plan(("main", "target"))
+    _seed_configs(fake, plan)
+    sandbox = _start(fake, plan)
+    real = sandbox.sandbox_id
+    fake.hang_on = " down "
+
+    async def go():
+        task = asyncio.create_task(sandbox.stop_compose(plan))
+        while not [c for c in fake.commands if " down " in c]:
+            await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(go())
+    assert fake.deleted == [real] and not fake.live and sandbox.sandbox_id is None
+    assert fake.stopped  # the hung down was stopped in the guest
+    assert sandbox._quota._active._value == 2
+
+
+def test_close_after_a_good_start_downs_before_the_delete():
+    """The environment's re-up after the proxy rewrite may fail after ``start_compose``
+    returned; its cleanup is ``close()``, which must still bring the project down."""
+    fake = ComposeFakeAgentenv()
+    plan = _plan(("main", "target"))
+    _seed_configs(fake, plan)
+    sandbox = _start(fake, plan)
+    mark = len(fake.commands)
+    asyncio.run(sandbox.close())
+    (down,) = fake.commands[mark:]
+    assert " down " in down and plan.project_name in down
+    assert fake.deleted_after[-1] == mark + 1 and not fake.live
+    asyncio.run(sandbox.close())  # idempotent: no second down
+    assert len(fake.commands) == mark + 1
 
 
 def test_real_compose_plan_dataclasses_drive_the_start():
