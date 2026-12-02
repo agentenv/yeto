@@ -263,6 +263,11 @@ def test_no_root_environment_no_extra_directory(tmp_path, repo):
 def test_lfs_covers_the_root_environment(tmp_path, repo):
     _add_root_environment(repo)
     r = repo["dir"]
+    # A machine with git-lfs installed would clean the files into real pointers on add;
+    # this repository keeps them as written.
+    for key, value in (("filter.lfs.clean", "cat"), ("filter.lfs.smudge", "cat"),
+                       ("filter.lfs.process", ""), ("filter.lfs.required", "false")):
+        _sh(r, "config", key, value)
     (r / ".gitattributes").write_text("*.part-* filter=lfs diff=lfs merge=lfs -text\n")
     (r / "environment" / "img.tar.gz.part-ab").write_bytes(
         b"version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 3\n")
