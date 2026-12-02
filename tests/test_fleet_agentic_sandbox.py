@@ -464,3 +464,109 @@ def test_the_preflight_reads_the_boat_shares_run_up_wrote_into_each_pool(fleet_f
     assert sum(rates) <= 12 and all(r < 12 for r in rates), rates
     _problems, notes = run.fleet_sandbox_findings()
     assert not any("each boat sampler may start" in n for n in notes), notes
+
+
+# ------------------------------------------------------------------ AgentENV gateway
+
+GATEWAY_HK = "agentenv:gw1"
+
+
+@pytest.fixture
+def gateway_envs(monkeypatch):
+    """``agentic.envs`` with one AgentENV gateway (the envs parser of the gateway entries
+    is another module's: here the entries are attached to the parsed config)."""
+    from types import SimpleNamespace
+
+    from yeto.sandbox import gate as gate_mod
+
+    real = gate_mod.parse_envs
+
+    def parse(section, **kw):
+        section = dict(section)
+        gws = section.pop("agentenv_gateways", [])
+        cfg = real(section, **kw)
+        cfg.gateways = [SimpleNamespace(**{"max_sandboxes": None, **g}) for g in gws]
+        return cfg
+
+    monkeypatch.setattr(gate_mod, "parse_envs", parse)
+    return {"run": "fleet-a", "hosts": [], "agentenv_gateways": [{"name": "gw1", "max_sandboxes": 8}]}
+
+
+def _gateway_manifest(objects) -> None:
+    def h(**kw):
+        return {"hosts": {GATEWAY_HK: {"prepared": True, "error": None, "digest": "sha256:d", **kw}}}
+
+    ready_mod.merge_write(objects, "sandbox/ready.json", "fleet-a", tasks={
+        "t0": h(validation={"passed": True, "digest": "sha256:d"}),
+        "t1": h(validation={"passed": False, "reason": "[C2] oracle_reward=0.0", "digest": "sha256:d"}),
+        "t2": h(validation=None),  # prepared, not validated yet
+        "t3": {"hosts": {"h1": {"prepared": True, "validation": {"passed": True}}}},  # a docker host only
+    })
+
+
+def test_an_agentenv_sampler_dispenses_only_the_tasks_ready_on_its_gateway(tmp_path, gateway_envs):
+    store, path = tmp_path / "store", _prompts(tmp_path)
+    _gateway_manifest(sd.DirObjects(store))
+    spec = _pool_spec(tmp_path, 0, "agx-0", path, sandbox_store=None)
+    spec.update(store=str(store), agentic={"envs": gateway_envs, "task_defaults": {"provider": "agentenv"}})
+    del spec["dispense_store"]
+    prompts = entry.store_dispensed_prompts(spec, environ={SAMPLER_INCARNATION_ENV: "inc-1"})
+    try:
+        gate = prompts.gate
+        assert gate.host is None and gate.docker is None and gate.host_name == GATEWAY_HK
+        view = gate.view()
+        assert [view.classify(t)[0] for t in TASKS] == ["ready", "failed", "pending", "pending"]
+        assert view.classify("t1")[1] == "validate_failed: agentenv:gw1:[C2] oracle_reward=0.0"
+        assert _taken_tasks(prompts) == ["t0"]
+    finally:
+        prompts.close()
+
+
+def test_an_agentenv_gate_room_is_the_gateway_cap_without_a_docker_probe(tmp_path, gateway_envs):
+    from yeto.sandbox.gate import gate_from_spec
+
+    objects = sd.DirObjects(tmp_path)
+    _gateway_manifest(objects)
+    spec = {"sampling": {"n": 2}, "agentic": {"envs": gateway_envs}}
+
+    def no_docker(host):
+        raise AssertionError("no docker for a gateway")
+
+    gate = gate_from_spec(spec, objects, environ={"YETO_SANDBOX_HOST": GATEWAY_HK}, docker_factory=no_docker)
+    assert gate.gateway.name == "gw1" and gate.free_groups() == 4
+    gate.check_docker()  # nothing to check
+    gateway_envs["agentenv_gateways"][0]["max_sandboxes"] = None
+    gate = gate_from_spec(spec, objects, environ={"HARBOR_ENV_TYPE": "agentenv"}, docker_factory=no_docker)
+    assert gate.host_name == GATEWAY_HK and gate.free_groups() is None
+
+
+def test_an_agentenv_gate_without_a_readable_manifest_fails_the_start(tmp_path, gateway_envs):
+    from yeto.sandbox.envs import EnvsError
+    from yeto.sandbox.gate import gate_from_spec
+
+    spec = {"sampling": {"n": 1}, "agentic": {"envs": gateway_envs, "task_defaults": {"provider": "agentenv"}}}
+    with pytest.raises(EnvsError, match="yeto sandbox prepare --gateway gw1"):
+        gate_from_spec(spec, sd.DirObjects(tmp_path), environ={})
+    assert gate_from_spec(spec, None, environ={}) is not None, "the sweep-only gate reads no manifest"
+    with pytest.raises(EnvsError, match="no such gateway"):
+        gate_from_spec(spec, None, environ={"YETO_SANDBOX_HOST": "agentenv:gw9"})
+    full = _pool_spec(tmp_path, 0, "agx-0", _prompts(tmp_path), sandbox_store=None)
+    full.update(store=str(tmp_path / "empty"), agentic=spec["agentic"])
+    del full["dispense_store"]
+    with pytest.raises(entry.SamplerSpecError, match="no readable readiness manifest"):
+        entry.store_dispensed_prompts(full, environ={SAMPLER_INCARNATION_ENV: "inc-1"})
+
+
+def test_docker_hosts_ignore_the_gateway_entries(tmp_path, gateway_envs):
+    """A docker sampler next to a gateway entry: the docker host's view, as before."""
+    from yeto.sandbox.gate import gate_from_spec
+    from yeto.sandbox.ready import ReadyView
+
+    objects = sd.DirObjects(tmp_path)
+    _gateway_manifest(objects)
+    envs = dict(gateway_envs, hosts=[{"name": "h1", "docker_host": "ssh://sbx@h1"}])
+    gate = gate_from_spec({"sampling": {"n": 1}, "agentic": {"envs": envs}}, objects,
+                          environ={"YETO_SANDBOX_HOST": "h1"})
+    assert gate.gateway is None and gate.host.name == "h1"
+    view = gate.view()
+    assert isinstance(view, ReadyView) and view.classify("t3")[0] == "ready"

@@ -1,4 +1,5 @@
-"""``yeto sandbox {prepare,status,validate,teardown}`` (see :mod:`yeto.sandbox.ops`)."""
+"""``yeto sandbox {prepare,status,validate,teardown,assign,check}`` (see :mod:`yeto.sandbox.ops`;
+with ``--gateway``, an AgentENV gateway: :mod:`yeto.sandbox.agentenv_ops`)."""
 
 from __future__ import annotations
 
@@ -11,7 +12,7 @@ from typing import Any
 def add_parser(sub: Any) -> None:
     p = sub.add_parser("sandbox", help="task environments on sandbox hosts (agentic.envs): "
                        "prepare / status / validate / teardown")
-    ssub = p.add_subparsers(dest="sandbox_command", metavar="{prepare,status,validate,teardown,assign}")
+    ssub = p.add_subparsers(dest="sandbox_command", metavar="{prepare,status,validate,teardown,assign,check}")
     ssub.required = True
 
     def common(q: argparse.ArgumentParser) -> None:
@@ -22,19 +23,29 @@ def add_parser(sub: Any) -> None:
         q.add_argument("--host", action="append", default=None, help="only this host (repeatable)")
         q.add_argument("--json", action="store_true", help="print JSON")
 
+    def gateway(q: argparse.ArgumentParser) -> None:
+        q.add_argument("--gateway", default=None, metavar="NAME",
+                       help="an AgentENV gateway of agentic.envs.agentenv_gateways instead of the docker hosts "
+                       "(not with --host)")
+        q.add_argument("--catalog", default=None, metavar="PATH",
+                       help="task catalog (yeto-task-catalog/1) for --gateway (overrides agentic.envs.catalog)")
+
     pr = ssub.add_parser("prepare", help="pull/build images, bake the agent runtime, start sidecars (idempotent)")
     common(pr)
     pr.add_argument("--task", action="append", default=None, help="only this task id (repeatable)")
     pr.add_argument("--stage-dir", default=None, help="rendered per-host task directories "
-                    "(default ~/.yeto/sandbox/<run>/stage)")
+                    "(default ~/.yeto/sandbox/<run>/stage; with --gateway ~/.yeto/sandbox/<run>/agentenv/<name>/stage)")
+    gateway(pr)
     st = ssub.add_parser("status", help="containers, disk, image readiness, sidecar health per host")
     common(st)
+    gateway(st)
     va = ssub.add_parser("validate", help="oracle must score 1, nop 0; writes the result to the manifest")
     common(va)
     va.add_argument("--task", action="append", default=None)
     va.add_argument("--force", action="store_true", help="check tasks already validated again")
     va.add_argument("--trials-dir", default="/tmp/yeto_sandbox_trials")
     va.add_argument("--out", default=None, help="write the ids of the tasks that passed here (one per line)")
+    gateway(va)
     td = ssub.add_parser("teardown", help="remove this run's labelled sidecars and trial containers (and their networks); nothing else")
     common(td)
     td.add_argument("--images", action="store_true", help="also remove images this run built")
@@ -48,6 +59,58 @@ def add_parser(sub: Any) -> None:
     asg.add_argument("--per-sampler", type=int, default=None,
                      help="trial containers one sampler runs at once (its HARBOR_MAX_SANDBOXES)")
     asg.add_argument("--json", action="store_true", help="print JSON")
+    ck = ssub.add_parser("check", help="check task directories against the task-side items of the AgentENV task "
+                         "standard (no gateway, credentials or docker needed)",
+                         epilog=_items_epilog(), formatter_class=argparse.RawDescriptionHelpFormatter)
+    ck.add_argument("task_dirs", nargs="+", metavar="TASK_DIR", help="a Harbor task directory (repeatable)")
+    ck.add_argument("--json", action="store_true", help="print JSON")
+
+
+def _items_epilog() -> str:
+    try:
+        from .agentenv_standard import format_items_help  # noqa: PLC0415
+
+        return "items of the standard:\n" + format_items_help()
+    except Exception as exc:  # noqa: BLE001 - the rest of the CLI must keep working
+        return f"(the list of standard items is unavailable: {type(exc).__name__}: {exc})"
+
+
+def _check_task() -> Any:
+    from .agentenv_standard import check_task  # noqa: PLC0415
+
+    return check_task
+
+
+def check_main(args: argparse.Namespace) -> int:
+    """``yeto sandbox check``: exit 1 when any task directory has an error finding."""
+    from pathlib import Path  # noqa: PLC0415
+
+    try:
+        check = _check_task()
+    except ImportError as exc:
+        print(f"[yeto sandbox] check is unavailable: {exc}", file=sys.stderr)
+        return 2
+    rows = []
+    for d in args.task_dirs:
+        findings = list(check(Path(d).expanduser()))
+        rows.append({"dir": str(d), "ok": not any(f.level == "error" for f in findings),
+                     "findings": [{"item": f.item, "level": f.level, "message": f.message, "fix": f.fix}
+                                  for f in findings]})
+    if args.json:
+        print(json.dumps({"tasks": rows, "ok": all(r["ok"] for r in rows)}, indent=1, sort_keys=True))
+    else:
+        lines = []
+        for r in rows:
+            errors = sum(1 for f in r["findings"] if f["level"] == "error")
+            warnings = len(r["findings"]) - errors
+            lines.append(f"{r['dir']}: " + ("OK" if r["ok"] else "NOT QUALIFIED")
+                         + (f" ({errors} errors, {warnings} warnings)" if r["findings"] else ""))
+            for f in r["findings"]:
+                lines.append(f"  {f['level'].upper()} [{f['item']}] {f['message']}")
+                if f["fix"]:
+                    lines.append(f"    fix: {f['fix']}")
+        print("\n".join(lines))
+    return 0 if all(r["ok"] for r in rows) else 1
 
 
 def _objects(store: str) -> Any:
@@ -59,6 +122,8 @@ def _objects(store: str) -> Any:
 def main(args: argparse.Namespace) -> int:
     from pathlib import Path  # noqa: PLC0415
 
+    if args.sandbox_command == "check":
+        return check_main(args)
     from . import ops, state_root  # noqa: PLC0415
     from .envs import EnvsError, load_envs  # noqa: PLC0415
 
@@ -79,6 +144,11 @@ def main(args: argparse.Namespace) -> int:
             return 2
         print(json.dumps(report, indent=1, sort_keys=True) if args.json else _brief(cmd, report))
         return 1 if any("> max_sandboxes" in w for w in report["warnings"]) else 0
+    if getattr(args, "gateway", None):
+        return gateway_main(args, cfg)
+    if getattr(args, "catalog", None):
+        print("[yeto sandbox] --catalog needs --gateway", file=sys.stderr)
+        return 2
     objects = _objects(args.store)
     try:
         if cmd == "prepare":
@@ -155,4 +225,70 @@ def _brief(cmd: str, report: dict[str, Any]) -> str:
                 continue
             lines.append(f"{h}: removed {len(r['containers'])} containers, {len(r['images'])} images"
                          + (" (dry run)" if r["dry_run"] else ""))
+    return "\n".join(lines)
+
+
+def gateway_main(args: argparse.Namespace, cfg: Any) -> int:
+    """``prepare / validate / status --gateway NAME`` (:mod:`.agentenv_ops`)."""
+    from pathlib import Path  # noqa: PLC0415
+
+    from . import agentenv_ops, state_root  # noqa: PLC0415
+    from .envs import EnvsError  # noqa: PLC0415
+
+    cmd = args.sandbox_command
+    if args.host:
+        print("[yeto sandbox] --gateway and --host are exclusive (an AgentENV gateway or docker hosts)",
+              file=sys.stderr)
+        return 2
+    try:
+        gw = agentenv_ops.find_gateway(cfg, args.gateway)
+        objects = _objects(args.store)
+        catalog = Path(args.catalog).expanduser() if args.catalog else None
+        if cmd == "prepare":
+            base = state_root() / cfg.run / "agentenv" / gw.name
+            report = agentenv_ops.prepare_gateway(cfg, gw, objects, stage_root=args.stage_dir or base / "stage",
+                                                  only=args.task, catalog=catalog,
+                                                  cache_root=state_root() / "catalog-cache", work_root=base / "work")
+            code = 0 if report["ok"] else 1
+        elif cmd == "validate":
+            report = agentenv_ops.validate_gateway(cfg, gw, objects, trials_dir=args.trials_dir, only=args.task,
+                                                   force=args.force)
+            if args.out:
+                Path(args.out).write_text("".join(f"{t}\n" for t in report["passed"]))
+            code = 0 if all(r.get("passed") is True for r in report["results"]) else 1
+        else:
+            report, code = agentenv_ops.status_gateway(cfg, gw, objects, catalog=catalog), 0
+    except agentenv_ops.GatewayLockedError as exc:
+        print(f"[yeto sandbox] {exc}", file=sys.stderr)
+        return 2
+    except (EnvsError, ValueError) as exc:  # CatalogError is a ValueError
+        print(f"[yeto sandbox] {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(report, indent=1, sort_keys=True, default=str) if args.json else _brief_gateway(cmd, report))
+    return code
+
+
+def _brief_gateway(cmd: str, report: dict[str, Any]) -> str:
+    host = report["host"]
+    if cmd == "prepare":
+        lines = [(f"{host}: prepared {len(report['prepared'])} skipped {len(report['skipped'])} "
+                  f"unqualified {len(report['unqualified'])} infra {len(report['infra'])} of {report['total']}")]
+        lines += [f"  UNQUALIFIED {r['task_id']}: {r['error']}" for r in report["unqualified"]]
+        lines += [f"  INFRA {r['task_id']}: {r['error']} (retried by the next prepare)" for r in report["infra"]]
+    elif cmd == "validate":
+        lines = [f"{host}/{r['task_id']}: passed={r.get('passed')} oracle={r.get('oracle')} "
+                 f"nop={r.get('nop')} {r.get('reason') or ''}".rstrip() for r in report["results"]]
+        lines.append(f"passed: {len(report['passed'])}")
+    else:
+        c = report["counts"]
+        lines = [(f"{host}: ready {c['ready']} unqualified {c['unqualified']} undetermined {c['undetermined']} "
+                  f"unprocessed {c['unprocessed']} of {report['total']}")]
+        for item, ids in report["unqualified"].items():
+            lines.append(f"  unqualified [{item}] {len(ids)}: {' '.join(ids[:20])}" + (" ..." if len(ids) > 20 else ""))
+        for name in ("undetermined", "unprocessed"):
+            ids = report[name]
+            if ids:
+                lines.append(f"  {name} {len(ids)}: {' '.join(ids[:20])}" + (" ..." if len(ids) > 20 else ""))
+        for item, ids in report["warnings"].items():
+            lines.append(f"  warning [{item}] {len(ids)}: {' '.join(ids[:20])}" + (" ..." if len(ids) > 20 else ""))
     return "\n".join(lines)
