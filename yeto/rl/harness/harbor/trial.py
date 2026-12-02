@@ -19,7 +19,6 @@ Harbor is imported lazily: the yeto core and CPU tests do not need it.
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import json
 import logging
 import os
@@ -239,35 +238,6 @@ def _compose_interpolation_env(env_kwargs: dict[str, Any], flag: str) -> None:
     env_kwargs[COMPOSE_INTERPOLATION_ENV] = slot
 
 
-def _allow_direct_endpoint(agent: Any, endpoint: str) -> None:
-    """Add an IP-literal model endpoint to the agent allowlist when it is not loopback.
-
-    A fake sampler on a tailnet / LAN IP (validation, 6.1b) is reached from the
-    sandbox over that address, not the loopback the local proxy would use.  The
-    allowlist takes only host entries; the agentenv provider then turns an IPv4
-    literal into a ``/32`` egress rule.  The loopback case keeps its bare host.
-    """
-    from harbor.models.task.config import normalize_allowed_hosts
-
-    host = urlparse(endpoint).hostname
-    if not host or ":" in host or _is_loopback(host):
-        return
-    try:
-        entry = normalize_allowed_hosts([host])[0]
-    except ValueError:
-        return
-    hosts = list(agent.extra_allowed_hosts or [])
-    if entry not in hosts:
-        agent.extra_allowed_hosts = [*hosts, entry]
-
-
-def _is_loopback(host: str) -> bool:
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return host in ("localhost", "localhost.localdomain")
-
-
 def agent_env(agent: str, endpoint: str) -> dict[str, str]:
     """Environment that points an installed agent at ``endpoint`` (OpenAI base URL).
 
@@ -294,7 +264,8 @@ def build_trial_config(task: AgentTask, endpoint: str, settings: HarborSettings)
     Each trial gets a new ``FLAG`` (``secrets.token_hex(16)``). The verifier
     receives that literal in ``TrialConfig.verifier.env`` (verifier exec only).
     Docker compose interpolation receives it through
-    :data:`COMPOSE_INTERPOLATION_ENV` on ``docker`` and ``remote-docker``.
+    :data:`COMPOSE_INTERPOLATION_ENV` on ``docker`` and ``remote-docker``, and on
+    ``agentenv`` when the task carries a compose project.
     It is not placed in the agent env or ``EnvironmentConfig.env``: those are
     copied into the main container.
     """
@@ -352,8 +323,6 @@ def build_trial_config(task: AgentTask, endpoint: str, settings: HarborSettings)
     if compose_interpolates and (import_path != CUSTOM_PROVIDERS["agentenv"]
                                  or task_has_compose(settings.tasks_dir, task)):
         _compose_interpolation_env(env_kwargs, flag)
-    if import_path == CUSTOM_PROVIDERS["agentenv"]:
-        _allow_direct_endpoint(agent, endpoint)
     return TrialConfig(
         task=TaskConfig(path=path),
         agent=agent,
@@ -422,9 +391,11 @@ def verdict_from_result(result: Any, *, trial_dir: str | None = None) -> TrialVe
 
 
 # Exceptions that are never retried even before the agent ran: the task or
-# the configuration is wrong, so another sandbox fails the same way.
+# the configuration is wrong, so another sandbox fails the same way.  Matched by
+# class name (Harbor records ``type(exc).__name__``), so a ValueError subclass
+# such as the agentenv ComposeDefinitionError needs its own entry.
 NOT_RETRIED_EXCEPTIONS = frozenset({"ValueError", "TypeError", "FileNotFoundError", "HarnessConfigError",
-                                    "TrustViolation", "BoatQuotaError"})
+                                    "TrustViolation", "BoatQuotaError", "ComposeDefinitionError"})
 # A provider or harness module missing from the image (boat_sdk, e2b, ...) is not
 # retried either (:func:`missing_module`), except an import that raced another
 # trial's first import of a package with an import cycle: "cannot import name ...

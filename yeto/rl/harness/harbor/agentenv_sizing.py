@@ -11,6 +11,11 @@ The ceiling is what one AgentENV microVM may be handed; above it the task is
 rejected before a sandbox is paid for (:class:`ComposeDefinitionError`, a task
 error, not a retryable infra one).
 
+Disk follows the task's ``[environment].storage_mb`` (Harbor also parses the
+deprecated ``storage = "20G"`` into it): the larger of that and the client's
+default ``diskSizeMB``, which is already the smallest size an overlaybd image
+boots with.  An undeclared size sends nothing new (the client default stays).
+
 The planner's per-service constants live in :mod:`.agentenv_compose`; they are
 imported lazily so this module imports while that one is still landing.
 """
@@ -18,9 +23,14 @@ imported lazily so this module imports while that one is still landing.
 from __future__ import annotations
 
 import math
+import os
 
 MAX_CPUS = 32
 MAX_MEMORY_MB = 65536
+# The control plane reports no disk maximum (docs/NC_POOL.md "Sandbox disk"); a
+# node refuses what it cannot hold, after the probe VM was paid for.  This cap
+# turns a typo'd storage declaration into a task error up front.
+MAX_DISK_SIZE_MB = 262144
 
 
 def compose_sizes(*, declared_cpus: float | None, declared_memory_mb: int | None,
@@ -49,3 +59,18 @@ def compose_sizes(*, declared_cpus: float | None, declared_memory_mb: int | None
             f"{service_count} compose services need {memory_mb} MiB, above the {MAX_MEMORY_MB} MiB a "
             "microVM can be given; lower [environment].memory_mb or split the project")
     return cpus, memory_mb
+
+
+def compose_disk_size_mb(*, declared_storage_mb: int | None) -> int | None:
+    """``diskSizeMB`` for a compose microVM; ``None`` keeps the client default."""
+    from .agentenv_client import DEFAULT_DISK_SIZE_MB, DISK_SIZE_MB_ENV
+    from .agentenv_compose import ComposeDefinitionError
+
+    if declared_storage_mb is None:
+        return None
+    if declared_storage_mb > MAX_DISK_SIZE_MB:
+        raise ComposeDefinitionError(
+            f"[environment].storage_mb {declared_storage_mb} MiB is above the {MAX_DISK_SIZE_MB} MiB "
+            "disk a compose microVM can be given; lower it")
+    floor = int(os.environ.get(DISK_SIZE_MB_ENV, DEFAULT_DISK_SIZE_MB))
+    return max(int(declared_storage_mb), floor)
