@@ -19,10 +19,12 @@ failed on infrastructure: retried by the next ``validate``).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 SCHEMA = "yeto.sandbox-ready/v1"
@@ -112,3 +114,82 @@ class ReadyView:
                 result = ("ready" if ok else "pending", None, own)
         self._cache[task_id] = result
         return result
+
+
+# ------------------------------------------------------------- AgentENV gateways
+#
+# A gateway is a host keyed ``agentenv:<name>`` (``agentenv_types.gateway_host_key``).
+# Its per-task entry carries, besides ``prepared`` / ``error`` / ``validation``::
+#
+#     "infra_error": null | "...",          # retried by the next prepare
+#     "sources": {"<scope>/<service>": {"kind": "...", "ref": "..." | null, "source_digest": "..."}},
+#     "aenv_images": {"<scope>/<service>": "aenv/..."},
+#     "digest": "<16 hex>" | null,          # of every source_digest: a change voids "validation"
+#     "warnings": ["[A12] ..."]
+
+
+def sources_digest(sources: Mapping[str, Mapping[str, Any]]) -> str | None:
+    """The combined digest of every ``source_digest`` (keys sorted); None without sources."""
+    if not sources:
+        return None
+    text = "\n".join(f"{key}={sources[key].get('source_digest')}" for key in sorted(sources))
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def warmup_entry(w: Any) -> dict[str, Any]:
+    """The per-gateway entry of one ``agentenv_types.TaskWarmup``."""
+    refs: dict[str, str | None] = {}
+    for need in w.needs:
+        ref = need.ref
+        if ref is None and need.context is not None:
+            context = Path(need.context)
+            try:
+                ref = context.relative_to(w.staged).as_posix() if w.staged is not None else str(context)
+            except ValueError:
+                ref = str(context)
+        refs[f"{need.scope}/{need.service}"] = ref
+    sources = {key: {"kind": p.kind, "ref": refs.get(key), "source_digest": p.source_digest}
+               for key, p in sorted(w.published.items())}
+    return {
+        "prepared": bool(w.ok),
+        "error": w.error,
+        "infra_error": w.infra_error,
+        "sources": sources,
+        "aenv_images": {key: p.aenv_ref for key, p in sorted(w.published.items())},
+        "digest": sources_digest(sources),
+        "prepared_at": time.time(),
+        "warnings": [f"[{f.item}] {f.message}" for f in w.findings if f.level == "warning"],
+    }
+
+
+def merge_task(objects: Any, key: str, run: str, host_key: str, task_id: str,
+               fields: Mapping[str, Any]) -> dict[str, Any]:
+    """Merge one task's entry on one host and write the manifest at once (field-wise,
+    as :func:`merge_write`). A ``digest`` that differs from the recorded one voids
+    the recorded ``validation`` (unless ``fields`` brings its own): the task now
+    runs other images. Callers serialize writers (``store_lock.StoreLock``)."""
+    doc = read_manifest(objects, key) or empty(run)
+    doc["run"] = run
+    cur = doc["tasks"].setdefault(task_id, {"hosts": {}})
+    entry = cur.setdefault("hosts", {}).setdefault(host_key, {})
+    update = dict(fields)
+    if ("digest" in update and "validation" not in update and entry.get("validation") is not None
+            and entry.get("digest") != update["digest"]):
+        update["validation"] = None
+    entry.update(update)
+    doc["updated"] = time.time()
+    objects.write(key, json.dumps(doc, sort_keys=True, indent=1).encode())
+    return doc
+
+
+def ready_for_dispatch(manifest: Mapping[str, Any] | None, host_key: str, task_id: str,
+                       staged_digest: str | None = None) -> bool:
+    """Whether ``task_id`` may be dispensed on ``host_key``: prepared without error,
+    validated (``passed`` true) and, given ``staged_digest``, on the same images."""
+    task = ((manifest or {}).get("tasks") or {}).get(task_id) or {}
+    entry = (task.get("hosts") or {}).get(host_key) or {}
+    if not entry.get("prepared") or entry.get("error") or entry.get("infra_error"):
+        return False
+    if (entry.get("validation") or {}).get("passed") is not True:
+        return False
+    return staged_digest is None or entry.get("digest") == staged_digest
