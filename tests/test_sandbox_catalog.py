@@ -13,7 +13,13 @@ from yeto.sandbox.agentenv_types import (
     TaskDefinitionError,
     WarmupInfraError,
 )
-from yeto.sandbox.catalog import CatalogError, fetch_task, load_catalog, mirror_path
+from yeto.sandbox.catalog import (
+    REPO_ENVIRONMENT,
+    CatalogError,
+    fetch_task,
+    load_catalog,
+    mirror_path,
+)
 
 SHA = "0123456789abcdef0123456789abcdef01234567"
 
@@ -222,6 +228,62 @@ def test_lfs_pointers_are_replaced_by_their_content(tmp_path, repo):
     assert lfs == ["version", "fetch", "smudge"]
     assert (out / "big.bin").read_bytes() == b"BIG"
     assert (out / "task.toml").read_text() == "v = 2\n"
+
+
+def _add_root_environment(repo):
+    r = repo["dir"]
+    (r / "environment").mkdir()
+    (r / "environment" / "manifest.md").write_text("sha256 ...\n")
+    (r / "environment" / "img.tar.gz.part-aa").write_bytes(b"part")
+    _sh(r, "add", "-A")
+    _sh(r, "commit", "-qm", "archives")
+    return _sh(r, "rev-parse", "HEAD")
+
+
+def test_repository_root_environment_is_exported_beside_the_task(tmp_path, repo):
+    sha = _add_root_environment(repo)
+    out = fetch_task(CatalogEntry("t1", str(repo["dir"]), sha, "tasks/t1"), tmp_path / "stage",
+                     cache_root=tmp_path / "cache")
+    env = out / REPO_ENVIRONMENT
+    assert (env / "manifest.md").read_text() == "sha256 ...\n"
+    assert (env / "img.tar.gz.part-aa").read_bytes() == b"part"
+    assert sorted(p.name for p in out.iterdir()) == [REPO_ENVIRONMENT, "new.txt", "task.toml", "tests"]
+    # the repository root as the task: environment/ is already in it, nothing extra
+    whole = fetch_task(CatalogEntry("whole", str(repo["dir"]), sha), tmp_path / "stage",
+                       cache_root=tmp_path / "cache")
+    assert (whole / "environment" / "manifest.md").is_file() and not (whole / REPO_ENVIRONMENT).exists()
+
+
+def test_no_root_environment_no_extra_directory(tmp_path, repo):
+    out = fetch_task(CatalogEntry("t1", str(repo["dir"]), repo["second"], "tasks/t1"), tmp_path / "stage",
+                     cache_root=tmp_path / "cache")
+    assert not (out / REPO_ENVIRONMENT).exists()
+
+
+def test_lfs_covers_the_root_environment(tmp_path, repo):
+    _add_root_environment(repo)
+    r = repo["dir"]
+    (r / ".gitattributes").write_text("*.part-* filter=lfs diff=lfs merge=lfs -text\n")
+    (r / "environment" / "img.tar.gz.part-ab").write_bytes(
+        b"version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 3\n")
+    _sh(r, "add", "-A")
+    _sh(r, "commit", "-qm", "lfs archive")
+    entry = CatalogEntry("t1", str(r), _sh(r, "rev-parse", "HEAD"), "tasks/t1")
+    calls = []
+
+    def git(argv, **kw):
+        if "lfs" in argv:
+            calls.append(argv[argv.index("lfs") + 1:])
+            if calls[-1][0] == "smudge":
+                kw["stdout"].write(b"ARC")
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+        return subprocess.run(argv, **kw)  # noqa: PLW1510 - the caller passes check
+
+    out = fetch_task(entry, tmp_path / "stage", cache_root=tmp_path / "cache", git=git)
+    assert ["fetch", "origin", entry.commit, "--include", "tasks/t1/**,environment/**"] in calls
+    assert ["smudge", "--", "environment/img.tar.gz.part-ab"] in calls  # the repository path, for attributes
+    assert (out / REPO_ENVIRONMENT / "img.tar.gz.part-ab").read_bytes() == b"ARC"
+    assert (out / REPO_ENVIRONMENT / "img.tar.gz.part-aa").read_bytes() == b"part"  # not a pointer: untouched
 
 
 def test_mirror_is_keyed_by_url(tmp_path):

@@ -15,6 +15,12 @@ the full SHA (no branch, tag or short SHA), so a catalog always names the same
 content. ``path`` is relative and POSIX (no ``..``, no leading ``/``); missing or
 ``""`` means the repository root.
 
+Task banks keep shared image archives and their checksum lists in the repository
+root's ``environment/`` while ``path`` points at ``tasks/<id>``: when ``path`` is not
+the root and the commit has a top-level ``environment/`` directory, that directory
+(only it, not the rest of the repository) is also exported, to
+``<stage_root>/<task_id>/.repo-environment/``.
+
 :func:`load_catalog` reports every problem of the file at once, before anything is
 fetched. :func:`fetch_task` keeps one bare mirror per repository URL under
 ``cache_root`` and exports the task directory of the pinned commit to
@@ -51,6 +57,8 @@ TASK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 ENTRY_KEYS = ("task_id", "repo", "commit", "path")
 LFS_POINTER = b"version https://git-lfs.github.com/spec/v1"
+#: Where the repository root's ``environment/`` lands inside a staged task (``path`` non-empty).
+REPO_ENVIRONMENT = ".repo-environment"
 
 GitFn = Callable[..., subprocess.CompletedProcess]
 
@@ -216,8 +224,32 @@ def _ensure_commit(entry: CatalogEntry, mirror: Path, git: GitFn) -> None:
         raise TaskDefinitionError("B1", f"commit {entry.commit} of task {entry.task_id} is not in {entry.repo}")
 
 
+def _repo_path(entry: CatalogEntry, rel: str) -> str:
+    """The repository path of ``rel``, a path inside the staged task."""
+    head, _, rest = rel.partition("/")
+    if entry.path and head == REPO_ENVIRONMENT:
+        return f"environment/{rest}"
+    return f"{entry.path}/{rel}" if entry.path else rel
+
+
+def _is_tree(git: GitFn, mirror: Path, tree: str) -> bool:
+    r = _run(git, ["git", "-C", str(mirror), "cat-file", "-t", tree], "git cat-file", text=True)
+    return r.returncode == 0 and (r.stdout or "").strip() == "tree"
+
+
+def _export(git: GitFn, mirror: Path, tree: str, dest: Path, tar: Path, what: str) -> None:
+    """Extract ``tree`` (``<commit>:<dir>``) into ``dest`` through ``git archive``."""
+    r = _run(git, ["git", "-C", str(mirror), "archive", "--format=tar", f"--output={tar}", tree], "git archive")
+    if r.returncode != 0:
+        raise _fail(r, f"git archive {what}")
+    dest.mkdir()
+    with tarfile.open(tar) as tf:
+        tf.extractall(dest, filter="tar")  # symlinks kept as committed
+    tar.unlink()
+
+
 def _uses_lfs(git: GitFn, mirror: Path, entry: CatalogEntry, exported: Path) -> bool:
-    """A ``.gitattributes`` on the way to (or inside) the task directory routes files to LFS."""
+    """A ``.gitattributes`` on the way to (or inside) the exported directories routes files to LFS."""
     texts: list[str] = []
     parts = entry.path.split("/") if entry.path else []
     for depth in range(len(parts)):  # the root and every ancestor above the task directory
@@ -235,7 +267,7 @@ def _lfs_materialize(git: GitFn, mirror: Path, entry: CatalogEntry, exported: Pa
     if r.returncode != 0:
         raise WarmupInfraError(f"task {entry.task_id} uses Git LFS but git-lfs is not available on this machine "
                                "(install git-lfs and run `git lfs install`)")
-    include = ["--include", f"{entry.path}/**"] if entry.path else []
+    include = ["--include", f"{entry.path}/**,environment/**"] if entry.path else []
     r = _run(git, ["git", "-C", str(mirror), "lfs", "fetch", "origin", entry.commit, *include], "git lfs fetch")
     if r.returncode != 0:
         raise _fail(r, f"git lfs fetch {entry.repo}")
@@ -247,7 +279,8 @@ def _lfs_materialize(git: GitFn, mirror: Path, entry: CatalogEntry, exported: Pa
                 continue
         out = f.with_name(f".{f.name}.lfs-{uuid.uuid4().hex[:8]}")
         with f.open("rb") as src, out.open("wb") as dst:
-            r = _run(git, ["git", "-C", str(mirror), "lfs", "smudge", "--", f.relative_to(exported).as_posix()],
+            r = _run(git, ["git", "-C", str(mirror), "lfs", "smudge", "--",
+                           _repo_path(entry, f.relative_to(exported).as_posix())],
                      "git lfs smudge", capture_output=False, stdin=src, stdout=dst, stderr=subprocess.PIPE)
         if r.returncode != 0:
             out.unlink(missing_ok=True)
@@ -260,8 +293,10 @@ def fetch_task(entry: CatalogEntry, stage_root: Path, *, cache_root: Path, git: 
 
     The repository's bare mirror under ``cache_root`` is cloned once, fetched only when
     the commit is missing from it, and the export replaces an older copy atomically
-    (a temporary directory renamed into place). LFS files are fetched when a
-    ``.gitattributes`` routes files to LFS. ``git`` is called like
+    (a temporary directory renamed into place). When ``path`` is not the root, the
+    repository root's ``environment/`` (shared image archives and checksum lists) is
+    exported too, to ``<stage_root>/<task_id>/.repo-environment/`` (module doc). LFS
+    files of both are fetched when a ``.gitattributes`` routes files to LFS. ``git`` is called like
     :func:`subprocess.run`. Raises :class:`WarmupInfraError` when git, the network or
     the credentials fail (the next run retries) and ``TaskDefinitionError("B1")``
     when the commit or the task directory does not exist in the repository.
@@ -271,8 +306,7 @@ def fetch_task(entry: CatalogEntry, stage_root: Path, *, cache_root: Path, git: 
     with _cache_lock(mirror):
         _ensure_commit(entry, mirror, git)
         tree = f"{entry.commit}:{entry.path}" if entry.path else f"{entry.commit}^{{tree}}"
-        r = _run(git, ["git", "-C", str(mirror), "cat-file", "-t", tree], "git cat-file", text=True)
-        if r.returncode != 0 or (r.stdout or "").strip() != "tree":
+        if not _is_tree(git, mirror, tree):
             raise TaskDefinitionError("B1", f"task {entry.task_id}: no directory {entry.path!r} at commit "
                                             f"{entry.commit} of {entry.repo}")
         stage_root.mkdir(parents=True, exist_ok=True)
@@ -280,14 +314,13 @@ def fetch_task(entry: CatalogEntry, stage_root: Path, *, cache_root: Path, git: 
         tmp = stage_root / f".{entry.task_id}.tmp-{tag}"
         tar = stage_root / f".{entry.task_id}.tmp-{tag}.tar"
         try:
-            r = _run(git, ["git", "-C", str(mirror), "archive", "--format=tar", f"--output={tar}", tree],
-                     "git archive")
-            if r.returncode != 0:
-                raise _fail(r, f"git archive {entry.commit}")
-            tmp.mkdir()
-            with tarfile.open(tar) as tf:
-                tf.extractall(tmp, filter="tar")  # symlinks kept as committed
-            tar.unlink()
+            _export(git, mirror, tree, tmp, tar, entry.commit)
+            if entry.path and _is_tree(git, mirror, f"{entry.commit}:environment"):
+                if (tmp / REPO_ENVIRONMENT).exists():
+                    raise TaskDefinitionError("B1", f"task {entry.task_id}: {entry.path}/{REPO_ENVIRONMENT} is "
+                                                    "reserved for the repository root's environment/")
+                _export(git, mirror, f"{entry.commit}:environment", tmp / REPO_ENVIRONMENT, tar,
+                        f"{entry.commit}:environment")
             if _uses_lfs(git, mirror, entry, tmp):
                 _lfs_materialize(git, mirror, entry, tmp)
         except BaseException:
