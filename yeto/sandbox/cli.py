@@ -124,6 +124,17 @@ def _objects(store: str) -> Any:
     return _objects_for(store)
 
 
+def _gateway_objects(store: str) -> Any:
+    """The full object API of the store (the gateway path's store lock lists keys)."""
+    if store.startswith(("s3://", "r2://")):
+        from yeto.cloud.s3_store import head_objects  # noqa: PLC0415
+
+        return head_objects(store.replace("r2://", "s3://", 1))
+    from yeto.rl.engine.object_store import DirectoryObjectStore  # noqa: PLC0415
+
+    return DirectoryObjectStore(store)
+
+
 def main(args: argparse.Namespace) -> int:
     from pathlib import Path  # noqa: PLC0415
 
@@ -247,7 +258,7 @@ def gateway_main(args: argparse.Namespace, cfg: Any) -> int:
         return 2
     try:
         gw = agentenv_ops.find_gateway(cfg, args.gateway)
-        objects = _objects(args.store)
+        objects = _gateway_objects(args.store)
         catalog = Path(args.catalog).expanduser() if args.catalog else None
         if cmd == "prepare":
             base = state_root() / cfg.run / "agentenv" / gw.name

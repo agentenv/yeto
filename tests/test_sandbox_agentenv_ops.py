@@ -459,3 +459,15 @@ def test_cli_check_help_lists_the_items_or_degrades(monkeypatch, capsys):
     monkeypatch.setitem(sys.modules, "yeto.sandbox.agentenv_standard", broken)
     parser = _parser()  # no format_items_help: the CLI still builds
     assert parser.parse_args(["sandbox", "check", "x"]).task_dirs == ["x"]
+
+
+def test_the_cli_store_of_a_gateway_holds_the_store_lock(tmp_path):
+    # The dispenser's DirObjects has no list(); the gateway path must open the full store.
+    from yeto.sandbox.store_lock import StoreLock
+
+    objects = sandbox_cli._gateway_objects(str(tmp_path / "store"))
+    first = StoreLock(objects, "sandbox/ready.json.lock", holder="a", lease_s=60)
+    second = StoreLock(objects, "sandbox/ready.json.lock", holder="b", lease_s=60)
+    assert first.acquire() and not second.acquire()
+    first.release()
+    assert second.acquire()
