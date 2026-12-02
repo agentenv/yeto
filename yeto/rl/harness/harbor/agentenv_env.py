@@ -73,7 +73,13 @@ from harbor.environments.compose_service_ops import ComposeServiceOpsMixin
 from harbor.models.task.config import NetworkMode, NetworkPolicy
 
 from . import agentenv_sizing, breaker_settings
-from .agentenv_client import AgentenvError, AgentenvQuota, process_client, process_quota
+from .agentenv_client import (
+    AgentenvError,
+    AgentenvQuota,
+    is_missing_image,
+    process_client,
+    process_quota,
+)
 from .agentenv_compose import (
     GUEST_COMPOSE_PATH,
     MAIN_SERVICE,
@@ -813,17 +819,6 @@ def build_compose_guest_image(context: Path, *, runner: Callable[..., Any] | Non
     logger.info("built compose guest image %s", compose_guest_image())
 
 
-def is_missing_guest_image(exc: BaseException, image: str) -> bool:
-    """``exc`` says the gateway has no compose guest image ``image``.
-
-    The gateway names the tag (``image tag 'aenv-compose:<fp>' was not found``)
-    and the client hint the full reference (``aenv/aenv-compose:<fp>``); both
-    carry ``aenv-compose:<fp>``, so that and "not found" are what is matched.
-    """
-    text = str(exc)
-    return image.removeprefix("aenv/") in text and "not found" in text.lower()
-
-
 # One build per guest image per process: concurrent trials that all miss the
 # image wait on the first one's build instead of each running ``aenv build``.
 # A ``concurrent.futures.Future`` rather than an ``asyncio.Lock``: trials run on
@@ -1251,7 +1246,7 @@ class AgentenvEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         try:
             return await attempt()
         except Exception as exc:
-            if not is_missing_guest_image(exc, image):
+            if not is_missing_image(exc, image):
                 raise
         await ensure_compose_guest_image(image)
         return await attempt()

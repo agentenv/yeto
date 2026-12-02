@@ -26,7 +26,7 @@ from harbor.models.trial.paths import TrialPaths  # noqa: E402
 
 from tests.test_harbor_agentenv import FakeAgentenv, _BodyRecordingClient, _no_sleep  # noqa: E402
 from yeto.rl.harness.harbor import agentenv_env, agentenv_sizing  # noqa: E402
-from yeto.rl.harness.harbor.agentenv_client import AgentenvQuota  # noqa: E402
+from yeto.rl.harness.harbor.agentenv_client import AgentenvQuota, is_missing_image  # noqa: E402
 from yeto.rl.harness.harbor.agentenv_sandbox import AgentenvSandbox, SandboxSpec  # noqa: E402
 
 # -- builders ----------------------------------------------------------------
@@ -554,12 +554,7 @@ def _gateway(monkeypatch, missing_text: str):
 
 @pytest.mark.parametrize("missing_text", [
     f"image {FP_IMAGE} was not found",
-    pytest.param(
-        "image tag '" + FP_IMAGE.removeprefix("aenv/") + "' was not found",
-        marks=pytest.mark.xfail(
-            reason="needs the client's missing-image helper: today's cold_start_hint only "
-                   "echoes the reference when the gateway text carries the aenv/ prefix",
-            strict=False)),
+    "image tag '" + FP_IMAGE.removeprefix("aenv/") + "' was not found",
 ])
 def test_missing_guest_image_from_the_real_client_is_built_then_retried(
         tmp_path, monkeypatch, record_client, fresh_builds, missing_text):
@@ -571,7 +566,7 @@ def test_missing_guest_image_from_the_real_client_is_built_then_retried(
 
     async def attempt():
         return await asyncio.to_thread(client.create, template=FP_IMAGE, ttl_seconds=60, metadata=None,
-                                       env=None, idempotency_key="i", cold=True)
+                                       env=None, idempotency_key="i")
 
     env = _env(tmp_path, docker_image="img:1")
     assert asyncio.run(env._with_guest_image(attempt)) == "sb_new"
@@ -580,11 +575,11 @@ def test_missing_guest_image_from_the_real_client_is_built_then_retried(
 
 def test_missing_image_matches_both_reference_forms():
     tag = FP_IMAGE.removeprefix("aenv/")
-    assert agentenv_env.is_missing_guest_image(RuntimeError(f"image tag '{tag}' was not found"), FP_IMAGE)
-    assert agentenv_env.is_missing_guest_image(RuntimeError(f"image {FP_IMAGE} Not Found"), FP_IMAGE)
-    assert not agentenv_env.is_missing_guest_image(RuntimeError(f"image {FP_IMAGE} is broken"), FP_IMAGE)
+    assert is_missing_image(RuntimeError(f"image tag '{tag}' was not found"), FP_IMAGE)
+    assert is_missing_image(RuntimeError(f"image {FP_IMAGE} Was Not Found"), FP_IMAGE)
+    assert not is_missing_image(RuntimeError(f"image {FP_IMAGE} is broken"), FP_IMAGE)
     other = "aenv/aenv-compose:" + "d" * 16
-    assert not agentenv_env.is_missing_guest_image(RuntimeError(f"image {other} was not found"), FP_IMAGE)
+    assert not is_missing_image(RuntimeError(f"image {other} was not found"), FP_IMAGE)
 
 
 def test_concurrent_misses_build_once_across_loops(tmp_path, monkeypatch, fresh_builds):
