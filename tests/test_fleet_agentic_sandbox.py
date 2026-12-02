@@ -557,6 +557,44 @@ def test_an_agentenv_gate_without_a_readable_manifest_fails_the_start(tmp_path, 
         entry.store_dispensed_prompts(full, environ={SAMPLER_INCARNATION_ENV: "inc-1"})
 
 
+def test_an_unreachable_agentenv_gateway_fails_the_start(tmp_path, gateway_envs, monkeypatch):
+    """With the gateway down every trial fails as infrastructure in seconds and the store
+    dispenser settles each task exhausted, so the start probes the control plane once
+    (with retries) and refuses; without a gateway URL in the environment nothing is probed."""
+    from yeto.sandbox import gate as gate_mod
+    from yeto.sandbox.envs import EnvsError
+    from yeto.sandbox.gate import gate_from_spec
+
+    monkeypatch.setattr(gate_mod, "GATEWAY_PROBE_PAUSE_S", 0.0)
+    objects = sd.DirObjects(tmp_path)
+    _gateway_manifest(objects)
+    spec = {"sampling": {"n": 2}, "agentic": {"envs": gateway_envs}}
+    env = {"YETO_SANDBOX_HOST": GATEWAY_HK, "AGENTENV_API_URL": "http://127.0.0.1:9"}
+    calls = []
+
+    def down():
+        calls.append(1)
+        raise ConnectionRefusedError("[Errno 111] Connection refused")
+
+    gate = gate_from_spec(spec, objects, environ=env)
+    gate.gateway_probe = down
+    with pytest.raises(EnvsError, match="gateway gw1: the control plane at http://127.0.0.1:9 does not answer"):
+        gate.check_docker()
+    assert len(calls) == gate_mod.GATEWAY_PROBE_ATTEMPTS
+    answers = iter([ConnectionRefusedError("blip"), []])
+
+    def blip():
+        got = next(answers)
+        if isinstance(got, BaseException):
+            raise got
+        return got
+
+    gate.gateway_probe = blip
+    gate.check_docker()  # a blip that clears inside the retries starts
+    quiet = gate_from_spec(spec, objects, environ={"YETO_SANDBOX_HOST": GATEWAY_HK})
+    quiet.check_docker()  # no gateway URL here: nothing to probe
+
+
 def test_docker_hosts_ignore_the_gateway_entries(tmp_path, gateway_envs):
     """A docker sampler next to a gateway entry: the docker host's view, as before."""
     from yeto.sandbox.gate import gate_from_spec
