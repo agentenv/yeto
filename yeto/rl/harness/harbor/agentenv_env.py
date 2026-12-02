@@ -81,11 +81,7 @@ from .agentenv_client import (
     process_quota,
 )
 from .agentenv_compose import (
-    GUEST_COMPOSE_PATH,
     MAIN_SERVICE,
-    RESOLVABLE_IMAGE_RE,
-    TARGET_HOST_VAR,
-    TARGET_PORT_VAR,
     ComposeDefinitionError,
     ComposeInfraError,
     plan_compose,
@@ -864,21 +860,21 @@ async def ensure_compose_guest_image(image: str) -> None:
     await asyncio.wrap_future(build)
 
 
-def _proxied_plan(plan: Any, box: Any) -> Any:
-    """Point ``main``'s loopback target at this microVM's proxy host.
+def _with_service_targets(plan: Any) -> Any:
+    """Point ``main``'s loopback target at the service that listens there.
 
-    A delivery compose addresses its service through
-    ``${RLF_TARGET_HOST}:${RLF_TARGET_PORT}`` (or ``127.0.0.1:<port>``).  Inside
-    the guest those names resolve to the container, not the service, so they are
-    rewritten to ``{port}-{sandbox_id}.{domain}`` -- the proxy's documented host
-    form (:func:`.agentenv_compose.rewrite_loopback` changes only main's target
-    entries).  A project that declares no target is returned untouched, and main
-    keeps its service-name access either way.
+    Harbor's docker provider puts every service in one network namespace, so a
+    delivery task may say ``RLF_TARGET_HOST=127.0.0.1``.  In the guest, main and
+    the services share the project network instead, where the target answers
+    to its service name (:func:`.agentenv_compose.rewrite_loopback`).  This
+    runs after :func:`_with_main_env` so the task env's own target entries are
+    rewritten too.
     """
     from dataclasses import is_dataclass, replace
 
-    compose = rewrite_loopback(plan.compose, host_var=TARGET_HOST_VAR, port_var=TARGET_PORT_VAR,
-                               proxy_host=_target_proxy_host(plan, box.sandbox_id, _proxy_domain()))
+    compose = rewrite_loopback(plan.compose)
+    if compose == plan.compose:
+        return plan
     if is_dataclass(plan) and not isinstance(plan, type):
         return replace(plan, compose=compose)
     return SimpleNamespace(**{**vars(plan), "compose": compose})
@@ -889,8 +885,10 @@ def _with_main_env(plan: Any, env: Mapping[str, str]) -> Any:
 
     A single-image microVM is created with that env; a compose guest has no such
     channel, so the values go onto the rendered main service instead (main-only,
-    like Harbor's persistent env).  Interpolated values are already rendered;
-    unset keys are skipped.
+    like Harbor's persistent env).  The guest's Compose interpolates the file
+    once more, and the planner escapes what it rendered (``$`` -> ``$$``); the
+    values added here are escaped the same way, or a ``$`` in one would be
+    expanded (to empty) inside the guest.  Unset keys are skipped.
     """
     from dataclasses import is_dataclass, replace
 
@@ -899,35 +897,16 @@ def _with_main_env(plan: Any, env: Mapping[str, str]) -> Any:
     compose = json.loads(json.dumps(plan.compose))
     main = compose.setdefault("services", {}).setdefault(MAIN_SERVICE, {})
     current = main.get("environment") or {}
+    escaped = {str(k): str(v).replace("$", "$$") for k, v in env.items()}
     if isinstance(current, dict):
-        current = {**{k: str(v) for k, v in env.items()}, **current}  # the project wins
+        current = {**escaped, **current}  # the project wins
     else:  # list form ("KEY=VALUE")
         present = {item.partition("=")[0] for item in current}
-        current = [f"{k}={v}" for k, v in env.items() if k not in present] + list(current)
+        current = [f"{k}={v}" for k, v in escaped.items() if k not in present] + list(current)
     main["environment"] = current
     if is_dataclass(plan) and not isinstance(plan, type):
         return replace(plan, compose=compose)
     return SimpleNamespace(**{**vars(plan), "compose": compose})
-
-
-def _proxy_domain() -> str:
-    """The gateway's sandbox proxy domain (``YETO_AGENTENV_PROXY_DOMAIN``)."""
-    return (os.environ.get("YETO_AGENTENV_PROXY_DOMAIN", "").strip() or "sandbox.agentenv.internal")
-
-
-def _target_proxy_host(plan: Any, sandbox_id: str, domain: str) -> str:
-    """``{port}-{sandbox_id}.{domain}`` for the target's published port.
-
-    The port is the one main's target variable names, else the project's only
-    published port; a project with no published port falls back to the bare
-    ``{sandbox_id}.{domain}`` (port 80 on the proxy).
-    """
-    main = plan.compose.get("services", {}).get(MAIN_SERVICE) or {}
-    environment = main.get("environment") or {}
-    port = environment.get(TARGET_PORT_VAR) if isinstance(environment, dict) else None
-    if port is None and len(plan.published_ports) == 1:
-        port = plan.published_ports[0]
-    return f"{port}-{sandbox_id}.{domain}" if port is not None else f"{sandbox_id}.{domain}"
 
 
 def egress_rules(policy: NetworkPolicy) -> tuple[list[str], list[str]]:
@@ -975,8 +954,13 @@ class AgentenvEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                  quota: AgentenvQuota | None = None,
                  pool: bool | AgentenvSandboxPool | None = None,
                  reach_endpoints: Mapping[str, str] | None = None,
-                 compose_interpolation_env: Mapping[str, str] | None = None, **kwargs: Any) -> None:
+                 compose_interpolation_env: Mapping[str, str] | None = None,
+                 aenv_images: Mapping[str, str] | None = None, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
+        # ``{docker_ref: aenv_ref}`` for compose images (see agentenv_compose.load_image_map).
+        if aenv_images is not None and not isinstance(aenv_images, Mapping):
+            raise ValueError("aenv_images must be a mapping")
+        self._aenv_images = {str(k): str(v) for k, v in (aenv_images or {}).items()}
         # Compose-file interpolation only (``${FLAG}``); not folded into the
         # persistent env, which is copied into the main container.
         if compose_interpolation_env is not None and not isinstance(compose_interpolation_env, Mapping):
@@ -1002,7 +986,7 @@ class AgentenvEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         self._failed_io = False
         self._compose_guest: Any = None  # a ComposeGuest while a compose project runs
         self._raw_plan: Any = None  # the planner's rendering (compose tasks)
-        self._compose_plan: Any = None  # the same plan with main's target rewriting applied
+        self._compose_plan: Any = None  # the plan the running project was started from
         # A compose microVM holds inner docker state a recycle cannot clear, and its
         # spec carries drives; correctness rests on a cold create.
         self._pool = None if self._uses_compose else self._pool
@@ -1158,9 +1142,12 @@ class AgentenvEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         startup = self._startup_env()
         flag = self._compose_interpolation_env.get("FLAG") or startup.get("FLAG") or None
         planner_env = {key: value for key, value in startup.items() if key != "FLAG"}
-        image = self.task_env_config.docker_image
-        main_image = image if image and RESOLVABLE_IMAGE_RE.match(image) else None
-        plan = plan_compose(self.environment_dir, flag=flag, env=planner_env, main_image=main_image)
+        # Main runs this environment's own ``docker_image`` (Harbor's prebuilt
+        # overlay); plan_compose maps it, like every service image, to its
+        # AgentENV reference through ``aenv_images``.
+        plan = plan_compose(self.environment_dir, flag=flag, env=planner_env,
+                            main_image=self.task_env_config.docker_image or None,
+                            image_map=self._aenv_images)
         if plan is None:
             raise ComposeDefinitionError(
                 "the agentenv provider runs compose only, and there is no environment/docker-compose.yaml; "
@@ -1171,12 +1158,13 @@ class AgentenvEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         # FLAG stays out of main.  The target service receives it from the planner;
         # the verifier process receives it from Harbor's verifier env.  Publishing
         # it here would hand the agent the trial flag.
-        plan = _with_main_env(plan, planner_env)
+        plan = _with_service_targets(_with_main_env(plan, planner_env))
         self._raw_plan = plan
         return plan
 
     async def _start_compose(self, force_build: bool) -> None:
-        plan = self._plan()
+        # Planning may build service images (minutes): keep it off the event loop.
+        plan = await asyncio.to_thread(self._plan)
         cpus, memory_mb = agentenv_sizing.compose_sizes(
             declared_cpus=self._effective_cpus, declared_memory_mb=self._effective_memory_mb,
             service_count=len(plan.services))
@@ -1200,22 +1188,7 @@ class AgentenvEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             await self._box().start_compose(plan, spec, compose_guest_image(),
                                             startup_timeout_s=self._startup_timeout_s())
             guest = ComposeGuest(self, self._box(), project_name=plan.project_name)
-            # The proxy host carries the sandbox id, which exists only now: rewrite
-            # main's target entries, hand Compose the corrected project and let it
-            # recreate the one changed service (everything else keeps running).
-            plan_now = _proxied_plan(plan, self._box())
-            if plan_now.compose != plan.compose:
-                await self._box().upload_bytes(json.dumps(plan_now.compose).encode(),
-                                               GUEST_COMPOSE_PATH)
-                wait_s = max(1, int(self._startup_timeout_s()))
-                result = await guest._compose_exec(
-                    ["up", "--detach", "--no-build", "--pull", "never", "--wait",
-                     "--wait-timeout", str(wait_s)],
-                    timeout_sec=self._startup_timeout_s())
-                if result.return_code != 0:
-                    raise ComposeInfraError("compose re-up after the proxy rewrite failed: "
-                                            f"{result.stderr or result.stdout}")
-            self._compose_plan = plan_now
+            self._compose_plan = plan
             self._compose_guest = guest
 
         try:
@@ -1237,9 +1210,7 @@ class AgentenvEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
     async def _with_guest_image(self, attempt: Callable[..., Awaitable[Any]]) -> Any:
         """Run ``attempt`` with the guest image; build it once and retry if it is missing.
 
-        ``attempt`` builds the plan itself (the proxy host needs the sandbox id,
-        which exists only after a create).  A guest-image miss is the one failure
-        retried: the reference is the fingerprint of what was built.  The build
+        A guest-image miss is the one failure retried: the reference is the fingerprint of what was built.  The build
         is shared by the process (:func:`ensure_compose_guest_image`).
         """
         image = compose_guest_image()

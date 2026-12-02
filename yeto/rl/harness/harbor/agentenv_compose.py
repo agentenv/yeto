@@ -17,30 +17,47 @@ on the first upstream change, so this module only shells out to it, maps its
 exit status to the right error class, and applies the checks the planner
 leaves to the caller (image resolvability, ``main`` presence, service count).
 
-Nothing here imports Harbor: the module is pure CPU and runs under the plain
-``python`` that drives the harness.
+Before the planner runs, the file gets the pieces Harbor itself adds to a task
+project (main's image, Harbor's own sidecar removed); services that declare
+``build`` are built once with ``aenv compose build`` and run from the digests
+it publishes.  After it, main gets Harbor's keepalive command.
+
+Nothing here imports Harbor: the module is pure CPU (plus the ``aenv`` CLI for
+builds) and runs under the plain ``python`` that drives the harness.
 """
 
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import tomllib
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 MAIN_SERVICE = "main"
 GUEST_IMAGE_RE = re.compile(r"^aenv/aenv-compose:[0-9a-f]{16}$")
+
+# What the gateway's image resolver accepts (``src/types/image_tag.rs``): a
+# published name (lowercase alphanumerics joined by single ``.``/``_``/``-``),
+# or a pulled image's copy ``aenv/<host>/<path>`` whose host has a dot and
+# whose segments follow the OCI path grammar -- the form ``aenv pull --image``
+# and auto-publication produce -- each with an optional tag; or a bare digest.
+_NAME = r"[a-z0-9]+(?:[._-][a-z0-9]+)*"
+_OCI_COMPONENT = r"[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*"
+_TAG = r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}"
 RESOLVABLE_IMAGE_RE = re.compile(
-    r"^(aenv/[A-Za-z0-9][A-Za-z0-9._-]*(:[A-Za-z0-9._-]+)?|sha256:[0-9a-f]{64})$")
+    rf"^(?:aenv/(?:{_NAME}|(?=[^/]*\.){_OCI_COMPONENT}(?:/{_OCI_COMPONENT})+)(?::{_TAG})?"
+    r"|sha256:[0-9a-f]{64})$")
 
 ENVD_PORT = 49983
 MAX_SERVICES = 24
@@ -56,6 +73,28 @@ GUEST_PROJECT_DIR = "/tmp/yeto-compose"
 
 # The planner ships beside ``aenv``; a caller may name another one.
 PLANNER_NAME = "aenv-compose-plan"
+AENV_NAME = "aenv"
+# ``aenv compose build``'s own default deadline plus its 10 provisioning minutes.
+BUILD_TIMEOUT_S = 3600.0 + 600.0
+
+# Services Harbor's docker provider merges into a project and that delivery
+# exporters copy into the task file.  They only work with Harbor's own overlay
+# (the egress sidecar has neither image nor build there) and AgentENV does the
+# same job with its egress fields, so they are dropped before planning.
+HARBOR_SERVICES = frozenset({"harbor-docker-egress-control-sidecar"})
+
+# Harbor's docker-compose-prebuilt.yaml / -build.yaml: main idles so the agent
+# and verifier can exec into it.  Harbor merges that file *before* the task's,
+# so a task-declared command replaces it and an entrypoint alone keeps it.
+KEEPALIVE_COMMAND = ("sh", "-c", "sleep infinity")
+
+# ``{docker_ref: aenv_ref}`` as JSON, or a path to such a JSON file; the
+# ``aenv_images`` environment kwarg is merged over it.
+IMAGE_MAP_ENV = "YETO_AGENTENV_IMAGES"
+# ``{"*": "pulled"}``: an unmapped tag reference runs from the copy
+# ``aenv pull --image`` publishes (``aenv/docker.io/library/python:3.12``).
+IMAGE_MAP_DEFAULT_KEY = "*"
+PULLED_CONVENTION = "pulled"
 
 MAX_WARNING_LINES = 15
 MAX_WARNING_CHARS = 2000
@@ -63,13 +102,17 @@ MAX_WARNING_CHARS = 2000
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 # logrus text output, e.g. ``time=... level=warning msg="..."``.
 _LOG_PREFIX_RE = re.compile(r"^\s*(?:(?:time=\S+\s+)?(?:level=[a-z]+\s+)?(?:msg=)?|warning:\s*)")
-# ``${NAME}`` / ``$NAME`` references, for finding the variables main interpolates.
-_VAR_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)|(?<!\$)\$([A-Za-z_][A-Za-z0-9_]*)")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
+# ``[scheme://]<loopback>:<port>[/path]`` -- a whole value that addresses a port.
+_LOOPBACK_ADDRESS_RE = re.compile(
+    r"^(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*://)?(?P<host>127\.0\.0\.1|localhost|\[::1\]|::1)"
+    r":(?P<port>[0-9]{1,5})(?P<rest>/.*)?$")
 
 # The host/port pairs the delivery format uses for an externalised target.
 TARGET_HOST_VAR = "RLF_TARGET_HOST"
 TARGET_PORT_VAR = "RLF_TARGET_PORT"
+
+Runner = Callable[..., Any]
 
 
 class ComposeDefinitionError(ValueError):
@@ -118,10 +161,14 @@ def sanitize_stderr(text: str) -> str:
     return "\n".join(lines[-MAX_WARNING_LINES:])[-MAX_WARNING_CHARS:]
 
 
+def _stem(task_dir: Path) -> str:
+    stem = re.sub(r"[^a-z0-9_-]+", "-", task_dir.name.lower()).strip("-_")
+    return stem or "task"
+
+
 def _project_name(task_dir: Path) -> str:
     """``yeto-<normalised dir name>-<8 hex>``: unique per trial, valid for Compose."""
-    stem = re.sub(r"[^a-z0-9_-]+", "-", task_dir.name.lower()).strip("-_")
-    return f"yeto-{stem or 'task'}-{uuid.uuid4().hex[:8]}"
+    return f"yeto-{_stem(task_dir)}-{uuid.uuid4().hex[:8]}"
 
 
 def _locate_compose(task_dir: Path) -> tuple[Path, Path, bool] | None:
@@ -142,10 +189,13 @@ def _locate_compose(task_dir: Path) -> tuple[Path, Path, bool] | None:
 
 
 def _declared_main_image(task_dir: Path, *, verifier: bool = False) -> str | None:
-    """Main's image from ``task.toml``: the task's ``docker_image``, else its digest.
+    """Main's image from ``task.toml``: the task's ``docker_image``.
 
     A separate verifier's main is ``[verifier.environment]``, not the agent's
-    ``[environment]`` image.  A resolvable reference wins; otherwise the digest.
+    ``[environment]`` image.  ``image_digest`` is never used: it is the Docker
+    manifest digest, while a bare ``sha256:`` on AgentENV names an OverlayBD
+    image descriptor -- the same spelling in two namespaces, so it could only
+    ever fail to resolve (or, worse, resolve to something else).
     """
     try:
         with open(task_dir / "task.toml", "rb") as handle:
@@ -158,36 +208,163 @@ def _declared_main_image(task_dir: Path, *, verifier: bool = False) -> str | Non
         environment = document.get("environment")
     if not isinstance(environment, dict):
         return None
-    for key in ("docker_image", "image_digest"):
-        value = environment.get(key)
-        if value and RESOLVABLE_IMAGE_RE.match(str(value)):
-            return str(value)
     return str(environment["docker_image"]) if environment.get("docker_image") else None
 
 
-def _file_with_main_image(compose_path: Path, main_image: str | None) -> Path:
-    """Give ``main`` its task image before the planner sees the file.
+# -- image references ----------------------------------------------------------
 
-    Delivery compose files leave ``main`` image-less on purpose: Harbor fills it
-    from ``task.toml``. The real planner rejects that shape (``EXIT_INVALID``)
-    before this module can fill the image into the planner's JSON, so the image
-    has to be in the file the planner loads. The original file is not modified.
+
+def load_image_map(explicit: Mapping[str, str] | None = None) -> dict[str, str]:
+    """``{docker_ref: aenv_ref}`` from :data:`IMAGE_MAP_ENV`, with ``explicit`` on top.
+
+    The variable holds JSON or the path of a JSON file, so a fleet can share one
+    map without touching any task.  A malformed map is a definition error: a
+    silently ignored map would surface much later as "image not found".
     """
-    if not main_image:
-        return compose_path
+    merged: dict[str, str] = {}
+    raw = os.environ.get(IMAGE_MAP_ENV, "").strip()
+    if raw:
+        try:
+            text = raw if raw.startswith("{") else Path(raw).read_text(encoding="utf-8")
+            loaded = json.loads(text)
+        except (OSError, ValueError) as exc:
+            raise ComposeDefinitionError(f"{IMAGE_MAP_ENV}: cannot read the image map: {exc}") from None
+        if not isinstance(loaded, dict):
+            raise ComposeDefinitionError(f"{IMAGE_MAP_ENV} must be a JSON object")
+        merged.update({str(key): str(value) for key, value in loaded.items()})
+    if explicit:
+        merged.update({str(key): str(value) for key, value in explicit.items()})
+    for key, value in merged.items():
+        if key == IMAGE_MAP_DEFAULT_KEY:
+            if value != PULLED_CONVENTION:
+                raise ComposeDefinitionError(
+                    f"image map: {IMAGE_MAP_DEFAULT_KEY!r} only accepts {PULLED_CONVENTION!r}")
+        elif not RESOLVABLE_IMAGE_RE.match(value):
+            raise ComposeDefinitionError(
+                f"image map: {key!r} maps to {value!r}, which is not an aenv/... or sha256:... reference")
+    return merged
+
+
+def pulled_reference(image: str) -> str | None:
+    """The ``aenv/<host>/<path>:<tag>`` copy ``aenv pull --image <image>`` publishes.
+
+    Docker Hub short names are normalised the way Docker does
+    (``python:3`` -> ``docker.io/library/python:3``).  Only a tag reference from
+    a host without a port can be published that way, so a digest-pinned or
+    ported reference has no conventional copy (``None``).
+    """
+    if "@" in image:
+        return None
+    first, sep, rest = image.partition("/")
+    if sep and ("." in first or ":" in first or first == "localhost"):
+        host, path = first, rest
+    else:
+        host, path = "docker.io", image if sep else f"library/{image}"
+    if ":" in host or host == "localhost":
+        return None
+    name, _, tag = path.partition(":")
+    reference = f"aenv/{host.lower()}/{name}:{tag or 'latest'}"
+    return reference if RESOLVABLE_IMAGE_RE.match(reference) else None
+
+
+def resolve_image(service: str, image: str, image_map: Mapping[str, str]) -> str:
+    """The AgentENV reference ``service``'s ``image`` runs from, or a definition error."""
+    if RESOLVABLE_IMAGE_RE.match(image):
+        return image
+    mapped = image_map.get(image)
+    if mapped:
+        return mapped
+    if image_map.get(IMAGE_MAP_DEFAULT_KEY) == PULLED_CONVENTION:
+        pulled = pulled_reference(image)
+        if pulled:
+            return pulled
+    raise ComposeDefinitionError(
+        f"services.{service}.image {image!r} is not a resolvable reference: publish it "
+        f"(`aenv pull --image {image}` or `aenv build --image`) and map it with the environment "
+        f"kwarg aenv_images={{{image!r}: 'aenv/...'}} or {IMAGE_MAP_ENV}, or set "
+        f"aenv_images={{'{IMAGE_MAP_DEFAULT_KEY}': '{PULLED_CONVENTION}'}} to use the "
+        f"`aenv pull --image` copies")
+
+
+# -- the file the planner loads ------------------------------------------------
+
+
+def _prepare_document(compose_path: Path, main_image: str | None) -> tuple[dict[str, Any], bool]:
+    """``(document, changed)``: the task file as Harbor's own overlays would leave it.
+
+    * Harbor-only services (:data:`HARBOR_SERVICES`) go, with every reference to
+      them; the planner rejects the image-less sidecar outright.
+    * ``main`` gets the task image when it declares none.  Delivery files leave
+      it out on purpose (Harbor's prebuilt overlay supplies it) and the planner
+      rejects an image-less service.  Without a task image, Harbor builds main
+      from the environment's Dockerfile, so that becomes main's ``build``.
+    """
     import yaml
 
-    document = yaml.safe_load(compose_path.read_text())
-    services = document.get("services") if isinstance(document, dict) else None
-    main = services.get(MAIN_SERVICE) if isinstance(services, dict) else None
-    if not isinstance(main, dict) or main.get("image") or main.get("build"):
-        return compose_path
-    main["image"] = main_image
-    handle = tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8")
     try:
+        document = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise ComposeDefinitionError(f"{compose_path}: cannot read the Compose file: {exc}") from None
+    if not isinstance(document, dict):
+        return {}, False
+    services = document.get("services")
+    if not isinstance(services, dict):
+        return document, False
+    changed = _strip_harbor_services(services)
+    main = services.get(MAIN_SERVICE)
+    if main is None and services:
+        # Harbor's prebuilt overlay defines main for every project.
+        main = services[MAIN_SERVICE] = {}
+        changed = True
+    if isinstance(main, dict) and not main.get("image") and not main.get("build"):
+        if main_image:
+            main["image"] = main_image
+            changed = True
+        elif (compose_path.parent / "Dockerfile").is_file():
+            main["build"] = {"context": "."}
+            changed = True
+    return document, changed
+
+
+def _strip_harbor_services(services: dict[str, Any]) -> bool:
+    removed = HARBOR_SERVICES & set(services)
+    if not removed:
+        return False
+    for name in removed:
+        del services[name]
+    for body in services.values():
+        if not isinstance(body, dict):
+            continue
+        depends = body.get("depends_on")
+        if isinstance(depends, dict):
+            for name in removed:
+                depends.pop(name, None)
+        elif isinstance(depends, list):
+            body["depends_on"] = [item for item in depends if item not in removed]
+        if not body.get("depends_on") and "depends_on" in body:
+            del body["depends_on"]
+        mode = body.get("network_mode")
+        if isinstance(mode, str) and mode.partition(":")[2] in removed:
+            del body["network_mode"]  # back on the project network, like any other service
+        for key in ("links", "volumes_from"):
+            items = body.get(key)
+            if isinstance(items, list):
+                kept = [item for item in items
+                        if not (isinstance(item, str) and item.split(":")[0] in removed)]
+                if kept:
+                    body[key] = kept
+                else:
+                    del body[key]
+    return True
+
+
+def _write_document(document: dict[str, Any]) -> Path:
+    """The prepared project as a temporary file; the task's own file is never modified."""
+    import yaml
+
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml", prefix="yeto-compose-",
+                                     delete=False, encoding="utf-8") as handle:
         yaml.safe_dump(document, handle, sort_keys=False)
-    finally:
-        handle.close()
     return Path(handle.name)
 
 
@@ -201,53 +378,22 @@ def _locate_planner(planner: str | None) -> str:
     return found
 
 
-def plan_compose(task_dir: str | Path, *, flag: str | None, env: Mapping[str, str] | None = None,
-                 planner: str | None = None, main_image: str | None = None) -> ComposePlan | None:
-    """Render and validate ``<task_dir>/environment/docker-compose.yaml``.
-
-    ``task_dir`` may also be the environment directory itself (the path Harbor
-    stores on the environment): the compose file then sits directly in it, and
-    ``task.toml`` is its parent.  A ``tests/`` directory is the separate
-    verifier's project.  ``main_image`` is that environment's own image and
-    wins over ``task.toml`` when the caller has one.
-
-    Returns ``None`` when the task has no Compose file.  Raises
-    :class:`ComposeDefinitionError` for a project the sandbox cannot run and
-    :class:`ComposeInfraError` when the planner itself fails.  The returned
-    ``compose`` is a deep copy: the planner's object stays untouched and every
-    service image is replaced by its ``local_image``.
-    """
-    task_dir = Path(task_dir)
-    located = _locate_compose(task_dir)
-    if located is None:
-        return None
-    compose_path, toml_dir, verifier = located
-    fallback = main_image or _declared_main_image(toml_dir, verifier=verifier)
-    planner_file = _file_with_main_image(compose_path, fallback)
-
-    project_name = _project_name(task_dir)
-    child_env = dict(os.environ)
-    if flag is not None:
-        child_env["FLAG"] = flag          # absent: a ${FLAG:?} project fails closed
-    if env:
-        child_env.update({str(key): str(value) for key, value in env.items()})
-    command = [_locate_planner(planner),
-               "-f", str(planner_file),
-               "--project-directory", str(compose_path.parent),
+def _run_planner(planner: str, planner_file: Path, compose_path: Path, project_name: str,
+                 child_env: Mapping[str, str], *, build: bool = False) -> tuple[dict[str, Any], str]:
+    """``(plan document, stderr)``; exit 65 is the task's fault, anything else the planner's."""
+    command = [planner, "-f", str(planner_file), "--project-directory", str(compose_path.parent),
                "-p", project_name]
+    if build:
+        command.append("--build")
     try:
-        try:
-            completed = subprocess.run(
-                command, env=child_env, stdin=subprocess.DEVNULL, capture_output=True,
-                text=True, encoding="utf-8", errors="replace", timeout=PLAN_TIMEOUT_S, check=False)
-        except subprocess.TimeoutExpired:
-            raise ComposeInfraError(
-                f"Compose planning timed out after {PLAN_TIMEOUT_S:g}s: {compose_path}") from None
-        except OSError as exc:
-            raise ComposeInfraError(f"cannot run Compose planner: {exc}") from None
-    finally:
-        if planner_file != compose_path:
-            planner_file.unlink(missing_ok=True)
+        completed = subprocess.run(
+            command, env=dict(child_env), stdin=subprocess.DEVNULL, capture_output=True,
+            text=True, encoding="utf-8", errors="replace", timeout=PLAN_TIMEOUT_S, check=False)
+    except subprocess.TimeoutExpired:
+        raise ComposeInfraError(
+            f"Compose planning timed out after {PLAN_TIMEOUT_S:g}s: {compose_path}") from None
+    except OSError as exc:
+        raise ComposeInfraError(f"cannot run Compose planner: {exc}") from None
 
     if completed.returncode == EXIT_INVALID:
         reason = sanitize_stderr(completed.stderr)
@@ -257,16 +403,230 @@ def plan_compose(task_dir: str | Path, *, flag: str | None, env: Mapping[str, st
     if completed.returncode != 0:
         raise ComposeInfraError(
             f"Compose planner failed ({completed.returncode}): {sanitize_stderr(completed.stderr)}")
-
     try:
         document = json.loads(completed.stdout or "")
     except ValueError as exc:
         raise ComposeInfraError(f"invalid Compose planner output: {exc}") from None
     if not isinstance(document, dict):
         raise ComposeInfraError("invalid Compose planner output: not an object")
+    return document, completed.stderr or ""
 
-    compose = document.get("compose")
-    services = document.get("services")
+
+# -- service builds --------------------------------------------------------------
+
+# Built images per build fingerprint, for the life of the process: every trial
+# of a task (and its separate verifier) shares one build.  Each fingerprint has
+# its own lock so two tasks build concurrently while two trials of one task wait
+# for the first instead of building twice.
+_BUILT: dict[str, dict[str, str]] = {}
+_BUILD_LOCKS: dict[str, threading.Lock] = {}
+_BUILD_LOCKS_GUARD = threading.Lock()
+
+
+def _hash_tree(digest: Any, root: Path) -> None:
+    """Every file under ``root`` by relative path and content (symlinks by target)."""
+    if not root.is_dir():
+        digest.update(b"missing\0" + str(root).encode())
+        return
+    for directory, dirs, files in os.walk(root):
+        dirs.sort()
+        for name in sorted(files):
+            path = Path(directory) / name
+            relative = path.relative_to(root).as_posix().encode()
+            digest.update(relative + b"\0")
+            if path.is_symlink():
+                digest.update(b"link\0" + os.readlink(path).encode() + b"\0")
+                continue
+            try:
+                digest.update(path.read_bytes())
+            except OSError:
+                digest.update(b"unreadable")
+            digest.update(b"\0")
+
+
+def _build_fingerprint(stem: str, builds: list[dict[str, Any]]) -> str:
+    """What decides the built images: each service's build section and its context's files."""
+    digest = hashlib.sha256(stem.encode() + b"\0")
+    for entry in sorted(builds, key=lambda item: item["name"]):
+        build = entry["build"]
+        section = {key: build.get(key) for key in
+                   ("dockerfile", "dockerfileInline", "args", "target", "noCache")}
+        digest.update(json.dumps({"name": entry["name"], "image": entry.get("image"), **section},
+                                 sort_keys=True).encode())
+        context = Path(str(build.get("context") or "."))
+        _hash_tree(digest, context)
+        dockerfile = build.get("dockerfile")
+        if dockerfile and not build.get("dockerfileInline"):
+            path = context / str(dockerfile)
+            if not path.resolve().is_relative_to(context.resolve()):
+                _hash_tree(digest, path.parent)  # a Dockerfile outside its context
+    return digest.hexdigest()
+
+
+def _built_images(output: str, wanted: set[str]) -> dict[str, str]:
+    """``{service: image}`` from the Compose file ``aenv compose build`` wrote.
+
+    The file is a ``#`` header followed by JSON; every built service (and every
+    service running a built image) names the published digest there.
+    """
+    body = "\n".join(line for line in output.splitlines() if not line.startswith("#"))
+    try:
+        document = json.loads(body)
+    except ValueError as exc:
+        raise ComposeInfraError(f"unreadable `aenv compose build` output: {exc}") from None
+    services = document.get("services") if isinstance(document, dict) else None
+    images: dict[str, str] = {}
+    for name in sorted(wanted):
+        service = services.get(name) if isinstance(services, dict) else None
+        image = service.get("image") if isinstance(service, dict) else None
+        if not isinstance(image, str) or not RESOLVABLE_IMAGE_RE.match(image):
+            raise ComposeInfraError(
+                f"`aenv compose build` did not publish an image for service {name}: {image!r}")
+        images[name] = image
+    return images
+
+
+def build_services(planner: str, planner_file: Path, compose_path: Path, stem: str,
+                   child_env: Mapping[str, str], *, runner: Runner | None = None,
+                   aenv: str | None = None) -> dict[str, str]:
+    """Build every service that declares ``build``; ``{service: published digest}``.
+
+    The planner's ``--build`` mode says which services build and from what; the
+    build itself is ``aenv compose build`` (the server's builder, the image
+    names Docker Compose would use under ``aenv/<project>-<service>``), whose
+    output file names each image by digest.  The project name carries the build
+    fingerprint, so the published names of two different builds never collide.
+    """
+    plan, _stderr = _run_planner(planner, planner_file, compose_path, f"yeto-{stem}-build",
+                                 child_env, build=True)
+    entries = [entry for entry in plan.get("services") or () if isinstance(entry, dict)]
+    builds = [entry for entry in entries if isinstance(entry.get("build"), dict)]
+    if not builds:
+        return {}
+    builders = {entry["name"] for entry in builds}
+    wanted = builders | {entry["name"] for entry in entries if entry.get("builtBy") in builders}
+    fingerprint = _build_fingerprint(stem, builds)
+    with _BUILD_LOCKS_GUARD:
+        lock = _BUILD_LOCKS.setdefault(fingerprint, threading.Lock())
+    with lock:
+        cached = _BUILT.get(fingerprint)
+        if cached is not None and wanted <= set(cached):
+            return {name: cached[name] for name in wanted}
+        images = _run_compose_build(planner, planner_file, compose_path,
+                                    f"yeto-{stem[:40]}-{fingerprint[:12]}", child_env, wanted,
+                                    runner=runner, aenv=aenv)
+        _BUILT[fingerprint] = images
+        return dict(images)
+
+
+def _run_compose_build(planner: str, planner_file: Path, compose_path: Path, project: str,
+                       child_env: Mapping[str, str], wanted: set[str], *,
+                       runner: Runner | None, aenv: str | None) -> dict[str, str]:
+    run = subprocess.run if runner is None else runner
+    binary = aenv or shutil.which(AENV_NAME) or AENV_NAME
+    with tempfile.TemporaryDirectory(prefix="yeto-compose-build-") as scratch:
+        output = Path(scratch) / "compose.aenv.yaml"
+        argv = [binary, "compose", "build", "-f", str(planner_file),
+                "--project-directory", str(compose_path.parent), "-p", project,
+                "--planner", planner, "--output", str(output), "--progress", "plain"]
+        try:
+            result = run(argv, env=dict(child_env), stdin=subprocess.DEVNULL, capture_output=True,
+                         text=True, timeout=BUILD_TIMEOUT_S)
+        except FileNotFoundError:
+            raise ComposeInfraError(
+                f"{compose_path}: building its services needs the `aenv` CLI on PATH "
+                f"(or prebuild them with `aenv compose build` and point the images at the digests)"
+            ) from None
+        except subprocess.TimeoutExpired:
+            raise ComposeInfraError(
+                f"{compose_path}: `aenv compose build` timed out after {BUILD_TIMEOUT_S:.0f} s") from None
+        if result.returncode != 0:
+            tail = sanitize_stderr((result.stderr or "") + "\n" + (result.stdout or ""))
+            raise ComposeInfraError(
+                f"{compose_path}: `aenv compose build` failed ({result.returncode}) for services "
+                f"{', '.join(sorted(wanted))}; reproduce with `aenv compose build -f {compose_path}`: "
+                f"{tail}")
+        try:
+            text = output.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ComposeInfraError(f"`aenv compose build` wrote no Compose file: {exc}") from None
+    return _built_images(text, wanted)
+
+
+def _use_built_images(document: dict[str, Any], images: Mapping[str, str]) -> None:
+    """Run each built service from its digest; nothing is built again in the guest."""
+    services = document["services"]
+    for name, image in images.items():
+        body = services.get(name)
+        if isinstance(body, dict):
+            body["image"] = image
+            body.pop("build", None)
+            body.pop("pull_policy", None)
+
+
+# -- planning --------------------------------------------------------------------
+
+
+def plan_compose(task_dir: str | Path, *, flag: str | None, env: Mapping[str, str] | None = None,
+                 planner: str | None = None, main_image: str | None = None,
+                 image_map: Mapping[str, str] | None = None,
+                 build_runner: Runner | None = None) -> ComposePlan | None:
+    """Render and validate ``<task_dir>/environment/docker-compose.yaml``.
+
+    ``task_dir`` may also be the environment directory itself (the path Harbor
+    stores on the environment): the compose file then sits directly in it, and
+    ``task.toml`` is its parent.  A ``tests/`` directory is the separate
+    verifier's project.  ``main_image`` is that environment's own
+    ``docker_image`` and wins over ``task.toml`` when the caller has one; a
+    main image the compose file declares wins over both, as in Harbor.
+
+    ``image_map`` (merged over :data:`IMAGE_MAP_ENV`) translates Docker
+    references to AgentENV ones, so a task keeps its Docker spelling.
+
+    Returns ``None`` when the task has no Compose file.  Raises
+    :class:`ComposeDefinitionError` for a project the sandbox cannot run and
+    :class:`ComposeInfraError` when the planner or a build fails.  The returned
+    ``compose`` is a deep copy: the planner's object stays untouched and every
+    service image is replaced by its ``local_image``.
+    """
+    task_dir = Path(task_dir)
+    located = _locate_compose(task_dir)
+    if located is None:
+        return None
+    compose_path, toml_dir, verifier = located
+    images_by_ref = load_image_map(image_map)
+    fallback = main_image or _declared_main_image(toml_dir, verifier=verifier)
+
+    # Named after the task root, not the ``environment``/``tests`` folder every task has.
+    project_name = _project_name(toml_dir)
+    child_env = dict(os.environ)
+    if flag is not None:
+        child_env["FLAG"] = flag          # absent: a ${FLAG:?} project fails closed
+    if env:
+        child_env.update({str(key): str(value) for key, value in env.items()})
+    planner_path = _locate_planner(planner)
+
+    document, changed = _prepare_document(compose_path, fallback)
+    planner_file = _write_document(document) if changed else compose_path
+    try:
+        services_doc = document.get("services") if isinstance(document, dict) else None
+        if isinstance(services_doc, dict) and any(
+                isinstance(body, dict) and body.get("build") for body in services_doc.values()):
+            built = build_services(planner_path, planner_file, compose_path, _stem(toml_dir),
+                                   child_env, runner=build_runner)
+            if built:
+                _use_built_images(document, built)
+                if planner_file != compose_path:
+                    planner_file.unlink(missing_ok=True)
+                planner_file = _write_document(document)
+        document_out, stderr = _run_planner(planner_path, planner_file, compose_path,
+                                            project_name, child_env)
+    finally:
+        if planner_file != compose_path:
+            planner_file.unlink(missing_ok=True)
+
+    compose = document_out.get("compose")
+    services = document_out.get("services")
     if not isinstance(compose, dict) or not isinstance(compose.get("services"), dict):
         raise ComposeInfraError("invalid Compose planner output: compose.services is missing")
     if not isinstance(services, list):
@@ -295,40 +655,42 @@ def plan_compose(task_dir: str | Path, *, flag: str | None, env: Mapping[str, st
                     f"services.{name}.ports: port {number} is already published by service {other}")
             published[number] = name
 
-    # A delivery compose leaves ``main`` image-less on purpose: Harbor runs the
-    # task's ``[environment] docker_image`` there.  The planner cannot see
-    # task.toml, so main's image is taken from it before the resolvability check.
-    fallback = main_image or _declared_main_image(toml_dir, verifier=verifier)
-    for entry in services:
-        name = entry["name"]
-        if not entry.get("image") and not entry.get("build") and name == MAIN_SERVICE and fallback:
-            entry["image"] = fallback
+    resolved: dict[str, str] = {}
     for entry in services:
         name = entry["name"]
         image = entry.get("image") or ""
+        if not image and name == MAIN_SERVICE:
+            image = fallback or ""
         built_by = entry.get("builtBy") or ""
-        if not image and not entry.get("build"):
+        if entry.get("build"):
+            # Builds in the task file were run above and replaced by digests.  One
+            # left came from a file this module does not rewrite (include,
+            # extends, an override); a drive cannot run a build, so say how to fix it.
             raise ComposeDefinitionError(
-                f"services.{name}: needs an image or a build")
-        if image and not RESOLVABLE_IMAGE_RE.match(image):
-            raise ComposeDefinitionError(
-                f"services.{name}.image {image!r} is not a resolvable reference: run "
-                f"`aenv build --image` (or pull and tag it as aenv/... or sha256:...) first")
+                f"services.{name} declares build outside {compose_path.name} (include/extends): "
+                f"prebuild it with `aenv compose build` and run the image it publishes")
+        if not image:
+            raise ComposeDefinitionError(f"services.{name}: needs an image or a build")
         if built_by and built_by not in service_names:
             raise ComposeDefinitionError(
                 f"services.{name}.builtBy names unknown service {built_by!r}")
+        resolved[name] = resolve_image(name, image, images_by_ref)
 
     planned: list[ComposeService] = []
     for index, entry in enumerate(services):
         local_image = f"aenv-compose/service-{index}:local"
         service = ComposeService(
-            name=entry["name"], image=entry.get("image") or "",
+            name=entry["name"], image=resolved[entry["name"]],
             drive_id=f"compose_{index}", mount_path=f"/mnt/compose_{index}",
             local_image=local_image)
         rendered["services"][entry["name"]]["image"] = local_image
         planned.append(service)
 
-    warnings = tuple(sanitize_stderr(completed.stderr).splitlines())
+    main = rendered["services"][MAIN_SERVICE]
+    if main.get("command") is None:
+        main["command"] = list(KEEPALIVE_COMMAND)
+
+    warnings = tuple(sanitize_stderr(stderr).splitlines())
     return ComposePlan(
         project_name=project_name, compose=rendered, services=tuple(planned),
         published_ports=tuple(sorted(published)), warnings=warnings)
@@ -372,108 +734,115 @@ def _published_port(service: str, item: Any) -> int:
     return number
 
 
-def substitution_env(plan: ComposePlan, *, flag: str, target_host: str | None,
-                     target_port: str | None, extra: Mapping[str, str]) -> dict[str, str]:
-    """Planner environment that keeps the target address a variable in ``main``.
+# -- loopback targets --------------------------------------------------------------
 
-    ``FLAG`` gets its literal (the target must receive the trial's flag).
-    A host or port the task's ``[environment.env]`` names is passed through
-    when its value is known; otherwise the ``${...}`` reference itself is
-    handed to the planner, so the rendered ``main`` still spells a variable
-    that :func:`rewrite_loopback` can replace with the proxy host name.
+
+def _listeners(services: Mapping[str, Any]) -> tuple[dict[str, set[str]], dict[str, set[tuple[str, str]]]]:
+    """``(container port -> services, published port -> {(service, container port)})``.
+
+    Container ports come from ``ports`` targets and ``expose``; ``main`` is not
+    a target of its own loopback.
     """
-    env = {str(key): str(value) for key, value in extra.items()}
-    if flag:
-        env["FLAG"] = flag
-    referenced = _main_variables(plan.compose)
-    for variable, value in ((TARGET_HOST_VAR, target_host), (TARGET_PORT_VAR, target_port)):
-        if variable in referenced:
-            env[variable] = value or f"${{{variable}}}"
-    return env
+    container: dict[str, set[str]] = {}
+    published: dict[str, set[tuple[str, str]]] = {}
+    for name, body in services.items():
+        if name == MAIN_SERVICE or not isinstance(body, dict):
+            continue
+        for item in body.get("ports") or ():
+            if isinstance(item, dict):
+                target = str(item.get("target") or "").strip()
+                host = str(item.get("published") or "").strip()
+            elif isinstance(item, str | int):
+                parts = str(item).partition("/")[0].split(":")
+                target, host = parts[-1], (parts[-2] if len(parts) >= 2 else "")
+            else:
+                continue
+            if target.isdigit():
+                container.setdefault(target, set()).add(name)
+                if host.isdigit():
+                    published.setdefault(host, set()).add((name, target))
+        for item in body.get("expose") or ():
+            port = str(item).partition("/")[0].strip()
+            if port.isdigit():
+                container.setdefault(port, set()).add(name)
+    return container, published
 
 
-def _main_variables(compose: Mapping[str, Any]) -> set[str]:
-    main = compose.get("services", {}).get(MAIN_SERVICE)
-    if not isinstance(main, dict):
-        return set()
-    env = main.get("environment")
-    texts: list[str] = []
-    if isinstance(env, dict):
-        texts.extend(f"{key}={value}" for key, value in env.items() if isinstance(value, str))
-    elif isinstance(env, list):
-        texts.extend(item for item in env if isinstance(item, str))
-    return {one or two for text in texts for one, two in _VAR_REF_RE.findall(text)}
+def rewrite_loopback(compose: dict[str, Any], *, host_var: str = TARGET_HOST_VAR,
+                     port_var: str = TARGET_PORT_VAR) -> dict[str, Any]:
+    """Point ``main``'s loopback target at the service that listens there.
 
+    Under Harbor's docker provider every service shares the egress sidecar's
+    network namespace, so a delivery task may address its target as
+    ``127.0.0.1:<port>``.  In the guest each service is its own container on
+    the project network, where the target is reachable by service name -- and
+    only by it: the sandbox proxy is not reachable from a no-network phase.
 
-def rewrite_loopback(compose: dict[str, Any], *, host_var: str, port_var: str,
-                     proxy_host: str) -> dict[str, Any]:
-    """Point ``main``'s target variables at the sandbox proxy instead of loopback.
+    Only ``main``'s environment changes, and only values that name a target:
 
-    Only ``main`` is touched, and only the entries that address the externalised
-    target: the ``host_var`` entry with a loopback value, and any entry whose
-    whole value is ``<loopback|${host_var}>:<port|${port_var}>``.  A value that
-    merely *contains* a loopback address (a URL path, a service's own listener
-    on ``127.0.0.1:8000``) and the plain service name stay as they are.
+    * ``host_var`` with a loopback value becomes the service listening on
+      ``port_var``'s port (its ``ports`` target or ``expose``), or the project's
+      only other service when no service declares the port;
+    * any other whole value ``[scheme://]<loopback>:<port>[/path]`` whose port a
+      service declares gets that service's name.
+
+    A loopback port no service declares is main's own listener and stays.
+    ``target:<port>`` already names a service and stays.  Returns a deep copy.
     """
     out = copy.deepcopy(compose)
     services = out.get("services")
     main = services.get(MAIN_SERVICE) if isinstance(services, dict) else None
-    if not isinstance(main, dict):
+    if not isinstance(main, dict) or not main.get("environment"):
         return out
-    environment = main.get("environment")
+    environment = main["environment"]
     if isinstance(environment, dict):
-        for key, value in list(environment.items()):
-            if not isinstance(value, str):
-                continue
-            combined = _combined_port(value, host_var, port_var)
-            if key == host_var and _is_target_host(value, host_var):
-                environment[key] = proxy_host
-            elif key not in (host_var, port_var) and combined is not None:
-                environment[key] = f"{proxy_host}:{_fill_port(combined, environment, port_var)}"
+        pairs = [(str(key), value) for key, value in environment.items()]
     elif isinstance(environment, list):
-        for index, item in enumerate(environment):
-            key, sep, value = item.partition("=") if isinstance(item, str) else ("", "", "")
-            if not sep:
-                continue
-            combined = _combined_port(value, host_var, port_var)
-            if key == host_var and _is_target_host(value, host_var):
-                environment[index] = f"{key}={proxy_host}"
-            elif key not in (host_var, port_var) and combined is not None:
-                environment[index] = f"{key}={proxy_host}:{_fill_port(combined, {}, port_var)}"
+        pairs = [tuple(item.partition("=")[::2]) if isinstance(item, str) and "=" in item
+                 else (None, item) for item in environment]
+    else:
+        return out
+    container, published = _listeners(services)
+    others = [name for name in services if name != MAIN_SERVICE]
+
+    def owner(port: str) -> tuple[str, str] | None:
+        names = container.get(port, set())
+        if len(names) == 1:
+            return next(iter(names)), port
+        hits = published.get(port, set())
+        if not names and len(hits) == 1:
+            return next(iter(hits))  # a published port: the service's own port behind it
+        return None
+
+    values = {key: value for key, value in pairs if key is not None}
+    updates: dict[str, str] = {}
+    host = values.get(host_var)
+    if isinstance(host, str) and host.strip() in _LOOPBACK_HOSTS:
+        port = str(values.get(port_var) or "").strip()
+        hit = owner(port) if port.isdigit() else None
+        if hit is None and len(others) == 1:
+            hit = others[0], port
+        if hit is None and others:
+            raise ComposeDefinitionError(
+                f"services.{MAIN_SERVICE}.environment.{host_var}={host!r}: cannot tell which of "
+                f"{', '.join(sorted(others))} listens on {port_var}={port or '(unset)'}; declare "
+                f"the port with `expose` or `ports` on the target service, or name it in {host_var}")
+        if hit is not None:
+            updates[host_var] = hit[0]
+            if port.isdigit() and hit[1] != port:
+                updates[port_var] = hit[1]
+    for key, value in pairs:
+        if key is None or key in (host_var, port_var) or not isinstance(value, str):
+            continue
+        match = _LOOPBACK_ADDRESS_RE.match(value.strip())
+        hit = owner(match["port"]) if match else None
+        if hit is not None:
+            updates[key] = f"{match['scheme'] or ''}{hit[0]}:{hit[1]}{match['rest'] or ''}"
+    if not updates:
+        return out
+    if isinstance(environment, dict):
+        environment.update(updates)
+    else:
+        main["environment"] = [f"{key}={updates[key]}" if key in updates else item
+                               for (key, _value), item in zip(pairs, environment)]
     return out
-
-
-def _is_target_host(value: str, host_var: str) -> bool:
-    """A loopback address, or the un-rendered ``${host_var}`` reference itself."""
-    return value.strip() in _LOOPBACK_HOSTS or value.replace("$", "").strip() == f"{{{host_var}}}"
-
-
-def _combined_port(value: str, host_var: str, port_var: str) -> str | None:
-    """The port of a ``host:port`` value addressing the target, else ``None``.
-
-    ``$$`` escaping from the planner is dropped before the comparison, so both
-    a planner-rendered ``$${V}`` and a raw ``${V}`` match.  The last colon is
-    the split point, so ``::1:31337`` works as well as ``127.0.0.1:31337``.
-    """
-    head, sep, tail = value.replace("$", "").rpartition(":")
-    if not sep or not head or "/" in tail:
-        return None
-    if head not in (f"{{{host_var}}}", "127.0.0.1", "localhost", "::1", "[::1]"):
-        return None
-    if tail == f"{{{port_var}}}" or tail.isdigit():
-        return tail
-    return None
-
-
-def _known_port(environment: Mapping[str, Any], port_var: str) -> str | None:
-    value = environment.get(port_var)
-    if isinstance(value, str) and value.strip().isdigit():
-        return value.strip()
-    return None
-
-
-def _fill_port(port: str, environment: Mapping[str, Any], port_var: str) -> str:
-    """The concrete port, or the port variable's value, or the reference itself."""
-    if port.isdigit():
-        return port
-    return _known_port(environment, port_var) or f"${{{port_var}}}"

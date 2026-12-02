@@ -149,12 +149,19 @@ DinD, not the single-image path. What to know before using it:
   containerd plain snapshotter) and the project runs inside it, one writable
   image drive per service. Agents reach services by name through `main`'s
   compose network; a target behind `127.0.0.1` / `${RLF_TARGET_HOST}` in
-  `main` is rewritten to the sandbox proxy (`{port}-{sandbox_id}.{domain}`,
-  `YETO_AGENTENV_PROXY_DOMAIN` to override the domain). The guest image is
+  `main` is rewritten to the service that listens on that port (traffic never
+  leaves the microVM, so it works under `no-network` too). The guest image is
   named by a source fingerprint (`aenv/aenv-compose:<16 hex>`). When the gateway
   does not have it, the first trial that misses it builds it with
   `aenv build --image` (`aenv` on PATH); concurrent trials in the process wait
   for that one build.
+- **Service images** must resolve on the gateway: `aenv/...` or a bare
+  `sha256:` digest. Docker references are mapped with the `aenv_images`
+  environment kwarg or `YETO_AGENTENV_IMAGES` (JSON or a JSON file path);
+  `{"*": "pulled"}` maps an unmapped tag to its `aenv pull --image` name.
+  Services with `build:` are built first with `aenv compose build` (once per
+  content fingerprint per process) and referenced by digest. The task's Docker
+  `image_digest` is never used: AgentENV digests name OverlayBD descriptions.
 - **Capabilities**: `docker_compose`, `dynamic_network_policy`,
   `disable_internet`, and an allowlist of IPv4 addresses, IPv4 CIDRs and exact
   hostnames. IPv6 and wildcard hostnames are off (the gateway rejects IPv6 CIDRs
