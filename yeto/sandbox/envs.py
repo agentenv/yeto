@@ -17,8 +17,26 @@
                     "agent_base": {"image": "yeto-sbx-pi-base:1", "context": "./pi-base"},
                     "bake_runtime": "pi",            # bake an agent runtime into every task image
                     "sidecars_file": "./sidecars.json"}],
-      "assign": {"<sampler id>": "h1"}   # optional pins; see below
+      "assign": {"<sampler id>": "h1"},  # optional pins; see below
+      "agentenv_gateways": [{"name": "g1", "api_url": "https://gw.example:8443",
+                             "api_key_env": "AGENTENV_API_KEY", "sandbox_url": null,
+                             "import_parallel": 4, "build_parallel": 2, "validate_parallel": 4,
+                             "max_sandboxes": 256}],
+      "catalog": "./catalog.yaml"        # yeto-task-catalog/1 (see yeto.sandbox.catalog)
     }
+
+AgentENV gateways stand beside the docker ``hosts``: ``yeto sandbox`` prepares the
+tasks of ``catalog`` onto a gateway (images published to it, staged copies
+rewritten to them) and records them under the readiness host key
+``agentenv:<name>``. ``api_key_env`` names the environment variable holding the
+gateway key (the key itself never sits in the file). Images a task ships as
+archive parts are imported straight from this machine, through no registry;
+``staging_registry`` is still read so older files load, and is not used.
+A gateway's ``max_sandboxes`` caps the microVMs each sampler on it holds at once
+(its process's live and starting microVMs plus its claims not started yet,
+:mod:`.gate`). Unlike a docker host's it is not counted across samplers: two
+samplers on a gateway with ``max_sandboxes: 8`` may hold 16 together, so give each
+sampler its share of what the gateway holds.
 
 Several hosts: with ``agentic.setup.sandbox.docker_host`` set to ``"envs"`` each
 sampler drives one host of ``hosts``, picked by its shard index (:func:`assign_host`:
@@ -110,6 +128,26 @@ class TaskEnv:
         return not self.sidecars
 
 
+GATEWAY_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}")
+GATEWAY_KEYS = ("name", "api_url", "api_key_env", "sandbox_url", "import_parallel", "build_parallel",
+                "validate_parallel", "staging_registry", "max_sandboxes")
+
+
+@dataclass(frozen=True)
+class AgentenvGateway:
+    """An AgentENV gateway tasks are prepared onto (readiness host ``agentenv:<name>``)."""
+
+    name: str
+    api_url: str
+    api_key_env: str = "AGENTENV_API_KEY"
+    sandbox_url: str | None = None
+    import_parallel: int = 4
+    build_parallel: int = 2
+    validate_parallel: int = 4
+    staging_registry: str | None = None  # no longer used: archives are imported from this machine
+    max_sandboxes: int | None = None  # microVMs of each sampler at once (per sampler, not shared; see gate)
+
+
 @dataclass
 class TasksetConfig:
     name: str
@@ -134,6 +172,15 @@ class EnvsConfig:
     build_parallel: int = 2
     validate_parallel: int = 4
     raw: dict[str, Any] = field(default_factory=dict)
+    gateways: list[AgentenvGateway] = field(default_factory=list)
+    catalog: Path | None = None
+
+    def gateway(self, name: str) -> AgentenvGateway:
+        for g in self.gateways:
+            if g.name == name:
+                return g
+        known = ", ".join(g.name for g in self.gateways) or "none"
+        raise EnvsError(f"no AgentENV gateway {name!r} in agentic.envs.agentenv_gateways (known: {known})")
 
     def host(self, name: str) -> HostConfig:
         for h in self.hosts:
@@ -165,7 +212,7 @@ def parse_envs(section: Mapping[str, Any], *, base_dir: str | os.PathLike[str] |
         raise EnvsError("agentic.envs must be an object")
     base = Path(base_dir) if base_dir is not None else None
     known = {"run", "ready_key", "require_validation", "affinity", "pull_parallel", "build_parallel",
-             "validate_parallel", "hosts", "tasksets", "assign"}
+             "validate_parallel", "hosts", "tasksets", "assign", "agentenv_gateways", "catalog"}
     unknown = sorted(set(section) - known)
     if unknown:
         raise EnvsError(f"agentic.envs: unknown keys {unknown}")
@@ -207,12 +254,60 @@ def parse_envs(section: Mapping[str, Any], *, base_dir: str | os.PathLike[str] |
     label = str(run or section.get("run") or "").strip()
     if not label or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", label):
         raise EnvsError("agentic.envs.run (or --run) must be a label of [A-Za-z0-9_.-], up to 63 chars")
-    return EnvsConfig(run=label, hosts=hosts, tasksets=sets,
+    gateways = _gateways(section.get("agentenv_gateways"))
+    catalog = section.get("catalog")
+    if catalog is not None and (not isinstance(catalog, str) or not catalog.strip()):
+        raise EnvsError("agentic.envs.catalog must be a path")
+    return EnvsConfig(run=label, hosts=hosts, tasksets=sets, gateways=gateways,
+                      catalog=_resolve(base, catalog) if catalog else None,
                       ready_key=str(section.get("ready_key") or DEFAULT_READY_KEY),
                       require_validation=bool(section.get("require_validation", True)), affinity=affinity,
                       pull_parallel=max(1, int(section.get("pull_parallel", 4))),
                       build_parallel=max(1, int(section.get("build_parallel", 2))),
                       validate_parallel=max(1, int(section.get("validate_parallel", 4))), raw=dict(section))
+
+
+def _positive_int(value: Any, what: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise EnvsError(f"{what} must be a positive integer, got {value!r}")
+    return value
+
+
+def _gateways(items: Any) -> list[AgentenvGateway]:
+    if items is None:
+        return []
+    if not isinstance(items, Sequence) or isinstance(items, str):
+        raise EnvsError("agentic.envs.agentenv_gateways must be a list")
+    out: list[AgentenvGateway] = []
+    for g in items:
+        if not isinstance(g, Mapping):
+            raise EnvsError(f"agentic.envs.agentenv_gateways: bad entry {g!r}: not an object")
+        where = f"agentic.envs.agentenv_gateways[{g.get('name', len(out))!s}]"
+        unknown = sorted(set(g) - set(GATEWAY_KEYS))
+        if unknown:
+            raise EnvsError(f"{where}: unknown keys {unknown} (known: {list(GATEWAY_KEYS)})")
+        missing = [k for k in ("name", "api_url") if not isinstance(g.get(k), str) or not g[k].strip()]
+        if missing:
+            raise EnvsError(f"{where}: missing {missing}")
+        name = g["name"].strip()
+        if not GATEWAY_NAME_RE.fullmatch(name):
+            raise EnvsError(f"{where}: name must be [A-Za-z0-9][A-Za-z0-9_.-], up to 63 chars "
+                            "(it keys the readiness manifest as agentenv:<name>)")
+        for k in ("api_key_env", "sandbox_url", "staging_registry"):
+            if g.get(k) is not None and (not isinstance(g[k], str) or not g[k].strip()):
+                raise EnvsError(f"{where}: {k} must be a non-empty string")
+        ints = {k: _positive_int(g[k], f"{where}.{k}")
+                for k in ("import_parallel", "build_parallel", "validate_parallel") if k in g}
+        cap = g.get("max_sandboxes")
+        out.append(AgentenvGateway(
+            name=name, api_url=g["api_url"].strip(), api_key_env=g.get("api_key_env") or "AGENTENV_API_KEY",
+            sandbox_url=g.get("sandbox_url"), staging_registry=g.get("staging_registry"),
+            max_sandboxes=None if cap is None else _positive_int(cap, f"{where}.max_sandboxes"), **ints))
+    names = [g.name for g in out]
+    dup = sorted({n for n in names if names.count(n) > 1})
+    if dup:
+        raise EnvsError(f"agentic.envs.agentenv_gateways: duplicate names {dup}")
+    return out
 
 
 def load_envs(path: str | os.PathLike[str], *, run: str | None = None) -> EnvsConfig:

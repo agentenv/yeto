@@ -709,3 +709,47 @@ def test_in_flight_room_expires_when_containers_never_appear(tmp_path):
     assert gate.free_groups() == 0
     now[0] += gate.start_grace_s
     assert gate.free_groups() == 2  # never started (or already finished): not held forever
+
+
+# -- AgentENV gateway entries --------------------------------------------------------------
+
+
+def test_envs_agentenv_gateways_and_catalog(tmp_path):
+    cfg = parse_envs({"run": "r1", "catalog": "cat.yaml", "agentenv_gateways": [
+        {"name": "g1", "api_url": "https://gw1:8443"},
+        {"name": "g-2.b", "api_url": "https://gw2", "api_key_env": "GW2_KEY", "sandbox_url": "https://sb2",
+         "import_parallel": 8, "build_parallel": 1, "validate_parallel": 16,
+         "staging_registry": "reg:5000/yeto", "max_sandboxes": 200}]}, base_dir=tmp_path)
+    assert cfg.catalog == tmp_path / "cat.yaml"
+    g1, g2 = cfg.gateways
+    assert (g1.api_key_env, g1.import_parallel, g1.build_parallel, g1.validate_parallel,
+            g1.staging_registry, g1.max_sandboxes, g1.sandbox_url) == ("AGENTENV_API_KEY", 4, 2, 4, None, None, None)
+    assert cfg.gateway("g-2.b") == g2
+    assert (g2.api_key_env, g2.import_parallel, g2.validate_parallel, g2.max_sandboxes) == ("GW2_KEY", 8, 16, 200)
+    with pytest.raises(EnvsError, match="no AgentENV gateway 'g3'.*known: g1, g-2.b"):
+        cfg.gateway("g3")
+    plain = parse_envs({"run": "r1"})
+    assert plain.gateways == [] and plain.catalog is None
+
+
+@pytest.mark.parametrize("entry, match", [
+    ({"api_url": "https://gw"}, r"missing \['name'\]"),
+    ({"name": "g1"}, r"missing \['api_url'\]"),
+    ({"name": "g1", "api_url": "u", "api_key": "secret"}, r"unknown keys \['api_key'\]"),
+    ({"name": "bad name", "api_url": "u"}, "name must be"),
+    ({"name": "g1", "api_url": "u", "import_parallel": 0}, "import_parallel must be a positive integer"),
+    ({"name": "g1", "api_url": "u", "validate_parallel": "4"}, "validate_parallel must be a positive integer"),
+    ({"name": "g1", "api_url": "u", "build_parallel": True}, "build_parallel must be a positive integer"),
+    ({"name": "g1", "api_url": "u", "max_sandboxes": -1}, "max_sandboxes must be a positive integer"),
+])
+def test_envs_rejects_bad_agentenv_gateway(entry, match):
+    with pytest.raises(EnvsError, match=match):
+        parse_envs({"run": "r1", "agentenv_gateways": [entry]})
+
+
+def test_envs_rejects_duplicate_agentenv_gateways():
+    with pytest.raises(EnvsError, match=r"duplicate names \['g1'\]"):
+        parse_envs({"run": "r1", "agentenv_gateways": [{"name": "g1", "api_url": "a"},
+                                                        {"name": "g1", "api_url": "b"}]})
+    with pytest.raises(EnvsError, match="must be a list"):
+        parse_envs({"run": "r1", "agentenv_gateways": {"name": "g1", "api_url": "a"}})

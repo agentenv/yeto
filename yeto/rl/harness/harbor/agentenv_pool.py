@@ -45,7 +45,13 @@ from dataclasses import dataclass
 
 from yeto.rl.agentic.loop_local import LoopLocal
 
-from .agentenv_client import AgentenvClient, AgentenvQuota, process_client, process_quota
+from .agentenv_client import (
+    AgentenvClient,
+    AgentenvError,
+    AgentenvQuota,
+    process_client,
+    process_quota,
+)
 from .agentenv_sandbox import AgentenvSandbox, SandboxSpec, flush_undeleted
 from .boat_pool import close_pools_now, register_for_exit  # shared exit cleanup
 
@@ -62,8 +68,14 @@ POOL_IDLE_VM_TTL_ENV = "YETO_AGENTENV_POOL_IDLE_VM_TTL_S"
 POOL_FORK_ENV = "YETO_AGENTENV_FORK"
 DEFAULT_IDLE_VM_TTL_S = 10 * 60
 
-__all__ = ["AgentenvSandboxPool", "PoolStats", "POOL_ENV", "process_pool",
-           "close_pools_now", "register_for_exit"]
+__all__ = [
+    "POOL_ENV",
+    "AgentenvSandboxPool",
+    "PoolStats",
+    "close_pools_now",
+    "process_pool",
+    "register_for_exit",
+]
 
 
 @dataclass
@@ -119,6 +131,12 @@ class AgentenvSandboxPool:
         """A started microVM running ``spec``'s template, ready for the task ``name``."""
         if self._closed:
             raise RuntimeError("agentenv sandbox pool is closed")
+        if getattr(spec, "drives", ()):
+            # A compose task boots through ``start_compose`` (DinD, service drives,
+            # ``up``); a pooled ``start`` would drop its drives and sizes.  Compose
+            # environments never hold a pool (agentenv_env), so this is a caller bug.
+            raise AgentenvError("agentenv pool does not serve compose specs (image drives); "
+                                "start them with AgentenvSandbox.start_compose")
         await self._expire()
         if self._use_fork:
             forked = await self._acquire_by_fork(spec, name, sandbox_kwargs)

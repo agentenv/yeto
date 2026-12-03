@@ -23,6 +23,14 @@ HARBOR_VERSION = "0.20.0"
 # Miles' example ported its harness-binding table from this branch commit.
 MILES_BINDINGS_COMMIT = "53a6e92a"
 
+# AgentENV CLI release whose ``aenv-compose-plan`` speaks the flag interface the
+# compose provider runs (``-f/-p``; 0.2.5's reads a JSON request on stdin). A sampler
+# running compose tasks on AgentENV needs the planner on its machine.
+AENV_RELEASE = "v0.2.6"
+AENV_LINUX_X64_URL = (f"https://github.com/kvcache-ai/AgentENV/releases/download/{AENV_RELEASE}/"
+                      "aenv-linux-x86_64.tar.gz")
+AENV_LINUX_X64_SHA256 = "4a7a98755f62f6438c7def3a08afe7d568f79850a46d4887afd569c4423dc9b8"
+
 # Codex build Harbor's built-in codex agent installs (``npm install -g
 # @openai/codex@<version>``).  Same build as the earlier TB2 long run; whether
 # Harbor's codex agent drives it unchanged is not verified yet.

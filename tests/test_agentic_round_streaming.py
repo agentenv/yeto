@@ -328,7 +328,11 @@ def test_a_new_incarnation_never_writes_a_round_the_old_one_wrote_or_had_in_flig
     resume_point(entries, "s")  # one cursor and at most one last group per round
 
 
-def test_each_settled_group_reports_its_own_dispenser_row_and_keeps_the_rows_in_flight(tmp_path):
+def test_each_settled_group_reports_its_own_dispenser_row_and_keeps_the_rows_in_flight(tmp_path, monkeypatch):
+    from yeto.rl.engine import agentic_round as ar
+
+    # the pumps below are empty draws while slow runs on: each is held EMPTY_DRAW_HOLD_S
+    monkeypatch.setattr(ar, "EMPTY_DRAW_HOLD_S", 0.05)
     harness = Harness({"fast": 0.0, "bad": 0.0})
     harness.gates["slow"] = threading.Event()
     prompts = Prompts({0: ["slow", "fast"], 1: ["bad"]}, dispensed=True)
@@ -1130,3 +1134,27 @@ def test_the_warmup_cap_bounds_the_trials_started_until_the_trainer_has_trained(
         rnd.close()
     assert seen == [2, 6]  # one group of N=2 trials until trained, then the 6 max_in_flight allows
     assert [n for n, _ in events].count("rl_agentic_warmup_done") == 1
+
+
+def test_an_empty_draw_waits_for_a_trial_to_end_instead_of_spinning(tmp_path, monkeypatch):
+    """A store dispenser that holds a group and has no room for a whole new one gives no
+    task; the next round is drawn only once a trial ended or a group settled (or after
+    EMPTY_DRAW_HOLD_S), not every few milliseconds while the group's trials run on."""
+    from yeto.rl.engine import agentic_round as ar
+
+    monkeypatch.setattr(ar, "EMPTY_DRAW_HOLD_S", 0.3)
+    harness = Harness()
+    harness.gates["slow"] = threading.Event()
+    rnd, engine, events = _round(tmp_path, harness, Prompts({0: ["slow"]}), max_in_flight=4)
+    try:
+        rnd(0)  # 2 of 4 slots taken: returns for the next round's tasks
+        t0 = time.monotonic()
+        rnd(1)  # nothing to draw: returns at once (the draw itself was empty)
+        rnd(2)  # the trials still run and nothing settled: held for the hold time
+        assert time.monotonic() - t0 >= 0.25
+        harness.gates["slow"].set()
+        _wait(lambda: _entries(tmp_path)[0] or rnd(3))
+        rnd.flush()
+    finally:
+        rnd.close()
+    assert [e.sample_id for e in _entries(tmp_path)[0]] == ["s-r0-slow"]

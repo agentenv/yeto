@@ -482,3 +482,41 @@ def test_the_harbor_layer_prune_command_runs_as_one_shell_line(tmp_path, monkeyp
     out = subprocess.run(["sh", "-c", prune], capture_output=True, text=True, check=True).stdout
     assert out.strip() == "YETO_SETUP_PRUNED"
     assert not (site / "empty_pkg").exists(), "the prune script itself ran (it removes empty package dirs)"
+
+
+def test_an_agentenv_harbor_layer_installs_the_pinned_compose_planner(tmp_path, monkeypatch):
+    import base64
+    import hashlib
+    import io
+    import subprocess
+    import sys
+    import tarfile
+    import urllib.request
+
+    from yeto.rl.harness.harbor import pins
+
+    monkeypatch.setattr(mp, "HARBOR_SITE", str(tmp_path / "site"))
+    fake = _FakeModal()
+    mp.agentic_harbor_layer(fake.image, python=sys.executable, provider="boat")
+    boat_lines = list(fake.commands)
+    fake = _FakeModal()
+    mp.agentic_harbor_layer(fake.image, python=sys.executable, provider="agentenv")
+    line = fake.commands[-1]
+    assert len(fake.commands) == len(boat_lines) + 1  # only the agentenv layer gets the planner
+    assert "\n" not in line
+    script = base64.b64decode(line.split("b64decode('")[1].split("'")[0]).decode()
+    assert pins.AENV_LINUX_X64_URL in script and pins.AENV_LINUX_X64_SHA256 in script
+
+    # Run it against a fake release: the planner lands executable where the script says.
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        body = b"#!/bin/sh\necho planned\n"
+        info = tarfile.TarInfo("aenv-compose-plan")
+        info.size = len(body)
+        tar.addfile(info, io.BytesIO(body))
+    data = buf.getvalue()
+    script = script.replace(pins.AENV_LINUX_X64_SHA256, hashlib.sha256(data).hexdigest())
+    script = script.replace("'/usr/local/bin'", repr(str(tmp_path)))
+    monkeypatch.setattr(urllib.request, "urlopen", lambda url, timeout: io.BytesIO(data))
+    exec(script, {})
+    assert subprocess.run([str(tmp_path / "aenv-compose-plan")], capture_output=True, text=True).stdout == "planned\n"

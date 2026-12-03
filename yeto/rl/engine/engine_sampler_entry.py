@@ -390,8 +390,69 @@ class TaskDirCheck:
                 out.append((index, task_id))
         return out
 
+    def compose_without_planner(self, rows: Sequence[tuple[int, Any]], task_key: str,
+                                which: Callable[[str], str | None] | None = None) -> str | None:
+        """Why the AgentENV compose tasks of ``rows`` cannot start on this host, or None.
+
+        A compose task is what the trial treats as one
+        (:func:`yeto.rl.harness.harbor.trial.task_has_compose`: ``environment/``
+        only).  A task with a compose file under ``tests/`` alone is a task
+        definition error (:func:`~yeto.rl.harness.harbor.trial.compose_shape_error`),
+        refused here as the trial would refuse it.  A compose project is planned on
+        the sampler's host by ``aenv-compose-plan``
+        (:mod:`yeto.rl.harness.harbor.agentenv_compose`); without it every trial of
+        such a task fails as infrastructure within seconds and the dispenser settles
+        the task exhausted for every sampler, although nothing is wrong with the task."""
+        import shutil  # noqa: PLC0415
+
+        from yeto.rl.agentic import AgentTask  # noqa: PLC0415
+        from yeto.rl.harness.harbor.agentenv_compose import PLANNER_NAME  # noqa: PLC0415
+        from yeto.rl.harness.harbor.trial import compose_shape_error, task_has_compose  # noqa: PLC0415
+
+        ids: list[str] = []
+        shapes: dict[str, str] = {}
+        for _, row in rows:
+            task = row.get(task_key) if isinstance(row, Mapping) else None
+            if not isinstance(task, Mapping):
+                continue
+            merged = {**self.defaults, **{k: v for k, v in task.items() if v is not None}}
+            task_id = merged.get("task_id", merged.get("instance_id"))
+            if merged.get("provider") != "agentenv" or not isinstance(task_id, str) or not task_id:
+                continue
+            probe = AgentTask(task_id=task_id, agent="probe", provider="agentenv")
+            try:
+                shape = compose_shape_error(self.root, probe)
+                compose = task_has_compose(self.root, probe)
+            except FileNotFoundError:
+                continue  # an unstaged task: :meth:`missing` names it
+            if shape is not None:
+                shapes[task_id] = shape
+            elif compose:
+                ids.append(task_id)
+        if shapes:
+            bad = sorted(shapes)
+            shown = "; ".join(shapes[i] for i in bad[:MISSING_TASKS_SHOWN]) + (
+                " ..." if len(bad) > MISSING_TASKS_SHOWN else "")
+            return f"{len(bad)} AgentENV task definition error(s): {shown}"
+        if not ids or (which or shutil.which)(PLANNER_NAME):
+            return None
+        ids = sorted(set(ids))
+        shown = ", ".join(ids[:MISSING_TASKS_SHOWN]) + (" ..." if len(ids) > MISSING_TASKS_SHOWN else "")
+        return (f"{len(ids)} AgentENV compose task(s) ({shown}) need the compose planner {PLANNER_NAME} on "
+                "this sampler's PATH (installed beside aenv by the aenv installer); none is found, so "
+                "every trial of them would fail as infrastructure and use up their dispense attempts")
+
     def apply(self, rows: list[tuple[int, Any]], task_key: str, *, where: str) -> list[tuple[int, Any]]:
-        """``rows`` without the rows of unstaged tasks (``skip``), or raise (``error``)."""
+        """``rows`` without the rows of unstaged tasks (``skip``), or raise (``error``).
+        Also raise when the rows' AgentENV compose tasks cannot be planned here
+        (:meth:`compose_without_planner`), whatever the mode."""
+        rows = self._apply_missing(rows, task_key, where=where)
+        problem = self.compose_without_planner(rows, task_key)
+        if problem is not None:
+            raise SamplerSpecError(f"{where}: {problem}")
+        return rows
+
+    def _apply_missing(self, rows: list[tuple[int, Any]], task_key: str, *, where: str) -> list[tuple[int, Any]]:
         missing = self.missing(rows, task_key)
         if not missing:
             return rows
