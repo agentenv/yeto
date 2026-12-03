@@ -31,10 +31,6 @@ NODES = 16
 # estimate (k31_checks), the host memory check, the release lag (sample_roles)
 MEMORY_OR_LAG = re.compile(r"(refus|STOP|warning|WARNING|WARN)[^\n]*(Kimi-K3\.1 full form|host memory|"
                            r"release lag|expandable segments|trails the trainer)", re.I)
-# the generic GPU advisory of a model without a local config.json (memory_estimate), which
-# the customer 6 x 8 dry run prints too; the K3.1 full form has its own estimate (above)
-GENERIC_GPU_ADVISORY = ("[preflight] WARNING: GPU memory not estimated for island 0: model structure of "
-                        "'moonshotai/Kimi-K3.1-Pro' unknown (no local or cached config.json)")
 
 
 def _own_fill(num_trainable: int):
@@ -81,7 +77,7 @@ def test_the_16_node_example_passes_its_dry_run_with_every_estimate_used(tmp_pat
     flagged = [line for line in lines if MEMORY_OR_LAG.search(line)]
     assert flagged == [], "\n".join(flagged)
     memory_lines = [line for line in lines if re.search(r"(warning|WARN)[^\n]*memory", line, re.I)]
-    assert set(memory_lines) <= {GENERIC_GPU_ADVISORY}, "\n".join(memory_lines)
+    assert memory_lines == [], "\n".join(memory_lines)
     assert plan is not None, "the trainer's launch dry run wrote no plan"
     shape = plan["island_requests"][0]
     assert (shape["num_nodes"], shape["total_gpus"]) == (NODES, 128)
@@ -99,7 +95,10 @@ def test_the_16_node_example_passes_its_dry_run_with_every_estimate_used(tmp_pat
     assert "--plan" in preflight and "trainer-plan.json" in preflight
     from yeto.launch.preflight.cluster import plan_floors
 
-    assert plan_floors(plan)["min_host_memory_gib"] == pytest.approx(need)
+    floors = plan_floors(plan)
+    assert floors["min_host_memory_gib"] == pytest.approx(need)
+    # the inventory sets no scratch_min_free_gib: the floor comes from the release size
+    assert floors["min_scratch_free_gib"] == memory["scratch_need_gib"] >= 2000
     # the GPU verdict the launch judged (a refused verdict stops the launch, see below)
     assert memory["verdict"] == "ok" and memory["pipeline_split"] and len(memory["pipeline_split"]) == 4
     # the release lag: every node uploads its share, no delta chain

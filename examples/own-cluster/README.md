@@ -30,7 +30,7 @@ section by section (image, weights copy, preflight, dry run, monitoring). It is 
 | Rank placement | `stage = rank // (128 / 4)`: nodes 0-3 run stage 0, nodes 4-7 stage 1, nodes 8-11 stage 2, nodes 12-15 stage 3. |
 | Context | `--seq-len 262144`, `--rl-max-tokens-per-gpu 65536` (= seq-len / CP). |
 | GPU memory (estimate) | The busiest stage peaks at about 97 GiB allocated per GPU, below the 166 GiB that ran without expandable segments, so `PYTORCH_CUDA_ALLOC_CONF` is not set. |
-| Host memory (estimate) | About 1,150 GiB on node 0 and about 1,060-1,100 GiB on the other nodes (full optimizer offload). The estimate is extrapolated beyond the largest measured point; check it on the first step (rank 0 `/proc/meminfo`). |
+| Host memory (estimate) | About 1,055-1,146 GiB per node with full optimizer offload: the four stage-3 nodes (24 layers) need the most, about 1,146 GiB; node 0 about 1,128 GiB (its 64 GiB sample-buffer read-ahead included). The estimate is extrapolated beyond the largest measured point; check it on the first step (`/proc/meminfo` on node 0 and on a stage-3 node). |
 | Releases | Every node writes and uploads its own share (no `--rl-release-delta-full-every`): about 413 GB per release, about 96 s to upload from 16 nodes and about 289 s to download, so a sample trails the trainer by about 8 versions at `--rl-release-every 6`, within `--rl-max-policy-age 12`. |
 | Fixed configuration | `--inner-lr 1e-6`, `--rl-loss score_centering` with TIS (clip 2.0), R3 with top-128 log-probs, compaction on in the sampler spec. |
 
