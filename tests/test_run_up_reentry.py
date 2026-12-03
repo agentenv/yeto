@@ -364,6 +364,62 @@ def test_run_down_goes_on_past_a_step_that_hangs(make_run, monkeypatch):
     assert run.state["steps"]["down"]["ok"] is False
 
 
+def test_run_down_stops_what_bills_before_the_dashboard_copy(make_run, monkeypatch):
+    """11.27: the dashboard copy (about 3 min on a K3.1 run) comes after every step that stops
+    something billed (the trainer, the pools) and after the checks and the verdict: a down cut
+    off by a timeout during the copy has stopped them all and recorded its end."""
+    run = make_run()
+    seen = []
+
+    def cmd(argv, *, log, timeout=None):
+        seen.append((list(argv), (run.state.get("steps") or {}).get("down"), timeout))
+        return 0
+
+    run._cmd = cmd
+    monkeypatch.setattr(up, "_alive", lambda pid: False)
+    assert run.down() is True
+    names = [" ".join(argv) for argv, _, _ in seen]
+    export = next(i for i, n in enumerate(names) if "dashboard export" in n)
+    assert export == len(names) - 1  # the last step
+    trainer = next(i for i, n in enumerate(names) if n.endswith("down --missing-ok r1-trainer"))
+    pool_stop = next(i for i, n in enumerate(names) if "pool-stop" in n)
+    pool_status = next(i for i, n in enumerate(names) if "pool-status" in n)
+    assert trainer < pool_stop < pool_status < export
+    _, down_then, timeout = seen[export]
+    assert down_then is not None and down_then["ok"] is True  # the verdict was recorded before the copy
+    assert timeout == up.DOWN_EXPORT_TIMEOUT_S
+
+
+def test_run_down_completes_when_the_dashboard_copy_times_out(make_run, monkeypatch, capsys):
+    """11.27: a dashboard copy that hits its timeout is cut off (its process group killed) and
+    only warned about: down is still verified, every billed resource was stopped before it."""
+    run = make_run()
+    real = up.Run._cmd
+    seen = []
+
+    def cmd(argv, *, log, timeout=None):
+        seen.append(argv)
+        if "export" in argv:
+            assert timeout == up.DOWN_EXPORT_TIMEOUT_S
+            return real(run, ["sleep", "30"], log=log, timeout=0.2)  # the copy hangs past its cut-off
+        return 0
+
+    run._cmd = cmd
+    monkeypatch.setattr(up, "_alive", lambda pid: False)
+    assert run.down() is True
+    assert run.state["steps"]["down"]["ok"] is True
+    assert any("pool-stop" in argv for argv in seen)
+    out = capsys.readouterr()
+    text = out.out + out.err
+    assert "down: verified" in text
+    assert "WARNING: the dashboard copy was not written (timed out after 300s" in text
+    assert "dashboard export" in text.split("write it later with:", 1)[1]
+    assert "TIMED OUT" in (run.dir / "down.log").read_text()
+    run._cmd = lambda argv, *, log, timeout=None: 2 if "export" in argv else 0  # a copy that fails: same
+    assert run.down() is True
+    assert "not written (rc 2" in capsys.readouterr().out
+
+
 def test_a_timed_out_step_is_killed_with_the_processes_it_spawned(make_run, tmp_path):
     """The hang is usually in a child of the step (the modal / ssh process `yeto down`
     runs): a timeout kills the step's whole process group, not the direct child only,
