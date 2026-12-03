@@ -392,16 +392,25 @@ class TaskDirCheck:
 
     def compose_without_planner(self, rows: Sequence[tuple[int, Any]], task_key: str,
                                 which: Callable[[str], str | None] | None = None) -> str | None:
-        """Why the AgentENV compose tasks of ``rows`` cannot start on this host, or None:
-        a compose project is planned on the sampler's host by ``aenv-compose-plan``
-        (:mod:`yeto.rl.harness.harbor.agentenv_compose`); without it every trial of such a
-        task fails as infrastructure within seconds and the dispenser settles the task
-        exhausted for every sampler, although nothing is wrong with the task."""
+        """Why the AgentENV compose tasks of ``rows`` cannot start on this host, or None.
+
+        A compose task is what the trial treats as one
+        (:func:`yeto.rl.harness.harbor.trial.task_has_compose`: ``environment/``
+        only).  A task with a compose file under ``tests/`` alone is a task
+        definition error (:func:`~yeto.rl.harness.harbor.trial.compose_shape_error`),
+        refused here as the trial would refuse it.  A compose project is planned on
+        the sampler's host by ``aenv-compose-plan``
+        (:mod:`yeto.rl.harness.harbor.agentenv_compose`); without it every trial of
+        such a task fails as infrastructure within seconds and the dispenser settles
+        the task exhausted for every sampler, although nothing is wrong with the task."""
         import shutil  # noqa: PLC0415
 
-        from yeto.rl.harness.harbor.agentenv_compose import COMPOSE_FILE_NAME, PLANNER_NAME  # noqa: PLC0415
+        from yeto.rl.agentic import AgentTask  # noqa: PLC0415
+        from yeto.rl.harness.harbor.agentenv_compose import PLANNER_NAME  # noqa: PLC0415
+        from yeto.rl.harness.harbor.trial import compose_shape_error, task_has_compose  # noqa: PLC0415
 
         ids: list[str] = []
+        shapes: dict[str, str] = {}
         for _, row in rows:
             task = row.get(task_key) if isinstance(row, Mapping) else None
             if not isinstance(task, Mapping):
@@ -410,8 +419,21 @@ class TaskDirCheck:
             task_id = merged.get("task_id", merged.get("instance_id"))
             if merged.get("provider") != "agentenv" or not isinstance(task_id, str) or not task_id:
                 continue
-            if any((self.root / task_id / sub / COMPOSE_FILE_NAME).is_file() for sub in ("environment", "tests")):
+            probe = AgentTask(task_id=task_id, agent="probe", provider="agentenv")
+            try:
+                shape = compose_shape_error(self.root, probe)
+                compose = task_has_compose(self.root, probe)
+            except FileNotFoundError:
+                continue  # an unstaged task: :meth:`missing` names it
+            if shape is not None:
+                shapes[task_id] = shape
+            elif compose:
                 ids.append(task_id)
+        if shapes:
+            bad = sorted(shapes)
+            shown = "; ".join(shapes[i] for i in bad[:MISSING_TASKS_SHOWN]) + (
+                " ..." if len(bad) > MISSING_TASKS_SHOWN else "")
+            return f"{len(bad)} AgentENV task definition error(s): {shown}"
         if not ids or (which or shutil.which)(PLANNER_NAME):
             return None
         ids = sorted(set(ids))

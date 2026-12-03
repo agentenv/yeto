@@ -957,6 +957,69 @@ def test_compose_agentenv_trial_carries_the_flag(tmp_path):
     assert config.environment.kwargs[COMPOSE_INTERPOLATION_ENV] == {"FLAG": config.verifier.env["FLAG"]}
 
 
+def _start_check(tmp_path: Path, which=lambda name: None):
+    import json
+
+    from yeto.rl.engine.engine_sampler_entry import TaskDirCheck
+
+    row = {"metadata": {"instance_id": "t1", "provider": "agentenv"}}
+    return TaskDirCheck(tmp_path / "tasks").compose_without_planner([(0, json.loads(json.dumps(row)))],
+                                                                    "metadata", which=which)
+
+
+def test_start_check_and_trial_agree_on_what_a_compose_task_is(tmp_path):
+    """One test (``environment/`` only) for the start check and the trial: a compose
+    task needs the planner at the start and gets the compose FLAG in its trial; a
+    single-image task needs neither."""
+    from yeto.rl.harness.harbor import HarborSettings, build_trial_config
+    from yeto.rl.harness.harbor.trial import COMPOSE_INTERPOLATION_ENV, task_has_compose
+
+    settings = HarborSettings(tasks_dir=tmp_path / "tasks")
+    task = _task(tmp_path, "agentenv")
+    assert not task_has_compose(settings.tasks_dir, task) and _start_check(tmp_path) is None
+    assert COMPOSE_INTERPOLATION_ENV not in build_trial_config(task, "http://relay/v1", settings).environment.kwargs
+    env_dir = tmp_path / "tasks" / "t1" / "environment"
+    env_dir.mkdir()
+    (env_dir / "docker-compose.yaml").write_text("services: {main: {image: x}}\n")
+    assert task_has_compose(settings.tasks_dir, task)
+    assert "aenv-compose-plan" in _start_check(tmp_path)
+    assert _start_check(tmp_path, which=lambda name: f"/usr/bin/{name}") is None
+    assert COMPOSE_INTERPOLATION_ENV in build_trial_config(task, "http://relay/v1", settings).environment.kwargs
+
+
+def test_compose_only_under_tests_is_a_definition_error_at_the_start_and_in_the_trial(tmp_path):
+    """``tests/docker-compose.yaml`` without ``environment/docker-compose.yaml``: the
+    start check refuses it as a task definition error (with or without the planner),
+    and a trial built anyway refuses it with the same reason."""
+    from yeto.rl.agentic import HarnessConfigError
+    from yeto.rl.harness.harbor import HarborSettings, build_trial_config
+    from yeto.rl.harness.harbor.trial import compose_shape_error, task_has_compose
+
+    settings = HarborSettings(tasks_dir=tmp_path / "tasks")
+    task = _task(tmp_path, "agentenv")
+    tests_dir = tmp_path / "tasks" / "t1" / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "docker-compose.yaml").write_text("services: {main: {image: x}}\n")
+    assert not task_has_compose(settings.tasks_dir, task)
+    reason = compose_shape_error(settings.tasks_dir, task)
+    assert reason and "tests/docker-compose.yaml" in reason and "no environment/docker-compose.yaml" in reason
+    for which in (lambda name: None, lambda name: f"/usr/bin/{name}"):
+        problem = _start_check(tmp_path, which=which)
+        assert problem == f"1 AgentENV task definition error(s): {reason}"
+    with pytest.raises(HarnessConfigError) as error:
+        build_trial_config(task, "http://relay/v1", settings)
+    assert str(error.value) == reason
+    # beside an environment/ project the tests/ one is a separate verifier's: allowed
+    env_dir = tmp_path / "tasks" / "t1" / "environment"
+    env_dir.mkdir()
+    (env_dir / "docker-compose.yaml").write_text("services: {main: {image: x}}\n")
+    assert compose_shape_error(settings.tasks_dir, task) is None
+    assert _start_check(tmp_path, which=lambda name: f"/usr/bin/{name}") is None
+    build_trial_config(task, "http://relay/v1", settings)
+    # another provider is not the agentenv compose path: no refusal
+    build_trial_config(_task(tmp_path, "docker"), "http://relay/v1", settings)
+
+
 def test_a_compose_definition_error_is_not_retried():
     """Harbor records the class name; a bad project must not burn setup retries."""
     from yeto.rl.harness.harbor.trial import retryable_setup_failure

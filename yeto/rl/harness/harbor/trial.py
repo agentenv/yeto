@@ -220,9 +220,33 @@ def bind_trial_runtime(config: Any, endpoint: str) -> str | None:
     return flag
 
 
+COMPOSE_FILE = "docker-compose.yaml"
+
+
 def task_has_compose(tasks_dir: Path, task: AgentTask) -> bool:
-    """The task carries an ``environment/docker-compose.yaml`` (a compose task)."""
-    return (task_dir(tasks_dir, task) / "environment" / "docker-compose.yaml").is_file()
+    """The task carries an ``environment/docker-compose.yaml`` (a compose task).
+
+    The one test of a compose task: the sampler start check (planner needed,
+    :meth:`yeto.rl.engine.engine_sampler_entry.TaskDirCheck.compose_without_planner`)
+    and the trial (FLAG on the compose interpolation slot) both use it.  A compose
+    file under ``tests/`` alone does not make a compose task
+    (:func:`compose_shape_error`)."""
+    return (task_dir(tasks_dir, task) / "environment" / COMPOSE_FILE).is_file()
+
+
+def compose_shape_error(tasks_dir: Path, task: AgentTask) -> str | None:
+    """Why an AgentENV task's compose layout is not supported, or None.
+
+    A ``tests/docker-compose.yaml`` (a separate verifier's project) is run only
+    beside an ``environment/docker-compose.yaml``: without one the task is not a
+    compose task (:func:`task_has_compose`), so its trial would plan no project
+    and get no compose FLAG, and the verifier's project could not start."""
+    root = task_dir(tasks_dir, task)
+    if (root / "tests" / COMPOSE_FILE).is_file() and not (root / "environment" / COMPOSE_FILE).is_file():
+        return (f"task {task.task_id} has tests/{COMPOSE_FILE} but no environment/{COMPOSE_FILE}; "
+                "the agentenv provider runs a separate verifier's compose project only beside the "
+                "task's own compose project (environment/), so add one or drop the tests/ project")
+    return None
 
 
 def _compose_interpolation_env(env_kwargs: dict[str, Any], flag: str) -> None:
@@ -287,6 +311,10 @@ def build_trial_config(task: AgentTask, endpoint: str, settings: HarborSettings)
             env_target = {"type": EnvironmentType(task.provider)}
     except (FileNotFoundError, ValueError) as exc:  # TrustViolation (escape) is not caught: it stops the run
         raise HarnessConfigError(str(exc)) from exc
+    if import_path == CUSTOM_PROVIDERS["agentenv"]:
+        shape = compose_shape_error(settings.tasks_dir, task)
+        if shape is not None:  # the sampler start check refuses the same tasks
+            raise HarnessConfigError(shape)
     kwargs: dict[str, Any] = {}
     version = task.agent_version or {"codex": CODEX_VERSION, "pi": PI_VERSION}.get(task.agent)
     if version is not None:

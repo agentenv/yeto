@@ -212,7 +212,16 @@ DinD, not the single-image path. What to know before using it:
   env). A `${FLAG:?}` in the project is thus satisfied. A single-image agentenv
   trial gets no interpolation slot.
 - **A bad compose definition is not retried** (`ComposeDefinitionError` is in the
-  setup-retry deny list): another sandbox would fail the same way.
+  setup-retry deny list): another sandbox would fail the same way. A
+  `compose up --wait` that reports a service unhealthy or exited (or still
+  failing its healthcheck at the wait timeout) is such an error and is not
+  counted as an infra attempt; a gateway/HTTP error while running it stays
+  `ComposeInfraError`.
+- **What a compose task is:** `environment/docker-compose.yaml`, one test for the
+  sampler start check (planner on PATH) and the trial (`trial.task_has_compose`).
+  A `tests/docker-compose.yaml` alone (a compose verifier beside a single-image
+  agent) is refused as a task definition error at the sampler start, in the
+  trial, and by `yeto sandbox check` (A15).
 
 ## Codex + records proxy
 

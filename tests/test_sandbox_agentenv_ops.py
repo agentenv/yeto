@@ -149,6 +149,32 @@ def test_an_unqualified_task_is_never_discovered_published_or_rewritten(tmp_path
     assert good["warnings"] == ["[A12] run.sh not declared"]
 
 
+def test_a_compose_verifier_beside_a_single_image_agent_is_never_published(tmp_path):
+    """A15 (the real standard check): a separate verifier's tests/docker-compose.yaml
+    with no environment/docker-compose.yaml is unqualified before any image work."""
+    from tests.test_sandbox_agentenv_standard import COMPOSE, make_task, separate_toml
+    from yeto.sandbox import agentenv_standard as st
+
+    objects, calls = DirObjects(tmp_path / "store"), Calls(tmp_path)
+
+    def fetch(entry, stage_root, *, cache_root):
+        calls._rec("fetch", entry.task_id)
+        compose_env = None if entry.task_id == "t1" else COMPOSE
+        task = make_task(stage_root / f"src-{entry.task_id}", toml=separate_toml(), compose=compose_env,
+                         files={"tests/docker-compose.yaml": COMPOSE})
+        return task.rename(stage_root / entry.task_id)
+
+    def check(task_dir, **kw):
+        calls._rec("check", task_dir.name)
+        return st.check_task(task_dir, **kw)
+
+    out = ao.prepare_gateway(_cfg(), _gw(), objects, stage_root=tmp_path / "stage", catalog=_entries("t0", "t1"),
+                             **{**calls.kw(), "fetch": fetch, "check": check})
+    assert calls.of("t1") == ["fetch", "check"], "no image discovery, no publish"
+    assert out["prepared"] == ["t0"]
+    assert out["unqualified"][0]["task_id"] == "t1" and out["unqualified"][0]["error"].startswith("[A15] ")
+
+
 def test_a_discovery_error_stops_before_publish(tmp_path):
     objects, calls = DirObjects(tmp_path / "store"), Calls(tmp_path, discover_bad={"t0"})
     out = _prepare(tmp_path, objects, calls, ("t0",))

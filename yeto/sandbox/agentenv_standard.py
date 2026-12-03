@@ -72,6 +72,9 @@ ITEMS: dict[str, tuple[str, str]] = {
                  "in [[artifacts]] (warning only).")),
     "A13": ("A", "A separate verifier's environment under tests/ meets A3-A11 as well."),
     "A14": ("A", "Every image is linux/amd64."),
+    "A15": ("A", ("A separate verifier's tests/docker-compose.yaml comes with the agent's "
+                 "environment/docker-compose.yaml (a compose verifier beside a single-image agent "
+                 "gets no trial FLAG).")),
     "B1": ("B", "The task is fetched at the catalog's full commit SHA, reproducibly."),
     "B2": ("B", ("Every service image is published to AgentENV under a name derived from the task id, "
                 "the service and the source digest.")),
@@ -226,6 +229,17 @@ def check_task(task_dir: str | Path, *, planner: str | None = None,
     separate = verifier.get("environment_mode") == "separate"
     if separate:
         _check_scope(task_dir, document, "tests", planner, manifests, report)
+        if (task_dir / "tests" / COMPOSE_FILE_NAME).is_file() \
+                and not (task_dir / "environment" / COMPOSE_FILE_NAME).is_file():
+            # The trial treats only environment/ as a compose task
+            # (yeto.rl.harness.harbor.trial.compose_shape_error): the verifier's project
+            # would be planned with no FLAG, and the sampler refuses such a task at start.
+            report.add("A15", f"tests/{COMPOSE_FILE_NAME} (a separate verifier's compose project) without "
+                       f"environment/{COMPOSE_FILE_NAME}: the agentenv provider runs a compose verifier only "
+                       "beside the task's own compose project, so its targets would get no FLAG",
+                       f"move the services into environment/{COMPOSE_FILE_NAME} (the verifier may keep its "
+                       f"own tests/{COMPOSE_FILE_NAME}), or make the verifier single-image: delete "
+                       f"tests/{COMPOSE_FILE_NAME} and set [verifier.environment].docker_image")
     _check_archives(archive_dirs, report)
     if separate:
         _check_artifacts(task_dir, document, report)

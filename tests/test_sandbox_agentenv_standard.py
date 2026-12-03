@@ -24,7 +24,7 @@ TASK_EPRINT = Path.home() / "work/cyber_rl_env/papers-tasks-main/papers-eprint-2
 REAL_PLANNER = shutil.which(ac.PLANNER_NAME) or shutil.which(str(Path.home() / ".local/bin" / ac.PLANNER_NAME))
 needs_planner = pytest.mark.skipif(REAL_PLANNER is None, reason="aenv-compose-plan not installed")
 
-STANDARD_A_ITEMS = {f"A{i}" for i in range(1, 15)}  # the A rows of standard.md
+STANDARD_A_ITEMS = {f"A{i}" for i in range(1, 16)}  # the A rows of standard.md
 
 TOML = """\
 [environment]
@@ -499,6 +499,29 @@ def test_a14_dockerfile_from_platform(tmp_path: Path) -> None:
     arm = make_task(tmp_path, toml=toml, compose=None,
                     files={"environment/Dockerfile": "FROM --platform=linux/arm64 python:3.12\n"})
     assert errors(arm) == {"A14"}
+
+
+# -- A15 -----------------------------------------------------------------------------
+
+
+def test_a15_compose_verifier_beside_a_single_image_agent_fails(tmp_path: Path) -> None:
+    task = make_task(tmp_path, toml=separate_toml(), compose=None,
+                     files={"tests/docker-compose.yaml": COMPOSE})
+    [finding] = st.check_task(task)
+    assert finding.item == "A15" and finding.level == st.ERROR
+    assert "tests/docker-compose.yaml" in finding.message and "no FLAG" in finding.message
+    assert "environment/docker-compose.yaml" in finding.fix and "[verifier.environment].docker_image" in finding.fix
+    assert finding.message.isascii() and finding.fix.isascii()
+
+
+def test_a15_passes_beside_an_agent_project_or_with_a_single_image_verifier(tmp_path: Path) -> None:
+    both = make_task(tmp_path / "both", toml=separate_toml(), files={"tests/docker-compose.yaml": COMPOSE})
+    assert "A15" not in items(st.check_task(both))
+    single = make_task(tmp_path / "single", toml=separate_toml(), compose=None)
+    assert "A15" not in items(st.check_task(single))
+    # not a separate verifier: tests/ is not a project Harbor reads, so A15 does not apply
+    shared = make_task(tmp_path / "shared", compose=None, files={"tests/docker-compose.yaml": COMPOSE})
+    assert "A15" not in items(st.check_task(shared))
 
 
 # -- planner -------------------------------------------------------------------------
