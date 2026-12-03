@@ -172,6 +172,18 @@ class SamplerSpecError(ValueError):
 SPEC_REJECTED_MARKER = "[engine-sampler] spec rejected:"
 
 
+class SamplerStartError(RuntimeError):
+    """The sampler could not start for a reason outside its spec: the spec file could not
+    be read on this node, the sandbox gateway or docker daemon did not answer, the
+    readiness manifest's store failed a read. It may pass on another try or another node,
+    so it exits :data:`START_ERROR_EXIT_CODE` with :data:`START_ERROR_MARKER`, never the
+    spec-rejected exit 2 a pool fails on at once."""
+
+
+START_ERROR_EXIT_CODE = 4
+START_ERROR_MARKER = "[engine-sampler] start failed (not the spec):"
+
+
 def _require(doc: Mapping[str, Any], key: str, where: str = "spec") -> Any:
     if key not in doc:
         raise SamplerSpecError(f"{where}.{key} is required")
@@ -632,12 +644,16 @@ def store_dispensed_prompts(spec: Mapping[str, Any], *, render: Callable[[Any], 
 
             from yeto.sandbox.docker import DockerError  # noqa: PLC0415
 
+            from yeto.sandbox.gate import GateUnreachable  # noqa: PLC0415
+
             try:
                 gate = gate_from_spec(spec, ledger_objects(sandbox_store(spec, own, environ)), environ=env)
                 if gate is not None:
                     gate.check_room()  # a cap below the group size: no group ever starts
                     gate.check_docker()  # an unreachable daemon fails the start, not a silent capacity wait
-            except (EnvsError, DockerError) as error:
+            except (GateUnreachable, DockerError) as error:  # an outage, not the spec: another try may pass
+                raise SamplerStartError(str(error)) from error
+            except EnvsError as error:
                 raise SamplerSpecError(str(error)) from error
         return StoreDispensedPrompts.open(
             _require(prompts, "path", "prompts"), config, store=store, holder=str(_require(spec, "sampler_id")),
@@ -1745,8 +1761,12 @@ def incarnation_lease(spec: Mapping[str, Any], sampler_id: str, incarnation: str
 
 def load_spec(path: str | Path) -> dict[str, Any]:
     try:
-        doc = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError as error:  # the file the pool put on this node is not there (yet): not the spec
+        raise SamplerStartError(f"cannot read the sampler spec {path}: {error}") from None
+    try:
+        doc = json.loads(text)
+    except ValueError as error:
         raise SamplerSpecError(f"cannot read the sampler spec {path}: {error}") from None
     if not isinstance(doc, dict):
         raise SamplerSpecError(f"{path}: the sampler spec must be a JSON object")
@@ -1905,6 +1925,9 @@ def main(argv: Sequence[str] | None = None, *, default_data_path: str | None = N
     except SamplerSpecError as error:
         print(f"{SPEC_REJECTED_MARKER} {error}", file=sys.stderr)
         return 2
+    except SamplerStartError as error:
+        print(f"{START_ERROR_MARKER} {error} (exit {START_ERROR_EXIT_CODE})", file=sys.stderr, flush=True)
+        return START_ERROR_EXIT_CODE
     except Exception as error:
         from yeto.rl.agentic import SandboxDependencyError  # noqa: PLC0415
 
