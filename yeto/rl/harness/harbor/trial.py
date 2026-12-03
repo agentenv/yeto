@@ -19,12 +19,14 @@ Harbor is imported lazily: the yeto core and CPU tests do not need it.
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 import os
 import random
 import re
 import secrets
+import sys
 import threading
 from collections import Counter
 from collections.abc import Callable, Mapping
@@ -197,6 +199,112 @@ def model_allowed_hosts(endpoint: str) -> list[str]:
         raise HarnessConfigError(f"model endpoint {endpoint!r} is not an allowlist host ({exc})") from exc
 
 
+_POLICY_WARNED: set[str] = set()
+_POLICY_WARNED_LOCK = threading.Lock()
+
+
+def _environment_class(env_config: Any) -> Any:
+    """The Harbor environment class a ``TrialConfig.environment`` names, or None."""
+    try:
+        import_path = getattr(env_config, "import_path", None)
+        if import_path:
+            from harbor.utils.import_path import import_symbol
+
+            return import_symbol(import_path)
+        env_type = getattr(env_config, "type", None)
+        if env_type is None:
+            return None
+        from harbor.environments.factory import _load_environment_class
+
+        return _load_environment_class(env_type)
+    except Exception:  # noqa: BLE001 - unknown: the caller keeps Harbor's own validation
+        return None
+
+
+@functools.lru_cache(maxsize=1)
+def _docker_egress_kernel_support() -> bool:
+    from harbor.environments.docker.docker import DockerEnvironment
+
+    return bool(DockerEnvironment._egress_control_kernel_support())
+
+
+def environment_switches_policy(env_class: Any, task_config: Any) -> bool:
+    """Whether ``env_class`` can change its network policy after start
+    (``capabilities.dynamic_network_policy``) for a task whose agent runs under a
+    non-public policy.  The capability is an instance property in Harbor; it is read
+    here from the class: yeto's AgentENV provider always can, boat never; Harbor's
+    docker (and remote-docker, its subclass) only with egress control, which a
+    non-public policy turns on for a Linux container on a Linux host or a kernel
+    with nftables fib rules (``DockerEnvironment.__init__``).  Another provider is
+    assumed able (Harbor validates it when the trial is built)."""
+    if env_class is None:
+        return True
+    from harbor.environments.docker.docker import DockerEnvironment
+
+    from .agentenv_env import AgentenvEnvironment
+    from .boat_env import BoatEnvironment
+
+    if issubclass(env_class, AgentenvEnvironment):
+        return True
+    if issubclass(env_class, BoatEnvironment):
+        return False
+    if issubclass(env_class, DockerEnvironment):
+        from harbor.models.task.config import TaskOS
+
+        if task_config.environment.os == TaskOS.WINDOWS:
+            return False
+        return sys.platform == "linux" or _docker_egress_kernel_support()
+    return True
+
+
+def _agent_phase_policies(task_config: Any, config: Any) -> list[Any]:
+    """The task's agent-phase network policies before any run-time host (one per step)."""
+    from harbor.models.trial.config import AgentConfig
+    from harbor.trial.network_policy import resolve_agent_env_baseline, resolve_agent_phase_policy
+
+    baseline = resolve_agent_env_baseline(task_config, config.environment)
+    bare = AgentConfig(name=getattr(config.agent, "name", None) or "nop")
+    return [resolve_agent_phase_policy(task_config, bare, baseline, step)
+            for step in (task_config.steps or [None])]
+
+
+def model_host_allowed(config: Any) -> bool:
+    """Whether the model endpoint host goes on the agent's allowlist.
+
+    Yes when the task's agent phase is public (Harbor then ignores the host) or the
+    provider can switch policy at run time (the agent phase becomes the allowlist).
+    No when the agent runs under a non-public policy (no-network, a task allowlist)
+    on a provider that cannot switch: the host would make the agent phase differ from
+    the baseline and Harbor would refuse every such trial.  The agent then cannot
+    reach the model on those tasks; that is logged once per provider.  A config
+    without a readable ``task.toml`` (CPU fakes) keeps the host.
+    """
+    try:
+        from harbor.models.task.config import NetworkMode, TaskConfig
+
+        path = Path(config.task.path) / "task.toml"
+        task_config = TaskConfig.model_validate_toml(path.read_text())
+        policies = _agent_phase_policies(task_config, config)
+    except Exception:  # noqa: BLE001 - not a readable Harbor task: keep the host, Harbor decides
+        return True
+    if all(p.network_mode == NetworkMode.PUBLIC for p in policies):
+        return True
+    env_class = _environment_class(config.environment)
+    if environment_switches_policy(env_class, task_config):
+        return True
+    provider = getattr(env_class, "__name__", None) or str(getattr(config.environment, "type", "?"))
+    with _POLICY_WARNED_LOCK:
+        first = provider not in _POLICY_WARNED
+        _POLICY_WARNED.add(provider)
+    if first:
+        modes = sorted({p.network_mode.value for p in policies if p.network_mode != NetworkMode.PUBLIC})
+        logger.warning("Harbor provider %s cannot change network policy after start: tasks whose agent "
+                       "runs under %s get no model-endpoint allowlist entry, so their agent cannot reach "
+                       "the model (use a provider with dynamic_network_policy, e.g. agentenv); logged "
+                       "once per provider", provider, "/".join(modes))
+    return False
+
+
 def bind_trial_runtime(config: Any, endpoint: str) -> str | None:
     """Hostname allowlist and verifier ``FLAG`` after whichever builder ran.
 
@@ -209,7 +317,7 @@ def bind_trial_runtime(config: Any, endpoint: str) -> str | None:
     """
     agent = getattr(config, "agent", None)
     if agent is not None and hasattr(agent, "extra_allowed_hosts"):
-        agent.extra_allowed_hosts = model_allowed_hosts(endpoint)
+        agent.extra_allowed_hosts = model_allowed_hosts(endpoint) if model_host_allowed(config) else []
     verifier = getattr(config, "verifier", None)
     if verifier is None or not hasattr(verifier, "env"):
         return None
@@ -351,7 +459,7 @@ def build_trial_config(task: AgentTask, endpoint: str, settings: HarborSettings)
     if compose_interpolates and (import_path != CUSTOM_PROVIDERS["agentenv"]
                                  or task_has_compose(settings.tasks_dir, task)):
         _compose_interpolation_env(env_kwargs, flag)
-    return TrialConfig(
+    config = TrialConfig(
         task=TaskConfig(path=path),
         agent=agent,
         environment=EnvironmentConfig(**env_target, delete=True, kwargs=env_kwargs),
@@ -359,6 +467,9 @@ def build_trial_config(task: AgentTask, endpoint: str, settings: HarborSettings)
         trials_dir=settings.trials_dir,
         timeout_multiplier=settings.timeout_multiplier,
     )
+    if not model_host_allowed(config):  # no-network task on a provider that cannot switch policy
+        config.agent.extra_allowed_hosts = []
+    return config
 
 
 AGENTENV_TTL_MARGIN_S = 900  # create (cold start, setup retries), verifier upload, delete

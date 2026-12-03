@@ -172,6 +172,12 @@ DinD, not the single-image path. What to know before using it:
   `disable_internet`, and an allowlist of IPv4 addresses, IPv4 CIDRs and exact
   hostnames. IPv6 and wildcard hostnames are off (the gateway rejects IPv6 CIDRs
   and its domain rules are exact), so such a task is refused before start.
+- **Model host on the agent allowlist** (`trial.model_host_allowed`): added when
+  the task's agent phase is public or the provider can switch policy at run time
+  (agentenv; Harbor docker only with egress control: a Linux host or an nftables
+  kernel). A no-network/allowlist task on a provider that cannot switch (boat,
+  docker without egress control) gets no entry, since Harbor would refuse the
+  phase switch; its agent cannot reach the model, logged once per provider.
 - **Egress is agentenv's fields, not Harbor's sidecar.** `network_mode` maps to
   agentenv's internet-access switch and its allow / deny lists, applied by the
   gateway outside the guest. An allowlist sends IPv4 literals as `/32`, names

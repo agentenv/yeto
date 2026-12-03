@@ -1066,3 +1066,109 @@ async def _aw():
 
 DRIVE = {"driveID": "compose_0", "readOnly": False, "mountPath": "/mnt/compose_0",
          "source": {"image": "sha256:" + "a" * 64}}
+
+
+# -- model host allowlist by provider capability and task baseline ----------------------
+
+
+def _policy_task(tmp_path: Path, provider: str, network_mode: str):
+    task = _task(tmp_path, provider)
+    (tmp_path / "tasks" / "t1" / "task.toml").write_text(
+        f'[environment]\ndocker_image = "aenv/t:1"\nnetwork_mode = "{network_mode}"\n')
+    return task
+
+
+@pytest.fixture
+def fresh_policy_warnings(monkeypatch):
+    from yeto.rl.harness.harbor import trial
+
+    monkeypatch.setattr(trial, "_POLICY_WARNED", set())
+    return trial
+
+
+def _policy_warnings(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if "cannot change network policy" in r.getMessage()]
+
+
+def test_no_network_task_on_docker_without_egress_control_gets_no_host_and_one_warning(
+        tmp_path, monkeypatch, caplog, fresh_policy_warnings):
+    """Docker cannot switch policy here (no Linux host, no nftables kernel): adding the
+    model host would make Harbor refuse every trial, so it is left out, warned once."""
+    from yeto.rl.harness.harbor import HarborSettings, build_trial_config
+    from yeto.rl.harness.harbor.trial import bind_trial_runtime
+
+    trial = fresh_policy_warnings
+    monkeypatch.setattr(trial.sys, "platform", "darwin")
+    monkeypatch.setattr(trial, "_docker_egress_kernel_support", lambda: False)
+    settings = HarborSettings(tasks_dir=tmp_path / "tasks")
+    task = _policy_task(tmp_path, "docker", "no-network")
+    with caplog.at_level("WARNING", logger=trial.logger.name):
+        for _ in range(3):
+            config = build_trial_config(task, "http://relay.example:8080/v1", settings)
+            bind_trial_runtime(config, "http://relay.example:8080/v1")
+            assert config.agent.extra_allowed_hosts == []
+    [warning] = _policy_warnings(caplog)
+    assert "DockerEnvironment" in warning and "no-network" in warning
+    # Harbor builds the trial's network plan without a phase switch: nothing to refuse
+    from harbor.models.task.config import TaskConfig
+    from harbor.trial.network_policy import resolve_agent_env_baseline, resolve_agent_phase_policy
+
+    task_config = TaskConfig.model_validate_toml((tmp_path / "tasks" / "t1" / "task.toml").read_text())
+    baseline = resolve_agent_env_baseline(task_config, config.environment)
+    assert resolve_agent_phase_policy(task_config, config.agent, baseline) == baseline
+
+
+def test_no_network_task_on_docker_with_egress_control_keeps_the_host(tmp_path, monkeypatch, caplog,
+                                                                      fresh_policy_warnings):
+    from yeto.rl.harness.harbor import HarborSettings, build_trial_config
+
+    trial = fresh_policy_warnings
+    monkeypatch.setattr(trial.sys, "platform", "linux")
+    with caplog.at_level("WARNING", logger=trial.logger.name):
+        config = build_trial_config(_policy_task(tmp_path, "docker", "no-network"), "http://relay/v1",
+                                    HarborSettings(tasks_dir=tmp_path / "tasks"))
+    assert config.agent.extra_allowed_hosts == ["relay"] and not _policy_warnings(caplog)
+
+
+def test_no_network_task_on_agentenv_allows_the_model_host(tmp_path, caplog, fresh_policy_warnings):
+    from yeto.rl.harness.harbor import HarborSettings, build_trial_config
+    from yeto.rl.harness.harbor.trial import bind_trial_runtime
+
+    trial = fresh_policy_warnings
+    with caplog.at_level("WARNING", logger=trial.logger.name):
+        config = build_trial_config(_policy_task(tmp_path, "agentenv", "no-network"), "http://relay.example/v1",
+                                    HarborSettings(tasks_dir=tmp_path / "tasks"))
+        bind_trial_runtime(config, "http://relay.example/v1")
+    assert config.agent.extra_allowed_hosts == ["relay.example"] and not _policy_warnings(caplog)
+    from harbor.models.task.config import NetworkMode, TaskConfig
+    from harbor.trial.network_policy import resolve_agent_env_baseline, resolve_agent_phase_policy
+
+    task_config = TaskConfig.model_validate_toml((tmp_path / "tasks" / "t1" / "task.toml").read_text())
+    phase = resolve_agent_phase_policy(task_config, config.agent,
+                                       resolve_agent_env_baseline(task_config, config.environment))
+    assert phase.network_mode == NetworkMode.ALLOWLIST and phase.allowed_hosts == ["relay.example"]
+
+
+@pytest.mark.parametrize("provider", ["docker", "agentenv", "boat"])
+def test_public_task_keeps_the_host_with_no_policy_warning(tmp_path, monkeypatch, caplog, provider,
+                                                           fresh_policy_warnings):
+    from yeto.rl.harness.harbor import HarborSettings, build_trial_config
+    from yeto.rl.harness.harbor.trial import bind_trial_runtime
+
+    trial = fresh_policy_warnings
+    monkeypatch.setattr(trial.sys, "platform", "darwin")
+    monkeypatch.setattr(trial, "_docker_egress_kernel_support", lambda: False)
+    with caplog.at_level("WARNING", logger=trial.logger.name):
+        config = build_trial_config(_policy_task(tmp_path, provider, "public"), "http://relay/v1",
+                                    HarborSettings(tasks_dir=tmp_path / "tasks"))
+        bind_trial_runtime(config, "http://relay/v1")
+    assert config.agent.extra_allowed_hosts == ["relay"] and not _policy_warnings(caplog)
+
+
+def test_a_config_without_a_task_toml_keeps_the_host(tmp_path, fresh_policy_warnings):
+    """CPU fakes and tasks Harbor cannot read keep today's behaviour: Harbor decides."""
+    from yeto.rl.harness.harbor import HarborSettings, build_trial_config
+
+    config = build_trial_config(_task(tmp_path, "docker"), "http://relay/v1",
+                                HarborSettings(tasks_dir=tmp_path / "tasks"))
+    assert config.agent.extra_allowed_hosts == ["relay"]
