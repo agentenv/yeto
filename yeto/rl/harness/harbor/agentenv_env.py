@@ -62,6 +62,7 @@ import struct
 import subprocess
 import tempfile
 import threading
+import time
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from types import SimpleNamespace
@@ -752,6 +753,20 @@ COMPOSE_IMAGE_SOURCE: tuple[tuple[str, str], ...] = (
 )
 
 _AENV_COMPOSE_PREFIX = "aenv/aenv-compose:"
+# The compose start's budget ends this long before Harbor's bound on start() (the task's
+# build_timeout_sec): room for the failed up's diagnostics (ps + logs, 20 s each), the
+# down (_COMPOSE_DOWN_TIMEOUT_S) and the delete, and for the steps after up. At most
+# COMPOSE_START_MARGIN_FRACTION of a short build timeout; never below COMPOSE_MIN_STARTUP_S.
+COMPOSE_START_MARGIN_S = 120.0
+COMPOSE_START_MARGIN_FRACTION = 0.4
+COMPOSE_MIN_STARTUP_S = 30.0
+
+
+def compose_start_margin_s(build_timeout_s: float) -> float:
+    """How long before Harbor's start() bound the compose budget ends (constants above)."""
+    return min(COMPOSE_START_MARGIN_S, COMPOSE_START_MARGIN_FRACTION * max(0.0, float(build_timeout_s)))
+
+
 COMPOSE_BUILD_TIMEOUT_S = 1800.0  # `aenv build --image` (golang + docker layers) on a cold builder
 
 
@@ -1133,9 +1148,19 @@ class AgentenvEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
 
     # -- compose -------------------------------------------------------------
 
-    def _startup_timeout_s(self) -> float:
-        """How long services may take to become healthy (the task's build timeout)."""
-        return float(self.task_env_config.build_timeout_sec)
+    def _startup_timeout_s(self, started: float | None = None) -> float:
+        """How long the compose start (create, registration, ``up --wait``) may take.
+
+        Harbor bounds the whole ``start()`` by the task's ``build_timeout_sec`` (times its
+        multiplier) and reports a timeout there as ``EnvironmentStartTimeoutError``, an
+        infrastructure failure. The inner budget is counted from ``started`` (when
+        ``start()`` began: planning, which may build images, included) and ends
+        :func:`compose_start_margin_s` before that outer bound, so a service stuck in
+        ``health: starting`` is reported by Compose's own wait as the task's definition
+        error, with its diagnostics and the ``down``, instead of being cut by Harbor."""
+        build = float(self.task_env_config.build_timeout_sec)
+        spent = 0.0 if started is None else max(0.0, time.monotonic() - started)
+        return max(COMPOSE_MIN_STARTUP_S, build - spent - compose_start_margin_s(build))
 
     def _plan(self) -> Any:
         """Render the task's project (once); a missing plan is a definition error."""
@@ -1168,6 +1193,7 @@ class AgentenvEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         return plan
 
     async def _start_compose(self, force_build: bool) -> None:
+        started = time.monotonic()  # the compose budget counts from here (_startup_timeout_s)
         # Planning may build service images (minutes): keep it off the event loop.
         plan = await asyncio.to_thread(self._plan)
         cpus, memory_mb = agentenv_sizing.compose_sizes(
@@ -1191,7 +1217,7 @@ class AgentenvEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             from .agentenv_guest import ComposeGuest
 
             await self._box().start_compose(plan, spec, compose_guest_image(),
-                                            startup_timeout_s=self._startup_timeout_s())
+                                            startup_timeout_s=self._startup_timeout_s(started))
             guest = ComposeGuest(self, self._box(), project_name=plan.project_name)
             self._compose_plan = plan
             self._compose_guest = guest

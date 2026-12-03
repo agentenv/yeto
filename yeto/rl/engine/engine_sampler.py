@@ -316,11 +316,16 @@ class EngineRound:
                             dispense_attempt=attempt, dispense_plan=plan).record()
 
     def _written(self, rollout_id: int, positions: list[int], keep: Sequence[int] = (),
-                 requeue: Sequence[int] = (), outcome: Mapping[int, Mapping[str, Any]] | None = None) -> None:
+                 requeue: Sequence[int] = (), outcome: Mapping[int, Mapping[str, Any]] | None = None,
+                 dropped: Sequence[int] = (), unreachable: Sequence[int] = ()) -> None:
         """Prompts from the task dispenser learn which groups are in the buffer.
         ``keep``: positions still generating (a streaming round), not released;
         ``requeue``: groups lost to infrastructure (given out again, counted
-        toward the redo limit); ``outcome``: per-position detail for the log."""
+        toward the redo limit); ``outcome``: per-position detail for the log;
+        ``dropped``: groups whose task is settled without a write (the store
+        dispenser; a definition error, one reward on every trial); ``unreachable``:
+        requeued groups lost only to an unreachable sandbox gateway (the store
+        dispenser gives them out again without counting them)."""
         written = getattr(self.prompts, "written", None)
         if callable(written):
             extra: dict[str, Any] = {"keep": sorted(keep)} if keep else {}
@@ -328,7 +333,11 @@ class EngineRound:
                 extra["requeue"] = sorted(requeue)
             if outcome:
                 extra["outcome"] = dict(outcome)
-            extra = _accepted_kwargs(written, extra)  # an older written() takes neither requeue nor outcome
+            if dropped:
+                extra["dropped"] = sorted(dropped)
+            if unreachable:
+                extra["unreachable"] = sorted(unreachable)
+            extra = _accepted_kwargs(written, extra)  # an older written() takes none of these
             result = dict(written(rollout_id, positions, unwritten="release", **extra) or {})
             result.pop("rollout_id", None)
             self.emit("rl_dispense_written", rollout_id=rollout_id, **result)

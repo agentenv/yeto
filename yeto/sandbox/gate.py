@@ -32,7 +32,7 @@ AgentENV gateway (``agentic.envs.agentenv_gateways``, :mod:`.agentenv_ops`): the
 sampler names it in ``YETO_SANDBOX_HOST`` (``agentenv:<name>`` or the bare name),
 or it is the only gateway and the provider is ``agentenv``. The view then reads
 the manifest under host key ``agentenv:<name>`` and passes only the tasks
-``ready_for_dispatch`` there (prepared, validated passed at the current digest);
+``ready_for_dispatch`` there (prepared, validated passed at the current digest and commit);
 a task whose validation failed there is settled ``dropped``, and a task whose
 staged copy under ``HARBOR_TASKS_DIR`` carries no ``prepare`` marker for these
 images is held back. The room is the gateway entry's ``max_sandboxes`` (or unknown)
@@ -66,7 +66,7 @@ from typing import Any
 from .agentenv_types import GATEWAY_HOST_PREFIX, STAGED_MARKER, gateway_host_key
 from .docker import DockerError, DockerHost
 from .envs import EnvsConfig, EnvsError, HostConfig, parse_envs
-from .ready import ReadyView, read_manifest
+from .ready import ReadyView, read_manifest, validation_current
 from .trial_labels import OWNER_KEYS, RUN_KEY, Owner, owner_from_env, sweep_shard, sweep_stale
 
 logger = logging.getLogger(__name__)
@@ -104,17 +104,20 @@ def ready_rule() -> Callable[..., bool]:
 class GatewayView:
     """:class:`.ready.ReadyView`'s interface for a sampler on an AgentENV gateway: a task is
     ``ready`` when ``ready_for_dispatch`` passes it under ``host`` (``agentenv:<name>``),
-    ``failed`` when its validation there failed, else ``pending``. Other hosts of the
-    manifest do not count."""
+    ``failed`` when its validation there failed (for its current images and commit), else
+    ``pending`` (:meth:`pending_reason` says why). Other hosts of the manifest do not count."""
 
     def __init__(self, doc: Mapping[str, Any] | None, host: str,
                  ready: Callable[..., bool] | None = None, tasks_dir: str | os.PathLike[str] | None = None) -> None:
         self.doc, self.host = doc, host
         self._ready = ready or ready_rule()
         # the sampler's staged copies (HARBOR_TASKS_DIR): a task whose copy prepare did not
-        # write for these images (no marker, other digest) is not dispensed
+        # write for these images and this commit (no marker, other digest or commit) is not dispensed
         self.tasks_dir = None if tasks_dir is None else Path(tasks_dir)
         self._cache: dict[str, tuple[str, str | None, bool]] = {}
+
+    def _entry(self, task_id: str) -> Mapping[str, Any]:
+        return ((((self.doc or {}).get("tasks") or {}).get(task_id) or {}).get("hosts") or {}).get(self.host) or {}
 
     def classify(self, task_id: str | None) -> tuple[str, str | None, bool]:
         if task_id is None or self.doc is None:
@@ -122,28 +125,92 @@ class GatewayView:
         hit = self._cache.get(task_id)
         if hit is not None:
             return hit
-        entry = ((((self.doc.get("tasks") or {}).get(task_id) or {}).get("hosts") or {}).get(self.host) or {})
+        entry = self._entry(task_id)
         v = entry.get("validation") or {}
         result: tuple[str, str | None, bool]
-        if v.get("passed") is False and (v.get("digest") is None or v.get("digest") == entry.get("digest")):
+        if v.get("passed") is False and validation_current(entry):
             result = ("failed", f"validate_failed: {self.host}:{v.get('reason') or 'failed'}", False)
-        elif self._ready(self.doc, self.host, task_id, staged_digest=self._staged_digest(task_id)):
+        elif self._passes(task_id):
             result = ("ready", None, True)
         else:
             result = ("pending", None, False)
         self._cache[task_id] = result
         return result
 
-    def _staged_digest(self, task_id: str) -> str | None:
+    def _passes(self, task_id: str) -> bool:
+        staged = self._staged(task_id)
+        if staged is None:
+            return self._ready(self.doc, self.host, task_id)
+        digest, commit = staged
+        if commit is None:  # a marker written before markers kept the commit: its digest only
+            return self._ready(self.doc, self.host, task_id, staged_digest=digest)
+        return self._ready(self.doc, self.host, task_id, staged_digest=digest, staged_commit=commit)
+
+    def _marker(self, task_id: str) -> Mapping[str, Any] | None:
+        try:
+            marker = json.loads((self.tasks_dir / task_id / STAGED_MARKER).read_text())  # type: ignore[operator]
+        except (OSError, ValueError):
+            return None
+        return marker if isinstance(marker, Mapping) else None
+
+    def _staged(self, task_id: str) -> tuple[str, str | None] | None:
+        """``(digest, commit)`` of the staged copy's marker for this gateway (None without
+        a tasks dir; digest "" matches nothing when the copy was never prepared here)."""
         if self.tasks_dir is None:
             return None
-        try:
-            marker = json.loads((self.tasks_dir / task_id / STAGED_MARKER).read_text())
-        except (OSError, ValueError):
-            return ""  # never prepared here: matches no digest
-        if not isinstance(marker, Mapping) or marker.get("host") != self.host:
-            return ""
-        return str(marker.get("digest") or "")
+        marker = self._marker(task_id)
+        if marker is None or marker.get("host") != self.host:
+            return "", None
+        commit = marker.get("commit")
+        return str(marker.get("digest") or ""), (None if commit is None and "commit" not in marker
+                                                  else str(commit or ""))
+
+    def manifest_hosts(self) -> list[str]:
+        """Every host key the manifest names (another gateway name shows up here)."""
+        hosts: set[str] = set()
+        for task in ((self.doc or {}).get("tasks") or {}).values():
+            hosts.update((task or {}).get("hosts") or {})
+        return sorted(hosts)
+
+    def pending_reason(self, task_id: str | None) -> str:
+        """Why a task is not ``ready`` here, as ``code: detail`` (the dispenser's
+        no-ready-task alert): ``manifest_unreadable``, ``not_in_manifest``,
+        ``gateway_not_in_manifest`` (prepared under another host key: a gateway renamed in
+        the envs config), ``prepare_error``, ``not_prepared``, ``not_validated``,
+        ``validation_stale`` (judged other images or another commit), ``marker_missing``
+        (the staged copy has no ``.yeto-warmup.json``), ``marker_other_gateway``,
+        ``digest_mismatch``, ``commit_mismatch``, or ``failed`` / ``ready``."""
+        state = self.classify(task_id)[0]
+        if state != "pending":
+            return state
+        if self.doc is None:
+            return "manifest_unreadable"
+        task = ((self.doc.get("tasks") or {}).get(task_id) or {}) if task_id is not None else {}
+        if not task:
+            return "not_in_manifest"
+        entry = self._entry(str(task_id))
+        if not entry:
+            return f"gateway_not_in_manifest: {self.host} not among {sorted((task.get('hosts') or {}))}"
+        if entry.get("error") or entry.get("infra_error"):
+            return f"prepare_error: {str(entry.get('error') or entry.get('infra_error'))[:200]}"
+        if not entry.get("prepared"):
+            return "not_prepared"
+        v = entry.get("validation") or {}
+        if v and not validation_current(entry):
+            return "validation_stale"
+        if v.get("passed") is not True:
+            return "not_validated"
+        if self.tasks_dir is not None:
+            marker = self._marker(str(task_id))
+            if marker is None:
+                return f"marker_missing: {self.tasks_dir / str(task_id) / STAGED_MARKER}"
+            if marker.get("host") != self.host:
+                return f"marker_other_gateway: {marker.get('host')} (this sampler: {self.host})"
+            if str(marker.get("digest") or "") != str(entry.get("digest") or ""):
+                return "digest_mismatch"
+            if "commit" in marker and marker.get("commit") != entry.get("commit"):
+                return "commit_mismatch"
+        return "not_ready"
 
 
 class SandboxGate:
@@ -343,6 +410,34 @@ class SandboxGate:
             f"AgentENV gateway {self.gateway.name}: the control plane at {url or '(probe)'} does not answer "
             f"this sampler ({type(error).__name__}: {str(error)[:200]}); check AGENTENV_API_URL and "
             "AGENTENV_API_KEY here, or wait for the gateway before starting the sampler") from error
+
+    def check_room(self) -> None:
+        """Raise :class:`EnvsError` when a cap on this sampler's sandboxes is below the
+        group size ``n`` (sampling.n): a group starts only with room for all its trials
+        (:meth:`free_groups`), so the sampler would wait for capacity forever
+        (``rl_dispense_wait_capacity`` once, then nothing). The caps: the gateway's or
+        the docker host's ``max_sandboxes`` and the process cap (HARBOR_MAX_SANDBOXES)."""
+        caps: list[tuple[int, str]] = []
+        if self.gateway is not None and getattr(self.gateway, "max_sandboxes", None) is not None:
+            caps.append((int(self.gateway.max_sandboxes),
+                         f"agentic.envs.agentenv_gateways[{self.gateway.name}].max_sandboxes"))
+        elif self.host is not None and self.host.max_sandboxes is not None:
+            caps.append((int(self.host.max_sandboxes), f"agentic.envs.hosts[{self.host.name}].max_sandboxes"))
+        if self.provider:
+            limits = self._limits
+            if limits is None:
+                from yeto.rl.harness.harbor.capacity import process_limits  # noqa: PLC0415
+
+                limits = process_limits()
+            slots = limits.slots(self.provider)
+            if slots is not None:
+                caps.append((int(slots.limit), f"the {self.provider} sandbox cap of this sampler "
+                                               "(harness.sandbox_caps.max_sandboxes, env HARBOR_MAX_SANDBOXES)"))
+        for cap, what in caps:
+            if cap < self.group_size:
+                raise EnvsError(f"{what} is {cap}, below the group size sampling.n {self.group_size}: a group "
+                                "starts only with room for all its trials, so this sampler would wait for "
+                                f"capacity forever; raise it to at least {self.group_size} or lower sampling.n")
 
     def free_groups(self) -> int | None:
         rooms = [r for r in (self._process_free(), self._host_free()) if r is not None]

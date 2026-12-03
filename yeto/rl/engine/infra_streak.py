@@ -19,6 +19,12 @@ streak:
 
 Configured in the spec's ``agentic.infra_streak`` (``enabled``, ``max_n``,
 ``cooldown_s``, ``action``) or the breakers section (``breakers.sampler.infra_streak``).
+For an end-to-end run on a shared sandbox gateway the recommended setting is
+:data:`E2E_RECOMMENDED` (``action pause``, ``max_n 2``, ``cooldown_s 300``): a gateway
+outage then holds new claims after two lost groups instead of only warning. A group
+lost only to an unreachable gateway no longer counts toward the dispenser's redo limit
+(``store_dispense`` ``gateway_unreachable``), so the default ``warn`` no longer empties
+the task list; it still sends a task out again every few seconds through an outage.
 The sampler prints its setting at start (:func:`startup_line`). To hold or release
 a pool member by hand, ``yeto run pause`` / ``yeto run resume``.
 """
@@ -34,6 +40,8 @@ from .sampler_breakers import trip
 NAME = "sampler.infra_streak"
 DEFAULT_MAX_N = 5
 DEFAULT_COOLDOWN_S = 300.0
+# agentic.infra_streak for an end-to-end run on a shared sandbox gateway (module doc)
+E2E_RECOMMENDED = {"enabled": True, "max_n": 2, "cooldown_s": 300, "action": "pause"}
 INFRA_REASON = "below_min_samples"  # a group lost to infrastructure (agentic_round._settle)
 # trial losses that are not the infrastructure's (agentic_round.LOST_DRAIN / LOST_VERSION)
 NOT_INFRA_LOSSES = frozenset({"drain_timeout", "served_by_other_version"})
@@ -112,7 +120,9 @@ def startup_line(streak: InfraStreak | None) -> str:
     off = "off: agentic.infra_streak.enabled false (or breakers.sampler.infra_streak.enabled false)"
     if streak is None:
         return f"[agentic] {NAME} off (on: agentic.infra_streak.enabled true)"
+    e2e = ", ".join(f"{k} {v}" for k, v in E2E_RECOMMENDED.items() if k != "enabled")
     what = (f"no new task claim for up to {streak.cooldown_s:g} s" if streak.action == "pause"
-            else "rl_breaker warning only (pause new claims: agentic.infra_streak.action pause)")
+            else "rl_breaker warning only (pause new claims: agentic.infra_streak.action pause; "
+                 f"recommended for an end-to-end run on a shared gateway: {e2e})")
     return (f"[agentic] {NAME} on: after {streak.max_n} groups in a row lost to infrastructure, {what}; "
             f"limit: agentic.infra_streak.max_n; {off}")

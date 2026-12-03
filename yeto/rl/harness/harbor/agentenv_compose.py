@@ -378,6 +378,52 @@ def _locate_planner(planner: str | None) -> str:
     return found
 
 
+PLANNER_PROBE_TIMEOUT_S = 10.0
+
+
+def _release_tuple(text: str) -> tuple[int, ...] | None:
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)", text or "")
+    return None if match is None else tuple(int(x) for x in match.groups())
+
+
+def planner_version_problem(planner: str, *, runner: Callable[..., Any] = subprocess.run) -> str | None:
+    """Why the planner at ``planner`` is older than the AgentENV release the compose
+    provider runs (:data:`yeto.rl.harness.harbor.pins.AENV_RELEASE`, 0.2.6), or None.
+
+    The planner has no ``--version``: 0.2.6 introduced its flag interface (``-f``,
+    ``-p``, ``-project-directory``) while 0.2.5's reads a JSON request on stdin, and
+    with it every compose trial fails as infrastructure. ``planner -h`` names the flags
+    (0.2.6 on) or fails decoding the request (0.2.5); when it says neither, the
+    ``aenv`` CLI installed beside it decides (``aenv --version``). Unconfirmed is a problem."""
+    from .pins import AENV_RELEASE  # noqa: PLC0415
+
+    need = _release_tuple(AENV_RELEASE) or (0, 2, 6)
+    shown = ".".join(str(x) for x in need)
+    try:
+        done = runner([planner, "-h"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                      timeout=PLANNER_PROBE_TIMEOUT_S, check=False)
+        text = f"{done.stdout or ''}\n{done.stderr or ''}"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"{planner} -h did not run ({type(exc).__name__}: {exc}); install {PLANNER_NAME} >= {shown}"
+    if "project-directory" in text:
+        return None
+    if "decode planner request" in text:
+        return (f"{planner} is AgentENV 0.2.5 or older (it reads a JSON request on stdin): every compose "
+                f"trial would fail as infrastructure; install {PLANNER_NAME} >= {shown}")
+    aenv = str(Path(planner).with_name("aenv"))
+    try:
+        done = runner([aenv, "--version"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                      timeout=PLANNER_PROBE_TIMEOUT_S, check=False)
+        have = _release_tuple(f"{done.stdout or ''} {done.stderr or ''}")
+    except (OSError, subprocess.SubprocessError):
+        have = None
+    if have is not None and have >= need:
+        return None
+    return (f"cannot confirm that {planner} is AgentENV >= {shown} (its -h names no -project-directory flag"
+            + (f"; {aenv} --version says {'.'.join(map(str, have))}" if have else "") + f"); install "
+            f"{PLANNER_NAME} >= {shown}")
+
+
 def _run_planner(planner: str, planner_file: Path, compose_path: Path, project_name: str,
                  child_env: Mapping[str, str], *, build: bool = False) -> tuple[dict[str, Any], str]:
     """``(plan document, stderr)``; exit 65 is the task's fault, anything else the planner's."""

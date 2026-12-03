@@ -71,6 +71,18 @@ _DOCKER_POLL_INTERVAL_S = 0.2
 # window to deliver that report before we give up on the transport.
 _COMPOSE_PROCESS_GRACE_S = 5.0
 _COMPOSE_DOWN_TIMEOUT_S = 60.0
+# close() against a gateway that does not answer (a black hole): every step has a bound
+# that holds even when a client call blocks in its thread (the thread is left behind).
+# The down gets its command timeout plus this grace; the delete phase (usage read and the
+# delete attempts) at most CLOSE_DELETE_TIMEOUT_S, after which the microVM is recorded for
+# the retry (undeleted_ids / retry_undeleted / the sweeper) and the delete goes on in the
+# background. close() returns within about _COMPOSE_DOWN_TIMEOUT_S + CLOSE_DOWN_GRACE_S +
+# CLOSE_DELETE_TIMEOUT_S (close_bound_s).
+CLOSE_DOWN_GRACE_S = 15.0
+CLOSE_DELETE_TIMEOUT_S = 90.0
+USAGE_READ_TIMEOUT_S = 15.0  # the billable-seconds read before a delete (a metric)
+DELETE_CALL_TIMEOUT_S = 30.0  # one delete call
+STOP_COMMAND_TIMEOUT_S = 10.0  # killing a guest command after a timeout or a cancel
 _PREFLIGHT_TIMEOUT_S = 30.0
 # MMDS v2 needs a PUT for the token; the drive's image config drives registration.
 _READ_IMAGE_CONFIGS = (
@@ -194,6 +206,17 @@ class _Tracker:
 
 
 _TRACKER = _Tracker()
+
+
+def _retrieve(future: asyncio.Future) -> None:
+    """Done callback of a background step: take its error (logged where it happened)."""
+    if not future.cancelled():
+        future.exception()
+
+
+def close_bound_s() -> float:
+    """The longest :meth:`AgentenvSandbox.close` takes, whatever the gateway does."""
+    return _COMPOSE_DOWN_TIMEOUT_S + CLOSE_DOWN_GRACE_S + CLOSE_DELETE_TIMEOUT_S
 
 
 def held_count() -> int:
@@ -485,8 +508,10 @@ class AgentenvSandbox:
 
         ``plan.services`` order is the planner's; each gets its writable drive so
         services that share an image never share a filesystem.  ``startup_timeout_s``
-        bounds the Docker wait + registration + ``up --wait`` together (what is
-        left goes to ``--wait-timeout``, so Compose reports its own timeout).  Any
+        bounds the whole start from this call on -- create, upload, the Docker wait,
+        registration and ``up --wait`` together (what is left goes to
+        ``--wait-timeout``, so Compose reports its own timeout before the caller's
+        bound on the start fires).  Any
         failure deletes the microVM (after a ``down`` once ``up`` was tried)
         before re-raising.
         """
@@ -519,8 +544,8 @@ class AgentenvSandbox:
             await self._prepare_workdir(spec)
             await self._checked(f"mkdir -p {shlex.quote(mod.GUEST_PROJECT_DIR)}", "mkdir compose dir")
             await self.upload_bytes(json.dumps(plan.compose).encode(), mod.GUEST_COMPOSE_PATH)
-            deadline = time.monotonic() + startup_timeout_s
-            await self._wait_for_docker(startup_timeout_s)
+            deadline = started + startup_timeout_s  # from this call on (the caller's budget)
+            await self._wait_for_docker(max(1.0, deadline - time.monotonic()))
             await self.preflight_guest()
             await self._register_service_images(plan, deadline)
             remaining = max(1, int(deadline - time.monotonic()))
@@ -750,17 +775,31 @@ class AgentenvSandbox:
         """Delete the microVM (idempotent).  Errors are logged: the caller is often unwinding.
 
         A compose project that was brought up goes ``down`` first; the delete runs
-        even when that ``down`` fails or is cancelled.
+        even when that ``down`` fails, is cancelled or times out. Bounded (module
+        constants, :func:`close_bound_s`) even when the gateway does not answer: a
+        delete not done by then is recorded for the retry and goes on in the background.
         """
         project, self._compose_project = self._compose_project, None
         try:
             if project is not None and self.sandbox_id is not None:
-                await self._compose_down(project)
+                try:
+                    await asyncio.wait_for(self._compose_down(project),
+                                           _COMPOSE_DOWN_TIMEOUT_S + CLOSE_DOWN_GRACE_S)
+                except asyncio.TimeoutError:
+                    logger.warning("agentenv compose down on %s did not return in %.0f s; deleting anyway",
+                                   self.sandbox_id, _COMPOSE_DOWN_TIMEOUT_S + CLOSE_DOWN_GRACE_S)
         finally:
             sandbox_id, self.sandbox_id = self.sandbox_id, None
             try:
                 if sandbox_id is not None:
-                    await asyncio.shield(self._read_usage_and_delete(sandbox_id))
+                    delete = asyncio.ensure_future(self._read_usage_and_delete(sandbox_id))
+                    delete.add_done_callback(_retrieve)
+                    try:
+                        await asyncio.wait_for(asyncio.shield(delete), CLOSE_DELETE_TIMEOUT_S)
+                    except asyncio.TimeoutError:
+                        _TRACKER.failed(sandbox_id, self._client)  # the background delete may still win
+                        logger.error("agentenv sandbox %s delete did not finish in %.0f s (gateway not "
+                                     "answering?); recorded for the retry", sandbox_id, CLOSE_DELETE_TIMEOUT_S)
             except Exception:
                 _TRACKER.failed(sandbox_id, self._client)  # retried by the sweeper and at pool close
                 logger.exception("agentenv sandbox %s delete failed after %d attempts; retried later",
@@ -772,13 +811,14 @@ class AgentenvSandbox:
 
     async def _read_usage_and_delete(self, sandbox_id: str) -> None:
         try:
-            self.usage_seconds = await asyncio.to_thread(self._client.usage_seconds, sandbox_id)
-        except Exception:  # usage is a metric; never block the delete
+            self.usage_seconds = await asyncio.wait_for(
+                asyncio.to_thread(self._client.usage_seconds, sandbox_id), USAGE_READ_TIMEOUT_S)
+        except Exception:  # usage is a metric; never block the delete (a timeout included)
             logger.warning("agentenv usage read failed for %s", sandbox_id)
         delay = DELETE_BACKOFF_S
         for attempt in range(1, DELETE_ATTEMPTS + 1):
             try:
-                await asyncio.to_thread(self._client.delete, sandbox_id)
+                await asyncio.wait_for(asyncio.to_thread(self._client.delete, sandbox_id), DELETE_CALL_TIMEOUT_S)
                 break
             except Exception as error:
                 if attempt >= DELETE_ATTEMPTS:
@@ -803,19 +843,29 @@ class AgentenvSandbox:
         # ``shell`` goes only for a compose guest: a single-image exec calls the
         # client exactly as it always did.
         extra: dict[str, Any] = {"shell": list(self._command_shell)} if self._command_shell else {}
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout_s is None else loop.time() + timeout_s
         start = asyncio.ensure_future(asyncio.to_thread(
             self._client.start_command, sandbox_id, command, cwd=cwd, env=env_dict, user=user, **extra))
         try:
-            process_id = await asyncio.shield(start)
-        except asyncio.CancelledError:
-            with contextlib.suppress(Exception):
-                await self._stop_command(sandbox_id, await start)
+            process_id = await asyncio.wait_for(asyncio.shield(start), timeout_s)
+        except (asyncio.CancelledError, asyncio.TimeoutError) as exc:
+            # never wait for a start the gateway does not answer: stop it once it returns
+            self._stop_when_started(sandbox_id, start)
+            if isinstance(exc, asyncio.TimeoutError):
+                raise RuntimeError(f"Command timed out after {timeout_s} seconds (it did not start)") from None
             raise
-        loop = asyncio.get_running_loop()
-        deadline = None if timeout_s is None else loop.time() + timeout_s
         try:
             while True:
-                status = await asyncio.to_thread(self._client.command_status, sandbox_id, process_id)
+                # The client's status call may block until the command ends (the SDK's wait):
+                # bounded by what is left of timeout_s, so the timeout holds.
+                left = None if deadline is None else max(0.0, deadline - loop.time())
+                try:
+                    status = await asyncio.wait_for(
+                        asyncio.to_thread(self._client.command_status, sandbox_id, process_id), left)
+                except asyncio.TimeoutError:
+                    await self._stop_command(sandbox_id, process_id)
+                    raise RuntimeError(f"Command timed out after {timeout_s} seconds") from None
                 if not status.running:
                     code = status.exit_code if status.exit_code is not None else -1
                     return ExecOutput(stdout=status.stdout, stderr=status.stderr, return_code=code)
@@ -829,9 +879,23 @@ class AgentenvSandbox:
 
     async def _stop_command(self, sandbox_id: str, process_id: int) -> None:
         try:
-            await asyncio.to_thread(self._client.stop_command, sandbox_id, process_id)
-        except Exception:
+            await asyncio.wait_for(asyncio.to_thread(self._client.stop_command, sandbox_id, process_id),
+                                   STOP_COMMAND_TIMEOUT_S)
+        except Exception:  # a timeout included: the microVM's delete ends the command anyway
             logger.warning("agentenv stop_command %s/%s failed", sandbox_id, process_id)
+
+    def _stop_when_started(self, sandbox_id: str, start: asyncio.Future) -> None:
+        """Stop the command of ``start`` (a start_command call) once it returns, without
+        waiting for it here: a cancelled or timed-out exec never blocks on the gateway."""
+        loop = asyncio.get_running_loop()
+
+        def started(done: asyncio.Future) -> None:
+            if done.cancelled() or done.exception() is not None:
+                return
+            task = loop.create_task(self._stop_command(sandbox_id, done.result()))
+            task.add_done_callback(_retrieve)
+
+        start.add_done_callback(started)
 
     async def exec(self, command: str, *, cwd: str | None = None, env: Mapping[str, str] | None = None,
                    timeout_s: float | None = None, user: str | int | None = None) -> ExecOutput:

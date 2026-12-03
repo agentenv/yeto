@@ -180,3 +180,105 @@ def test_parse_listing_reads_started_at():
     assert rows[0].started_at == pytest.approx(1796073431.042958, abs=1e-3)
     assert rows[1].started_at == 1796073393.0
     assert rows[2].started_at is None and rows[3].started_at is None
+
+
+class BlackHole(FakeAgentenv):
+    """A gateway that stops answering after the start: every call blocks in its thread
+    (until ``release`` is set at the end of the test, so no thread outlives it)."""
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        import threading
+
+        self.dark = False
+        self.release = threading.Event()
+        self.calls: list[str] = []
+
+    def _hang(self, what: str) -> None:
+        self.calls.append(what)
+        self.release.wait(30)
+
+    def start_command(self, sandbox_id, command, **kw):
+        if self.dark:
+            self._hang("start_command")
+        return super().start_command(sandbox_id, command, **kw)
+
+    def command_status(self, sandbox_id, process_id):
+        if self.dark:
+            self._hang("command_status")
+        return super().command_status(sandbox_id, process_id)
+
+    def stop_command(self, sandbox_id, process_id):
+        if self.dark:
+            self._hang("stop_command")
+        super().stop_command(sandbox_id, process_id)
+
+    def usage_seconds(self, sandbox_id):
+        if self.dark:
+            self._hang("usage_seconds")
+        return None
+
+    def delete(self, sandbox_id):
+        if self.dark:
+            self._hang("delete")
+        super().delete(sandbox_id)
+
+
+@pytest.mark.parametrize("stage", ["command_status", "start_command"])
+def test_close_returns_within_its_bound_against_a_black_holed_gateway(monkeypatch, stage):
+    """The gateway stops answering mid-trial: the compose down (whose status call blocks
+    until the command ends, or whose start never returns) and the delete each hit their
+    own bound, close() returns within close_bound_s, and the microVM it could not delete
+    is recorded for the retry (undeleted_ids) instead of being forgotten."""
+    import time
+
+    monkeypatch.setattr(asb, "_COMPOSE_DOWN_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(asb, "CLOSE_DOWN_GRACE_S", 0.2)
+    monkeypatch.setattr(asb, "CLOSE_DELETE_TIMEOUT_S", 0.4)
+    monkeypatch.setattr(asb, "STOP_COMMAND_TIMEOUT_S", 0.1)
+    monkeypatch.setattr(asb, "USAGE_READ_TIMEOUT_S", 0.1)
+    fake = BlackHole()
+    box = _started(fake)
+    sandbox_id = box.sandbox_id
+    box._compose_project = "yeto-web-1"  # a compose project was brought up
+    if stage == "command_status":  # the down's command starts, its status call never returns
+        fake.start_command = lambda sandbox_id, command, **kw: FakeAgentenv.start_command(fake, sandbox_id, command, **kw)
+    fake.dark = True
+
+    async def timed_close() -> float:
+        began = time.monotonic()
+        try:
+            await box.close()
+            return time.monotonic() - began
+        finally:
+            fake.release.set()  # let the blocked client threads end (asyncio.run joins them)
+
+    took = asyncio.run(timed_close())
+    assert took < asb.close_bound_s() + 0.5, took
+    assert stage in fake.calls
+    assert asb.undeleted_ids() == [sandbox_id] and box.sandbox_id is None
+    assert asb.held_count() == 1  # still counted as held: it may run until the retry deletes it
+
+
+def test_an_exec_timeout_holds_when_the_status_call_blocks(monkeypatch):
+    """The client's status call may block until the command ends (the SDK's wait); the
+    exec's timeout still fires and the command is stopped."""
+    import time
+
+    monkeypatch.setattr(asb, "STOP_COMMAND_TIMEOUT_S", 0.1)
+    fake = BlackHole()
+    box = _started(fake)
+    fake.start_command = lambda sandbox_id, command, **kw: FakeAgentenv.start_command(fake, sandbox_id, command, **kw)
+    fake.dark = True
+
+    async def timed_exec() -> float:
+        began = time.monotonic()
+        try:
+            with pytest.raises(RuntimeError, match="timed out after 0.2 seconds"):
+                await box.vm_exec("sleep 999", timeout_s=0.2)
+            return time.monotonic() - began
+        finally:
+            fake.release.set()
+
+    assert asyncio.run(timed_exec()) < 2.0
+    assert "command_status" in fake.calls

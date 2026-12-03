@@ -294,7 +294,13 @@ def _brief_gateway(cmd: str, report: dict[str, Any]) -> str:
     elif cmd == "validate":
         lines = [f"{host}/{r['task_id']}: passed={r.get('passed')} oracle={r.get('oracle')} "
                  f"nop={r.get('nop')} {r.get('reason') or ''}".rstrip() for r in report["results"]]
+        cached = report.get("skipped_cached") or []
+        lines += [f"{host}/{c['task_id']}: skipped (verdict current; --force checks again) passed={c['passed']}"
+                  + ("" if c["passed"] is True else f" [{c.get('item') or 'other'}] {c.get('reason') or ''}".rstrip())
+                  for c in cached]
         lines.append(f"passed: {len(report['passed'])}")
+        if cached:
+            lines.append(f"skipped_cached: {len(cached)}, of them failed {report.get('skipped_cached_failed', 0)}")
     else:
         c = report["counts"]
         lines = [(f"{host}: ready {c['ready']} unqualified {c['unqualified']} undetermined {c['undetermined']} "
