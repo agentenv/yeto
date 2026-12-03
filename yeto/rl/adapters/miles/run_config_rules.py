@@ -160,6 +160,55 @@ def full_parameter_dp_sharded_master_gap() -> str | None:
                           feature_name="dp_sharded_master")
 
 
+# The pins feature a Miles pin will register once its full-parameter sync reads FP32 masters that
+# are both DP-sharded (a replica group of more than one rank) and offloaded (HybridDeviceOptimizer).
+# No lineage registers it: every pin up to the current one refuses that case after the model loads
+# (miles/backends/megatron_utils/full_parameter_sharded_masters.py master_ranges, "needs its FP32
+# masters on the device: no optimizer CPU offload").
+DP_SHARDED_MASTER_OFFLOAD_FEATURE = "dp_sharded_master_offload"
+
+
+def full_parameter_offload_replica_gap(*, data_parallel: int, context_parallel: int, tensor_parallel: int,
+                                       expert_parallel: int, dense_trainable: bool = True,
+                                       experts_trainable: bool | None = None) -> str | None:
+    """Why the full-parameter sync cannot read offloaded optimizer masters at this shape; None
+    when it can (the caller checks only with ``--rl-optimizer-offload-fraction`` > 0).
+
+    Megatron replicates a trainable dense parameter over the data-parallel-with-CP group
+    (DP x CP ranks) and a trainable expert over the expert data-parallel group (EDP = TP x CP
+    x DP / EP ranks); the distributed optimizer then shards its FP32 master over that group.
+    A sharded, offloaded master needs the pins feature :data:`DP_SHARDED_MASTER_OFFLOAD_FEATURE`.
+    ``dense_trainable``: the island trains dense parameters (False: the Kimi-K3.1 recipe trains
+    its selected experts only); ``experts_trainable`` None: EP > 1 (a MoE layout)."""
+    from yeto.rl.adapters.miles import pins
+
+    dp, cp, tp, ep = (max(1, int(v or 1)) for v in (data_parallel, context_parallel, tensor_parallel,
+                                                      expert_parallel))
+    experts = ep > 1 if experts_trainable is None else bool(experts_trainable)
+    edp = max(1, tp * cp * dp // ep)
+    groups = []
+    if dense_trainable and dp * cp > 1:
+        groups.append(f"dense parameters over DP x CP = {dp} x {cp} = {dp * cp} ranks")
+    if experts and edp > 1:
+        groups.append(f"experts over the expert data-parallel group EDP = TP x CP x DP / EP = "
+                      f"{tp} x {cp} x {dp} / {ep} = {edp} ranks")
+    if not groups or pins.pin_has(DP_SHARDED_MASTER_OFFLOAD_FEATURE, pins.MILES_NEXT_COMMIT):
+        return None
+    ways = []
+    if experts and edp > 1:
+        fit = tp * cp * dp
+        ways.append(f"--expert-parallel {fit} (EP = TP x CP x DP gives EDP 1)" if not dense_trainable or dp * cp == 1
+                    else "an --expert-parallel with EDP 1")
+    fixes = [*ways, "drop --rl-optimizer-offload-fraction"]
+    return (f"the full-parameter sync at DP {dp} needs its FP32 masters on the device: with "
+            f"--rl-optimizer-offload-fraction the distributed optimizer shards the offloaded masters of "
+            f"{' and '.join(groups)}; reading them needs a Miles pin with the pins feature "
+            f"{DP_SHARDED_MASTER_OFFLOAD_FEATURE}, and the pinned image ships {pins.MILES_NEXT_COMMIT[:9]}, which "
+            "refuses them after the model loads (full_parameter_sharded_masters.master_ranges: no optimizer CPU "
+            "offload when a master is sharded). Either " + ", or ".join(fixes)
+            + " (a buffer trainer, --rl-single-island-no-sync, has no such limit)")
+
+
 def host_sync_free_gap() -> str | None:
     """Why the pinned Miles cannot take ``--no-host-sync-free``; None when it can.
 

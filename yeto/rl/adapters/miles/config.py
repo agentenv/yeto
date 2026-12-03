@@ -53,7 +53,11 @@ from .algorithm_flags import (
     objective_flags,
 )
 from .placement import PlacementRequest, check_placement_not_rewritten
-from .run_config_rules import full_parameter_dp_replica_gap, full_parameter_dp_sharded_master_gap
+from .run_config_rules import (
+    full_parameter_dp_replica_gap,
+    full_parameter_dp_sharded_master_gap,
+    full_parameter_offload_replica_gap,
+)
 from . import sampler_snapshot
 from .binding import filter_argv
 
@@ -1417,7 +1421,10 @@ def translate_run_config(
             **_full_parameter_optimizer_attrs(trainable, config.train_memory,
                                               full_parameter_sync=full_parameter_sync,
                                               data_parallel=config.parallel.data_parallel,
-                                              builds_trainer=not _is_sampler_island(sample_buffer)),
+                                              builds_trainer=not _is_sampler_island(sample_buffer),
+                                              parallel=config.parallel,
+                                              experts_only=(recipe.name == RECIPE_KIMI_K31
+                                                            and trainable.parameter_mode == "full")),
             # rl-algo-critic-family 4.1: receipt init source (warm-up product)
             **({"yeto_rl_critic_init_sha256": config.algorithm.critic.init_sha256}
                if getattr(config.algorithm, "critic", None) is not None
@@ -1696,7 +1703,8 @@ def _is_sampler_island(sample_buffer: Any) -> bool:
 
 
 def _full_parameter_optimizer_attrs(trainable: Any, memory: Any, *, full_parameter_sync: bool,
-                                    data_parallel: int = 1, builds_trainer: bool = True) -> dict[str, Any]:
+                                    data_parallel: int = 1, builds_trainer: bool = True,
+                                    parallel: Any = None, experts_only: bool = False) -> dict[str, Any]:
     """Pick the optimizer layout the full-parameter sync reads its FP32 masters from.
 
     The ports full-parameter sync (presets ``full-parameter`` /
@@ -1723,6 +1731,11 @@ def _full_parameter_optimizer_attrs(trainable: Any, memory: Any, *, full_paramet
       :data:`MILES_DISTOPT_FULL_PARAMETER_COMMIT` on, k31 from B2 on);
       DP=1 only (at DP>1 a distributed-optimizer master is a partial range).
 
+    Offload with any trainable parameter replicated on more than one rank (dense: DP x CP > 1;
+    experts: EDP = TP x CP x DP / EP > 1; ``experts_only``: the Kimi-K3.1 recipe, experts alone)
+    shards an offloaded master, which no Miles pin reads yet
+    (``run_config_rules.full_parameter_offload_replica_gap``): refused here, before Miles loads.
+
     A no-sync trainer island (samples from the store) has no such reader:
     it keeps Miles' distributed optimizer, so DP replicas shard the optimizer
     state, and its cuts carry each rank's owned ranges (``cut_plugin``).
@@ -1736,10 +1749,25 @@ def _full_parameter_optimizer_attrs(trainable: Any, memory: Any, *, full_paramet
             "optimizer keeps only as remainders inside TE FusedAdam: drop --rl-precision-aware-optimizer "
             "(no-sync islands only)")
     offload = float(getattr(memory, "optimizer_offload_fraction", 0.0) or 0.0) > 0
+    sharded_offload = False
+    if offload and builds_trainer:
+        gap = full_parameter_offload_replica_gap(
+            data_parallel=data_parallel,
+            context_parallel=int(getattr(parallel, "context_parallel", 1) or 1),
+            tensor_parallel=int(getattr(parallel, "tensor_parallel", 1) or 1),
+            expert_parallel=int(getattr(parallel, "expert_parallel", 1) or 1),
+            dense_trainable=not experts_only, experts_trainable=True if experts_only else None)
+        if gap is not None:
+            raise MilesConfigError(gap)
+        # DP > 1 with offload stays refused below unless the pin reads sharded offloaded masters
+        from yeto.rl.adapters.miles import pins
+        from .run_config_rules import DP_SHARDED_MASTER_OFFLOAD_FEATURE
+
+        sharded_offload = pins.pin_has(DP_SHARDED_MASTER_OFFLOAD_FEATURE, MILES_NEXT_COMMIT)
     if data_parallel != 1 and builds_trainer:
         if (gap := full_parameter_dp_replica_gap()) is not None:
             raise MilesConfigError(f"the full-parameter sync at DP {data_parallel} needs {gap}")
-        if offload:
+        if offload and not sharded_offload:
             raise MilesConfigError(
                 f"the full-parameter sync at DP {data_parallel} needs its FP32 masters on the device: "
                 "drop --rl-optimizer-offload-fraction")

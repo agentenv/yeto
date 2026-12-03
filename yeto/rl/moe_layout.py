@@ -18,6 +18,15 @@ With partial-expert training only the selected experts are trainable, so only
 they have FP32 masters and appear in the manifests; the frozen ones never
 reach a fragment. :class:`ExpertSubset` declares that set, and the check then
 requires exactly it instead of every expert.
+
+The Kimi-K3.1 recipe (a ``slot_order`` selection) splits each MoE layer's
+experts into a trainable and a frozen half (Miles
+``miles_plugins.models.kimi_k3.split_moe``): a trainable expert is named
+``decoder.layers.L.mlp.experts.trainable.linear_fc1.weightS`` with S its global
+EP *slot*, and the selection's ``slot_order`` maps the slot back to the original
+expert id (``permute.SlotLayout``). :class:`ExpertSubset` with ``slot_orders``
+reads those names; only the partition check does (the routed-token tags of
+:func:`expert_of` keep to the grouped-GEMM form).
 """
 
 from __future__ import annotations
@@ -38,6 +47,10 @@ _EXPERT = re.compile(
 # ep_rank * num_local_experts + local index (megatron/core/transformer/moe/moe_layer.py,
 # ``local_expert_indices_offset``).
 _SEQUENTIAL_EXPERT = re.compile(r"^(.*\.mlp\.experts)\.local_experts\.(\d+)\.(linear_fc[12])\.weight\Z")
+# The trainable half of a Kimi-K3.1 split MoE layer (module doc): the index is the global slot.
+_TRAINABLE_EXPERT = re.compile(
+    r"(?:^|[.:])decoder\.layers\.(\d+)\.mlp\.experts\.trainable\.(linear_fc1|linear_fc2)\.weight(\d+)\Z"
+)
 _ROUTER = re.compile(r"(?:^|\.)decoder\.layers\.(\d+)\.mlp\.router\.weight\Z")
 # Latent MoE (Nemotron-3 Super): the router reads the hidden state and the
 # experts read its projection ``fc1_latent_proj`` ([latent, hidden], duplicated
@@ -52,10 +65,15 @@ class ExpertSubset:
 
     ``num_experts`` is the router's width (all experts of a layer, trainable or
     frozen); ``trainable`` maps each MoE layer to its trainable ids.
+    ``slot_orders`` (a Kimi-K3.1 ``slot_order`` selection, module doc): per MoE
+    layer the slot -> original id table that maps a ``.experts.trainable.``
+    parameter's slot index back to its expert; None for names that carry the
+    original id.
     """
 
     num_experts: int
     trainable: Mapping[int, frozenset[int]]
+    slot_orders: Mapping[int, tuple[int, ...]] | None = None
 
     def __post_init__(self) -> None:
         if self.num_experts <= 0 or not self.trainable:
@@ -63,13 +81,37 @@ class ExpertSubset:
         for layer, ids in self.trainable.items():
             if int(layer) < 0 or not ids or any(not 0 <= int(e) < self.num_experts for e in ids):
                 raise ValueError(f"layer {layer}: trainable ids must lie in [0, {self.num_experts})")
+        if self.slot_orders is not None:
+            for layer in self.trainable:
+                order = self.slot_orders.get(layer)
+                if order is None or sorted(order) != list(range(self.num_experts)):
+                    raise ValueError(f"layer {layer}: slot_order must be a permutation of "
+                                     f"0..{self.num_experts - 1}")
 
     def __hash__(self) -> int:
-        return hash((self.num_experts, tuple(sorted((int(k), tuple(sorted(v))) for k, v in self.trainable.items()))))
+        orders = None if self.slot_orders is None else tuple(sorted(
+            (int(k), tuple(v)) for k, v in self.slot_orders.items()))
+        return hash((self.num_experts, tuple(sorted((int(k), tuple(sorted(v))) for k, v in self.trainable.items())),
+                     orders))
 
     @classmethod
-    def of(cls, num_experts: int, trainable: Mapping[int, Iterable[int]]) -> ExpertSubset:
-        return cls(int(num_experts), {int(k): frozenset(int(e) for e in v) for k, v in trainable.items()})
+    def of(cls, num_experts: int, trainable: Mapping[int, Iterable[int]],
+           slot_orders: Mapping[int, Iterable[int]] | None = None) -> ExpertSubset:
+        orders = None if slot_orders is None else {int(k): tuple(int(e) for e in v) for k, v in slot_orders.items()}
+        return cls(int(num_experts), {int(k): frozenset(int(e) for e in v) for k, v in trainable.items()}, orders)
+
+    def original_id(self, layer: int, slot: int) -> int:
+        """The original expert id of a trainable-half parameter's global ``slot``."""
+        if self.slot_orders is None:
+            raise ValueError(
+                f"layer {layer}: a split (.experts.trainable.) expert parameter needs the "
+                f"selection's slot_order to map slot {slot} to its expert")
+        order = self.slot_orders.get(layer)
+        if order is None:
+            raise ValueError(f"layer {layer} has trainable experts but the selection names none")
+        if not 0 <= slot < len(order):
+            raise ValueError(f"layer {layer}: slot {slot} outside 0..{len(order) - 1}")
+        return int(order[slot])
 
 
 @dataclass(frozen=True)
@@ -141,9 +183,18 @@ def check_expert_partition(
             latents.setdefault((spec.role, int(latent.group(1))), set()).add(tuple(spec.shape))
             continue
         match = _EXPERT.search(spec.name)
-        if match is None:
+        split = None if match is not None else _TRAINABLE_EXPERT.search(spec.name)
+        if match is None and split is None:
             continue
-        layer, projection, expert = int(match.group(1)), match.group(2), int(match.group(3))
+        if split is not None:  # a Kimi-K3.1 trainable half: the index is the slot (module doc)
+            layer, projection = int(split.group(1)), split.group(2)
+            if subset is None:
+                raise ValueError(
+                    f"{spec.name}: a split (.experts.trainable.) expert parameter needs the expert "
+                    "selection (its slot_order) to check the expert partition")
+            expert = subset.original_id(layer, int(split.group(3)))
+        else:
+            layer, projection, expert = int(match.group(1)), match.group(2), int(match.group(3))
         key = (spec.role, layer, projection, expert)
         if key in owners:
             sizes = parallel_sizes(spec.shard_id)

@@ -1481,6 +1481,66 @@ Miles' `--partial-experts-selection` argument, which every actor receives.
 A trainer island (`--rl-sample-role trainer`) reads groups from the store, not
 `--data` rows: its `--data` may be a local file without a revision.
 
+### Kimi-K3.1 synced islands (decoupled DiLoCo): launch checks
+
+A K3.1 trainer island behind the full-parameter sync (`--tuning full
+--rl-model-recipe kimi_k31 --rl-sync-preset full-parameter`, or `decoupled`,
+which routes there) holds more than a buffer trainer, so the dry run checks it
+before anything is ordered. None of these checks apply to a buffer trainer
+(`--rl-single-island-no-sync`, the async GRPO form): its plan is unchanged.
+
+- **Fragments.** The island's FP32 layout lists only the selected experts
+  (Miles names them `decoder.layers.L.mlp.experts.trainable.linear_fc1.weightS`,
+  S the EP slot). The launcher plans it from the selection and the parallel
+  shape (`yeto/rl/adapters/miles/models/kimi_k31/layout.py`; no `config.json`
+  needed) with the island's own owner rule (one owner per expert data-parallel
+  group) and the fragment bound `--rl-sync-fragment-max-bytes`. A `--fragments`
+  the islands would not build is refused with
+  `--fragments N does not match the layout the trainer islands build: ... Set --fragments M`.
+  The dry-run plan carries the layout as `kimi_k31_full.fragments`. Without
+  `--decoder-first-pipeline-num-layers` / `--decoder-last-pipeline-num-layers`
+  (in `YETO_MILES_TRAIN_EXTRA_ARGV`) and with PP not dividing the layers, the
+  stage split is a guess and a mismatch only warns. Example: 128 experts at
+  PP4 x TP8 x CP2 x EP16 (stages 23/23/23/24) build 752 fragments; 256 experts at
+  PP4 x TP8 x CP4 x EP32 build 1504.
+- **Expert ownership.** At start-up the island checks that every selected
+  expert has exactly one owner rank (slots mapped back to expert ids through the
+  selection's `slot_order`); a duplicated owner names the expert and both ranks.
+- **Optimizer offload.** With `--rl-optimizer-offload-fraction` the distributed
+  optimizer shards the FP32 master of every parameter replicated on more than
+  one rank (the K3.1 experts over EDP = TP x CP x DP / EP ranks; dense
+  parameters over DP x CP ranks). No Miles pin reads sharded offloaded masters
+  yet (pins feature `dp_sharded_master_offload`), so such a launch is refused:
+  `the full-parameter sync at DP 1 needs its FP32 masters on the device: ...
+  Either --expert-parallel 16 (EP = TP x CP x DP gives EDP 1), or drop
+  --rl-optimizer-offload-fraction`. Pick EP so that EDP is 1 (an 8-node island at
+  PP4 x TP8 x CP2 x DP1 takes EP16), or drop the offload.
+- **Island host memory** (`ssh:` islands, the inventory's `host_memory_gib`):
+  per node, the optimizer offload through the measured host fit
+  (58.6 + 1.918 x O GiB), plus the sync's FP32 anchors (4 B x trainable
+  parameter) and the in-flight broadcasts (`--rl-sync-fragment-pipeline` x the
+  fragment bound). A multi-node island keeps each anchor and each staged
+  broadcast on its owner rank's node, so a node holds the anchors of its own
+  experts (128 experts at PP4 x TP8 x CP2 x EP16 on 8 nodes: 173-189 GiB a
+  node); node 0 also holds the chunks it forwards to the owner nodes, at most
+  `YETO_FULL_PARAMETER_OWNER_PUT_INFLIGHT` (default 4) chunks of 256 MiB. With
+  `YETO_FULL_PARAMETER_OWNER_NODE_SYNC=0` (the driver path) every anchor sits on
+  node 0: about 1.42 TiB at 128 experts, 2.83 TiB at 256. A refusal names the
+  node and each part; the record also gives the raw sum without the host fit.
+- **Syncer host.** The syncer keeps params + momentum (8 B) of every trainable
+  parameter, split over `--syncer-shards` processes that all run on the one
+  syncer host, plus each shard's in-flight rounds. The total is checked against
+  `--syncer-memory` (GB); a refusal gives the smallest `--syncer-memory` that
+  fits (`raise --syncer-memory to at least N`) and, when one shard alone is
+  larger than the host, the `--syncer-shards` such hosts would need. 256 experts
+  need about 5.7 TiB of syncer state; the plan carries the estimate as
+  `kimi_k31_full.syncer_memory`.
+
+Every memory refusal follows `--preflight-memory {error,warn,off}`: `error`
+(default) stops the launch, `warn` prints and continues, `off` skips the check.
+Wrong `--fragments` and the offload rule always stop the launch: the islands
+would refuse the same after loading the model.
+
 ## Buffer-trainer releases and spot rollout islands
 
 These options apply to a buffer trainer (`--rl-sample-role trainer`) that

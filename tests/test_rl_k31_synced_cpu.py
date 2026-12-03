@@ -80,6 +80,15 @@ def _tis_spec(tmp_path: Path) -> Path:
     return path
 
 
+# --fragments of the synced K3.1 trainer island these tests launch: the offline layout
+# (kimi_k31.layout) of 128 trainable experts x 3 MoE layers at EP8 on one 8-card B300 node
+# (12.7 B FP32 expert parameters, 2 GiB fragments); the dry run refuses any other count.
+K31_FRAGMENTS = 24
+# The syncer host of those islands: params + momentum of the 12.7 B expert parameters (8 B
+# each, 94 GiB) and the in-flight rounds; the default --syncer-memory 32 is refused.
+K31_SYNCER_MEMORY = "160"
+
+
 def _k31(tmp_path: Path, *extra: str, synced: bool = True) -> tuple[str, ...]:
     """The K3.1 trainer-island launch flags: full tuning, the recipe and its
     selection, EP8 on one B300 node, samples from the store; synced (full-parameter
@@ -87,7 +96,9 @@ def _k31(tmp_path: Path, *extra: str, synced: bool = True) -> tuple[str, ...]:
     selection_path = tmp_path / "expert_selection.json"
     _selection().write(selection_path)
     form = (("--rl-sync-preset", FULL_PARAMETER_SYNC_PRESET, "--rl-sync-full-parameter-rounds", "async",
-             "--rl-parameter-layout-sha256", LAYOUT) if synced else ("--rl-single-island-no-sync",))
+             "--rl-parameter-layout-sha256", LAYOUT, "--fragments", str(K31_FRAGMENTS),
+             "--syncer-memory", K31_SYNCER_MEMORY)
+            if synced else ("--rl-single-island-no-sync",))
     return ("--tuning", "full", "--rl-model-recipe", "kimi_k31", "--rl-expert-selection", str(selection_path),
             "--expert-parallel", "8", "--tensor-parallel", "1", "--rl-sample-role", "trainer",
             "--rl-checkpoint-store", STORE, "--rl-max-policy-age", "2", "--rl-rollout-top-logprobs-num", "128",
@@ -495,8 +506,17 @@ def _start_syncer(binary: Path, tmp_path: Path, learners: int):
     from yeto import launcher
 
     gpu = TWO if learners == 2 else ONE
-    args, plan = _plan(tmp_path, gpu, "--fragments", str(P), "--total-steps", "1",
-                       "--rl-sync-final-cut", "download")
+    # the fake islands below push P fragments of a few experts, not the real K3.1 layout
+    # (K31_FRAGMENTS): the launch's offline --fragments check is not what this test is about
+    from yeto.launch import diloco_preflight
+
+    real_check = diloco_preflight.check_k31_fragments
+    diloco_preflight.check_k31_fragments = lambda *a, **k: None
+    try:
+        args, plan = _plan(tmp_path, gpu, "--fragments", str(P), "--total-steps", "1",
+                           "--rl-sync-final-cut", "download")
+    finally:
+        diloco_preflight.check_k31_fragments = real_check
     command = launcher.role_syncer_commands(args, learners, binary=str(binary))["actor"]
     port = free_port()
     command = (command.replace(f"--port {launcher.SYNCER_PORT}", f"--port {port}")

@@ -8,6 +8,9 @@ byte bound (``--rl-sync-fragment-max-bytes``, FP32) and the matrix merge, so
 the launcher computes it here with the backend's offline planner (Miles:
 ``launch_flags.offline_full_parameter_layout``, the dense Qwen3 layout of
 ``models.dense_gpt_layout``) and refuses a mismatch before anything is ordered.
+A Kimi-K3.1 island (``--rl-model-recipe kimi_k31``: the selected experts only, any
+TP/PP/CP/EP/DP) is planned from its selection without ``config.json``
+(``diloco_preflight.check_k31_fragments``).
 
 Only the model's ``config.json`` is read, from a local model directory or the
 local Hugging Face cache; for Miles nothing is downloaded. Out of scope (no config in the
@@ -335,6 +338,14 @@ def check_fragment_layout(args: Any, per_island: list, specs: list) -> None:
     layout that cannot be planned warns, or refuses (:func:`refuse_unverified_layout`)."""
     from .rl_backend import _rl_backend_module
 
+    if (getattr(args, "rl_model_recipe", None) == "kimi_k31"
+            and (getattr(args, "rl_backend", None) or "miles") == "miles"):
+        # the K3.1 recipe trains the selected experts only: its own offline layout
+        # (diloco_preflight.check_k31_fragments; dry-run plan kimi_k31_full.fragments)
+        from .diloco_preflight import check_k31_fragments
+
+        args._k31_fragment_plan = check_k31_fragments(args, per_island, specs)
+        return
     # the backend's offline planner (Miles: launch_flags.offline_full_parameter_layout)
     plan = getattr(_rl_backend_module(args, "launch_flags"), "offline_full_parameter_layout", None)
     trainers = _trainer_islands(args, per_island, specs)

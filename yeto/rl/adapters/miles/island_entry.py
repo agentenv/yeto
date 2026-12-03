@@ -894,9 +894,21 @@ def _configure_generic_partial_experts(args, provider) -> tuple[str, ...]:
 
 
 def _partial_experts_subset(args):
-    """The expert subset of a generic partial-experts island (None otherwise)."""
+    """The expert subset of a partial-experts island: a generic ``in_place`` selection, or
+    the Kimi-K3.1 recipe's ``slot_order`` selection (its trainable half is named by EP slot;
+    ``kimi_k31.model.expert_subset`` maps the slots back to expert ids). None otherwise."""
 
-    if getattr(args, "rl_model_recipe", "generic") != "generic" or not getattr(args, "rl_expert_selection", None):
+    if not getattr(args, "rl_expert_selection", None):
+        return None
+    recipe = getattr(args, "rl_model_recipe", "generic")
+    if recipe == "kimi_k31":
+        if getattr(args, "parameter_mode", "lora") != "full":
+            return None  # the LoRA form trains no expert
+        from yeto.rl.adapters.miles.models.kimi_k31.model import expert_subset
+        from yeto.rl.adapters.miles.models.partial_experts.selection import ExpertSelection
+
+        return expert_subset(ExpertSelection.load_file(os.path.expanduser(str(args.rl_expert_selection))))
+    if recipe != "generic":
         return None
     from yeto.rl.adapters.miles.models.partial_experts import in_place as partial_experts
 
