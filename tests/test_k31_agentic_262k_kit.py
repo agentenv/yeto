@@ -128,7 +128,7 @@ def test_up_consistency_and_the_drain_check_are_clean(kit):
     # compaction advisory, never the drain_timeout_s > reload_max_defer_s warning
     warning = agentic_round.drain_timeout_warning(kit.spec)
     assert warning.startswith("agentic.compaction with the drain weight switch: every release cuts the trials "
-                              "still running 1800 s after its drain began"), warning
+                              "still running 2400 s after its drain began"), warning
     assert "above reload_max_defer_s" not in warning
 
 

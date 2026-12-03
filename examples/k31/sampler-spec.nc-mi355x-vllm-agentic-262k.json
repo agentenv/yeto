@@ -81,7 +81,7 @@
     "<nc-node-id>"
   ],
   "start_on_latest": true,
-  "reload_max_defer_s": 1800,
+  "reload_max_defer_s": 2400,
   "max_backlog_groups": "auto",
   "max_consecutive_load_failures": 3,
   "drop_zero_variance_groups": false,
@@ -123,7 +123,7 @@
       "max_compactions": 3
     },
     "weight_switch": "drain",
-    "drain_timeout_s": 1800,
+    "drain_timeout_s": 2400,
     "abandon_grace_s": 120,
     "infra_retries": 2,
     "proxy": {
