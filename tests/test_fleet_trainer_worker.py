@@ -595,6 +595,65 @@ def test_seed_trainers_adds_the_members_once(tmp_path):
     assert tw.seed_trainers(store, [member(5)])["generation"] == 2
 
 
+def _with_env(m: dict, *pairs: str) -> dict:
+    out = dict(m)
+    out["argv"] = [*m["argv"], *(x for p in pairs for x in ("--island-env", p))]
+    return out
+
+
+def test_a_run_config_island_env_reaches_the_seeded_members_and_their_launch_argv(tmp_path):
+    """6.7 F2: --island-env written in fleet.trainer_argv after the first run up (the
+    owner-node fallback switch) reaches the islands of the next one; the fleet's own
+    member-table flags stay, every other argv flag of the member is kept as it is."""
+    objects = DirectoryObjectStore(tmp_path / "store")
+    store = dz.DesiredStore(objects)
+    table = ("YETO_RL_MEMBER_TABLE=1", "YETO_RL_MEMBER_LANES=i0")
+    first = _with_env(member(0), *table)
+    first["argv"] += ["--rl-node-inventory", "/moved/inventory.yaml"]  # a `fleet island move` edit: kept
+    tw.seed_trainers(store, [first])
+    logs: list[str] = []
+    edited = _with_env(member(0), "YETO_FULL_PARAMETER_OWNER_NODE_SYNC=0", *table)
+    doc = tw.seed_trainers(store, [edited], log=logs.append)
+    argv = dz.trainers(doc)["isl0"]["argv"]
+    assert tw.island_env_flags(argv) == ["--island-env", "YETO_FULL_PARAMETER_OWNER_NODE_SYNC=0",
+                                         "--island-env", "YETO_RL_MEMBER_TABLE=1",
+                                         "--island-env", "YETO_RL_MEMBER_LANES=i0"]
+    assert argv[argv.index("--rl-node-inventory") + 1] == "/moved/inventory.yaml"
+    launch = il.launch_argv(dz.trainers(doc)["isl0"], incarnation=1)
+    assert launch[launch.index("YETO_FULL_PARAMETER_OWNER_NODE_SYNC=0") - 1] == "--island-env"
+    assert any("YETO_FULL_PARAMETER_OWNER_NODE_SYNC=0" in line for line in logs), logs
+    generation = doc["generation"]
+    assert tw.seed_trainers(store, [edited])["generation"] == generation  # unchanged: no new generation
+
+
+def test_island_env_removed_from_the_run_config_leaves_the_members_too(tmp_path):
+    objects = DirectoryObjectStore(tmp_path / "store")
+    store = dz.DesiredStore(objects)
+    tw.seed_trainers(store, [_with_env(member(0), "A=1", "T=1"), _with_env(member(1), "T=1")])
+    doc = tw.seed_trainers(store, [_with_env(member(0), "T=1"), _with_env(member(1), "T=1")])
+    assert tw.island_env_flags(dz.trainers(doc)["isl0"]["argv"]) == ["--island-env", "T=1"]
+    assert tw.island_env_flags(dz.trainers(doc)["isl1"]["argv"]) == ["--island-env", "T=1"]
+
+
+def test_an_added_island_the_run_config_does_not_know_keeps_its_argv(tmp_path):
+    objects = DirectoryObjectStore(tmp_path / "store")
+    store = dz.DesiredStore(objects)
+    tw.seed_trainers(store, [_with_env(member(0), "T=1")])
+    store.update(lambda d: d["members"].append(_with_env(member(7), "MINE=1")))
+    doc = tw.seed_trainers(store, [_with_env(member(0), "T=2")])
+    assert tw.island_env_flags(dz.trainers(doc)["isl7"]["argv"]) == ["--island-env", "MINE=1"]
+    assert tw.island_env_flags(dz.trainers(doc)["isl0"]["argv"]) == ["--island-env", "T=2"]
+
+
+def test_island_argv_keeps_the_trainer_argv_island_env():
+    from types import SimpleNamespace
+
+    island = SimpleNamespace(pools=(), release_every=None, max_policy_age=None, sample_wait_s=None, learner=0)
+    argv = il.island_argv(["--model", "m", "--island-env", "YETO_FULL_PARAMETER_OWNER_NODE_SYNC=0"], island,
+                          SimpleNamespace(max_islands=2), learners=1)
+    assert tw.island_env_flags(argv) == ["--island-env", "YETO_FULL_PARAMETER_OWNER_NODE_SYNC=0"]
+
+
 @pytest.mark.parametrize("bad", [{"learner_id": "1"}, {"learner_id": None}])
 def test_a_trainer_member_without_an_integer_learner_id_is_refused(bad):
     with pytest.raises(dz.DesiredError, match="learner_id"):

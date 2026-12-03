@@ -1302,13 +1302,68 @@ def _tail(path: os.PathLike[str] | str, size: int = 20_000) -> str:
         return ""
 
 
-def seed_trainers(store: dz.DesiredStore, members: list[dict[str, Any]], *, seed: dict[str, Any] | None = None
-                  ) -> dict[str, Any]:
+ISLAND_ENV_FLAG = "--island-env"
+
+
+def island_env_flags(argv: list[str]) -> list[str]:
+    """The ``--island-env`` flags of ``argv`` (``--island-env K=V`` pairs, ``--island-env=K=V``
+    as written), in order."""
+    out, argv = [], [str(a) for a in argv]
+    for i, a in enumerate(argv):
+        if a == ISLAND_ENV_FLAG and i + 1 < len(argv):
+            out += [a, argv[i + 1]]
+        elif a.startswith(ISLAND_ENV_FLAG + "="):
+            out.append(a)
+    return out
+
+
+def with_island_env(argv: list[str], flags: list[str]) -> list[str]:
+    """``argv`` with its ``--island-env`` flags replaced by ``flags`` (appended at the end)."""
+    out, skip = [], False
+    for a in (str(x) for x in argv):
+        if skip:
+            skip = False
+            continue
+        if a == ISLAND_ENV_FLAG:
+            skip = True
+            continue
+        if a.startswith(ISLAND_ENV_FLAG + "="):
+            continue
+        out.append(a)
+    return [*out, *flags]
+
+
+def seed_trainers(store: dz.DesiredStore, members: list[dict[str, Any]], *, seed: dict[str, Any] | None = None,
+                  log: Callable[[str], None] | None = None) -> dict[str, Any]:
     """Add the run config's trainer members to the desired state once (none there yet):
-    a new generation; a desired state that already has trainer members is kept."""
+    a new generation. A desired state that already has trainer members is kept, except for
+    their ``--island-env`` flags: each member of the same learner id takes the run config's
+    (``fleet.trainer_argv``'s and the fleet's own), so an env switch written in the run config
+    after the first ``yeto run up`` reaches the islands of the next one (6.7 F2: the
+    ``YETO_FULL_PARAMETER_OWNER_NODE_SYNC=0`` fallback was dropped). A member whose argv
+    changes this way is a changed spec: the trainer worker starts its next launch with it."""
     current = store.read()
     if current is not None and dz.trainers(current):
-        return current
+        wanted = {int(m["learner_id"]): island_env_flags(m.get("argv") or ()) for m in members}
+        stale = {name: m for name, m in dz.trainers(current).items()
+                 if int(m["learner_id"]) in wanted
+                 and island_env_flags(m.get("argv") or ()) != wanted[int(m["learner_id"])]}
+        if not stale:
+            return current
+
+        def refresh(doc: dict[str, Any]) -> None:
+            for m in dz.trainers(doc).values():
+                k = int(m["learner_id"])
+                if k in wanted:
+                    m["argv"] = with_island_env(m.get("argv") or (), wanted[k])
+
+        doc = store.update(refresh, note="trainer islands take the run config's --island-env", attempts=3)
+        if log is not None:
+            for name, m in sorted(stale.items()):
+                log(f"fleet: trainer island {name}: --island-env from the run config "
+                    f"({' '.join(wanted[int(m['learner_id'])][1::2]) or 'none'}; was "
+                    f"{' '.join(island_env_flags(m.get('argv') or ())[1::2]) or 'none'}): its next launch takes it")
+        return doc
 
     def change(doc: dict[str, Any]) -> None:
         if dz.trainers(doc):
