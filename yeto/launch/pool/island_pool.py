@@ -295,6 +295,67 @@ def is_fatal_start(detail: Any) -> bool:
     return bool(detail) and any(marker in str(detail) for marker in FATAL_START_MARKERS)
 
 
+# a sampler that refused its own spec says so in its stderr (``engine_sampler_entry.
+# SPEC_REJECTED_MARKER``, exit 2; the verl sampler's own line): the spec is the same on every
+# node, so the pool fails at the first one instead of ordering again (no ticket is reordered)
+SPEC_REJECTED_MARKERS = ("[engine-sampler] spec rejected:", "[yeto-verl] sampler spec rejected:")
+
+
+def is_spec_rejected(detail: Any) -> bool:
+    """``detail`` (an end reason with the sampler's stderr tail) says the sampler refused its spec."""
+    return bool(detail) and any(marker in str(detail) for marker in SPEC_REJECTED_MARKERS)
+
+
+def reclaimable_numbers(base: str, next_shard: int, members: list[dict[str, Any]], *, pending: Any = (),
+                        retired: Any = (), free: Any = ()) -> list[int]:
+    """:meth:`IslandPool.reclaimable_shards` over a state document's fields (``members`` as
+    saved): the numbers below ``next_shard`` whose every member ended before its sampler was
+    ever ready, that no live member holds and that nothing continues or retired."""
+    held = {m.get("shard") for m in members if m.get("state") != GONE}
+    held |= {m.get("replaces_shard") for m in members if m.get("replaces_shard")}
+    held |= {str(p.get("shard")) for p in pending or () if isinstance(p, dict) and p.get("shard")}
+    held |= set(retired or ())
+    out = []
+    for n in range(int(next_shard)):
+        shard = f"{base}-{n}"
+        mine = [m for m in members if m.get("shard") == shard]
+        if n in set(free or ()) or shard in held or not mine:
+            continue  # given back already / still used / no record of who had it: not reused
+        if all(m.get("state") == GONE and not m.get("joined") and not m.get("ever_ready") for m in mine):
+            out.append(n)
+    return out
+
+
+# failures that fail a pool at the first one (``_fatal_start(at_once=...)``): what happened, the way out
+AT_ONCE_FAILURES = {
+    "sampler_spec_rejected": ("the sampler refused its spec",
+                              "fix the sampler spec (yeto run up --dry-run checks it), then start the run again"),
+    "provider_app_gone": ("the provider's app is gone and could not be deployed again",
+                          "check the provider account (an app stopped or deleted from outside the pool), "
+                          "then start the run again"),
+}
+
+
+def shard_room_refusal(pool: Any) -> str | None:
+    """Why a restarted pool with no live member could never order (``yeto run up``'s
+    preflight), or None: on the local numbering, no number is left under ``shard_limit``,
+    none was given back and no earlier member's shard can be (:meth:`IslandPool.reclaimable_shards`:
+    every sampler there ended before it was ever ready; the pool asks the run's store
+    before it reuses one). The way out: a new ``run_prefix`` or a reset state file."""
+    limit = pool.config.shard_limit
+    if getattr(pool, "control", None) is not None or limit is None or pool.live():
+        return None
+    room = max(0, limit - pool.next_shard) + len(pool.free_shards) + len(pool.reclaimable_shards())
+    if room:
+        return None
+    where = f" ({pool.state_path})" if getattr(pool, "state_path", None) else ""
+    return (f"every shard number under shard_limit {limit} ({pool.config.shard_base}-0.."
+            f"{pool.config.shard_base}-{limit - 1}) was used by an earlier run up and none can be given back "
+            f"(a sampler joined there, or another holder keeps it), so the pool would refuse every order: start "
+            f"the run with a new run_prefix (fresh shards), or, once nothing of this run is live, reset the pool's "
+            f"state file{where}; or raise shard_limit together with the trainer's buffer shards")
+
+
 START_RETRIES = 3  # transient start failures retried in place before the node is retired
 START_RETRY_S = 30.0  # first retry delay; doubled for every further retry
 
@@ -311,6 +372,10 @@ class IslandPool(PoolMoves):
     events: el.EventLog | None = None
     members: list[Member] = field(default_factory=list)
     next_shard: int = 0
+    # shard numbers below ``next_shard`` given back (:meth:`_reclaim_shards`; the local
+    # state's numbering only): ordered again, lowest first, before ``next_shard``
+    free_shards: list[int] = field(default_factory=list)
+    _reclaim_seen: Any = None  # the members a reclaim last looked at (no store listing per tick)
     stopped: str | None = None
     finished: str | None = None  # a sampler ended normally (data ended): nothing is ordered again
     halted: str | None = None  # a configuration error: no order, restart or fence until retry()
@@ -657,18 +722,20 @@ class IslandPool(PoolMoves):
             self.next_shard = number
         else:
             self._skip_ended_shards()
-        if self.control is None and self.config.shard_limit is not None and self.next_shard >= self.config.shard_limit:
-            refused = (f"shard {self.config.shard_base}-{self.next_shard} is past shard_limit "
+            if self._past_shard_limit():
+                self._reclaim_shards()
+        number = self._own_shard_number()
+        if self.control is None and self._past_shard_limit():
+            refused = (f"shard {self.config.shard_base}-{number} is past shard_limit "
                        f"{self.config.shard_limit} (the trainer's buffer shards / the tunnel ports)")
             if self._skipped_shards:
                 refused += (f"; skipped because their data already ended in the run's store: "
                             f"{', '.join(self._skipped_shards)} (a new run_prefix gives fresh shards)")
             if refused != self._refused:
-                self.log(f"pool: {refused}: not ordering")
-                self._event("order_refused", why=refused)
+                self._shards_exhausted(refused)
             self._refused = refused
             return None
-        shard = f"{self.config.shard_base}-{self.next_shard}"
+        shard = f"{self.config.shard_base}-{number}"
         self._prefer_offer(replaces)
         ticket = None
         while ticket is None:
@@ -699,7 +766,7 @@ class IslandPool(PoolMoves):
                 self._plan_orders[key] = self._plan_orders.get(key, 0) + 1
         if account in self._slot_halts and getattr(self.ops, "slot_halt", None) is None:
             self._halt_lifted(account)  # ops that cannot tell: an order went through again
-        self.next_shard += 1
+        self._own_shard_taken(number)
         self._reserved_shard = None
         self.budget.orders += 1
         if handoff is not None:
@@ -853,6 +920,107 @@ class IslandPool(PoolMoves):
             return bool(check(shard)) if check is not None else False
         except Exception:  # noqa: BLE001 - unknown: treated as written (never ended blindly)
             return True
+
+    def _own_shard_number(self) -> int:
+        """The shard number of the next order: the lowest given back one
+        (:meth:`_reclaim_shards`), else ``next_shard``. Store control plane: ``next_shard``
+        (its allocator's number)."""
+        if self.control is None and self.free_shards:
+            return self.free_shards[0]
+        return self.next_shard
+
+    def _own_shard_taken(self, number: int) -> None:
+        if self.control is None and number in self.free_shards:
+            self.free_shards.remove(number)
+        else:
+            self.next_shard += 1
+
+    def _past_shard_limit(self) -> bool:
+        """No shard number is left under ``shard_limit`` (local numbering; none given back)."""
+        return (self.config.shard_limit is not None and not self.free_shards
+                and self.next_shard >= self.config.shard_limit)
+
+    def reclaimable_shards(self) -> list[int]:
+        """The shard numbers below ``next_shard`` whose every member, in the state, ended
+        before its sampler was ever ready (never joined), that no live member holds, that
+        no handoff or replacement continues and that no removed pool retired: candidates for
+        :meth:`_reclaim_shards`, which also asks the run's store. Read only (``yeto run up``
+        counts them in its preflight)."""
+        if self.control is not None:
+            return []
+        return reclaimable_numbers(self.config.shard_base, self.next_shard, [asdict(m) for m in self.members],
+                                   pending=self.pending, retired=[*self.retired_shards, *self._skipped_shards],
+                                   free=self.free_shards)
+
+    def _reclaim_shards(self) -> list[int]:
+        """Give back the numbers of :meth:`reclaimable_shards` whose shard holds no record
+        and whose data did not end in the run's store (``data_path().shard_written``,
+        ``shard_ended``; unknown: kept): no sampler ever wrote a group there, so a new member
+        may sample it. The top ones move ``next_shard`` back, the others go to
+        ``free_shards``. Without this a pool whose starts all failed (a spec its samplers
+        refused) used up ``shard_limit`` for good, and the next ``yeto run up`` ordered nothing.
+        The store is asked again only when the members changed."""
+        seen = tuple((m.ticket, m.state) for m in self.members)
+        if seen == self._reclaim_seen:
+            return []
+        self._reclaim_seen = seen
+        candidates = self.reclaimable_shards()
+        if not candidates:
+            return []
+        written = getattr(getattr(self.ops, "data_path", lambda: None)(), "shard_written", None)
+        ended = getattr(self.ops, "shard_ended", None)
+        if written is None:
+            return []  # no way to tell a shard holds no group: never reused blindly
+        back = []
+        for n in candidates:
+            shard = f"{self.config.shard_base}-{n}"
+            try:
+                if written(shard) or (ended is not None and ended(shard)):
+                    continue
+            except Exception:  # noqa: BLE001 - unknown: the number stays used
+                continue
+            back.append(n)
+        if not back:
+            return []
+        free = set(self.free_shards) | set(back)
+        while self.next_shard - 1 in free:
+            self.next_shard -= 1
+            free.discard(self.next_shard)
+        self.free_shards = sorted(free)
+        shards = [f"{self.config.shard_base}-{n}" for n in back]
+        self.log(f"pool: shard(s) {', '.join(shards)} given back: their samplers ended before they were ever "
+                 f"ready and no group was written there (next shard {self.config.shard_base}-"
+                 f"{self._own_shard_number()})")
+        self._event("shards_reclaimed", shards=shards, next_shard=self.next_shard, free_shards=list(self.free_shards),
+                    why="never ready, no group written")
+        self._save_now()
+        return back
+
+    def _shards_exhausted(self, refused: str) -> None:
+        """An order refused for want of a shard number (``shard_limit``), after
+        :meth:`_reclaim_shards`: never silent. With no live member the pool cannot sample
+        again at all: it fails (``failed``, halted, CRITICAL, ``pool_failed``, a
+        ``pool.provision_breaker`` halt trip; ``yeto run up`` stops the island whose pools
+        all failed). With live members: a WARNING line and a warn trip (the pool runs
+        below its target)."""
+        remedy = (f"start the run with a new run_prefix (fresh shards), or reset this pool's state file"
+                  f"{f' {self.state_path}' if self.state_path else ''} once nothing of this run is live, "
+                  f"or raise shard_limit with the trainer's buffer shards")
+        if self.live():
+            self.log(f"pool: WARNING: {refused}: not ordering; the pool runs {len(self.live())} member(s) below its "
+                     f"target {self.config.target}: {remedy}")
+            self._event("order_refused", why=refused, level="warning")
+            self._trip("pool.provision_breaker", self.next_shard, self.config.shard_limit, "warn", state="warn",
+                       detail=f"no shard number left: {refused}")
+            return
+        self._event("order_refused", why=refused, level="critical")
+        if self.failed is None:
+            self.failed = f"no shard number left and no member live: {refused}"
+            self.halted = self.halted or f"pool failed: {self.failed}"
+            self.log(f"pool: CRITICAL: pool failed: {self.failed}; no further order ({remedy})")
+            self._event("pool_failed", level="critical", reason="shard_limit_exhausted", detail=refused[-500:])
+            self._trip("pool.provision_breaker", self.next_shard, self.config.shard_limit, "halt",
+                       detail=f"pool failed: no shard number left: {refused}")
 
     def _skip_ended_shards(self) -> None:
         """Move ``next_shard`` past every shard whose data already ended in the run's
@@ -2235,7 +2403,9 @@ class IslandPool(PoolMoves):
                          el.BALANCE: "ended_for_balance"}[kind], ticket=m.ticket, account=m.account,
                         shard=m.shard, end_reason=status.end_reason, state_was=m.state,
                         **({"detail": status.detail} if getattr(status, "detail", None) else {}))
-            if not m.joined and is_fatal_start(getattr(status, "detail", None)):
+            if not m.joined and is_spec_rejected(getattr(status, "detail", None)):
+                self._fatal_start(m, now, str(status.detail), at_once="sampler_spec_rejected")
+            elif not m.joined and is_fatal_start(getattr(status, "detail", None)):
                 self._fatal_start(m, now, str(status.detail))
             fallback = getattr(self.ops, "has_fallback_offer", None)
             # never granted (e.g. lost in provisioning). A granted member back in PROVISIONING
@@ -2505,31 +2675,44 @@ class IslandPool(PoolMoves):
         self._retire(m, "unscheduled timeout", lost=False, must_release=True)
         return True
 
-    def _fatal_start(self, m: Member, now: float, detail: str) -> None:
+    def _fatal_start(self, m: Member, now: float, detail: str, *, at_once: str | None = None) -> None:
         """``m``'s sampler failed its start checks before it joined (:func:`is_fatal_start`):
         ``sampler_start_fatal``. ``elastic.breaker_failures`` of them in a row (no sampler
         joined in between) fail the pool: ``failed`` (halted, no further order; in the state
         document, where ``yeto run up`` stops the island whose pools all failed), a CRITICAL
         line, ``pool_failed`` and a ``pool.provision_breaker`` halt trip. Infra ends (an
-        eviction, a lost node, a queue) never count here."""
+        eviction, a lost node, a queue) never count here. ``at_once`` (a key of
+        :data:`AT_ONCE_FAILURES`): a failure no other node can change (the sampler refused its
+        spec, :func:`is_spec_rejected`; the provider's app is gone for good): the first one
+        fails the pool, with that reason."""
         self.fatal_starts += 1
-        limit = self.ecfg.breaker_failures
+        limit = 1 if at_once else self.ecfg.breaker_failures
+        reason = at_once or "sampler_start_fatal"
         self._event("sampler_start_fatal", ticket=m.ticket, account=m.account, shard=m.shard, state_was=m.state,
-                    count=self.fatal_starts, of=limit, detail=detail[-500:])
+                    count=self.fatal_starts, of=limit, detail=detail[-500:], reason=reason)
         if self.failed is not None or self.fatal_starts < limit:
             return
-        self.failed = (f"{self.fatal_starts} sampler(s) in a row failed their start checks before joining "
-                       f"(last {m.ticket}): {detail[-300:]}")
+        if at_once:
+            what, remedy = AT_ONCE_FAILURES[at_once]
+            self.failed = f"{what} on {m.ticket} (shard {m.shard}), the same on every node: {detail[-300:]}"
+            trip = f"pool failed: {what} on {m.ticket}"
+        else:
+            self.failed = (f"{self.fatal_starts} sampler(s) in a row failed their start checks before joining "
+                           f"(last {m.ticket}): {detail[-300:]}")
+            remedy = "a deterministic start failure: fix the sampler config / image, then start the run again"
+            trip = f"pool failed: {self.fatal_starts} deterministic sampler start failures in a row"
         self.halted = self.halted or f"pool failed: {self.failed}"
-        self.log(f"pool: CRITICAL: pool failed: {self.failed}; no further order (a deterministic start failure: "
-                 "fix the sampler config / image, then start the run again)")
-        self._event("pool_failed", level="critical", reason="sampler_start_fatal", count=self.fatal_starts,
+        self.log(f"pool: CRITICAL: pool failed: {self.failed}; no further order ({remedy})")
+        self._event("pool_failed", level="critical", reason=reason, count=self.fatal_starts,
                     of=limit, detail=detail[-500:])
-        self._trip("pool.provision_breaker", self.fatal_starts, limit, "halt",
-                   detail=f"pool failed: {self.fatal_starts} deterministic sampler start failures in a row")
+        self._trip("pool.provision_breaker", self.fatal_starts, limit, "halt", detail=trip)
 
     def _start_failed(self, m: Member, now: float, error: BaseException) -> None:
-        if not m.joined and is_fatal_start(repr(error)):
+        if getattr(error, "pool_fatal", None) in AT_ONCE_FAILURES:  # e.g. the provider's app is gone for good
+            self._fatal_start(m, now, repr(error)[:1500], at_once=error.pool_fatal)
+        elif not m.joined and is_spec_rejected(repr(error)):
+            self._fatal_start(m, now, repr(error)[:1500], at_once="sampler_spec_rejected")
+        elif not m.joined and is_fatal_start(repr(error)):
             self._fatal_start(m, now, repr(error)[:1500])
         if is_config_error(error):  # deterministic (setup, image, spec): keep the node, halt until pool-retry
             self._event("start_failed", ticket=m.ticket, shard=m.shard, error=repr(error)[:300], kept=True)
@@ -2943,10 +3126,12 @@ class IslandPool(PoolMoves):
                 self.next_shard = number
         else:
             self._skip_ended_shards()
+            if self._past_shard_limit():
+                self._reclaim_shards()
         if why is not None:
             pass
-        elif self.control is None and self.config.shard_limit is not None and self.next_shard >= self.config.shard_limit:
-            why = (f"shard {self.config.shard_base}-{self.next_shard} is past shard_limit "
+        elif self.control is None and self._past_shard_limit():
+            why = (f"shard {self.config.shard_base}-{self._own_shard_number()} is past shard_limit "
                    f"{self.config.shard_limit}")
         elif len(self.counted()) >= self.config.target:
             why = f"the pool already has {len(self.counted())} member(s) for target {self.config.target}"
@@ -2964,8 +3149,9 @@ class IslandPool(PoolMoves):
             self._drain(extra, f"not adopted: {why}")
             self._save_now()
             return extra
-        shard = f"{self.config.shard_base}-{self.next_shard}"
-        self.next_shard += 1
+        number = self._own_shard_number()
+        shard = f"{self.config.shard_base}-{number}"
+        self._own_shard_taken(number)
         self._reserved_shard = None
         member = Member(account, ticket, shard, created=now, data_slot=slot)
         self.members.append(member)
@@ -3084,6 +3270,7 @@ class IslandPool(PoolMoves):
                 "members": [asdict(m) for m in self.members], "pending": list(self.pending),
                 "breaker": asdict(self.breaker), "budget": asdict(self.budget),
                 **({"retired_shards": list(self.retired_shards)} if self.retired_shards else {}),
+                **({"free_shards": list(self.free_shards)} if self.free_shards else {}),
                 **({"removing": True} if self.removing else {}),
                 **({"roll_tickets": list(self.roll_tickets)} if self.roll_tickets else {}),
                 **({"owner": dict(self.owner)} if self.owner is not None else {}), **self.moves_doc()}
@@ -3129,6 +3316,7 @@ class IslandPool(PoolMoves):
         pool.scale_seq = int(doc.get("scale_seq", 0))
         pool.shrink = int(doc.get("shrink", 0))
         pool.retired_shards = list(doc.get("retired_shards") or [])
+        pool.free_shards = sorted({int(n) for n in doc.get("free_shards") or []})
         pool.removing = bool(doc.get("removing"))  # a restart mid-removal still waits for the leaves
         pool.roll_tickets = list(doc.get("roll_tickets") or [])
         if pool.owner is None and isinstance(doc.get("owner"), dict):

@@ -28,6 +28,8 @@ GRPO_SPEC = Path(__file__).resolve().parents[1] / "examples/k31/algorithm-spec.a
 GRPO_SPEC_AGE12 = GRPO_SPEC.with_name("algorithm-spec.async-age12.json")  # max_policy_staleness 12
 # the summary-turn keys of CompactionConfig (accepted once the config has them)
 AGENTIC = {"turn_max_tokens": 4096, "max_response_len": 1 << 20}
+# an agentic section goes with the agentic prompt format (the sampler's static check, also in pool --dry-run)
+AGENTIC_PROMPTS = {**SPEC["prompts"], "format": "agentic"}
 
 
 def _spec(section, *, max_model_len=None, **agentic):
@@ -387,7 +389,8 @@ def _dry(tmp_path, capsys, spec_doc):
 
 
 def test_the_pool_dry_run_shows_the_compaction(tmp_path, capsys):
-    doc = {**SPEC, "agentic": {**AGENTIC, "compaction": {"context_budget": 32768, "keep_recent_steps": 1}}}
+    doc = {**SPEC, "prompts": AGENTIC_PROMPTS,
+           "agentic": {**AGENTIC, "compaction": {"context_budget": 32768, "keep_recent_steps": 1}}}
     rc, out = _dry(tmp_path, capsys, doc)
     assert rc == 0, out
     assert ("agentic.compaction: on: context_budget 32768, t_comp 10240 (compacts once fewer than 10240 tokens "
@@ -408,15 +411,16 @@ def test_the_pool_dry_run_refuses_a_bad_compaction(tmp_path, capsys, section, ag
     engine = SPEC["engine"]
     if "max_model_len" in agentic:
         engine = {**engine, "kwargs": {"max_model_len": agentic.pop("max_model_len")}}
-    rc, out = _dry(tmp_path, capsys, {**SPEC, "engine": engine,
+    rc, out = _dry(tmp_path, capsys, {**SPEC, "engine": engine, "prompts": AGENTIC_PROMPTS,
                                       "agentic": {**AGENTIC, **agentic, "compaction": section}})
     assert rc == 1
     assert any(line.startswith("problem: agentic.") and match in line for line in out.splitlines()), out
 
 
 def test_the_pool_dry_run_output_is_unchanged_without_the_section(tmp_path, capsys):
-    rc, plain = _dry(tmp_path, capsys, {**SPEC, "agentic": dict(AGENTIC)})
-    rc_null, null = _dry(tmp_path, capsys, {**SPEC, "agentic": {**AGENTIC, "compaction": None}})
+    rc, plain = _dry(tmp_path, capsys, {**SPEC, "prompts": AGENTIC_PROMPTS, "agentic": dict(AGENTIC)})
+    rc_null, null = _dry(tmp_path, capsys, {**SPEC, "prompts": AGENTIC_PROMPTS,
+                                            "agentic": {**AGENTIC, "compaction": None}})
     assert rc == rc_null and plain == null
     assert "compaction" not in plain
     rc, no_agentic = _dry(tmp_path, capsys, SPEC)

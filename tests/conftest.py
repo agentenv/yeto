@@ -239,6 +239,13 @@ def _no_teardown_diagnostics(monkeypatch):
 
 
 @_pytest.fixture(autouse=True)
+def _no_modal_volume_listing(monkeypatch):
+    """pool --dry-run lists an agentic Modal pool's volume (modal_provider.task_dir_report);
+    unit tests pass a fake reader instead of calling Modal."""
+    monkeypatch.setenv("YETO_MODAL_VOLUME_CHECK", "0")
+
+
+@_pytest.fixture(autouse=True)
 def _no_real_nebius_sg_cleanup(request, monkeypatch):
     """`yeto down` of a Nebius run deletes the run's leaked security groups through
     the real Nebius API; unit tests must never reach the cloud. Tests of the cleanup

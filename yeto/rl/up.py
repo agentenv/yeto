@@ -2820,7 +2820,14 @@ class Run:
         trainer waits for samples that never come. A pool with live members is left as
         it is (the stop has not finished), and so is one that finished its run, and (a
         fleet) one whose island an earlier trip of its own stopped."""
-        if not pool.stopped or getattr(pool, "finished", None):
+        if getattr(pool, "finished", None):
+            return
+        from yeto.launch.pool.island_pool import shard_room_refusal  # noqa: PLC0415
+
+        exhausted = shard_room_refusal(pool) if hasattr(pool, "reclaimable_shards") else None
+        if exhausted:
+            raise RunUpRefused(f"pool {name}: {exhausted}")
+        if not pool.stopped:
             return
         if self.fleet_plan() is not None:
             refused = self.fleet_rt().pool_restart_refusal(name)
@@ -4605,12 +4612,31 @@ class Run:
             self.down()
             return True
         if not self.state.get("finished_banner"):
-            _log(f"trainer finished (SUCCEEDED); {self.pools_phrase()} and the sandboxes still bill. "
-                 "Release them with: yeto run down --config <run.json> "
-                 "(or set budget.release_nc_on_finish: true)")
+            _log(f"trainer finished (SUCCEEDED); {self.finished_billing_phrase()}")
             self.state["finished_banner"] = _now()
             self.save()
         return False
+
+    def finished_billing_phrase(self) -> str:
+        """What still bills once the trainer finished, as the pool states say it now: the
+        machines billed (granted, not gone), those ordered and not billed yet, or none
+        (every member gone: the banner says so instead of a release call to action)."""
+        members = self.pool_members()
+        release = ("Release them with: yeto run down --config <run.json> "
+                   "(or set budget.release_nc_on_finish: true)")
+        if members is None:
+            return f"{self.pools_phrase()} and the sandboxes may still bill (no pool state readable). {release}"
+        live = [m for m in members if m.get("state") != "gone"]
+        billed = [m for m in live if m.get("granted") is not None]
+        waiting = len(live) - len(billed)
+        if not live:
+            return (f"no machine of {self.pools_phrase()} bills (every member has ended); `yeto run down "
+                    "--config <run.json>` still stops the pools and sweeps the sandboxes they left")
+        parts = [f"{len(billed)} machine(s) of {self.pools_phrase()} still bill"] if billed else \
+            [f"no machine of {self.pools_phrase()} bills yet"]
+        if waiting:
+            parts.append(f"{waiting} ordered and not billed yet")
+        return f"{', '.join(parts)}, and so may the sandboxes. {release}"
 
     def watch_nc_after_breach(self, why: str, poll_s: float = 60.0) -> None:
         """After a budget / wall-clock breach that stopped the trainer only, the NC pool
