@@ -1402,6 +1402,9 @@ class Run:
         if self.envs:
             ok &= self._cmd(self.yeto("sandbox", "status", "--envs", self.envs, "--store", self.cfg["store"]),
                             log="preflight.log") == 0
+        for problem in self.agentenv_ready_problems():
+            _log(f"preflight: {problem}")
+            ok = False
         if self.trainer_restart():
             _log("preflight: an earlier trainer launch of this run exists: a start from the base would hit "
                  "the rounds its ledger recorded on the island volume (LedgerError); the trainer starts "
@@ -3541,6 +3544,58 @@ class Run:
             elif a.startswith(name + "="):
                 value = a.split("=", 1)[1]
         return value
+
+    def agentenv_ready_problems(self) -> list[str]:
+        """The AgentENV gateways of the pools' sampler specs (``agentic.envs.agentenv_gateways``)
+        whose readiness manifest has no ready task: the samplers would load their engines and
+        never claim a task (the sandbox gate dispatches only ready tasks), and run up's
+        first-group wait would end it much later with a misleading reason. Read from the
+        store the gate reads (the spec's ``sandbox_store``, else the run store), one line per
+        gateway naming it and the manifest. A spec without gateways adds nothing."""
+        from yeto.sandbox import agentenv_ops  # noqa: PLC0415
+        from yeto.sandbox.cli import _gateway_objects  # noqa: PLC0415
+        from yeto.sandbox.envs import load_envs  # noqa: PLC0415
+        from yeto.sandbox.gate import spec_sandbox_store  # noqa: PLC0415
+
+        problems: list[str] = []
+        seen: set[tuple[str, str]] = set()
+        for ref in self.pools:
+            try:
+                spec_path = (ref.load() or {}).get("spec")
+                path = os.path.expanduser(str(spec_path)) if spec_path else None
+                spec = json.loads(Path(path).read_text()) if path else None
+            except (OSError, ValueError, TypeError):
+                continue  # the pool's own dry run reports an unreadable spec
+            envs = (spec.get("agentic") or {}).get("envs") if isinstance(spec, dict) and isinstance(
+                spec.get("agentic"), dict) else None
+            if not isinstance(envs, dict) or not envs.get("agentenv_gateways"):
+                continue
+            try:
+                cfg = load_envs(path)
+                store = spec_sandbox_store(spec) or str(self.cfg["store"])
+            except Exception as error:  # noqa: BLE001 - EnvsError / ValueError: named, refused
+                problems.append(f"the sampler spec {spec_path}: agentic.envs: {error}")
+                continue
+            manifest = f"{store.rstrip('/')}/{cfg.ready_key}"
+            for gateway in cfg.gateways:
+                if (gateway.name, store) in seen:
+                    continue
+                seen.add((gateway.name, store))
+                try:
+                    report = agentenv_ops.status_gateway(cfg, gateway, _gateway_objects(store))
+                except Exception as error:  # noqa: BLE001 - an unreadable manifest is refused too
+                    problems.append(f"AgentENV gateway {gateway.name}: the readiness manifest {manifest} could not "
+                                    f"be read ({type(error).__name__}: {error})")
+                    continue
+                counts = report.get("counts") or {}
+                if int(counts.get("ready") or 0) == 0:
+                    problems.append(
+                        f"AgentENV gateway {gateway.name}: 0 of {report.get('total', 0)} tasks ready in the "
+                        f"readiness manifest {manifest} (unqualified {counts.get('unqualified', 0)}, undetermined "
+                        f"{counts.get('undetermined', 0)}, unprocessed {counts.get('unprocessed', 0)}): the samplers "
+                        f"would never claim a task. Run yeto sandbox prepare / validate --gateway {gateway.name} "
+                        f"--store {store} first (yeto sandbox status --gateway {gateway.name} shows why)")
+        return problems
 
     def rollout_fields_problem(self, pool: int = 0) -> str | None:
         """A trainer with ``--rl-loss score_centering`` trains on the rollout top-K
