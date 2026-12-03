@@ -138,3 +138,41 @@ def test_run_up_sandbox_provider_agentenv_skips_the_docker_host(tmp_path):
 def test_run_up_sandbox_provider_refusals(tmp_path, sandbox, match):
     with pytest.raises(ValueError, match=match):
         up.load_config(_run_cfg(tmp_path, sandbox))
+
+
+def _gateway_run(tmp_path, *, gateways=True):
+    store = tmp_path / "store"
+    store.mkdir()
+    envs = {"run": "r", "ready_key": "sandbox/ready.json"}
+    if gateways:
+        envs["agentenv_gateways"] = [{"name": "boat01", "api_url": "https://gw.example.org",
+                                      "api_key_env": "AGENTENV_API_KEY", "max_sandboxes": 4}]
+    spec = tmp_path / "spec.json"
+    spec.write_text(json.dumps({"agentic": {"envs": envs}}))
+    (tmp_path / "p.json").write_text(json.dumps({"spec": str(spec)}))
+    cfg = {"run": "r", "store": str(store), "trainer": {"argv": []},
+           "pool": {"config": str(tmp_path / "p.json")}, "sandbox": {"provider": "agentenv"}}
+    path = tmp_path / "run.json"
+    path.write_text(json.dumps(cfg))
+    return up.Run(up.load_config(str(path)), state_root=tmp_path / "state"), store
+
+
+def test_run_up_preflight_refuses_a_gateway_with_no_ready_task(tmp_path):
+    """Task 11.12: an empty (or missing) readiness manifest fails the preflight, dry run
+    included, naming the gateway and the manifest's store path."""
+    run, store = _gateway_run(tmp_path)
+    (problem,) = run.agentenv_ready_problems()
+    assert problem.startswith("AgentENV gateway boat01: 0 of 0 tasks ready in the readiness manifest "
+                              f"{store}/sandbox/ready.json")
+    assert "yeto sandbox prepare / validate --gateway boat01" in problem
+
+
+def test_run_up_preflight_passes_a_gateway_with_a_ready_task_and_a_spec_without_gateways(tmp_path, monkeypatch):
+    from yeto.sandbox import agentenv_ops
+
+    run, _store = _gateway_run(tmp_path)
+    monkeypatch.setattr(agentenv_ops, "status_gateway", lambda cfg, gw, objects, **kw: {
+        "total": 8, "counts": {"ready": 8, "unqualified": 0, "undetermined": 0, "unprocessed": 0}})
+    assert run.agentenv_ready_problems() == []
+    plain, _ = _gateway_run(tmp_path / "plain", gateways=False) if (tmp_path / "plain").mkdir() is None else None
+    assert plain.agentenv_ready_problems() == []
