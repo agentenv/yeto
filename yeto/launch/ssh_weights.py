@@ -23,7 +23,9 @@ the decoder layers and all small files (``weights_sync.select_shards``);
 trainer-only island (``--rl-sample-role trainer``) with ``--pipeline-parallel``
 > 1, else ``all``. The stage of a GPU follows Miles' placement: the trainer's
 ranks are the island's GPUs ordered by node IP (``miles.ray.placement_group.
-sort_key``, the Ray node IP being the node's rendezvous address), then GPU id;
+sort_key``, the Ray node IP being the node's rendezvous address), then GPU id,
+except that the head node (the first address, where ``ray start --head`` runs)
+comes first on several nodes (yeto's head pin, ``multinode.trainer_node_order``);
 Megatron's rank order ``tp-cp-ep-dp-pp`` makes the pipeline stage the outermost
 dimension, so stage ``s`` holds ranks ``[s*W/PP, (s+1)*W/PP)``. The uneven
 split comes from ``--decoder-first/last-pipeline-num-layers`` in
@@ -50,6 +52,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ..rl.engine.multinode import trainer_node_order
 from . import weights_sync
 
 TOOL = Path(weights_sync.__file__)
@@ -88,16 +91,6 @@ class WeightsPlan:
 
 
 # ---------------------------------------------------------------- stages of each node
-def miles_sort_key(address: str) -> list[int]:
-    """Miles' placement order of a Ray node IP (``placement_group.sort_key``): the
-    dotted IPv4 numbers, else the characters (no DNS lookup: a rendezvous address
-    is an IP)."""
-    try:
-        return list(map(int, address.split(".")))
-    except ValueError:
-        return [ord(c) for c in address]
-
-
 def node_stages(addresses: Sequence[str], cards_per_node: int, pipeline_parallel: int) -> list[tuple[int, ...]]:
     """The pipeline stages each node (in ``addresses`` order) runs, when the
     trainer has every GPU of the island (module doc)."""
@@ -106,7 +99,7 @@ def node_stages(addresses: Sequence[str], cards_per_node: int, pipeline_parallel
     if pp < 1 or world % pp:
         raise WeightsSyncError(f"{world} GPUs do not split into {pp} pipeline stages")
     per_stage = world // pp
-    order = sorted(range(len(addresses)), key=lambda i: (miles_sort_key(addresses[i]), i))
+    order = trainer_node_order(addresses)
     out: list[tuple[int, ...]] = [()] * len(addresses)
     for position, index in enumerate(order):
         ranks = range(position * cards, (position + 1) * cards)

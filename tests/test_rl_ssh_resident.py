@@ -700,13 +700,20 @@ def test_rank_layout_of_6x8_pp3_puts_stage_s_on_nodes_2s_and_2s_plus_1():
     assert [n["global_ranks"] for n in layout["nodes"]] == [f"{8 * i}-{8 * i + 7}" for i in range(6)]
 
 
-def test_rank_layout_follows_the_node_ip_order_of_the_trainer():
+def test_rank_layout_puts_the_head_first_then_follows_the_node_ip_order():
     nodes = [b300(i, address=a) for i, a in enumerate(["198.51.100.9", "198.51.100.10", "198.51.100.2"])]
     s = SshTrainerSpec(nodes=tuple(nodes), run_id="r", workdir="/w", run_script="x")
     layout = rank_layout(s, tensor_parallel=8, pipeline_parallel=3)
-    assert [n["trainer_position"] for n in layout["nodes"]] == [1, 2, 0]  # numeric, not string order
-    assert layout["pp_stage_nodes"] == {"0": ["b300-2"], "1": ["b300-0"], "2": ["b300-1"]}
-    assert "orders nodes by IP" in layout["warnings"][0]
+    # the head (b300-0) is logical node 0 although its IP is not the lowest; the
+    # others go by IP as numbers (2 < 10), not as strings
+    assert [n["trainer_position"] for n in layout["nodes"]] == [0, 2, 1]
+    assert layout["pp_stage_nodes"] == {"0": ["b300-0"], "1": ["b300-2"], "2": ["b300-1"]}
+    assert "puts the head (the first inventory node) first" in layout["warnings"][0]
+    # the head with the largest IP and the others in IP order: no warning
+    nodes = [b300(i, address=a) for i, a in enumerate(["198.51.100.9", "198.51.100.2", "198.51.100.3"])]
+    layout = rank_layout(SshTrainerSpec(nodes=tuple(nodes), run_id="r", workdir="/w", run_script="x"),
+                         tensor_parallel=8, pipeline_parallel=3)
+    assert [n["trainer_position"] for n in layout["nodes"]] == [0, 1, 2] and not layout["warnings"]
 
 
 def test_dry_run_record_prints_each_node_docker_run_without_secret_values(tmp_path):

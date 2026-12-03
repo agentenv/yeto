@@ -84,6 +84,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..config_errors import CONFIG_ERROR_EXIT, CONFIG_ERROR_MARKER, ISLAND_STOP_EXIT, ISLAND_STOP_MARKER
 from ..hw import node_health
+from ..rl.engine.multinode import trainer_node_order
 from . import island_lifecycle
 from .ssh_trainer_island import (
     KILL_GRACE_S,
@@ -1547,26 +1548,19 @@ class SshIslandOps:
 
 
 # ---------------------------------------------------------------------------- dry run
-def _miles_sort_key(address: str) -> tuple[int, list[int]]:
-    """Miles' placement order of a node (``miles.ray.placement_group.sort_key``): its
-    IPv4 address numerically, else the characters of the name."""
-    try:
-        return 0, [int(p) for p in str(address).split(".")]
-    except ValueError:
-        return 1, [ord(c) for c in str(address)]
-
-
 def rank_layout(spec: SshTrainerSpec, *, tensor_parallel: int, pipeline_parallel: int,
                 context_parallel: int = 1) -> dict[str, Any]:
-    """Which training ranks each node holds. Miles orders the trainer's GPUs by node IP
-    (then GPU id), and Megatron puts PP outermost (``tp-cp-ep-dp-pp``), so PP stage
+    """Which training ranks each node holds. The trainer's placement group puts the head
+    node (the first inventory node) first, then the other nodes by IP, then GPU id
+    (``multinode.trainer_node_order``: Miles' ``sort_key`` under yeto's head pin), and
+    Megatron puts PP outermost (``tp-cp-ep-dp-pp``), so PP stage
     ``s`` holds global ranks ``[s * W/PP, (s + 1) * W/PP)``."""
     addresses = spec.addresses()
     gpus = spec.nodes[0].cards_per_node
     world = gpus * len(spec.nodes)
     pp = max(1, int(pipeline_parallel))
     per_stage = world // pp if world % pp == 0 else None
-    order = sorted(range(len(spec.nodes)), key=lambda i: (_miles_sort_key(addresses[i]), i))
+    order = trainer_node_order(addresses)
     position = {node: pos for pos, node in enumerate(order)}
     nodes, stages = [], {}
     for rank, node in enumerate(spec.nodes):
@@ -1584,11 +1578,12 @@ def rank_layout(spec: SshTrainerSpec, *, tensor_parallel: int, pipeline_parallel
     elif per_stage % gpus and gpus % per_stage:
         warnings.append(f"a pipeline stage of {per_stage} GPUs does not align with {gpus}-GPU nodes")
     if order != list(range(len(spec.nodes))):
-        warnings.append("the trainer orders nodes by IP, not by inventory order: node_rank "
-                        f"{order} hold trainer positions 0..{len(order) - 1}; list the inventory in IP "
-                        "order to make PP stage s the nodes listed at 2s and 2s+1")
+        warnings.append("the trainer puts the head (the first inventory node) first and orders the other "
+                        f"nodes by IP, not by inventory order: node_rank {order} hold trainer positions "
+                        f"0..{len(order) - 1}; list the nodes after the head in IP order to make the trainer "
+                        "follow the inventory order")
     return {"world": world, "tensor_parallel": int(tensor_parallel), "context_parallel": int(context_parallel),
-            "pipeline_parallel": pp, "rank_order": "node IP, then GPU id (Miles placement group)",
+            "pipeline_parallel": pp, "rank_order": "head node first, then node IP, then GPU id (Miles placement group, head pin)",
             "nodes": nodes, "pp_stage_nodes": {s: [spec.nodes[r].name for r in v] for s, v in stages.items()},
             "warnings": warnings}
 

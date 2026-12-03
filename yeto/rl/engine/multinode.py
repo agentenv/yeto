@@ -562,6 +562,30 @@ def head_first_sort_key(head_ip: Any, base_key: Any) -> Any:
     return key
 
 
+def node_address_key(address: Any) -> list[int]:
+    """The fork's ``sort_key`` order of one node address (``miles.ray.placement_group.
+    sort_key``): the dotted IPv4 numbers, else the characters (no DNS lookup: a
+    rendezvous address is an IP)."""
+    try:
+        return [int(part) for part in str(address).split(".")]
+    except ValueError:
+        return [ord(c) for c in str(address)]
+
+
+def trainer_node_order(addresses: Sequence[Any]) -> list[int]:
+    """Indices of ``addresses`` (rank order, ``SKYPILOT_NODE_IPS``) in the order the
+    trainer's placement group lays the nodes out, i.e. which node holds trainer
+    positions ``[p*G, (p+1)*G)`` at position ``p``. One rule with
+    :func:`head_first_sort_key` over the fork's ``sort_key``: on several nodes the
+    head (``addresses[0]``: ``MASTER_ADDR``, ``ray start --head``) comes first, then
+    the other nodes by address (:func:`node_address_key`). One node: itself."""
+    if len(addresses) <= 1:
+        return list(range(len(addresses)))
+    head = str(addresses[0])
+    return sorted(range(len(addresses)),
+                  key=lambda i: (0 if str(addresses[i]) == head else 1, node_address_key(addresses[i]), i))
+
+
 def assert_head_block(node_blocks: Sequence[Any], head_node: Any) -> None:
     """Head pin: logical node 0 (block 0 of :func:`assert_node_blocks`) must be
     the Ray head node; anything else is a startup error (fail closed)."""
