@@ -411,7 +411,7 @@ class ProviderKind:
     a trainer launch's backstop cleanup leaves these to the pool;
     ``cleanup_order``: position among the ledger kinds in a cleanup; ``pool_ops``:
     ``(cfg) -> PoolOps`` replacing the SSH node route; ``offline_problems``: ``(cfg) ->
-    [str]`` for ``pool --dry-run``."""
+    [str]`` for ``pool --dry-run``; ``task_dir_report``: its remote task directory check."""
 
     kind: str
     factory: str | Callable[..., Any]
@@ -425,6 +425,9 @@ class ProviderKind:
     pool_ops: str | Callable[..., Any] | None = None
     # ``(cfg) -> [problem]`` checked by ``pool --dry-run`` without an API call
     offline_problems: str | Callable[..., Any] | None = None
+    # ``(cfg, spec) -> (lines, problems, notes)``: ``pool --dry-run``'s read-only check of the
+    # task directories the samplers will see against the prompt rows (None: not checked)
+    task_dir_report: str | Callable[..., Any] | None = None
 
     @property
     def caps(self) -> ProviderCaps:
@@ -513,7 +516,8 @@ register(ProviderKind(
 register(ProviderKind(
     "modal", "yeto.launch.pool.modal_provider:registry_factory",
     pool_ops="yeto.launch.pool.modal_provider:pool_ops",
-    offline_problems="yeto.launch.pool.modal_provider:offline_problems"))
+    offline_problems="yeto.launch.pool.modal_provider:offline_problems",
+    task_dir_report="yeto.launch.pool.modal_provider:task_dir_report"))
 register(ProviderKind(
     "ssh", "yeto.launch.ssh_sampler_pool:registry_factory",
     pool_ops="yeto.launch.ssh_sampler_pool:pool_ops",

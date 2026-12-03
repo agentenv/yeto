@@ -266,6 +266,23 @@ def _record_ledger(fn: str, *args: Any, **kw: Any) -> None:
     record_safely(fn, *args, **kw)
 
 
+class AppVanished(ValueError):
+    """The pool's Modal app is gone and deploying it again did not bring it back: the
+    same on every start (a ``ValueError``: not a transient start error); the pool fails at
+    once with this reason (``pool_fatal``: ``island_pool.AT_ONCE_FAILURES``) instead of
+    retrying a start that cannot work."""
+
+    pool_fatal = "provider_app_gone"
+
+
+def app_not_found(error: BaseException) -> bool:
+    """``error`` says the deployed app (or its function) is not found: ``NotFoundError``
+    "App '<name>' not found" (stopped from outside, deleted)."""
+    text = str(error)
+    return type(error).__name__ == "NotFoundError" and ("App '" in text or "app" in text.lower()) \
+        and "not found" in text.lower()
+
+
 class ModalProvider:
     kind = KIND
     ledger_kind = LEDGER_KIND
@@ -483,7 +500,9 @@ class ModalProvider:
             self._save(rows)
         # pending: billed from its scheduled_at (recorded by status once Modal placed it on a worker)
         _record_ledger("created", LEDGER_KIND, call, FUNCTION, ticket=ticket, run=self.run_id, pool=True,
-                       usd_per_hour=self.price_usd_h, pending=True)
+                       usd_per_hour=self.price_usd_h, pending=True,
+                       **{k: v for k in ("app_name", "app_id")  # the app it runs in (a cleanup keeps that app)
+                          if isinstance(v := getattr(self.client, k, None), str) and v})
         return call
 
     def _app_doc(self) -> dict[str, Any]:
@@ -1015,10 +1034,11 @@ class ModalSdkClient:
         if self._deployed and self.deployed_fingerprint in (None, want):  # None: marked deployed from outside
             return
         app = self.build_app()
-        _record_ledger("intent", "modal_app", self.app_name)
+        _record_ledger("intent", "modal_app", self.app_name, role="rollout", run=self.run_id, pool=True)
         app.deploy(name=self.app_name)
         if getattr(app, "app_id", None):
-            _record_ledger("created", "modal_app", app.app_id, self.app_name, role="rollout", run=self.run_id)
+            _record_ledger("created", "modal_app", app.app_id, self.app_name, role="rollout", run=self.run_id,
+                           pool=True)  # a pool's app: a trainer's cleanup leaves it to the pool
         self._app, self.app_id = app, getattr(app, "app_id", None)
         self._deployed, self.deployed_fingerprint = True, want
 
@@ -1035,8 +1055,30 @@ class ModalSdkClient:
             if wanted is not None and not wanted():
                 raise RuntimeError(f"Modal app {self.app_name}: the island was released during the deploy; "
                                    "no call spawned")
-            fn = self.modal.Function.from_name(self.app_name, FUNCTION)
-            return str(fn.spawn(payload).object_id)
+            try:
+                fn = self.modal.Function.from_name(self.app_name, FUNCTION)
+                return str(fn.spawn(payload).object_id)
+            except Exception as exc:  # noqa: BLE001 - only a vanished app is handled here
+                if not app_not_found(exc):
+                    raise
+            # the app this process deployed is gone (stopped from outside: a cleanup, the
+            # Modal console): deploy it again, once, and spawn into the new deployment
+            print(f"[modal-pool] WARNING: Modal app {self.app_name} not found (stopped from outside this pool); "
+                  "deploying it again", flush=True)
+            if self.app_id:
+                _record_ledger("released", "modal_app", self.app_id, self.app_name)
+            self._deployed, self._app, self.app_id = False, None, None
+            if wanted is not None and not wanted():
+                raise RuntimeError(f"Modal app {self.app_name}: the island was released; nothing deployed again")
+            self._deploy_locked()
+            try:
+                fn = self.modal.Function.from_name(self.app_name, FUNCTION)
+                return str(fn.spawn(payload).object_id)
+            except Exception as exc:  # noqa: BLE001
+                if app_not_found(exc):
+                    raise AppVanished(f"Modal app {self.app_name} is not found again right after its redeploy "
+                                      f"({type(exc).__name__}: {exc}); no sampler can start in it") from exc
+                raise
 
     def status(self, call_id: str) -> str:
         """RUNNING; SUCCEEDED: the body returned and its sampler exited 0; NOT_RUN: its
@@ -1608,6 +1650,168 @@ def offline_problems(cfg: dict[str, Any]) -> list[str]:
     if not sdk_installed():
         problems.append("the 'modal' Python package is not installed")
     return problems
+
+
+VOLUME_CHECK_ENV = "YETO_MODAL_VOLUME_CHECK"  # "0": pool --dry-run does not list the model volume
+VOLUME_CHECK_TIMEOUT_S = 60.0
+
+
+class VolumeReader:
+    """Read-only access to a Modal volume for ``pool --dry-run`` (:func:`task_dir_report`):
+    ``dirs(path)`` names the directories directly under ``path`` and ``read(path)`` the
+    file's bytes (paths relative to the volume root; FileNotFoundError when not there)."""
+
+    def __init__(self, name: str) -> None:
+        import modal  # noqa: PLC0415
+
+        self.volume = modal.Volume.from_name(name)
+
+    @staticmethod
+    def _missing(error: Exception) -> bool:
+        return "NotFound" in type(error).__name__ or isinstance(error, FileNotFoundError)
+
+    def dirs(self, path: str) -> set[str]:
+        try:
+            entries = self.volume.listdir(path or "/", recursive=False)
+        except Exception as error:  # noqa: BLE001 - the SDK's NotFoundError: no such directory
+            if self._missing(error):
+                raise FileNotFoundError(path) from None
+            raise
+        return {str(e.path).rstrip("/").rsplit("/", 1)[-1] for e in entries
+                if "DIR" in str(getattr(e, "type", "")).upper()}
+
+    def read(self, path: str) -> bytes:
+        try:
+            return b"".join(self.volume.read_file(path))
+        except Exception as error:  # noqa: BLE001
+            if self._missing(error):
+                raise FileNotFoundError(path) from None
+            raise
+
+
+def _on_volume(path: str, mount: str) -> str | None:
+    """``path`` relative to the volume mounted at ``mount`` (None: not on it)."""
+    if not (path + "/").startswith(mount + "/"):
+        return None
+    return path[len(mount):].strip("/")
+
+
+def task_dir_report(cfg: dict[str, Any], spec: dict[str, Any], *, reader: Any = None,
+                    environ: dict[str, str] | None = None) -> tuple[list[str], list[str], list[str]]:
+    """``pool --dry-run``'s remote check of an agentic Modal pool: every prompt row's task
+    has its directory under ``provider.tasks_dir`` on the model volume, as the sampler's
+    start check (``engine_sampler_entry.TaskDirCheck``, same task id rules) will see it.
+    The prompt rows come from ``prompts_file`` (uploaded at each start) or the volume's
+    ``prompts.path``. Rows naming a task with no directory: a problem unless
+    ``prompts.missing_tasks`` is ``skip`` (a note; skip leaving no row is a problem).
+    ``reader``: a :class:`VolumeReader` (tests); a volume that cannot be listed is a note
+    (``YETO_MODAL_VOLUME_CHECK=0`` skips the listing)."""
+    from yeto.rl.engine.engine_sampler_entry import MISSING_TASKS_SHOWN, TaskDirCheck  # noqa: PLC0415
+
+    section = {k: v for k, v in (cfg.get("provider") or {}).items() if k != "kind"}
+    prompts = spec.get("prompts") if isinstance(spec.get("prompts"), dict) else {}
+    agentic = spec.get("agentic") if isinstance(spec.get("agentic"), dict) else None
+    if agentic is None or str(prompts.get("format", "text")) != "agentic":
+        return [], [], []
+    mount = str(section.get("model_mount", DEFAULT_MODEL_MOUNT)).rstrip("/")
+    tasks_dir = str(section.get("tasks_dir") or "").rstrip("/")
+    volume = section.get("model_volume")
+    tasks_rel = _on_volume(tasks_dir, mount) if tasks_dir and volume else None
+    if tasks_rel is None:
+        return [], [], []  # agentic_problems names a tasks_dir off the volume
+    env = os.environ if environ is None else environ
+    if reader is None:
+        if str(env.get(VOLUME_CHECK_ENV, "1")).strip() == "0":
+            return [], [], [f"tasks_dir {tasks_dir}: not compared with the prompt rows ({VOLUME_CHECK_ENV}=0)"]
+        if not sdk_installed():
+            return [], [], [f"tasks_dir {tasks_dir}: not compared with the prompt rows (no 'modal' package here)"]
+    where = f"tasks_dir {tasks_dir} on volume {volume}"
+    try:
+        found = _call_bounded(lambda: _task_dir_rows(cfg, prompts, mount, tasks_rel, reader, volume),
+                              VOLUME_CHECK_TIMEOUT_S)
+    except FileNotFoundError as error:
+        return [], [f"{where}: {error.args[0] if error.args else error} is not on the volume"], []
+    except Exception as error:  # noqa: BLE001 - not listed: the operator decides
+        return [], [], [f"{where}: not compared with the prompt rows ({type(error).__name__}: {error})"[:400]]
+    rows, source, has_dir = found
+    defaults = agentic.get("task_defaults") if isinstance(agentic.get("task_defaults"), dict) else {}
+    mode = str(prompts.get("missing_tasks") or "error")
+    check = TaskDirCheck(tasks_dir, mode="skip" if mode == "skip" else "error", defaults=defaults)
+    task_key = str(prompts.get("task_key", "metadata"))
+    try:
+        missing = check.missing(list(enumerate(rows)), task_key, has_dir=has_dir)
+    except Exception as error:  # noqa: BLE001 - an unsafe task id: the sampler refuses it the same way
+        return [], [f"{where}: {source}: {type(error).__name__}: {error}"[:400]], []
+    ids = sorted({task_id for _, task_id in missing})
+    if not missing:
+        named = len({check.task_id(r, task_key) for r in rows if isinstance(r, dict)} - {None})
+        return [f"tasks_dir: {len(rows)} prompt row(s) of {source} name {named} task(s), each with a directory "
+                f"under {where}"], [], []
+    shown = ", ".join(ids[:MISSING_TASKS_SHOWN]) + (" ..." if len(ids) > MISSING_TASKS_SHOWN else "")
+    what = (f"{where}: {len(missing)} of {len(rows)} prompt row(s) of {source} name {len(ids)} task(s) with no "
+            f"directory there: {shown}")
+    if mode == "skip" and len(missing) < len(rows):
+        return [], [], [f"{what}; prompts.missing_tasks skip leaves those rows out"]
+    if mode == "skip":
+        return [], [f"{what}; prompts.missing_tasks skip leaves no row to draw"], []
+    return [], [f"{what}; every sampler would refuse its start: upload those task directories to the volume, "
+                "drop those rows from the prompts file, or (without prompts.dispense) set "
+                "prompts.missing_tasks \"skip\""], []
+
+
+def _call_bounded(call: Any, timeout_s: float) -> Any:
+    """``call()`` in a daemon thread, at most ``timeout_s`` (a Modal call that hangs does not
+    hang the dry run): TimeoutError past it."""
+    box: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            box["value"] = call()
+        except BaseException as error:  # noqa: BLE001 - raised in the caller
+            box["error"] = error
+
+    worker = threading.Thread(target=run, name="modal-volume-check", daemon=True)
+    worker.start()
+    worker.join(timeout_s)
+    if worker.is_alive():
+        raise TimeoutError(f"the volume listing took over {timeout_s:g} s")
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
+
+
+def _task_dir_rows(cfg: dict[str, Any], prompts: dict[str, Any], mount: str, tasks_rel: str, reader: Any,
+                   volume: str) -> tuple[list[Any], str, Any]:
+    """The prompt rows, where they came from, and ``has_dir(task_id)`` over the volume."""
+    reader = reader if reader is not None else VolumeReader(str(volume))
+    if cfg.get("prompts_file"):
+        local = Path(str(cfg["prompts_file"])).expanduser()
+        try:
+            data, source = local.read_bytes(), str(local)
+        except OSError as error:  # prompts_file_report names it
+            raise ValueError(f"prompts_file {local}: {error.strerror or error}") from None
+    else:
+        path = str(prompts.get("path") or "")
+        rel = _on_volume(path.rstrip("/"), mount)
+        if not path or rel is None:
+            raise ValueError(f"prompts.path {path or '(none)'} is not on the volume and no prompts_file is set")
+        data, source = reader.read(rel), path
+    rows = [json.loads(line) for line in data.decode("utf-8").splitlines() if line.strip()]
+    try:
+        listed: dict[str, set[str]] = {tasks_rel: set(reader.dirs(tasks_rel))}
+    except FileNotFoundError:
+        raise FileNotFoundError(f"tasks_dir {mount}/{tasks_rel}") from None
+
+    def has_dir(task_id: str) -> bool:
+        parent, _, name = f"{tasks_rel}/{task_id}".strip("/").rpartition("/")
+        if parent not in listed:
+            try:
+                listed[parent] = set(reader.dirs(parent))
+            except FileNotFoundError:
+                listed[parent] = set()
+        return name in listed[parent]
+
+    return rows, source, has_dir
 
 
 def sweep_problems(cfg: dict[str, Any], section: dict[str, Any],

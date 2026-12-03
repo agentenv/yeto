@@ -537,7 +537,7 @@ def test_a_finished_trainer_names_and_releases_every_pool(tmp_path, monkeypatch,
     run.save = lambda: None
     assert run.on_trainer_finished() is False
     out = capsys.readouterr().out
-    assert "the sampler pools nc (nc), modal (modal) and the sandboxes still bill" in out
+    assert "the sampler pools nc (nc), modal (modal) and the sandboxes may still bill" in out
     run = up.Run(dict(run_cfg, budget={"release_nc_on_finish": True}))
     calls = []
     run._cmd = lambda argv, *, log, timeout=None: calls.append(argv) or 0

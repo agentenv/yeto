@@ -261,6 +261,8 @@ def pool_owned(r: Any) -> bool:
     attrs = getattr(r, "attrs", None) or {}
     if r.kind in POOL_OWNED_KINDS or attrs.get("pool"):
         return True
+    if r.kind == "modal_app" and attrs.get("role") == "rollout":  # a Modal sampler pool's app
+        return True
     return (r.kind == "modal_call" and bool(attrs.get("ticket"))) or (r.kind == "sky_cluster" and "slot" in attrs)
 
 
@@ -311,12 +313,41 @@ def _take_pool_locks(run: str, *, dry_run: bool, log) -> list | None:
     return held
 
 
+def holds_kept_call(app: Any, kept: list[Any]) -> list[Any]:
+    """The kept Modal calls (``kept``: open rows left to their pool) that run in the Modal
+    app ``app``: by the call's ``app_id`` / ``app_name``, or, for a pool call row written
+    before it named its app, by the app's run (``run``) when the app is a pool's (``role``
+    ``rollout``). Stopping such an app would end those calls (a pool's samplers)."""
+    if app.kind != "modal_app":
+        return []
+    attrs = app.attrs or {}
+    out = []
+    for c in kept:
+        if c.kind != "modal_call":
+            continue
+        ca = c.attrs or {}
+        if (ca.get("app_id") and ca.get("app_id") == app.id) or (ca.get("app_name") and ca.get("app_name") == app.name):
+            out.append(c)
+        elif not ca.get("app_id") and not ca.get("app_name") and attrs.get("role") == "rollout" \
+                and attrs.get("run") and attrs.get("run") == ca.get("run"):
+            out.append(c)
+    return out
+
+
 def _cleanup_run(run: str, ledger: ResourceLedger, ops, *, dry_run: bool, log, include_pools: bool) -> bool:
     skipped = [] if include_pools else [r for r in ledger.open_resources() if pool_owned(r)]
     for r in skipped:
         log(f"[cleanup] keep {r.key}: a sampler pool machine (release it with pool-stop or yeto run down, "
             f"or yeto cleanup --run {run} --include-pools)")
-    keys = None if include_pools else tuple(r.key for r in ledger.open_resources() if not pool_owned(r))
+    for r in [] if include_pools else ledger.open_resources():
+        calls = [] if pool_owned(r) else holds_kept_call(r, skipped)
+        if calls:  # stopping the app would end the pool's calls in it
+            skipped.append(r)
+            log(f"[cleanup] keep {r.key}: the Modal app of {len(calls)} kept sampler pool call(s) "
+                f"({', '.join(c.key for c in calls[:4])}); stopping it would end them (pool-stop or yeto run "
+                f"down releases it, or yeto cleanup --run {run} --include-pools)")
+    kept = {r.key for r in skipped}
+    keys = None if include_pools else tuple(r.key for r in ledger.open_resources() if r.key not in kept)
     actions = cleanup(ledger, ops or ProductionCleanupOps(), dry_run=dry_run, keys=keys)
     if not actions:
         log(f"[cleanup] run {run}: every ledger resource is already released")
@@ -325,6 +356,6 @@ def _cleanup_run(run: str, ledger: ResourceLedger, ops, *, dry_run: bool, log, i
             + (f" ({a.detail})" if a.detail else ""))
     remaining = [r for r in ledger.open_resources()
                  if not (r.kind == "modal_app" and r.attrs.get("shared"))
-                 and (include_pools or not pool_owned(r))]
+                 and (include_pools or r.key not in kept)]
     return all(a.ok for a in actions) and (dry_run or not remaining)
 

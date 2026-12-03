@@ -314,7 +314,7 @@ def test_an_engine_sampler_labels_its_incarnation(monkeypatch):
     monkeypatch.setattr(sampler, "label_boat_sandboxes",
                         lambda spec, inc, environ=None: seen.append((spec["sampler_id"], inc)) or [])
     monkeypatch.setattr(entry, "_run", lambda *a, **k: 0)
-    monkeypatch.setattr(entry, "island_config", lambda spec: None)
+    monkeypatch.setattr(entry, "check_spec_static", lambda spec: None)
     monkeypatch.setattr(entry, "apply_rollout_quant", lambda spec: spec)
     entry.run({"sampler_id": "spot-0"}, environ={"YETO_BOAT_RUN_ID": "r1"}, incarnation="abc")
     assert seen == [("spot-0", "abc")]

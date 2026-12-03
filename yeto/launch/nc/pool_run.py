@@ -300,23 +300,30 @@ def check_sampler_spec(cfg: dict[str, Any], pc=None) -> dict[str, Any]:
         apply_rollout_quant,
         build_engine,
         build_reward,
-        island_config,
+        check_spec_static,
     )
     from yeto.rl.engine.rollout_data_path import normalize_spec  # noqa: PLC0415
 
     pc = pc or cli.pool_config(cfg, allowed=None)
-    member = Member(pc.accounts[0], "<ticket>", f"{pc.shard_base}-0",
-                    data_slot=f"0/{pc.data_slots}" if pc.data_slots else None)
+    shards = [f"{pc.shard_base}-{i}" for i in range(pc.target)]
     try:
-        spec = cli.render_spec(cfg, member, [f"{pc.shard_base}-{i}" for i in range(pc.target)])
         from yeto.launch.agentic_setup import strip  # noqa: PLC0415
 
-        # the data path's defaults first, as the sampler applies them at start (syncer:
-        # no round limit, a member store under work_dir)
-        checked = apply_rollout_quant(normalize_spec(strip(spec)))
-        island_config(checked)  # required keys, sampling parameters
-        if not checked.get("event_tape"):  # the sampler refuses it at start (engine_sampler_entry.run)
-            raise ValueError("spec.event_tape is required")
+        spec = checked = None
+        for i in range(max(1, pc.target)):  # each member's own spec: its shard, its data slot
+            member = Member(pc.accounts[i % len(pc.accounts)], "<ticket>", f"{pc.shard_base}-{i}",
+                            data_slot=f"{i}/{pc.data_slots}" if pc.data_slots else None)
+            mine = cli.render_spec(cfg, member, shards)
+            # the data path's defaults first, as the sampler applies them at start (syncer:
+            # no round limit, a member store under work_dir)
+            normalized = apply_rollout_quant(normalize_spec(strip(mine)))
+            try:
+                # every refusal the spec alone decides, the sampler's own start check
+                check_spec_static(normalized)
+            except ValueError as error:
+                raise ValueError(f"member {i} (shard {member.shard}): {error}") from None
+            if spec is None:
+                spec, checked = mine, normalized
         build_engine(checked)  # engine section, server + options dataclasses, rollout_fields (no process)
         build_reward(checked)  # reward_kind and the reward function import
         check_probe_window(checked)  # the post-load probe fits the engine context
@@ -628,6 +635,16 @@ def dry_run(cfg: dict[str, Any], config_path: str) -> int:
                 print(line)
             problems += prompt_problems
             notes += prompt_notes
+            from ..pool import provider as kinds  # noqa: PLC0415
+
+            kind = kinds.registered(provider_kind(cfg))
+            report = kinds.resolve(kind.task_dir_report) if kind is not None and kind.task_dir_report else None
+            if report is not None:  # the prompt rows against the task directories the samplers see
+                task_lines, task_problems, task_notes = report(cfg, spec)
+                for line in task_lines:
+                    print(line)
+                problems += task_problems
+                notes += task_notes
             from yeto.launch.agentic_rows import pool_rows_problems  # noqa: PLC0415
 
             problems += pool_rows_problems(cfg, spec)  # each row's own provider against the pool's
@@ -1181,10 +1198,20 @@ def scale_refusal(cfg: dict[str, Any], doc: dict[str, Any], target: int, retire:
                 return (f"spend ${usd:.2f} + {new} new node hour(s) x ${hour:.2f} > elastic.max_run_spend_usd "
                         f"${float(ecfg.max_run_spend_usd):.2f}")
         next_shard = int(doc.get("next_shard", 0))
-        if pc.shard_limit is not None and next_shard + new > pc.shard_limit:
-            return (f"{new} new node(s) need shards {pc.shard_base}-{next_shard}..{pc.shard_base}-"
-                    f"{next_shard + new - 1}, past shard_limit {pc.shard_limit} (the trainer's "
-                    f"--rl-buffer-shards / the tunnel port range; shard indexes are not reused)")
+        from ..pool.island_pool import reclaimable_numbers  # noqa: PLC0415
+
+        # numbers given back, and those of members that ended before they were ever ready
+        # (the pool reuses one once the run's store shows no group there)
+        back = len(doc.get("free_shards") or []) + len(reclaimable_numbers(
+            pc.shard_base, next_shard, list(doc.get("members") or []), pending=doc.get("pending") or (),
+            retired=doc.get("retired_shards") or (), free=doc.get("free_shards") or ()))
+        if pc.shard_limit is not None and next_shard + new > pc.shard_limit + back:
+            room = max(0, pc.shard_limit - next_shard) + back
+            return (f"{new} new node(s) need {new} shard number(s) and only {room} are left under shard_limit "
+                    f"{pc.shard_limit} (next {pc.shard_base}-{next_shard}, {back} given back or reclaimable; the "
+                    "trainer's --rl-buffer-shards / the tunnel port range; a shard where a sampler joined is not "
+                    "reused): start the run with a new run_prefix, or raise shard_limit with the trainer's "
+                    "buffer shards")
     if retire:
         tickets = {m.get("ticket") for m in counted}
         unknown = [t for t in retire if t not in tickets]

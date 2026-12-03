@@ -167,6 +167,11 @@ class SamplerSpecError(ValueError):
     """The sampler spec file is incomplete or contradicts itself."""
 
 
+# the stderr line of a refused spec (exit 2): a pool fails at the first one instead of
+# ordering another machine for the same spec (yeto.launch.pool.island_pool.SPEC_REJECTED_MARKERS)
+SPEC_REJECTED_MARKER = "[engine-sampler] spec rejected:"
+
+
 def _require(doc: Mapping[str, Any], key: str, where: str = "spec") -> Any:
     if key not in doc:
         raise SamplerSpecError(f"{where}.{key} is required")
@@ -373,8 +378,12 @@ class TaskDirCheck:
         merged = {**self.defaults, **{k: v for k, v in task.items() if v is not None}}
         return merged.get("task_id", merged.get("instance_id"))
 
-    def missing(self, rows: Sequence[tuple[int, Mapping[str, Any]]], task_key: str) -> list[tuple[int, str]]:
-        """``(row number, task id)`` of the rows whose task directory is not there."""
+    def missing(self, rows: Sequence[tuple[int, Mapping[str, Any]]], task_key: str,
+                has_dir: Callable[[str], bool] | None = None) -> list[tuple[int, str]]:
+        """``(row number, task id)`` of the rows whose task directory is not there.
+        ``has_dir(task_id)``: whether the task's directory is under the root somewhere
+        else than this host (``pool --dry-run`` lists a Modal volume's ``tasks_dir``);
+        default: this host's file system."""
         from yeto.rl.agentic import AgentTask  # noqa: PLC0415
         from yeto.rl.agentic.trust import task_dir  # noqa: PLC0415
 
@@ -384,6 +393,10 @@ class TaskDirCheck:
             if not isinstance(task_id, str) or not task_id:
                 continue
             probe = AgentTask(task_id=task_id, agent="probe", provider="probe")  # an unsafe id raises here
+            if has_dir is not None:
+                if not has_dir(task_id):
+                    out.append((index, task_id))
+                continue
             try:
                 task_dir(self.root, probe)  # a task id escaping the root raises TrustViolation
             except FileNotFoundError:
@@ -702,35 +715,65 @@ def chat_renderer(tokenizer_dir: str | Path, *, remote_code: bool = False,
     return render
 
 
-def build_prompts(spec: Mapping[str, Any], environ: Any = None) -> JsonlPrompts:
+def check_prompts_static(spec: Mapping[str, Any]) -> None:
+    """The prompt section's conflicts a sampler refuses at start that need no file, no
+    store and no remote host (:func:`check_spec_static`): the format, a chat format's
+    tokenizer source, the agentic section, the AgentENV gateways' dispenser, the
+    ``prompts.missing_tasks`` mode and what goes with ``prompts.dispense``."""
     prompts = _require(spec, "prompts")
     fmt = str(prompts.get("format", "text"))
     if fmt not in PROMPT_FORMATS:
         raise SamplerSpecError(f"prompts.format {fmt!r} is not one of {PROMPT_FORMATS}")
-    render: Callable[[Any], str] = str
     if fmt == "chat":
         tokenizer = prompts.get("tokenizer") or spec.get("base_dir") \
             or (spec.get("engine") or {}).get("server", {}).get("base_dir")
         if not tokenizer:
             raise SamplerSpecError("prompts.format chat needs prompts.tokenizer or a base_dir")
-        kwargs = prompts.get("chat_template_kwargs") or {}
-        if not isinstance(kwargs, Mapping):
+        if not isinstance(prompts.get("chat_template_kwargs") or {}, Mapping):
             raise SamplerSpecError("prompts.chat_template_kwargs must be an object")
-        render = chat_renderer(tokenizer, remote_code=bool(prompts.get("trust_remote_code", False)),
-                               template_kwargs=kwargs)
     if (fmt == "agentic") != bool(spec.get("agentic")):
         raise SamplerSpecError("prompts.format agentic and the spec's agentic section go together")
-    task_key = str(prompts.get("task_key", "metadata")) if fmt == "agentic" else None
     check_gateway_dispenser(spec)
-    task_check = check_task_dirs(spec, environ)
-    if prompts.get("dispense"):  # Rows from the task dispenser, not a slot
+    mode = str(prompts.get("missing_tasks") or "error")
+    if mode not in MISSING_TASKS:
+        raise SamplerSpecError(f"prompts.missing_tasks {mode!r} is not one of {MISSING_TASKS}")
+    if prompts.get("dispense"):
         if prompts.get("data_slot"):
             raise SamplerSpecError("prompts.dispense and prompts.data_slot exclude each other")
+        if fmt == "agentic" and mode == "skip":
+            # every sampler of a dispenser draws from one plan over the whole file
+            raise SamplerSpecError("prompts.missing_tasks skip does not apply with prompts.dispense: "
+                                   "drop the rows of unstaged tasks from the prompts file instead")
+
+
+def check_spec_static(spec: Mapping[str, Any]) -> EngineSamplerConfig:
+    """Every refusal of the sampler's start that the spec alone decides (no file, no
+    store, no engine, no remote host): the island config (required keys, sampling
+    parameters, the counts), the event tape and the prompt section
+    (:func:`check_prompts_static`). The sampler runs it at start (:func:`run`) and
+    ``pool --dry-run`` on the spec of every member (``yeto.launch.nc.pool_run.check_sampler_spec``),
+    so a conflict found here never reaches a started machine. Returns the island config."""
+    config = island_config(spec)
+    if not spec.get("event_tape"):
+        raise SamplerSpecError("spec.event_tape is required")
+    check_prompts_static(spec)
+    return config
+
+
+def build_prompts(spec: Mapping[str, Any], environ: Any = None) -> JsonlPrompts:
+    check_prompts_static(spec)
+    prompts = spec["prompts"]
+    fmt = str(prompts.get("format", "text"))
+    render: Callable[[Any], str] = str
+    if fmt == "chat":
+        tokenizer = prompts.get("tokenizer") or spec.get("base_dir") \
+            or (spec.get("engine") or {}).get("server", {}).get("base_dir")
+        render = chat_renderer(tokenizer, remote_code=bool(prompts.get("trust_remote_code", False)),
+                               template_kwargs=prompts.get("chat_template_kwargs") or {})
+    task_key = str(prompts.get("task_key", "metadata")) if fmt == "agentic" else None
+    task_check = check_task_dirs(spec, environ)
+    if prompts.get("dispense"):  # Rows from the task dispenser, not a slot
         if task_check is not None:
-            if task_check.mode == "skip":
-                # every sampler of a dispenser draws from one plan over the whole file
-                raise SamplerSpecError("prompts.missing_tasks skip does not apply with prompts.dispense: "
-                                       "drop the rows of unstaged tasks from the prompts file instead")
             path = Path(_require(prompts, "path", "prompts"))
             rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
             task_check.apply(list(enumerate(rows)), task_key, where=str(path))
@@ -981,7 +1024,7 @@ def run(spec: Mapping[str, Any], *, environ: Mapping[str, str] | None = None,
     if stores is None:
         spec = normalize_spec(spec)
     spec = apply_rollout_quant(spec)
-    config = island_config(spec)
+    config = check_spec_static(spec)  # what pool --dry-run also checks, on every member's spec
     _cap, note = backlog_note(spec)
     if note is not None:
         print(f"[engine-sampler] max_backlog_groups {config.max_backlog_groups} ({note})", flush=True)
@@ -1860,7 +1903,7 @@ def main(argv: Sequence[str] | None = None, *, default_data_path: str | None = N
             spec.setdefault("data_path", default_data_path)
         rounds = run(spec, reclaim_deadline=deadline)
     except SamplerSpecError as error:
-        print(f"[engine-sampler] spec rejected: {error}", file=sys.stderr)
+        print(f"{SPEC_REJECTED_MARKER} {error}", file=sys.stderr)
         return 2
     except Exception as error:
         from yeto.rl.agentic import SandboxDependencyError  # noqa: PLC0415
