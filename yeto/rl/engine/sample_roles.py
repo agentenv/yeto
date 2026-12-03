@@ -1560,11 +1560,12 @@ def release_lag(*, num_trainable: int, moe_layers: int, expert_params: int, uplo
 
 
 def _launch_env(args: Any) -> dict[str, str]:
-    """The trainer's environment as the launch sets it: this process's, then
-    ``--island-env``, then ``--modal-env`` (each later one wins)."""
-    from yeto.launch.modal_islands import parse_island_env, parse_modal_env
+    """The trainer's environment as the launch sets it (``launch.island_env_view``, the
+    rule the K3.1 checks read: an ``ssh:`` trainer counts neither this process's
+    environment nor ``--modal-env``)."""
+    from yeto.launch import island_env_view
 
-    return {**os.environ, **parse_island_env(args), **parse_modal_env(getattr(args, "modal_env", None) or [])}
+    return island_env_view(args)
 
 
 def k31_release_lag(args: Any, k31_full: Mapping[str, Any] | None, specs: Any) -> dict[str, Any] | None:

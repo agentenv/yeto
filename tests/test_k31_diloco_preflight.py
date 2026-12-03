@@ -158,6 +158,8 @@ def test_two_8_node_islands_of_256_experts_on_2048_gib_nodes_are_refused(tmp_pat
     the owner nodes the busiest node (6, the last stage) needs about 2.6 TiB."""
     args = _args(tmp_path, num_trainable=256, ep=16, cp=2)
     args.rl_node_inventory_nodes = [_node(f"n{i}", 2048.0) for i in range(16)]
+    # an ssh: trainer gets --island-env, not this shell's environment (launch.island_env_view)
+    args.island_env = [f"YETO_MILES_TRAIN_EXTRA_ARGV={SPLIT_FLAGS}"]
     specs = [SimpleNamespace(cloud="ssh", num_nodes=8, gpus_per_node=8, gpu="B300") for _ in range(2)]
     islands = [{"learner_id": k, "role": "trainer"} for k in range(2)]
     with pytest.raises(PreflightError) as refused:
@@ -176,6 +178,8 @@ def test_the_driver_path_refusal_names_node_0_and_its_extras(tmp_path, monkeypat
     monkeypatch.setenv("YETO_FULL_PARAMETER_OWNER_NODE_SYNC", "0")
     args = _args(tmp_path, num_trainable=128, ep=16, cp=2)
     args.rl_node_inventory_nodes = [_node(f"n{i}", 2048.0) for i in range(8)]
+    # an ssh: trainer gets --island-env, not this shell's environment (launch.island_env_view)
+    args.island_env = [f"YETO_MILES_TRAIN_EXTRA_ARGV={SPLIT_FLAGS}", "YETO_FULL_PARAMETER_OWNER_NODE_SYNC=0"]
     spec = SimpleNamespace(cloud="ssh", num_nodes=8, gpus_per_node=8, gpu="B300")
     with pytest.raises(PreflightError) as refused:
         host_memory_preflight(args, [spec], [{"learner_id": 0, "role": "trainer"}], mode="error", out=io.StringIO())
