@@ -241,9 +241,21 @@ def silence_backstop(ctx: Ctx) -> Iterator[Finding]:
                   suggested={"run.trainer_silence.limit_s": 4 * stall})
 
 
+def idle_stop_s(ctx: Ctx) -> float | None:
+    """When the launcher's idle guard (``launch.idle``) stops a run that gets no progress
+    event: ``warn_s`` + ``stop_after_warn_s`` after its last progress event (or the end of
+    its loading window: ``load_grace_s`` after the start or a loading event, which a progress
+    event closes early); None when the guard is off."""
+    warn, after = ctx.number("launch.idle.warn_s"), ctx.number("launch.idle.stop_after_warn_s")
+    return None if warn is None or after is None else warn + after
+
+
 @rule("D7", "starvation_order")
 def starvation_order(ctx: Ctx) -> Iterator[Finding]:
-    """starvation alert_s < stop_s; which of starvation stop and sample wait fires first."""
+    """starvation alert_s < stop_s; the order in which the stops for "no group arrives" fire:
+    the launcher's idle guard (launch.idle), the run's starvation stop, the trainer's sample
+    wait, each with the time it takes (10.4: the idle guard stopped the run at 30 min while
+    this rule named the 3600 s sample wait as first)."""
     if not ctx.facts.run_up:
         return
     alert, stop = ctx.number("run.starvation.alert_s"), ctx.number("run.starvation.stop_s")
@@ -254,14 +266,33 @@ def starvation_order(ctx: Ctx) -> Iterator[Finding]:
                       items=("run.starvation",), values={"alert_s": alert, "stop_s": stop},
                       suggested={"run.starvation.alert_s": stop / 2})
     wait = ctx.number("trainer.sample_wait.timeout_s")
-    if stop is None or wait is None:
+    idle = idle_stop_s(ctx)
+    stops = [(t, order, text) for t, order, text in (
+        (idle, 0, f"launch.idle {fmt_s(idle) if idle is not None else ''} (the launcher's idle guard: idle_warn after "
+                  f"{fmt_s(ctx.number('launch.idle.warn_s') or 0)} without a progress event, then "
+                  "breaker:launch.idle, exit 9)"),
+        (stop, 1, f"run.starvation.stop_s {fmt_s(stop) if stop is not None else ''} (STOP flag: the run ends "
+                  "cleanly, pools down)"),
+        (wait, 2, f"trainer.sample_wait {fmt_s(wait) if wait is not None else ''} (SampleBufferRolloutError: the "
+                  "trainer exits)"),
+    ) if t is not None]
+    if len(stops) < 2:
         return
-    first = ("the starvation stop (STOP flag: the run ends cleanly, pools down)" if stop < wait else
-             "the trainer's sample wait (SampleBufferRolloutError: the trainer exits)")
+    stops.sort(key=lambda item: (item[0], item[1]))
+    first = stops[0][2]
+    values = {"stop_s": stop, "sample_wait_s": wait, "idle_stop_s": idle}
     yield finding("D7", "info",
-                  f"with no group arriving, {first} fires first: run.starvation.stop_s {fmt_s(stop)}, "
-                  f"trainer.sample_wait {fmt_s(wait)}",
-                  items=("run.starvation", "trainer.sample_wait"), values={"stop_s": stop, "sample_wait_s": wait})
+                  f"with no group arriving, {first} fires first; in order: "
+                  + " < ".join(text.split(" (", 1)[0] for _t, _o, text in stops)
+                  + ("; launch.idle counts from the last progress event, or from the end of its loading window "
+                     f"(launch.idle.load_grace_s {fmt_s(ctx.number('launch.idle.load_grace_s'))} after the start "
+                     "or a loading event)" if idle is not None and ctx.number('launch.idle.load_grace_s') is not None
+                     else "; launch.idle counts from the last progress event, or from the end of its loading "
+                     "window (the recipe's load grace after the start or a loading event)" if idle is not None
+                     else ""),
+                  items=tuple(name for name, t in (("launch.idle", idle), ("run.starvation", stop),
+                                                   ("trainer.sample_wait", wait)) if t is not None),
+                  values={k: v for k, v in values.items() if v is not None})
 
 
 def slot_outage_s(ctx: Ctx, *, setup_retries: int | None = None) -> float | None:

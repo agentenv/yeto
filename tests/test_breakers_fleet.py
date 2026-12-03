@@ -259,7 +259,7 @@ run.release_stall        run    breaker    on   warn    limit_s=null check_s=300
 run.trainer_exit         run    invariant  on   stop    -                                                                                               (cannot disable)
 run.controller_exit      run    invariant  on   stop    -                                                                                               (cannot disable)
 DEPENDENCIES
-  D7   info   island 0 (east-b300): with no group arriving, the trainer's sample wait (SampleBufferRolloutError: the trainer exits) fires first: run.starvation.stop_s 7200 s (2 h), trainer.sample_wait 2400 s (40 min)
+  D7   info   island 0 (east-b300): with no group arriving, launch.idle 1800 s (30 min) (the launcher's idle guard: idle_warn after 900 s (15 min) without a progress event, then breaker:launch.idle, exit 9) fires first; in order: launch.idle 1800 s < trainer.sample_wait 2400 s < run.starvation.stop_s 7200 s; launch.idle counts from the last progress event, or from the end of its loading window (the recipe's load grace after the start or a loading event)
 
 ISLAND 1  west-h100  pools: i1-nc-a
 NAME                     LAYER  KIND       ON   ACTION  EFFECTIVE                                                                                       SOURCE
@@ -273,7 +273,7 @@ run.trainer_exit         run    invariant  on   stop    -                       
 run.controller_exit      run    invariant  on   stop    -                                                                                               (cannot disable)
 DEPENDENCIES
   D4   warn   island 1 (west-h100): trainer.sample_wait 2400 s (40 min) < 7240 s (2.01 h): the longest group takes about 7240 s (2.01 h) (trial wall clock + infra retries + drain cut); a round that sees no new group that long ends the trainer (SampleBufferRolloutError); raise --rl-sample-wait-s
-  D7   info   island 1 (west-h100): with no group arriving, the trainer's sample wait (SampleBufferRolloutError: the trainer exits) fires first: run.starvation.stop_s 7200 s (2 h), trainer.sample_wait 2400 s (40 min)
+  D7   info   island 1 (west-h100): with no group arriving, launch.idle 1800 s (30 min) (the launcher's idle guard: idle_warn after 900 s (15 min) without a progress event, then breaker:launch.idle, exit 9) fires first; in order: launch.idle 1800 s < trainer.sample_wait 2400 s < run.starvation.stop_s 7200 s; launch.idle counts from the last progress event, or from the end of its loading window (the recipe's load grace after the start or a loading event)
 pool / sampler / harness rows show defaults: 2 pools (i0-nc-a, i1-nc-a), pass --pool NAME
 """
 

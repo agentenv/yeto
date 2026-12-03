@@ -2753,7 +2753,7 @@ preflight, `yeto launch --dry-run` and the pool dry run check them all.
 | D4 | sample wait covers the longest group and `outage_tolerance_s` | warn |
 | D5 | launch stall >= sample wait, unless the trainer heartbeats while it waits | warn |
 | D6 | trainer silence >= launch stall; stall off needs silence on | error |
-| D7 | starvation alert < stop | warn |
+| D7 | starvation alert < stop; with no group arriving, the order and times of the stops: `launch.idle` (warn + stop after warn, from the last progress event), `run.starvation.stop_s`, `trainer.sample_wait` | warn; the order: info |
 | D8 | rows x passes cover the trained groups (warn below 10 % margin) | error / warn |
 | D9 | the outage one dispense slot survives | info / warn |
 | D10 | dispense lease > write defer | warn |
