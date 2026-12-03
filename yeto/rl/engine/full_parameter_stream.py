@@ -817,6 +817,14 @@ class FullParameterRoleStream:
     def _recovery_island(self, group, adapter, *, recovering: bool):
         raise ValueError(f"{self.config.role}: peer recovery needs an engine recovery island")
 
+    def _owner_encoded_push(self, candidate: RoleSubmissionCandidate, timings: dict[str, float]) -> Any:
+        """The wire bytes (``EncodedPush``) of ``candidate``'s push, computed
+        where the engine keeps the fragment (Miles: its owner node on a
+        multi-node island), or None to compute the delta here. Must equal
+        what the client encodes from :meth:`delta_parts_from_authoritative`."""
+        del candidate, timings
+        return None
+
     def _stored_fragment_verifier(self, group) -> Any:
         """Verify-ahead: a verifier the fragment sink hands every
         stored broadcast to (``sink.verifier``; it sets the stored fragment's
@@ -2047,11 +2055,13 @@ class FullParameterRoleStream:
         fragment_id = candidate.permit.fragment_id
         timings: dict[str, float] = {}
         started = time.monotonic()
-        parts = timed_parts(self.adapter.delta_parts_from_authoritative(
-            candidate.anchor, candidate.submission_cut, fragment_id, ray_module=self.ray_module,
-            **_local_descriptor_kwargs(candidate),
-        )(), timings, "delta_s")
-        encoded = self.client.encode_push_parts(fragment_id, parts, timings=timings)
+        encoded = self._owner_encoded_push(candidate, timings)
+        if encoded is None:
+            parts = timed_parts(self.adapter.delta_parts_from_authoritative(
+                candidate.anchor, candidate.submission_cut, fragment_id, ray_module=self.ray_module,
+                **_local_descriptor_kwargs(candidate),
+            )(), timings, "delta_s")
+            encoded = self.client.encode_push_parts(fragment_id, parts, timings=timings)
         timings["prepare_s"] = time.monotonic() - started
         return PreparedPush(candidate.submission_cut, candidate.anchor, encoded, timings)
 
@@ -2077,13 +2087,21 @@ class FullParameterRoleStream:
         # Split this push's time (the parts are yielded unchanged).
         timings: dict[str, float] = {}
         started = time.monotonic()
-        parts = timed_parts(self.adapter.delta_parts_from_authoritative(
-            candidate.anchor,
-            candidate.submission_cut,
-            fragment_id,
-            ray_module=self.ray_module,
-            **_local_descriptor_kwargs(candidate),
-        )(), timings, "delta_s")
+        extra: dict[str, Any] = {} if candidate.expert_tags is None else {"expert_tags": candidate.expert_tags}
+        if getattr(self.client, "push_timings_supported", False):
+            extra["timings"] = timings
+        encoded = None if self.error_feedback is not None else self._owner_encoded_push(candidate, timings)
+        if encoded is not None:
+            parts = ()
+            extra["encoded"] = encoded
+        else:
+            parts = timed_parts(self.adapter.delta_parts_from_authoritative(
+                candidate.anchor,
+                candidate.submission_cut,
+                fragment_id,
+                ray_module=self.ray_module,
+                **_local_descriptor_kwargs(candidate),
+            )(), timings, "delta_s")
         if self.error_feedback is not None:
             parts = timed_parts(self.error_feedback.parts(
                 fragment_id,
@@ -2093,9 +2111,6 @@ class FullParameterRoleStream:
                 parts,
                 self.client.push_segments(fragment_id),
             ), timings, "feedback_incl_s")
-        extra: dict[str, Any] = {} if candidate.expert_tags is None else {"expert_tags": candidate.expert_tags}
-        if getattr(self.client, "push_timings_supported", False):
-            extra["timings"] = timings
         try:
             queued = self.client.push_fragment_parts(
                 fragment_id,

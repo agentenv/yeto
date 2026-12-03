@@ -192,6 +192,13 @@ class ShardedSyncerClient:
     def encode_push_parts(self, fragment_id: int, *args, **kwargs):
         return self._owner(fragment_id).encode_push_parts(fragment_id, *args, **kwargs)
 
+    def push_codec(self, fragment_id: int):
+        return self._owner(fragment_id).push_codec(fragment_id)
+
+    @property
+    def push_codec_deterministic(self) -> bool:
+        return all(client.push_codec_deterministic for client in self.shards)
+
     def push_fragment_parts(self, fragment_id: int, *args, **kwargs) -> bool:
         return self._owner(fragment_id).push_fragment_parts(fragment_id, *args, **kwargs)
 

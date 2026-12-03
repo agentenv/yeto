@@ -1284,6 +1284,63 @@ class EncodedPush:
     parts: tuple[bytes, ...]
 
 
+@dataclass(frozen=True)
+class PushCodec:
+    """The f32-delta-to-wire encoding of one PUSH_FRAGMENT (``SyncerClient.push_codec``).
+
+    Plain data, so another process (a Ray task on the node that holds the
+    fragment) encodes exactly what the client would: ``SyncerClient`` encodes
+    every push through this class. ``rng``: the stochastic int4 generator, only
+    on the client (a codec without it is deterministic)."""
+
+    push_base: int
+    dtype: int
+    numel: int
+    segments: tuple[int, ...] | None
+    i8_block: int
+    i4_block: int
+
+    def wire_parts(
+        self, tensor_parts: Iterable[bytes | bytearray | memoryview], rng: Any = None
+    ) -> tuple[int, Iterable[bytes | bytearray | memoryview]]:
+        """The wire size and wire parts of one fragment's f32 deltas."""
+        numel = self.numel
+        segments = None if self.segments is None else list(self.segments)
+        if self.push_base == DTYPE_Q4:
+            expected = _q4_nbytes(numel)
+        elif self.push_base == DTYPE_F32_PUSH_I8:
+            expected = i8_nbytes(numel, self.i8_block, segments)
+            tensor_parts = _f32_parts_to_i8(tensor_parts, self.i8_block, segments)
+        elif self.push_base == DTYPE_F32_PUSH_Q4:
+            expected = _q4_nbytes(numel, segments)
+            tensor_parts = _f32_parts_to_q4(tensor_parts, segments)
+        elif self.push_base == DTYPE_F32_PUSH_I4:
+            expected = i4_nbytes(numel, self.i4_block, segments)
+            tensor_parts = _f32_parts_to_i4(tensor_parts, self.i4_block, rng, segments)
+        else:
+            expected = _tensor_nbytes(push_wire_dtype(self.dtype), numel)
+        if self.push_base == DTYPE_F32_PUSH_BF16:
+            tensor_parts = _f32_parts_to_bf16(tensor_parts)
+        return expected, tensor_parts
+
+    def encode(
+        self,
+        fragment_id: int,
+        tensor_parts: Iterable[bytes | bytearray | memoryview],
+        *,
+        rng: Any = None,
+        timings: dict[str, float] | None = None,
+    ) -> EncodedPush:
+        """Encode the f32 deltas to wire parts now (fresh ``bytes``)."""
+        expected, parts = self.wire_parts(tensor_parts, rng)
+        if timings is not None:
+            parts = timed_parts(parts, timings, "produce_s")
+        materialized = tuple(bytes(part) if not isinstance(part, bytes) else part for part in parts)
+        if sum(len(part) for part in materialized) != expected:
+            raise ValueError(f"PUSH_FRAGMENT fragment {fragment_id} encoded to the wrong size")
+        return EncodedPush(fragment_id, self.push_base, expected, materialized)
+
+
 def timed_parts(parts: Iterable[Any], timings: dict[str, float], key: str) -> Iterator[Any]:
     """Yield ``parts`` unchanged; add the seconds spent producing each one
     (inside the upstream iterator) to ``timings[key]``."""
@@ -2085,28 +2142,30 @@ class SyncerClient:
         finally:
             timings["push_s"] = timings.get("push_s", 0.0) + time.monotonic() - started
 
+    def push_codec(self, fragment_id: int) -> PushCodec:
+        """The encoding of this fragment's pushes (without the stochastic
+        int4 generator, which only :meth:`push_fragment_parts` uses)."""
+        segments = self.push_segments(fragment_id)
+        return PushCodec(
+            push_base=self._push_base,
+            dtype=self.dtype,
+            numel=self.layout.fragments[fragment_id].numel,
+            segments=None if segments is None else tuple(segments),
+            i8_block=self.push_i8_block,
+            i4_block=self.push_i4_block,
+        )
+
+    @property
+    def push_codec_deterministic(self) -> bool:
+        """Whether :meth:`push_codec` alone reproduces this client's push bytes
+        (no stochastic int4 rounding)."""
+        return self._push_i4_rng is None or self._push_base != DTYPE_F32_PUSH_I4
+
     def _push_wire_parts(
         self, fragment_id: int, tensor_parts: Iterable[bytes | bytearray | memoryview]
     ) -> tuple[int, Iterable[bytes | bytearray | memoryview]]:
         """The wire size and wire parts of one PUSH_FRAGMENT's f32 deltas."""
-        numel = self.layout.fragments[fragment_id].numel
-        segments = self.push_segments(fragment_id)
-        if self._push_base == DTYPE_Q4:
-            expected = _q4_nbytes(numel)
-        elif self._push_base == DTYPE_F32_PUSH_I8:
-            expected = i8_nbytes(numel, self.push_i8_block, segments)
-            tensor_parts = _f32_parts_to_i8(tensor_parts, self.push_i8_block, segments)
-        elif self._push_base == DTYPE_F32_PUSH_Q4:
-            expected = _q4_nbytes(numel, segments)
-            tensor_parts = _f32_parts_to_q4(tensor_parts, segments)
-        elif self._push_base == DTYPE_F32_PUSH_I4:
-            expected = i4_nbytes(numel, self.push_i4_block, segments)
-            tensor_parts = _f32_parts_to_i4(tensor_parts, self.push_i4_block, self._push_i4_rng, segments)
-        else:
-            expected = _tensor_nbytes(push_wire_dtype(self.dtype), numel)
-        if self._push_base == DTYPE_F32_PUSH_BF16:
-            tensor_parts = _f32_parts_to_bf16(tensor_parts)
-        return expected, tensor_parts
+        return self.push_codec(fragment_id).wire_parts(tensor_parts, self._push_i4_rng)
 
     @property
     def can_encode_ahead(self) -> bool:
@@ -2131,13 +2190,8 @@ class SyncerClient:
         if not self.can_encode_ahead:
             raise ValueError("this push codec cannot be encoded ahead of its push")
         self._check_owned("PUSH_FRAGMENT", fragment_id)
-        expected, parts = self._push_wire_parts(fragment_id, tensor_parts)
-        if timings is not None:
-            parts = timed_parts(parts, timings, "produce_s")
-        materialized = tuple(bytes(part) if not isinstance(part, bytes) else part for part in parts)
-        if sum(len(part) for part in materialized) != expected:
-            raise ValueError(f"PUSH_FRAGMENT fragment {fragment_id} encoded to the wrong size")
-        return EncodedPush(fragment_id, self._push_base, expected, materialized)
+        return self.push_codec(fragment_id).encode(
+            fragment_id, tensor_parts, rng=self._push_i4_rng, timings=timings)
 
     def _expert_tag_block(
         self, fragment_id: int, expert_tags: Sequence[tuple[int, int, int]] | None

@@ -130,10 +130,18 @@ class StoredFragmentVerifier:
 
         self.ray_module = ray_module
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="yeto-fp-verify")
+        # Owner-node sync (full_parameter.owner_nodes): the check runs on the
+        # fragment's owner node, where its chunks are stored.
+        self.owner_nodes: Any = None
 
     def submit(self, stored: StoredAuthoritativeFragment):
         from miles.backends.megatron_utils.full_parameter_state import verify_stored_fragment_chunks
 
+        if self.owner_nodes is not None:
+            import ray
+
+            task = self.owner_nodes.verify(stored)
+            return self._pool.submit(ray.get, task)
         # The tuple keeps the objects alive even if the fragment is released meanwhile.
         return self._pool.submit(verify_stored_fragment_chunks, stored.descriptor, tuple(stored.refs),
                                  parameter_layout_hash=stored.parameter_layout_hash,
@@ -157,6 +165,10 @@ class AuthoritativeFragmentSink:
         # Set by the role stream when verify-ahead is on; every newly stored
         # fragment then starts its off-trainer check.
         self.verifier: StoredFragmentVerifier | None = None
+        # Set by the role stream of a multi-node island
+        # (full_parameter.owner_nodes.OwnerNodes): every fragment is stored on
+        # its owner rank's node instead of the driver's.
+        self.owner_nodes: Any = None
 
     def with_verification(self, stored: StoredAuthoritativeFragment) -> StoredAuthoritativeFragment:
         """``stored`` with its off-trainer check started (unchanged without a verifier)."""
@@ -185,15 +197,16 @@ class AuthoritativeFragmentSink:
                 raise RuntimeError("authoritative fragment replay changed bytes")
             return previous
         raw.release()
+        shard = _fragment_owner_shard(
+            self.reference.transport_cut,
+            fragment_id,
+        )
         descriptor, refs = store_full_parameter_fragment_payload(
             self.reference.transport_cut,
             fragment_id,
             payload,
-            ray_module=self.ray_module,
-        )
-        shard = _fragment_owner_shard(
-            self.reference.transport_cut,
-            fragment_id,
+            ray_module=(self.ray_module if self.owner_nodes is None
+                        else self.owner_nodes.ray_for(shard.topology, self.ray_module)),
         )
         stored = StoredAuthoritativeFragment(
             fragment_id=fragment_id,
@@ -897,6 +910,28 @@ class MilesChunkedFullParameterAdapter:
             )
 
         return parts
+
+    def encode_delta_on_owner(
+        self,
+        stored: StoredAuthoritativeFragment,
+        local: ReferencedPolicyCut,
+        local_fragment_id: int,
+        *,
+        codec: Any,
+        owner_nodes: Any,
+        local_descriptor: Any = None,
+        timings: dict[str, float] | None = None,
+    ) -> Any:
+        """The push bytes (``EncodedPush``) of ``local - authoritative``,
+        computed and encoded on the fragment's owner node
+        (``full_parameter.owner_nodes``): the bytes of
+        :meth:`delta_parts_from_authoritative` encoded by ``codec``, with the
+        same provenance checks first."""
+
+        self.delta_parts_from_authoritative(stored, local, local_fragment_id,
+                                            local_descriptor=local_descriptor)
+        return owner_nodes.encode_delta(stored, local.transport_cut, local_fragment_id, codec,
+                                        local_descriptor=local_descriptor, timings=timings)
 
     def fragment_parts(
         self,
