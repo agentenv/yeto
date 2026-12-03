@@ -72,7 +72,9 @@ def test_a_buffer_trainer_record_carries_no_synced_terms():
     assert "synced" not in host and "anchors" not in host["basis"]
 
 
-def test_128_experts_with_offload_put_about_2_tb_on_node_0():
+def test_the_driver_path_puts_about_2_tb_on_node_0(monkeypatch):
+    """The audit's case (YETO_FULL_PARAMETER_OWNER_NODE_SYNC=0, the driver path): every anchor on node 0."""
+    monkeypatch.setenv("YETO_FULL_PARAMETER_OWNER_NODE_SYNC", "0")
     host = k31_checks.host_estimate(_args(), num_trainable=128, moe_layers=92, num_nodes=8, cards_per_node=8)
     synced = host["synced"]
     assert synced["anchor_placement"] == "node0" and host["busiest_node"] == 0
@@ -80,7 +82,7 @@ def test_128_experts_with_offload_put_about_2_tb_on_node_0():
     assert synced["trainable_params"] == 128 * 92 * k31.EXPERT_PARAMETERS
     assert synced["anchor_gib_per_node"][0] == pytest.approx(4 * 128 * 92 * k31.EXPERT_PARAMETERS / 2 ** 30, abs=0.1)
     assert synced["anchor_gib_per_node"][1:] == [0.0] * 7
-    assert synced["inflight_broadcast_gib_per_node"][0] == 4.0  # pipeline 2 x 2 GiB
+    assert synced["inflight_broadcast_gib_per_node"] == [4.0] + [0.0] * 7  # pipeline 2 x 2 GiB
     # the audit's raw sum (anchors + 12 B x offload share + in-flight + node 0's extras): about 2.1 TB
     assert 2000 <= synced["audit_raw_gib_per_node"][0] <= 2150
     # the estimate the check uses keeps the measured host fit (58.6 + 1.918 x O) on the offload part
@@ -89,15 +91,55 @@ def test_128_experts_with_offload_put_about_2_tb_on_node_0():
     assert 2500 <= host["nodes_gib"][0] <= 2650
 
 
-def test_owner_placement_spreads_the_anchors_over_the_nodes():
-    """The placement switch for task 9.6 (anchors on the owner nodes)."""
+def test_owner_nodes_hold_their_own_anchors_by_default():
+    """The default since #998 (owner_nodes): the 128-expert example per node, PP4 x TP8 x CP2 x EP16 on 8
+    nodes, stages of 23/23/23/24 layers (two nodes a stage)."""
+    assert k31_checks.SYNCED_ANCHOR_PLACEMENT == "owner"
+    host = k31_checks.host_estimate(_args(), num_trainable=128, moe_layers=92, num_nodes=8, cards_per_node=8)
+    synced = host["synced"]
+    assert synced["anchor_placement"] == "owner"
+    # 4 B x each node's owned experts: 22/22/22/23 MoE layers x 128 / 2 nodes
+    per_layer = 4 * 64 * k31.EXPERT_PARAMETERS / 2 ** 30
+    assert synced["anchor_gib_per_node"] == [pytest.approx(round(n * per_layer, 1), abs=0.1)
+                                             for n in (22, 22, 23, 23, 23, 23, 24, 24)]
+    assert synced["anchor_gib_per_node"] == [173.2, 173.2, 181.1, 181.1, 181.1, 181.1, 189.0, 189.0]
+    assert sum(synced["anchor_gib_per_node"]) == pytest.approx(4 * 128 * 92 * k31.EXPERT_PARAMETERS / 2 ** 30, abs=1)
+    # every node stages its own in-flight fragments (pipeline 2 x 2 GiB); node 0 also 4 forwarded
+    # chunks of 256 MiB (YETO_FULL_PARAMETER_OWNER_PUT_INFLIGHT)
+    assert synced["inflight_broadcast_gib_per_node"] == [5.0] + [4.0] * 7
+    assert synced["node0_forward_gib"] == 1.0
+    assert host["nodes_gib"] == [1305.7, 1232.7, 1285.9, 1285.9, 1285.9, 1285.9, 1339.1, 1339.1]
+    assert host["busiest_node"] == 6
+    assert synced["audit_raw_gib_per_node"] == [770.0, 697.0, 728.5, 728.5, 728.5, 728.5, 760.0, 760.0]
+
+
+def test_the_forwarding_window_follows_the_island_env(monkeypatch):
+    monkeypatch.setenv("YETO_FULL_PARAMETER_OWNER_PUT_INFLIGHT", "16")
+    host = k31_checks.host_estimate(_args(), num_trainable=128, moe_layers=92, num_nodes=8, cards_per_node=8)
+    assert host["synced"]["node0_forward_gib"] == 4.0
+    assert host["synced"]["inflight_broadcast_gib_per_node"][0] == 8.0
+
+
+def test_the_launch_constants_are_the_owner_node_modules():
+    from yeto.rl.adapters.miles.full_parameter import owner_nodes
+    from yeto.rl.engine.full_parameter_stream import RoleStreamConfig
+
+    assert k31_checks.OWNER_NODE_SYNC_ENV == owner_nodes.OWNER_NODE_SYNC_ENV
+    assert k31_checks.OWNER_PUT_INFLIGHT_ENV == owner_nodes.OWNER_PUT_INFLIGHT_ENV
+    assert k31_checks.DEFAULT_OWNER_PUT_INFLIGHT == owner_nodes.DEFAULT_OWNER_PUT_INFLIGHT
+    import dataclasses
+
+    chunk = {f.name: f.default for f in dataclasses.fields(RoleStreamConfig)}["max_chunk_bytes"]
+    assert k31_checks.SYNC_CHUNK_BYTES == chunk
+
+
+def test_placement_can_be_given_explicitly():
     args = _args()
-    node0 = k31_checks.host_estimate(args, num_trainable=128, moe_layers=92, num_nodes=8, cards_per_node=8)
-    owner = k31_checks.host_estimate(args, num_trainable=128, moe_layers=92, num_nodes=8, cards_per_node=8,
-                                     anchor_placement="owner")
-    anchors = owner["synced"]["anchor_gib_per_node"]
-    assert sum(anchors) == pytest.approx(node0["synced"]["anchor_gib_per_node"][0], abs=1.0)
-    assert max(anchors) < node0["synced"]["anchor_gib_per_node"][0] / 4
+    node0 = k31_checks.host_estimate(args, num_trainable=128, moe_layers=92, num_nodes=8, cards_per_node=8,
+                                     anchor_placement="node0")
+    owner = k31_checks.host_estimate(args, num_trainable=128, moe_layers=92, num_nodes=8, cards_per_node=8)
+    assert sum(owner["synced"]["anchor_gib_per_node"]) == pytest.approx(
+        node0["synced"]["anchor_gib_per_node"][0], abs=1.0)
     assert owner["need_gib_per_node"] < node0["need_gib_per_node"]
     with pytest.raises(ValueError, match="anchor placement"):
         k31_checks.host_estimate(args, num_trainable=128, moe_layers=92, num_nodes=8, cards_per_node=8,
@@ -112,19 +154,34 @@ def _node(name: str, gib: float):
 
 
 def test_two_8_node_islands_of_256_experts_on_2048_gib_nodes_are_refused(tmp_path):
-    args = _args(tmp_path, num_trainable=256, ep=32, cp=4)
+    """256 experts on an 8-node island (PP4 x TP8 x CP2 x EP16, full offload): even with the anchors on
+    the owner nodes the busiest node (6, the last stage) needs about 2.6 TiB."""
+    args = _args(tmp_path, num_trainable=256, ep=16, cp=2)
     args.rl_node_inventory_nodes = [_node(f"n{i}", 2048.0) for i in range(16)]
     specs = [SimpleNamespace(cloud="ssh", num_nodes=8, gpus_per_node=8, gpu="B300") for _ in range(2)]
     islands = [{"learner_id": k, "role": "trainer"} for k in range(2)]
     with pytest.raises(PreflightError) as refused:
         host_memory_preflight(args, specs, islands, mode="error", out=io.StringIO())
     text = str(refused.value)
-    assert "on node 0 of the island" in text and "synced island, node 0 parts (GiB)" in text
-    for part in ("optimizer offload (fit)", "FP32 sync anchors", "in-flight broadcasts", "sample-buffer read-ahead"):
+    assert "on node 6 of the island" in text and "synced island, node 6 parts (GiB)" in text
+    assert "anchors on owner nodes" in text
+    for part in ("optimizer offload (fit)", "FP32 sync anchors 378", "in-flight broadcasts 4"):
         assert part in text
     out = io.StringIO()
     host_memory_preflight(args, specs, [dict(i) for i in islands], mode="warn", out=out)
     assert "--preflight-memory warn: continuing anyway" in out.getvalue()
+
+
+def test_the_driver_path_refusal_names_node_0_and_its_extras(tmp_path, monkeypatch):
+    monkeypatch.setenv("YETO_FULL_PARAMETER_OWNER_NODE_SYNC", "0")
+    args = _args(tmp_path, num_trainable=128, ep=16, cp=2)
+    args.rl_node_inventory_nodes = [_node(f"n{i}", 2048.0) for i in range(8)]
+    spec = SimpleNamespace(cloud="ssh", num_nodes=8, gpus_per_node=8, gpu="B300")
+    with pytest.raises(PreflightError) as refused:
+        host_memory_preflight(args, [spec], [{"learner_id": 0, "role": "trainer"}], mode="error", out=io.StringIO())
+    text = str(refused.value)
+    assert "synced island, node 0 parts (GiB)" in text and "anchors all on node 0" in text
+    assert "sample-buffer read-ahead" in text
 
 
 def test_the_buffer_trainer_of_the_same_shape_is_not_charged_the_anchors(tmp_path):
@@ -386,5 +443,5 @@ def test_every_flag_of_the_synced_island_docs_is_in_the_source():
     assert {"--fragments", "--syncer-memory", "--syncer-shards", "--preflight-memory"} <= flags
     source = "\n".join(path.read_text() for path in (root / "yeto").rglob("*.py"))
     assert [flag for flag in sorted(flags) if flag not in source] == []
-    for name in ("dp_sharded_master_offload", "anchor_placement", "kimi_k31_full"):
+    for name in ("dp_sharded_master_offload", "YETO_FULL_PARAMETER_OWNER_NODE_SYNC", "kimi_k31_full"):
         assert name in section

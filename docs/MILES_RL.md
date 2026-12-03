@@ -1519,12 +1519,14 @@ before anything is ordered. None of these checks apply to a buffer trainer
   per node, the optimizer offload through the measured host fit
   (58.6 + 1.918 x O GiB), plus the sync's FP32 anchors (4 B x trainable
   parameter) and the in-flight broadcasts (`--rl-sync-fragment-pipeline` x the
-  fragment bound). Today the island driver keeps every anchor on node 0, so
-  node 0 carries 4 B x every trainable parameter of the island: about 1.42 TiB
-  at 128 experts, 2.83 TiB at 256. A refusal names the node and each part; the
-  record also gives the raw sum without the host fit. The anchor placement is a
-  parameter of `k31_checks.host_estimate` (`anchor_placement`, default `node0`);
-  it switches to `owner` once the anchors live on their owner nodes.
+  fragment bound). A multi-node island keeps each anchor and each staged
+  broadcast on its owner rank's node, so a node holds the anchors of its own
+  experts (128 experts at PP4 x TP8 x CP2 x EP16 on 8 nodes: 173-189 GiB a
+  node); node 0 also holds the chunks it forwards to the owner nodes, at most
+  `YETO_FULL_PARAMETER_OWNER_PUT_INFLIGHT` (default 4) chunks of 256 MiB. With
+  `YETO_FULL_PARAMETER_OWNER_NODE_SYNC=0` (the driver path) every anchor sits on
+  node 0: about 1.42 TiB at 128 experts, 2.83 TiB at 256. A refusal names the
+  node and each part; the record also gives the raw sum without the host fit.
 - **Syncer host.** The syncer keeps params + momentum (8 B) of every trainable
   parameter, split over `--syncer-shards` processes that all run on the one
   syncer host, plus each shard's in-flight rounds. The total is checked against

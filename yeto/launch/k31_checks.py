@@ -250,7 +250,8 @@ def pipeline_split(num_layers: int, pp: int, first: int | None = None,
 
 
 INFLIGHT_ENV = "YETO_SAMPLE_BUFFER_MAX_INFLIGHT_BYTES"  # batch_reader.MAX_INFLIGHT_BYTES_ENV
-ENV_KEYS = ("YETO_MILES_TRAIN_EXTRA_ARGV", "PYTORCH_CUDA_ALLOC_CONF", INFLIGHT_ENV)
+ENV_KEYS = ("YETO_MILES_TRAIN_EXTRA_ARGV", "PYTORCH_CUDA_ALLOC_CONF", INFLIGHT_ENV,
+            "YETO_FULL_PARAMETER_OWNER_NODE_SYNC", "YETO_FULL_PARAMETER_OWNER_PUT_INFLIGHT")
 
 
 def _env_settings(args) -> dict[str, str]:
@@ -429,18 +430,38 @@ SCRATCH_SLACK = 1.1
 
 # --- synced (decoupled DiLoCo / full-parameter sync) trainer islands: what the sync holds on the host --
 # Where the island's authoritative fragments (the anchor of every fragment, 4 B x its parameters) sit:
-#   "node0": the island driver ray.put()s every received broadcast's anchor into node 0's object store
-#            (Miles full_parameter_transport + yeto full_parameter_stream._anchors), so node 0 holds
-#            4 B x every trainable parameter of the island; the current code.
-#   "owner": each anchor sits on the node of its owner rank (OpenSpec k31-scale-chain-fixes task 9.6:
-#            node-affine store / delta tasks in chunked_full_parameter.py), so a node holds 4 B x the
-#            parameters its own ranks own, and the in-flight broadcasts are staged on the owner nodes.
-# Switch the default to "owner" in the change that lands 9.6.
+#   "owner" (default): each anchor sits on the node of its owner rank (#998,
+#            yeto.rl.adapters.miles.full_parameter.owner_nodes: node-affine stores and delta tasks), so a
+#            node holds 4 B x the parameters its own ranks own and stages only the in-flight broadcast
+#            fragments it owns; node 0 also holds the chunks it forwards to the owner nodes, at most
+#            YETO_FULL_PARAMETER_OWNER_PUT_INFLIGHT (default 4) chunks of 256 MiB at a time;
+#   "node0": the driver path (YETO_FULL_PARAMETER_OWNER_NODE_SYNC=0): the island driver ray.put()s every
+#            anchor and every staged broadcast into node 0's object store.
 SYNCED_ANCHOR_PLACEMENTS = ("node0", "owner")
-SYNCED_ANCHOR_PLACEMENT = "node0"
+SYNCED_ANCHOR_PLACEMENT = "owner"
 SYNCED_ANCHOR_BYTES = 4  # FP32 anchor per trainable parameter
 SYNCED_DEFAULT_PIPELINE = 2  # run_flags.FULL_PARAMETER_ASYNC_DEFAULT_PIPELINE (--rl-sync-fragment-pipeline)
 SYNCED_DEFAULT_FRAGMENT_BYTES = 2 << 30  # --rl-sync-fragment-max-bytes default (rl_args)
+# owner_nodes.OWNER_NODE_SYNC_ENV / OWNER_PUT_INFLIGHT_ENV / DEFAULT_OWNER_PUT_INFLIGHT (an adapter module:
+# the launch layer does not import it; a test keeps the values equal) and the stream's chunk bound
+# (full_parameter_stream.RoleStreamConfig.max_chunk_bytes)
+OWNER_NODE_SYNC_ENV = "YETO_FULL_PARAMETER_OWNER_NODE_SYNC"
+OWNER_PUT_INFLIGHT_ENV = "YETO_FULL_PARAMETER_OWNER_PUT_INFLIGHT"
+DEFAULT_OWNER_PUT_INFLIGHT = 4
+SYNC_CHUNK_BYTES = 256 << 20
+
+
+def synced_anchor_placement(env: dict[str, str]) -> str:
+    """The placement the island runs with: ``node0`` when the owner-node path is turned off."""
+    off = env.get(OWNER_NODE_SYNC_ENV, "auto").strip().lower() in ("0", "off", "false", "no")
+    return "node0" if off else SYNCED_ANCHOR_PLACEMENT
+
+
+def _owner_put_inflight(env: dict[str, str]) -> int:
+    try:
+        return max(1, int(env.get(OWNER_PUT_INFLIGHT_ENV, DEFAULT_OWNER_PUT_INFLIGHT)))
+    except ValueError:
+        return DEFAULT_OWNER_PUT_INFLIGHT
 
 
 def synced_full_parameter_island(args) -> bool:
@@ -455,10 +476,12 @@ def synced_full_parameter_island(args) -> bool:
             and getattr(args, "rl_sample_role", None) != "sampler")
 
 
-def _synced_terms(args, owned_params: list[float], *, placement: str) -> dict[str, Any]:
+def _synced_terms(args, owned_params: list[float], *, placement: str, env: dict[str, str]) -> dict[str, Any]:
     """Per node GiB the full-parameter sync adds on a synced island's hosts: the anchors and
     the in-flight broadcasts (``--rl-sync-fragment-pipeline`` fragments of at most
-    ``--rl-sync-fragment-max-bytes``), placed per ``placement`` (SYNCED_ANCHOR_PLACEMENTS)."""
+    ``--rl-sync-fragment-max-bytes``), placed per ``placement`` (SYNCED_ANCHOR_PLACEMENTS).
+    ``owner``: a node that owns parameters stages its own in-flight fragments (at most the
+    pipeline's, and no more than it owns), node 0 also the chunks it forwards."""
     if placement not in SYNCED_ANCHOR_PLACEMENTS:
         raise ValueError(f"anchor placement {placement!r}: expected one of {SYNCED_ANCHOR_PLACEMENTS}")
     gib = 1024 ** 3
@@ -466,15 +489,19 @@ def _synced_terms(args, owned_params: list[float], *, placement: str) -> dict[st
     fragment = int(getattr(args, "rl_sync_fragment_max_bytes", None) or SYNCED_DEFAULT_FRAGMENT_BYTES)
     inflight = pipeline * fragment / gib
     nodes = len(owned_params)
+    forward = 0.0
     if placement == "node0":
         whole = sum(owned_params) * SYNCED_ANCHOR_BYTES / gib
         anchor = [whole if n == 0 else 0.0 for n in range(nodes)]
         staged = [inflight if n == 0 else 0.0 for n in range(nodes)]
     else:
         anchor = [p * SYNCED_ANCHOR_BYTES / gib for p in owned_params]
-        staged = [inflight] * nodes  # a node may stage every in-flight fragment (all owned there)
+        staged = [min(inflight, a) for a in anchor]  # only the fragments the node owns
+        if nodes > 1:  # node 0 forwards the chunks of the other nodes' fragments
+            forward = _owner_put_inflight(env) * SYNC_CHUNK_BYTES / gib
+            staged[0] += forward
     return {"anchor_placement": placement, "anchor_gib_per_node": anchor, "inflight_broadcast_gib_per_node": staged,
-            "pipeline": pipeline, "fragment_max_bytes": fragment,
+            "pipeline": pipeline, "fragment_max_bytes": fragment, "node0_forward_gib": forward,
             "trainable_params": int(round(sum(owned_params)))}
 
 
@@ -515,7 +542,7 @@ def host_estimate(args, *, num_trainable: int, moe_layers: int, num_nodes: int,
     A synced island (:func:`synced_full_parameter_island`: the full-parameter sync, e.g. a
     decoupled DiLoCo learner) also holds the sync's FP32 anchors (4 B x trainable parameter)
     and its in-flight broadcasts (pipeline x fragment bound) on the host, placed per
-    ``anchor_placement`` (None: SYNCED_ANCHOR_PLACEMENT); they add to Need(node) and the
+    ``anchor_placement`` (None: :func:`synced_anchor_placement`); they add to Need(node) and the
     record gains ``synced`` (also the audit's raw sum: anchor + O + in-flight, no fit). A
     buffer trainer's record is unchanged."""
     from ..rl.engine import backends
@@ -551,7 +578,7 @@ def host_estimate(args, *, num_trainable: int, moe_layers: int, num_nodes: int,
         # the parameters each node's ranks own (one owner per EDP group): card_state / state bytes / EDP
         owned = [sum(card_state[c] for c in range(n * cards, (n + 1) * cards)) * gib / state_bytes
                  for n in range(nodes)]
-        synced = _synced_terms(args, owned, placement=anchor_placement or SYNCED_ANCHOR_PLACEMENT)
+        synced = _synced_terms(args, owned, placement=anchor_placement or synced_anchor_placement(env), env=env)
         extra = [a + b for a, b in zip(synced["anchor_gib_per_node"], synced["inflight_broadcast_gib_per_node"])]
         need = [v + e for v, e in zip(need, extra)]
         synced["audit_raw_gib_per_node"] = [
@@ -598,7 +625,9 @@ def host_estimate(args, *, num_trainable: int, moe_layers: int, num_nodes: int,
         synced["basis"] = (f"+ {SYNCED_ANCHOR_BYTES} B x {synced['trainable_params']:,} trainable parameters of FP32 "
                            f"anchors ({'all on node 0' if synced['anchor_placement'] == 'node0' else 'on the owner nodes'})"
                            f" + {synced['pipeline']} in-flight broadcast fragments of at most "
-                           f"{synced['fragment_max_bytes'] / 1024 ** 3:g} GiB")
+                           f"{synced['fragment_max_bytes'] / 1024 ** 3:g} GiB"
+                           + (f" on their owner nodes, node 0 + {synced['node0_forward_gib']:g} GiB of forwarded chunks"
+                              if synced['anchor_placement'] == 'owner' else ""))
         record["synced"] = synced
         record["basis"] += " " + synced["basis"]
     return record
