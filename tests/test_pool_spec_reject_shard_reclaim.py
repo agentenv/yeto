@@ -14,6 +14,7 @@ Fakes only: no Modal call, no machine, no socket."""
 
 from __future__ import annotations
 
+import enum
 import json
 from types import SimpleNamespace
 
@@ -318,3 +319,41 @@ def test_every_trainer_end_keeps_the_sampler_pool_app(tmp_path, monkeypatch, cap
     out = capsys.readouterr().out
     assert ops.stopped == ["ap-trainer"] and ops.cancelled == []
     assert "keep modal_app:ap-pool" in out and "stopped app ap-pool" not in out
+
+
+class _EntryType(enum.IntEnum):  # behaves like modal.volume.FileEntryType: str() is the number on 3.11+
+    UNSPECIFIED = 0
+    FILE = 1
+    DIRECTORY = 2
+    SYMLINK = 3
+
+
+def _listing_reader(entries):
+    reader = mp.VolumeReader.__new__(mp.VolumeReader)  # no modal.Volume.from_name
+    reader.volume = SimpleNamespace(listdir=lambda path, recursive=False: entries)
+    return reader
+
+
+def test_the_volume_reader_reads_directories_from_the_int_enum_entry_type():
+    """``FileEntryType`` is an IntEnum: ``str(FileEntryType.DIRECTORY)`` is "2" on Python
+    3.11+, so a text match found no directory and every prompt row read as missing."""
+    entries = [SimpleNamespace(path="e2e/tasks/a", type=_EntryType.DIRECTORY),
+               SimpleNamespace(path="e2e/tasks/b/", type=_EntryType.DIRECTORY),
+               SimpleNamespace(path="e2e/tasks/readme.md", type=_EntryType.FILE),
+               SimpleNamespace(path="e2e/tasks/link", type=_EntryType.SYMLINK)]
+    assert str(_EntryType.DIRECTORY) in ("2", "_EntryType.DIRECTORY")
+    assert _listing_reader(entries).dirs("e2e/tasks") == {"a", "b"}
+    spec = {**AGENTIC_SPEC, "prompts": {**AGENTIC_SPEC["prompts"], "missing_tasks": "error"}}
+    reader = _listing_reader(entries)
+    reader.read = lambda path: _rows("a", "b")
+    lines, problems, _notes = mp.task_dir_report(_modal_cfg(), spec, reader=reader)
+    assert problems == [] and "name 2 task(s), each with a directory" in lines[0]
+
+
+def test_the_volume_reader_reads_the_real_modal_entry_type():
+    volume = pytest.importorskip("modal.volume")
+    entries = [volume.FileEntry(path="e2e/tasks/a", type=volume.FileEntryType.DIRECTORY, mtime=0, size=0),
+               volume.FileEntry(path="e2e/tasks/x.txt", type=volume.FileEntryType.FILE, mtime=0, size=1)]
+    assert _listing_reader(entries).dirs("e2e/tasks") == {"a"}
+    assert mp.VolumeReader.is_dir(SimpleNamespace(type=2))  # a bare value of an SDK without the enum
+    assert not mp.VolumeReader.is_dir(SimpleNamespace(type=1))
