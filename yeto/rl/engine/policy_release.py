@@ -124,6 +124,7 @@ import os
 import random
 import re
 import shutil
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -1259,8 +1260,14 @@ class BackgroundReleaser:
                                      f"{error}") from error
         return waited
 
-    def submit(self, job: Callable[[], None]) -> float:
-        """Start ``job`` once the previous one ended; returns the seconds waited for it."""
+    def submit(self, job: Callable[[], None], *, label: str | None = None) -> float:
+        """Start ``job`` once the previous one ended; returns the seconds waited for it.
+        ``label``: what the job uploads (e.g. ``v12``), for the failure line.
+
+        A failure is printed at once, on the upload thread, with this node, the label and
+        the error (which names the file that failed): the caller raises it only at its
+        next :meth:`wait`, and a trainer that fails first on something else (a buffer
+        read on the same broken network) would otherwise never show it."""
         waited = self.wait()
 
         def run() -> None:
@@ -1268,6 +1275,13 @@ class BackgroundReleaser:
                 job()
             except BaseException as error:  # noqa: BLE001 - re-raised on the caller's thread
                 self._error = error
+                import socket
+                import traceback
+
+                what = f" of {label}" if label else ""
+                print(f"[yeto-release] background policy release upload{what} failed on node "
+                      f"{socket.gethostname()}: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
+                traceback.print_exception(error, file=sys.stderr)
 
         self._thread = threading.Thread(target=run, name=self.name, daemon=True)
         self._thread.start()

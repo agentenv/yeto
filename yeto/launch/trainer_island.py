@@ -216,6 +216,10 @@ class IslandEvents:
                 if record.get("event") == EVENT:
                     self._new.append(record)
                 self._append_to_tape(raw)
+            if record.get("event") == INIT_RELEASE_EVENT:
+                # --rl-round-cuts off: the node chose the release (the launch line could not)
+                print(f"[launcher] trainer resumes from policy release v{record.get('version')} "
+                      f"({record.get('release')}, --rl-init-from-release)", flush=True)
 
     def _append_to_tape(self, raw: str) -> None:
         if self.tape is None:
@@ -231,6 +235,22 @@ class IslandEvents:
         with self._lock:
             out, self._new = self._new, []
             return out
+
+
+INIT_RELEASE_EVENT = "rl_trainer_init_from_release"  # sampler_island._resume_single_trainer
+
+
+def resume_text(resume_from: Any, init_release: bool = False) -> str:
+    """What an incarnation resumes from, for its launch line: the round cut's id; with
+    ``init_release`` (``rl_island_task.init_release_if_released``, ``--rl-round-cuts off``)
+    and no cut, the store's newest policy release, which each node picks before Ray
+    starts (the launcher may hold no store credential): the launcher prints its version
+    when the island reports it (:data:`INIT_RELEASE_EVENT`). ``None`` otherwise."""
+    if resume_from is not None:
+        return str(resume_from.cut_id)
+    if init_release:
+        return "the store's newest policy release, if any (--rl-round-cuts off; picked on the node)"
+    return "None"
 
 
 def incarnation_tape(events_dir: Path | None, name: str, incarnation: int) -> Path | None:
@@ -268,6 +288,8 @@ class ModalTrainerIslands:
     ``tail(call_id, label, collector)`` streams the call's logs into ``collector``
     (default: the launcher's ``_tail_modal`` on a daemon thread)."""
 
+    init_release = False  # --rl-round-cuts off: a launch without a cut resumes from a release (resume_text)
+
     def __init__(self, modal_ops: Any, cfg: Any, *, name: str, jobs_path: Path,
                  poll_s: float | None = None, events_dir: Path | None = None,
                  tail: Callable[[str, str, IslandEvents], None] | None = None,
@@ -296,7 +318,7 @@ class ModalTrainerIslands:
                    IslandEvents(incarnation_tape(self.events_dir, self.name, incarnation)))
         self.jobs.append(job)
         print(f"[launcher] trainer incarnation {incarnation} on Modal as {self.name} "
-              f"(call {call_id}, resume {None if resume_from is None else resume_from.cut_id})",
+              f"(call {call_id}, resume {resume_text(resume_from, self.init_release)})",
               flush=True)
         self._tail(job.call_id, f"{self.name}-i{incarnation}", job.events)
         return job
@@ -421,6 +443,8 @@ class SkyTrainerIslands:
     which starts the log tail once the job is submitted. ``release`` cancels a
     launch still provisioning and tears the cluster down."""
 
+    init_release = False  # --rl-round-cuts off: a launch without a cut resumes from a release (resume_text)
+
     def __init__(self, task: Any, ops: SkyIslandOps, *, name: str, jobs_path: Path,
                  poll_s: float | None = None, events_dir: Path | None = None,
                  clock: Callable[[], float] = time.time,
@@ -458,7 +482,7 @@ class SkyTrainerIslands:
         self._record("created", cluster, island=self.name, incarnation=int(incarnation), **self.ledger_attrs)
         self.jobs.append(job)
         print(f"[launcher] trainer incarnation {incarnation} on sky as {cluster} "
-              f"(resume {None if resume_from is None else resume_from.cut_id})", flush=True)
+              f"(resume {resume_text(resume_from, self.init_release)})", flush=True)
         job.provisioning = threading.Thread(target=self._provision, args=(job,),
                                             name=f"provision-{cluster}", daemon=True)
         job.provisioning.start()
@@ -543,6 +567,15 @@ class SkyTrainerIslands:
 
 # ---------------------------------------------------------------------------
 # Binding
+def _init_release(args: Any) -> bool:
+    from .rl_island_task import init_release_if_released
+
+    try:
+        return bool(init_release_if_released(args))
+    except Exception:  # noqa: BLE001 - only the launch line's wording depends on it
+        return False
+
+
 # ---------------------------------------------------------------------------
 def modal_binding(args: Any, island: TrainerIsland, *, journal_dir: Path,
                   files: StoreFiles | None = None, islands: Any = None) -> CloudTrainerBinding:
@@ -564,6 +597,7 @@ def modal_binding(args: Any, island: TrainerIsland, *, journal_dir: Path,
                                       jobs_path=Path(journal_dir) / JOBS_FILE,
                                       poll_s=getattr(args, "rl_trainer_command_poll_seconds", None),
                                       events_dir=island.events_dir)
+        islands.init_release = _init_release(args)
     if object_store:
         return object_store_binding(args, files, islands, journal_dir=journal_dir)
     return _binding(args, files, islands, journal_dir=journal_dir)
@@ -584,6 +618,7 @@ def sky_binding(args: Any, island: TrainerIsland, *, journal_dir: Path,
                                     poll_s=getattr(args, "rl_trainer_command_poll_seconds", None),
                                     events_dir=island.events_dir,
                                     ledger=island.ledger, ledger_attrs=island.ledger_attrs)
+        islands.init_release = _init_release(args)
     return object_store_binding(args, files, islands, journal_dir=journal_dir)
 
 

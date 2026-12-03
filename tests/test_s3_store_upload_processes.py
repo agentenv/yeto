@@ -126,7 +126,7 @@ def test_a_push_spreads_a_release_over_upload_processes(tmp_path):
     assert not (tmp_path / "s3" / "pids").exists()
 
 
-def test_a_failed_file_is_reported_and_the_others_are_kept(tmp_path):
+def test_a_failed_file_is_reported_and_the_others_are_kept(tmp_path, capsys):
     root = tmp_path / "stage"
     _release(root, [1000, 2000])
     bad = root / "policy-releases" / "r1-v1" / "model-fail.safetensors"
@@ -139,6 +139,11 @@ def test_a_failed_file_is_reported_and_the_others_are_kept(tmp_path):
     mirror = TreeMirror(root, objects, subtrees=(), pointers=frozenset(), independent=("policy-releases",))
     with pytest.raises(ObjectStoreError, match="1 of 3 files did not upload.*model-fail"):
         mirror.push(["policy-releases/r1-v1"])
+    import socket
+
+    err = capsys.readouterr().err  # named on this node's log at once, with the error (task 11.17)
+    assert (f"[yeto-store] upload of policy-releases/r1-v1/model-fail.safetensors failed on node "
+            f"{socket.gethostname()}: ") in err and "ConnectionError" in err
     import json
 
     assert "policy-releases/r1-v1/model-fail.safetensors" not in json.loads((root / PUSHED_STATE).read_text())
@@ -166,3 +171,29 @@ def test_ssh_trainer_nodes_upload_a_staged_store_in_processes_unless_told_otherw
     pinned = b300(0, env={s3_store.UPLOAD_PROCESSES_ENV: "2"})
     assert ssh_node_storage.transfer_env(pinned, staged) == {}
     assert s3_store.UPLOAD_PROCESSES_ENV not in start_script(b300_spec(), 0, {}, paths, container="c0")
+
+
+def test_a_file_that_fails_in_this_process_is_named_on_the_log(tmp_path, capsys, monkeypatch):
+    """One upload process (a single-writer release on the trainer's thread pool): the file,
+    the node and the error are printed before the error goes up (task 11.17)."""
+    import socket
+
+    from yeto.rl.engine import object_store
+
+    root = tmp_path / "stage"
+    _release(root, [100, 200])
+    objects = _objects(tmp_path, processes=1)
+    real = object_store.upload_file
+
+    def flaky(objects_, rel, path):
+        if rel.endswith("model-00001.safetensors"):
+            raise ConnectionError("Could not connect to the endpoint URL")
+        return real(objects_, rel, path)
+
+    monkeypatch.setattr(object_store, "upload_file", flaky)
+    mirror = TreeMirror(root, objects, subtrees=(), pointers=frozenset(), independent=("policy-releases",))
+    with pytest.raises(ConnectionError):
+        mirror.push(["policy-releases/r1-v1"])
+    err = capsys.readouterr().err
+    assert (f"[yeto-store] upload of policy-releases/r1-v1/model-00001.safetensors failed on node "
+            f"{socket.gethostname()}: ConnectionError: Could not connect to the endpoint URL") in err

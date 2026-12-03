@@ -607,3 +607,21 @@ def test_loop_thread_stop_interrupts_the_lifecycle_before_the_join():
     threading.Event().wait(0.05)
     runner.stop(timeout=5)
     assert calls == ["interrupt", ("close", LeaveReason.STOPPED)]
+
+
+def test_a_launch_line_says_what_an_incarnation_resumes_from_and_the_release_version_follows(capsys):
+    """--rl-round-cuts off: no round cut, the node picks the newest release; the launch line
+    said "resume None". It now names the rule, and the head prints the version the island
+    reports (rl_trainer_init_from_release) (task 11.17)."""
+    from yeto.launch.trainer_island import resume_text
+
+    assert resume_text(SimpleNamespace(cut_id="c-0007")) == "c-0007"
+    assert resume_text(None) == "None"
+    assert "newest policy release" in resume_text(None, init_release=True)
+    events = IslandEvents()
+    record = {"event": "rl_trainer_init_from_release", "release": "r7-v6", "version": 6, "policy_hash": "h",
+              "island_id": 0, "time_unix": 1.0}
+    events.feed(event_echo.format_record(record))
+    events.feed(event_echo.format_record(record))  # a replayed log line prints nothing again
+    out = capsys.readouterr().out
+    assert out.count("[launcher] trainer resumes from policy release v6 (r7-v6, --rl-init-from-release)") == 1
