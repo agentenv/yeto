@@ -163,6 +163,36 @@ def record(args: Any, syncer_addr: str, num_learners: int, *, objects: Any = Non
     return out
 
 
+def keep_record(args: Any, syncer_addr: str, num_learners: int, *, objects: Any = None,
+                extra: dict[str, Any] | None = None,
+                on_record: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any] | None:
+    """Write the syncer record again when it is gone from the run store while the syncer runs
+    (a head syncer, an on-site service): the islands of a later ``yeto run up`` wait for it,
+    and a syncer that keeps running never records itself otherwise (6.7 F1: after ``run down``
+    and ``run up`` the record was gone and the islands waited until the service was restarted).
+    Only a missing record is written; one that is there (this syncer's, or a newer service
+    generation's) is left as it is. The record write itself is the store's exclusive one, so a
+    service generation that records itself meanwhile is never overwritten (an on-site
+    service's ``BoundedStore.write_record``). A store error is logged and the next poll tries
+    again. Returns the record written, else None."""
+    from ..rl.island_launches import SYNCER_RECORD
+
+    try:
+        store = objects if objects is not None else _store_objects(args)
+        if store is None or store.read(SYNCER_RECORD) is not None:
+            return None
+        print(f"[launcher] fleet syncer: the syncer record ({SYNCER_RECORD}) is gone from the run store while the "
+              "syncer runs: writing it again for the islands", file=sys.stderr, flush=True)
+        written = record(args, syncer_addr, num_learners, objects=store, extra=extra)
+        if on_record is not None:
+            on_record(written)
+        return written
+    except Exception as error:  # noqa: BLE001 - tried again at the next poll
+        print(f"[launcher] fleet syncer: the missing syncer record was not written again ({type(error).__name__}: "
+              f"{error}); tried again at the next poll", file=sys.stderr, flush=True)
+        return None
+
+
 _LISTEN_SCRIPT = ("import socket, sys\n"
                   "for port in sys.argv[1:]:\n"
                   "    socket.create_connection(('127.0.0.1', int(port)), 3).close()\n")
@@ -419,9 +449,13 @@ def serve(args: Any, syncer_addr: str, num_learners: int, *, clusters: list[str]
     if head_mode:
         from .fleet import _RlStrictFailure
 
+        def keep() -> None:
+            keep_record(args, syncer_addr, num_learners, objects=objects, extra=record_extra, on_record=on_record)
+
         def failed() -> str | None:
             reason = local_syncer.probe()
             if reason is None:
+                keep()
                 return None
             why = str(getattr(reason, "reason", reason))
             return Final(why) if isinstance(reason, _RlStrictFailure) else why
@@ -657,7 +691,7 @@ def watch_service(args: Any, *, objects: Any = None, sleep: Callable[[float], No
                 f"({type(error).__name__}: {error}); stop the syncer unit on {host} (`systemctl stop`)")
         return RUN_STOPPED_EXIT
 
-    started, said, beats = clock(), False, _Beats(clock)
+    started, said, beats, missing_said = clock(), False, _Beats(clock), False
     log(f"[launcher] fleet syncer: an on-site service on {host} (fleet.syncer_service); this launch starts no "
         "syncer, it waits for the service's record in the run store")
     left_over: list[Any] = []  # the final heartbeat an earlier service left when this wait began
@@ -698,6 +732,10 @@ def watch_service(args: Any, *, objects: Any = None, sleep: Callable[[float], No
                 if written is not None:
                     rec = written
                     break
+        if ours and status.get("state") == SERVICE_RUNNING and beats.moved and rec is None and not missing_said:
+            missing_said = True
+            log(f"[launcher] fleet syncer: the syncer service on {host} runs (generation {status.get('generation')}) "
+                "but its record is not in the run store; the service writes it again at its next poll")
         if os.path.exists(stop_flag):
             log(f"[launcher] fleet syncer: STOP flag {stop_flag} before the syncer service on {host} was up")
             return stop_fleet()
