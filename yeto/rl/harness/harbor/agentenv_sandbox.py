@@ -196,6 +196,14 @@ class _Tracker:
 _TRACKER = _Tracker()
 
 
+def held_count() -> int:
+    """The microVMs this process holds on AgentENV now: live (created or adopted, pooled
+    ones included), being created, and failed deletes not yet retried (they still run).
+    The sandbox gate's per-sampler room on a gateway (:mod:`yeto.sandbox.gate`)."""
+    with _TRACKER.lock:
+        return len(_TRACKER.live | set(_TRACKER.undeleted)) + sum(_TRACKER.creating.values())
+
+
 def undeleted_ids() -> list[str]:
     """The microVMs whose delete failed and that no retry has deleted yet."""
     return sorted(_TRACKER.snapshot()[2])

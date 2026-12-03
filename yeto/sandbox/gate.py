@@ -35,9 +35,14 @@ the manifest under host key ``agentenv:<name>`` and passes only the tasks
 ``ready_for_dispatch`` there (prepared, validated passed at the current digest);
 a task whose validation failed there is settled ``dropped``, and a task whose
 staged copy under ``HARBOR_TASKS_DIR`` carries no ``prepare`` marker for these
-images is held back. The room is the gateway entry's ``max_sandboxes`` (or unknown),
-counted per sampler (the gateway has no shared count; samplers sharing a gateway
-split its capacity between their entries): no docker probe. The manifest must be
+images is held back. The room is the gateway entry's ``max_sandboxes`` (or unknown)
+per sampler: that cap minus the microVMs this sampler's process holds on AgentENV
+(live, being created, failed deletes still running:
+:func:`yeto.rl.harness.harbor.agentenv_sandbox.held_count`) minus the sandboxes it
+claimed that have not appeared yet (for at most ``start_grace_s``), so one sampler
+never has more than ``max_sandboxes`` microVMs at once. It is not shared: the gateway
+has no count across samplers, so two samplers on a gateway with ``max_sandboxes: 8``
+may hold 16 together (give each its share). No docker probe. The manifest must be
 readable when the gate is built (the sampler start fails otherwise). Docker hosts
 are unchanged.
 
@@ -196,10 +201,22 @@ class SandboxGate:
         slots = limits.slots(self.provider)
         return None if slots is None else max(0, slots.limit - slots.held)
 
+    def _gateway_held(self) -> int:
+        """MicroVMs this sampler's process holds on AgentENV (module doc)."""
+        from yeto.rl.harness.harbor.agentenv_sandbox import held_count  # noqa: PLC0415
+
+        return held_count()
+
     def _host_free(self) -> int | None:
-        if self.gateway is not None:  # no probe of the gateway: its cap, or unknown
+        if self.gateway is not None:  # per sampler: its cap minus what this process holds and claimed
             cap = getattr(self.gateway, "max_sandboxes", None)
-            return None if cap is None else int(cap)
+            if cap is None:
+                return None
+            held = self._gateway_held()
+            pending = self._settle_in_flight(self.clock(), seen=held)
+            free = max(0, int(cap) - held - pending)
+            self.last_probe = {"gateway_held": held, "in_flight": pending, "free": free}
+            return free
         if self.host is None or self.host.max_sandboxes is None or self.docker is None:
             return None
         now = self.clock()
@@ -221,12 +238,14 @@ class SandboxGate:
         self._probe = (now, free)
         return free
 
-    def _settle_in_flight(self, now: float) -> int:
+    def _settle_in_flight(self, now: float, seen: int | None = None) -> int:
         """Sandboxes claimed but not running yet. Containers that appeared since the
-        last probe (this shard's, or the host's without an owner) retire the oldest
-        claims first; a claim older than ``start_grace_s`` stops counting (its trial
-        never started or already ended), so nothing holds room forever."""
-        seen = int(self.last_probe.get("shard", self.last_probe.get("host_running", 0)))
+        last probe (this shard's, or the host's without an owner; on a gateway, the
+        microVMs this process holds) retire the oldest claims first; a claim older than
+        ``start_grace_s`` stops counting (its trial never started or already ended), so
+        nothing holds room forever."""
+        if seen is None:
+            seen = int(self.last_probe.get("shard", self.last_probe.get("host_running", 0)))
         started = 0 if self._seen is None else max(0, seen - self._seen)
         self._seen = seen
         kept: list[list[float]] = []
@@ -334,7 +353,11 @@ class SandboxGate:
         probe. Their containers start later, so until the next probe the cached
         room would otherwise be handed out again by every claim inside ``ttl_s``."""
         n = max(0, int(groups)) * self.group_size
-        if n and self.host is not None and self.host.max_sandboxes is not None and self.docker is not None:
+        if n and self.gateway is not None and getattr(self.gateway, "max_sandboxes", None) is not None:
+            if self._seen is None:  # baseline before the first claim, so its microVMs count as started
+                self._seen = self._gateway_held()
+            self._in_flight.append([self.clock(), float(n)])
+        elif n and self.host is not None and self.host.max_sandboxes is not None and self.docker is not None:
             if self._seen is None:  # baseline before the first claim, so its containers count as started
                 self._seen = int(self.last_probe.get("shard", self.last_probe.get("host_running", 0)))
             self._in_flight.append([self.clock(), float(n)])

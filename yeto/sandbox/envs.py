@@ -32,8 +32,11 @@ rewritten to them) and records them under the readiness host key
 gateway key (the key itself never sits in the file). Images a task ships as
 archive parts are imported straight from this machine, through no registry;
 ``staging_registry`` is still read so older files load, and is not used.
-A gateway's ``max_sandboxes`` caps the microVMs of each sampler on it (unlike a
-docker host's, it is not counted across samplers).
+A gateway's ``max_sandboxes`` caps the microVMs each sampler on it holds at once
+(its process's live and starting microVMs plus its claims not started yet,
+:mod:`.gate`). Unlike a docker host's it is not counted across samplers: two
+samplers on a gateway with ``max_sandboxes: 8`` may hold 16 together, so give each
+sampler its share of what the gateway holds.
 
 Several hosts: with ``agentic.setup.sandbox.docker_host`` set to ``"envs"`` each
 sampler drives one host of ``hosts``, picked by its shard index (:func:`assign_host`:
@@ -142,7 +145,7 @@ class AgentenvGateway:
     build_parallel: int = 2
     validate_parallel: int = 4
     staging_registry: str | None = None  # no longer used: archives are imported from this machine
-    max_sandboxes: int | None = None  # sandboxes of all samplers on this gateway together
+    max_sandboxes: int | None = None  # microVMs of each sampler at once (per sampler, not shared; see gate)
 
 
 @dataclass

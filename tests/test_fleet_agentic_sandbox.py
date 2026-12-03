@@ -533,11 +533,90 @@ def test_an_agentenv_gate_room_is_the_gateway_cap_without_a_docker_probe(tmp_pat
         raise AssertionError("no docker for a gateway")
 
     gate = gate_from_spec(spec, objects, environ={"YETO_SANDBOX_HOST": GATEWAY_HK}, docker_factory=no_docker)
+    gate._gateway_held = lambda: 0  # nothing held by this process yet
     assert gate.gateway.name == "gw1" and gate.free_groups() == 4
     gate.check_docker()  # nothing to check
     gateway_envs["agentenv_gateways"][0]["max_sandboxes"] = None
     gate = gate_from_spec(spec, objects, environ={"HARBOR_ENV_TYPE": "agentenv"}, docker_factory=no_docker)
     assert gate.host_name == GATEWAY_HK and gate.free_groups() is None
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _gateway_gate(tmp_path, gateway_envs, held: list[int], clock, n=1):
+    """A gate of one sampler on gateway gw1 (max_sandboxes 8) whose process holds ``held[0]``
+    microVMs (each sampler is its own process with its own AgentENV tracker)."""
+    from yeto.sandbox.gate import gate_from_spec
+
+    objects = sd.DirObjects(tmp_path)
+    _gateway_manifest(objects)
+    gate = gate_from_spec({"sampling": {"n": n}, "agentic": {"envs": gateway_envs}}, objects,
+                          environ={"YETO_SANDBOX_HOST": GATEWAY_HK})
+    gate.clock = clock
+    gate._gateway_held = lambda: held[0]
+    return gate
+
+
+def test_a_gateway_cap_bounds_each_sampler_and_is_not_shared(tmp_path, gateway_envs):
+    """max_sandboxes is per sampler: one sampler never holds more than 8 microVMs at
+    once (live + starting + claimed not started yet), and two samplers on the same
+    gateway may hold 16 together (envs.py / gate.py module docs)."""
+    clock = _Clock()
+    held_a, held_b = [0], [0]
+    a = _gateway_gate(tmp_path / "a", gateway_envs, held_a, clock)
+    b = _gateway_gate(tmp_path / "b", gateway_envs, held_b, clock)
+    assert a.free_groups() == 8
+    a.claimed(5)
+    assert a.free_groups() == 3, "claimed sandboxes hold room before they exist"
+    held_a[0] = 5  # the five microVMs came up: the claims retire, the microVMs count
+    assert a.free_groups() == 3
+    a.claimed(3)
+    held_a[0] = 8
+    assert a.free_groups() == 0, "a sampler never goes past its cap"
+    # the other sampler on the same gateway has its own full cap
+    assert b.free_groups() == 8
+    b.claimed(8)
+    held_b[0] = 8
+    assert b.free_groups() == 0 and held_a[0] + held_b[0] == 16
+    held_a[0] = 6  # two trials ended and deleted their microVMs
+    assert a.free_groups() == 2
+
+
+def test_a_gateway_claim_that_never_starts_stops_holding_room(tmp_path, gateway_envs):
+    from yeto.sandbox.gate import DEFAULT_START_GRACE_S
+
+    clock = _Clock()
+    held = [2]
+    gate = _gateway_gate(tmp_path, gateway_envs, held, clock, n=2)
+    assert gate.free_groups() == 3  # (8 - 2) // 2
+    gate.claimed(3)
+    assert gate.free_groups() == 0
+    clock.now += DEFAULT_START_GRACE_S + 1
+    assert gate.free_groups() == 3
+
+
+def test_the_gateway_room_counts_the_process_tracker(monkeypatch):
+    """held_count: live (pooled included), being created, and failed deletes still running."""
+    from yeto.rl.harness.harbor import agentenv_sandbox as asb
+
+    monkeypatch.setattr(asb, "_TRACKER", asb._Tracker())
+    assert asb.held_count() == 0
+    asb._TRACKER.begin_create("t1")
+    asb._TRACKER.begin_create("t1")
+    asb._TRACKER.add_live("sb_pool")
+    assert asb.held_count() == 3
+    asb._TRACKER.end_create("t1", "sb_1")
+    asb._TRACKER.failed("sb_pool", object())
+    assert asb.held_count() == 3  # sb_1 live, one create in flight, sb_pool undeleted
+    asb._TRACKER.deleted("sb_pool")
+    asb._TRACKER.deleted("sb_1")
+    assert asb.held_count() == 1
 
 
 def test_an_agentenv_gate_without_a_readable_manifest_fails_the_start(tmp_path, gateway_envs):
