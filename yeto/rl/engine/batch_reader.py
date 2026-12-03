@@ -1505,11 +1505,14 @@ class BatchReader:
         lease_reads: dict[str, float] = {}  # shard -> when the recheck read its lease
         accounts = (decoded, accounted, versions, source_groups, source_tokens, position_sources)
         passed_since = 0  # groups selected and passed over since the wait started
+        warned_duplicates = 0  # duplicate task groups at the last WARNING of this take
 
         def raise_wait() -> None:
             """``trainer.sample_wait``: ``wait_s`` without a new group this take can train."""
             what = ("without a new group" if not passed_since else
-                    f"without a new group it can train ({passed_since} selected since, all passed over)")
+                    f"without a new group it can train ({passed_since} selected since, all passed over"
+                    + (f"; {len(self._duplicates)} of this take duplicates of tasks already trained"
+                       if self._duplicates else "") + ")")
             error = SampleBufferRolloutError(
                 f"rollout {rollout_id}: {len(chosen)}/{groups} groups after {self.wait_s:g} s "
                 f"{what} (buffer position {self._cursor()})")
@@ -1648,10 +1651,26 @@ class BatchReader:
             if waited > self.wait_s:
                 raise_wait()
             if self.heartbeat_s > 0 and self.clock() - max(progress, beat) >= self.heartbeat_s:
-                # a legitimate wait is not a hang: the launcher's stall clock sees this event
+                # a legitimate wait is not a hang: the launcher's stall clock sees this event.
+                # What the take passed over meanwhile rides along, each count once it is not 0
+                # (11.25: a wait whose groups were all duplicates of trained tasks only showed
+                # groups=0); a wait that passed nothing over keeps its fields as before
                 beat = self.clock()
+                duplicates_now = len(self._duplicates)
+                skipped = {name: count for name, count in (
+                    ("passed_over", passed_since), ("duplicate_task_groups", duplicates_now),
+                    ("stale_groups", stale), ("fenced_groups", fenced), ("dropped_small_groups", dropped_small),
+                    ("damaged_groups", len(self._damaged))) if count}
                 self.emit(WAIT_EVENT, rollout_id=rollout_id, waited_s=round(waited, 3), limit_s=self.wait_s,
-                          groups=len(chosen), needed=groups, heartbeat_s=self.heartbeat_s)
+                          groups=len(chosen), needed=groups, heartbeat_s=self.heartbeat_s, **skipped)
+                if not chosen and duplicates_now > warned_duplicates:
+                    warned_duplicates = duplicates_now
+                    print(f"[sample-buffer] WARNING: rollout {rollout_id}: waiting {waited:.0f} s with 0/{groups} "
+                          f"trainable groups while {duplicates_now} group(s) of this take were passed over as "
+                          "duplicates of tasks already trained (TaskSlots: one trained group per dispensed "
+                          "task): the samplers are writing groups of tasks this trainer has trained; check the "
+                          "dispenser (a re-dispensed or replayed ledger, a sampler that kept a stale claim)",
+                          flush=True)
             self._beat_read_position()
             self.sleep(self.poll_s)
         self._deferred.sort(key=lambda pending: pending[0])
