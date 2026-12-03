@@ -51,7 +51,8 @@ def test_the_fragment_count_follows_the_byte_bound_merge_and_requested_count():
     assert count(minimum_fragments=10) == 10 and count(minimum_fragments=12) == 12
     assert count(matrix_merge="avg") == 8  # the vocabulary table shares a fragment
     assert count(max_fragment_bytes=1 << 30) > 10
-    assert L.offline_layout(QWEN3_4B, tp=2, pp=2, minimum_fragments=2).exact is False
+    # PP>1: the Miles stage split is planned offline (dense_gpt_layout.stage_layers), so it is exact too
+    assert L.offline_layout(QWEN3_4B, tp=2, pp=2, minimum_fragments=2).exact is True
 
 
 def test_models_outside_the_offline_layout_are_refused_by_it():
@@ -150,13 +151,21 @@ def test_lora_runs_do_not_read_the_model_config(monkeypatch):
     assert seen == []
 
 
-def test_an_estimated_layout_warns_instead_of_refusing(monkeypatch, capsys):
-    # PP2: Megatron's stage split is estimated, so a mismatch is a warning only.
+def test_a_pp2_mismatch_is_refused_like_pp1(monkeypatch):
+    # PP2: the Miles stage split (even here: 36 layers over 2 stages) is planned offline, so a
+    # mismatch is refused before anything is ordered (rehearsal 6.7 F7: it only warned)
+    with pytest.raises(ValueError, match=r"TP2 x PP2 .* Set --fragments"):
+        _prepare(4, monkeypatch, extra=("--pipeline-parallel", "2", "--rl-rollout-gpus", "4"),
+                 gpu="modal:8xh100,modal:8xh100")
+
+
+def test_a_stage_split_in_the_miles_argv_keeps_it_a_warning(monkeypatch, capsys):
+    monkeypatch.setenv("YETO_MILES_TRAIN_EXTRA_ARGV", "--decoder-last-pipeline-num-layers 17")
     _prepare(4, monkeypatch, extra=("--pipeline-parallel", "2", "--rl-rollout-gpus", "4"),
              gpu="modal:8xh100,modal:8xh100")
     err = capsys.readouterr().err
     assert "[launcher] WARNING: --fragments 4 may not match: by estimate" in err
-    assert "TP2 x PP2" in err
+    assert "TP2 x PP2" in err and "YETO_MILES_TRAIN_EXTRA_ARGV sets --decoder-last-pipeline-num-layers" in err
 
 
 # -- a new or migrated fleet island: its layout must be the fleet's (--rl-fleet-trainer-shape)
