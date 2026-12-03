@@ -255,8 +255,9 @@ ENV_KEYS = ("YETO_MILES_TRAIN_EXTRA_ARGV", "PYTORCH_CUDA_ALLOC_CONF", INFLIGHT_E
 
 
 def _env_settings(args) -> dict[str, str]:
-    """The trainer environment the launch sets (``launch.island_env_view``: this process's,
-    then --island-env, then --modal-env K=V; the later wins, as on the island)."""
+    """The trainer environment the launch sets (``launch.island_env_view``: an ``ssh:``
+    trainer's inventory env, then --island-env; any other trainer's this process's env, then
+    --island-env, then --modal-env K=V; the later wins, as on the island)."""
     from . import island_env_view
 
     return island_env_view(args, ENV_KEYS)

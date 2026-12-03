@@ -302,3 +302,30 @@ def test_the_selection_tool_lists_the_legal_trainable_counts(tmp_path, capsys):
     assert sel.legal_trainable_counts(896, 32) == [32, 64, 128, 256, 512]
     assert selection_main([*argv, "--ep-size", "32"]) == 1
     assert "legal values: 32, 64, 128, 256, 512" in capsys.readouterr().err
+
+
+def test_an_ssh_trainer_counts_neither_this_shell_nor_modal_env(monkeypatch):
+    """Task 11.10: expandable segments set only in the local shell (or only in --modal-env)
+    never reach an ssh: trainer; the K3.1 estimate and the release-lag view say so alike."""
+    from yeto.launch import island_env_view
+    from yeto.rl.engine import sample_roles
+
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    monkeypatch.setenv("YETO_RL_RELEASE_EXPORT", "miles")
+    nodes = [SimpleNamespace(roles=("trainer",), env={"NCCL_IB_HCA": "mlx5"}),
+             SimpleNamespace(roles=("trainer",), env={"NCCL_IB_HCA": "mlx5"})]
+    ssh = SimpleNamespace(rl_node_inventory_nodes=nodes, island_env=["D=island"],
+                          modal_env=["PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"])
+    assert island_env_view(ssh) == {"NCCL_IB_HCA": "mlx5", "D": "island"}
+    assert sample_roles._launch_env(ssh) == island_env_view(ssh)  # one rule for both checks
+    assert "YETO_RL_RELEASE_EXPORT" not in sample_roles._launch_env(ssh)
+    by_gpu = SimpleNamespace(gpu="ssh:2x8xb300", modal_env=["X=modal"])
+    assert island_env_view(by_gpu, ("PYTORCH_CUDA_ALLOC_CONF", "X")) == {}
+    # a Modal trainer: --modal-env and (as before) this process's environment
+    modal = SimpleNamespace(gpu="modal:1x8xb300", modal_env=["X=modal"])
+    assert island_env_view(modal, ("PYTORCH_CUDA_ALLOC_CONF", "X")) == {
+        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True", "X": "modal"}
+    est_args = _formal(modal_env=[], island_env=[SPLIT_30_33])
+    est_args.rl_node_inventory_nodes = nodes
+    est = k31_checks.memory_estimate(est_args, num_trainable=128, moe_layers=92, gpu="B300")
+    assert not est["expandable_segments"]  # only the local shell had it
