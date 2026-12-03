@@ -584,9 +584,34 @@ def _cap_hours(cap_ucr: float, hourly: float, target: int) -> str:
     return f"{cap_ucr / steady:.1f} h at the steady rate"
 
 
-def dry_run(cfg: dict[str, Any], config_path: str) -> int:
+def restart_problems(cfg: dict[str, Any], *, drive: bool) -> list[str]:
+    """What ``yeto run up`` would refuse on the pool's state file of this run
+    (:func:`~yeto.launch.pool.island_pool.restart_refusal`, the same check), for
+    ``pool --dry-run``: [] without a state file, for another run's state (the run up
+    archives or refuses it at its start) or for a pool it may drive. ``drive``: the dry
+    run of a ``yeto run up`` that drives a stopped pool again (``--restart``); a pool
+    loop started by hand exits at once on a stopped state, so it then checks only the
+    shard numbers. Reads only: no lock, nothing written."""
+    from ..pool.island_pool import IslandPool, restart_refusal  # noqa: PLC0415
+
+    state = cli.pool_state_path(cfg)
+    if not state.exists():
+        return []
+    try:
+        if foreign_owner(cfg, json.loads(state.read_text())) is not None:
+            return []
+        pool = IslandPool.restore(state, cli.pool_config(cfg, allowed=None, min_target=0), None,  # type: ignore[arg-type]
+                                  log=lambda _line: None)
+    except (OSError, ValueError, TypeError) as error:
+        return [f"pool state {state} cannot be read: {error}"]
+    refusal = restart_refusal(pool, cli.run_id(cfg), drive=drive).refusal
+    return [refusal] if refusal else []
+
+
+def dry_run(cfg: dict[str, Any], config_path: str, *, restart: bool = False) -> int:
     """Validate the config and print the orders and the spend the pool would make;
-    orders nothing and calls no National Compute API."""
+    orders nothing and calls no National Compute API. ``restart``: as part of a ``yeto
+    run up`` that drives a stopped pool again (:func:`restart_problems`)."""
     external = not is_national_compute(cfg)
     problems: list[str] = []
     try:
@@ -753,6 +778,7 @@ def dry_run(cfg: dict[str, Any], config_path: str) -> int:
     from yeto.breakers.rules_facts import env_file_problems  # noqa: PLC0415
 
     problems += env_file_problems(cfg)  # an unreadable agentic_env_file, a quoted breaker value
+    problems += restart_problems(cfg, drive=restart)  # max_orders / spend / shard_limit used up by earlier run ups
     print(f"WARNING: {lease_warning(cfg, config_path)}")
     print("The control loop runs in the foreground on this host: keep it up for the whole run "
           "(tmux / systemd on an always-on machine).")

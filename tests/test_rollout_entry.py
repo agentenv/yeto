@@ -736,6 +736,61 @@ def test_run_up_refuses_a_restart_that_the_pool_budget_would_refuse(tmp_path):
         up.Run(cfg).start_controller(ops=ops, thread_cls=_NoThread)
 
 
+def test_the_pool_dry_run_reports_the_restart_refusal_run_up_would_give(tmp_path, capsys, monkeypatch):
+    """10.4 rehearsal (11.28): ``max_orders`` was used up by earlier run ups; the dry run
+    returned 0 and only the run up's preflight refused. ``nc pool --dry-run --restart``
+    (what ``yeto run up`` runs) now reports the same refusal, from the same check."""
+    from tests.test_rollout_island_pool import Clock, FakeFencer, FakeProvider, FakeRoute  # noqa: PLC0415
+    from yeto.launch.pool.provider import ProviderPoolOps  # noqa: PLC0415
+
+    run_cfg, _, nc_path = _two_pools(tmp_path)
+    doc = json.loads(open(nc_path).read())
+    doc["elastic"] = {**(doc.get("elastic") or {}), "max_orders": 1}
+    open(nc_path, "w").write(json.dumps(doc))
+    cfg = dict(run_cfg, controller="in_process")
+    clock = Clock()
+    ops = {n: ProviderPoolOps(FakeProvider(n, clock), FakeRoute(), FakeFencer()) for n in ("nc", "modal")}
+    assert pool_run.restart_problems(doc, drive=True) == []  # no state yet: nothing to say
+    c = up.Run(cfg).start_controller(ops=ops, thread_cls=_NoThread)
+    c.tick()
+    assert pool_run.restart_problems(doc, drive=True) == []  # running, not stopped: the loop goes on
+    c.stop("process exit")
+    with pytest.raises(up.RunUpRefused) as refused:
+        up.Run(cfg).start_controller(ops=ops, thread_cls=_NoThread)
+    (problem,) = pool_run.restart_problems(doc, drive=True)
+    # the same text; the pool loop names the pool by its run id, run up by its name in the run config
+    assert problem == str(refused.value).replace("pool nc ", f"pool {nc_cli.run_id(doc)} ", 1)
+    assert "1 orders placed, max_orders 1" in problem
+    # a pool loop started by hand exits on a stopped state: only the shard numbers are checked
+    assert pool_run.restart_problems(doc, drive=False) == []
+    monkeypatch.setenv("YETO_NC_ACCOUNTS", "1,4")
+    capsys.readouterr()
+    assert nc_cli.main(["pool", "--config", nc_path, "--dry-run", "--restart"]) == 1
+    out = capsys.readouterr().out
+    assert f"problem: {problem}" in out
+    nc_cli.main(["pool", "--config", nc_path, "--dry-run"])
+    assert "max_orders 1" not in capsys.readouterr().out
+    other = dict(doc, run="run-b", run_prefix="run-b")  # another run's state: its own run up archives it
+    assert pool_run.restart_problems(other, drive=True) == []
+
+
+def test_run_up_preflight_runs_the_pool_dry_run_as_a_restart(tmp_path, monkeypatch):
+    monkeypatch.setattr(up, "STATE_ROOT", tmp_path / "rl-up")
+    monkeypatch.setattr(up.Run, "budget_problem", lambda self: None)
+    monkeypatch.setattr(up.Run, "stall_timeout_s", lambda self: 900.0)
+    run = up.Run(_two_pools(tmp_path)[0])
+    seen = []
+
+    def cmd(argv, *, log, timeout=None):  # noqa: ARG001
+        if "pool" in argv and "--dry-run" in argv:
+            seen.append(argv)
+        return 0
+
+    run._cmd = cmd
+    run.preflight()
+    assert len(seen) == 2 and all("--restart" in argv for argv in seen)
+
+
 def test_run_up_forgives_orders_an_earlier_run_up_lost_before_ready(tmp_path, capsys):
     """Phase G: two failed run ups used up max_orders with orders whose node was lost
     before the sampler was ever ready, and the third run up was refused. Those orders no

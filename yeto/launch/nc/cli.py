@@ -1468,6 +1468,7 @@ def main(argv: list[str] | None = None, *, prog: str = "python -m yeto.launch.nc
     po.add_argument("--interval", type=float, default=60, help="seconds between control ticks (default 60)")
     po.add_argument("--dry-run", action="store_true",
                     help="validate the config, print the orders and the spend per hour; order nothing")
+    po.add_argument("--restart", action="store_true", help=argparse.SUPPRESS)  # yeto run up's dry run: see dry_run
     pst = sub.add_parser("pool-stop", help="release every node the pool created",
                          description="Ask a running pool to drain every node, or (no pool process alive) "
                          "release the nodes of its state file and the run's open tickets in the ledger. "
@@ -1731,7 +1732,7 @@ def _pool_command(args: Any) -> int:
             print(f"pool: {error}", file=sys.stderr)
             return 2
         if args.dry_run:
-            return pool_run.dry_run(cfg, args.config)
+            return pool_run.dry_run(cfg, args.config, restart=args.restart)
         return pool_run.run_pool(cfg, args.config, interval=args.interval)
     return 2
 
