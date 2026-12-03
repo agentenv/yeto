@@ -1608,6 +1608,10 @@ def _prepare_rl_args(
     check_peer_recovery(args, clouds={spec.cloud for spec in specs})
     if args.spot:
         _rl_checkpoint_mount(args.rl_completed_groups_path)
+    from ..rl.engine.sample_roles import k31_release_lag
+
+    # Kimi-K3.1 full form: the release lag estimate (dry-run plan k31_release_lag)
+    args._k31_release_lag = k31_release_lag(args, getattr(args, "_kimi_k31_full", None), specs)
 
     provenance = getattr(args, "_provenance", None)
     if provenance:

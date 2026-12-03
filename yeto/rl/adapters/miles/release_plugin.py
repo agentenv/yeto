@@ -6,7 +6,10 @@ safetensors files (Megatron-Bridge ``distributed_save``) instead of rank 0
 writing all of them. The gather and conversion are Miles' ``export_hf`` (same
 bridge, same completion marker); only the file writes are spread. A model the
 bridge path does not export (``--megatron-to-hf-mode raw``, LoRA) is written by
-``export_hf`` itself.
+``export_hf`` itself, except a raw trainer on several nodes (``by_node``,
+:func:`write_by_node`): each node's first rank writes a share of the files on its
+own disk and the driver has each node upload its share
+(:mod:`yeto.rl.engine.release_nodes`).
 
 LoRA policy release export (LoRA):
 
@@ -33,22 +36,31 @@ WRITE_FULL_CHECKPOINT = "yeto.rl.adapters.miles.release_plugin.write_full_checkp
 
 
 def full_checkpoint_writer(actor_model: Any, runner: Any, *, all_ranks: bool,
-                           base_dir: str | Path | None = None) -> Callable[[int, Path], None]:
+                           base_dir: str | Path | None = None,
+                           by_node: bool = False) -> Callable[[int, Path], list[Any] | None]:
     """Driver side: ``write(rollout_id, directory)`` puts the actor's full weights
     into ``directory`` as an HF checkpoint. ``all_ranks``: every rank writes a
     share of the files (:func:`write_full_checkpoint`; ``directory`` must be on a
     disk every trainer rank sees); else Miles' ``export_hf`` (rank 0 writes).
-    ``base_dir``: the base HF checkpoint; :func:`restore_base_metadata` then runs
-    on the export."""
+    ``by_node`` (with ``all_ranks``, a trainer on several nodes): each node's
+    first rank writes a share into ``directory`` on its own disk
+    (``release_nodes.write_hf_shards_by_node``) and ``write`` returns the ranks'
+    reports for the per-node upload. ``base_dir``: the base HF checkpoint;
+    :func:`restore_base_metadata` then runs on the export (on the driver's node:
+    rank 0's metadata files are there)."""
 
-    def write(rollout_id: int, directory: Path) -> None:
+    def write(rollout_id: int, directory: Path) -> list[Any] | None:
+        results = None
         if all_ranks:
-            runner.run(actor_model.run_plugin(WRITE_FULL_CHECKPOINT, {
-                "path": str(directory), "rollout_id": int(rollout_id)}))
+            kwargs: dict[str, Any] = {"path": str(directory), "rollout_id": int(rollout_id)}
+            if by_node:  # rank 0 restores the metadata where it wrote it (any node)
+                kwargs.update(by_node=True, base_dir=None if base_dir is None else str(base_dir))
+            results = runner.run(actor_model.run_plugin(WRITE_FULL_CHECKPOINT, kwargs))
         else:
             runner.run(actor_model.export_hf(rollout_id=int(rollout_id), path=str(directory)))
-        if base_dir is not None:
+        if base_dir is not None and not (all_ranks and by_node):
             restore_base_metadata(Path(directory), Path(base_dir))
+        return results
 
     return write
 
@@ -97,12 +109,16 @@ def restore_base_metadata(directory: Path, base_dir: Path) -> dict[str, Any]:
     return restored
 
 
-def write_full_checkpoint(actor: Any, *, path: str, rollout_id: int) -> dict[str, Any]:
+def write_full_checkpoint(actor: Any, *, path: str, rollout_id: int, by_node: bool = False,
+                          base_dir: str | None = None) -> dict[str, Any]:
     """Write the actor's full weights into ``path`` as an HF checkpoint, every rank
-    writing a share of the files (collective; module doc). Returns who wrote."""
+    writing a share of the files (collective; module doc). Returns who wrote.
+    ``by_node`` (``--megatron-to-hf-mode raw``, several nodes): :func:`write_by_node`."""
     from miles.backends.megatron_utils.lora.utils import is_lora_model
 
     args, model = actor.args, actor.model
+    if by_node and getattr(args, "megatron_to_hf_mode", None) == "raw" and not is_lora_model(model):
+        return write_by_node(actor, path=path, base_dir=base_dir)
     if getattr(args, "megatron_to_hf_mode", None) != "bridge" or is_lora_model(model):
         actor.export_hf(rollout_id=int(rollout_id), path=str(path))
         return {"path": str(path), "writers": "rank0"}
@@ -128,6 +144,54 @@ def write_full_checkpoint(actor: Any, *, path: str, rollout_id: int) -> dict[str
     with _awake_process_groups(actor):
         write_checkpoint_dir(Path(path), write, completion_marker=HF_EXPORT_COMPLETE_MARKER)
     return {"path": str(path), "writers": "all"}
+
+
+def write_by_node(actor: Any, *, path: str, base_dir: str | None = None) -> dict[str, Any]:
+    """``--megatron-to-hf-mode raw`` on several nodes: the gathers and conversions of
+    Miles' ``export_hf`` (its snapshot publisher's HF weight iterator over
+    ``named_params_and_buffers``), but each node's first rank writes a share of the
+    files into ``path`` on its own disk (``release_nodes.write_hf_shards_by_node``:
+    the same files, index and bytes as the publisher's rank-0 write). Rank 0 then
+    copies the base metadata (:func:`restore_base_metadata` against ``base_dir``).
+    Returns this rank's report plus its Ray node id (the per-node upload's target)."""
+    import socket
+
+    from miles.backends.megatron_utils.named_weights import named_params_and_buffers
+    from miles.utils.distributed_utils import get_gloo_group
+
+    from yeto.rl.engine.release_nodes import write_hf_shards_by_node
+
+    publisher = getattr(actor, "snapshot_publisher", None)
+    if publisher is None:
+        raise RuntimeError("a release written by node needs the actor's snapshot publisher (Miles builds "
+                           "it when the trainer exports HF snapshots)")
+    heartbeat = getattr(actor, "_heartbeat", None)
+    if heartbeat is not None:
+        heartbeat.bump()
+    args = actor.args
+
+    def finish(directory: Path) -> None:
+        if base_dir is not None and Path(base_dir).is_dir():
+            restore_base_metadata(directory, Path(base_dir))
+
+    with _awake_process_groups(actor):
+        weights = dict(named_params_and_buffers(args, actor.model, convert_to_global_name=True))
+        # the publisher's iterator: Miles keeps it private; SnapshotPublisher.write_model
+        # (rank 0 writes) iterates exactly this
+        buckets = publisher._iterator.iter_hf_weights(weights)  # noqa: SLF001
+        report = write_hf_shards_by_node(path, buckets, base_checkpoint=getattr(args, "hf_checkpoint", None),
+                                         host=socket.gethostname(), group=get_gloo_group(), finish=finish)
+    return {**report, "node": _ray_node_id()}
+
+
+def _ray_node_id() -> str | None:
+    """This process's Ray node id (None outside Ray)."""
+    try:
+        import ray
+
+        return str(ray.get_runtime_context().get_node_id())
+    except Exception:  # noqa: BLE001 - not in a Ray worker
+        return None
 
 
 def write_lora_adapter(actor: Any, *, path: str) -> dict[str, Any]:

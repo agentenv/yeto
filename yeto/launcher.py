@@ -2283,6 +2283,9 @@ def dry_run_plan(args) -> dict:
         # Kimi-K3.1 full form: the checked selection and a rough per-GPU memory budget
         **({"kimi_k31_full": args._kimi_k31_full}
            if getattr(args, "_kimi_k31_full", None) else {}),
+        # Kimi-K3.1 full form: release size, upload / download time and the policy-age lag
+        **({"k31_release_lag": args._k31_release_lag}
+           if getattr(args, "_k31_release_lag", None) else {}),
         # the trainer's model: source, problems, warnings (absent: --preflight-model off)
         **({"trainer_model": trainer_model} if trainer_model is not None else {}),
         "external_learners": external,

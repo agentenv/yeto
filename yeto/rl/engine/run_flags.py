@@ -893,6 +893,17 @@ _RESUME = (
                 "(latest wins; rl_policy_release_skipped reason=upload_in_flight). Needs "
                 "--rl-max-policy-age >= 3; size it as ceil(upload_s / step_s) + "
                 "ceil(download_s / step_s) + backlog_groups / groups_per_step"),
+    cli_flag("--rl-release-upload-mbps", type=float, default=None, metavar="MB/S",
+             help="Kimi-K3.1 full-parameter trainer: the release upload rate of one trainer node in "
+             "MB/s for the launch's release lag estimate (default 270, measured; every node uploads "
+             "its share when releases go out by node)"),
+    cli_flag("--rl-release-download-mbps", type=float, default=None, metavar="MB/S",
+             help="Kimi-K3.1 full-parameter trainer: a sampler's release download rate in MB/s for the "
+             "release lag estimate (default 1430, measured on MI355X)"),
+    cli_flag("--rl-expected-step-s", type=float, default=None, metavar="S",
+             help="Kimi-K3.1 full-parameter trainer: the expected seconds per training step for the "
+             "release lag estimate (default 200); a lag above --rl-max-policy-age (or 16) is refused "
+             "under --preflight-memory error"),
     shared_flag("--rl-sample-wait-s", type=float, default=None, metavar="S",
                 help="--rl-sample-role trainer: max seconds without a new group in the buffer "
                 "while a round fills (default 3600)"),

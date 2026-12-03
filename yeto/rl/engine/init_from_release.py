@@ -31,6 +31,20 @@ checkpoint stays the trainer's model and the release's adapter is loaded on top
 (:func:`island_model_path` keeps the base, :func:`init_adapter_dir` names the
 adapter; the Miles island passes it as ``--lora-adapter-path``).
 
+Pipeline stages (``--layers``): a trainer node loads only the decoder layers of
+the pipeline stages its GPUs run, so it downloads only the release files that hold
+a tensor of those layers, plus every file outside them (config, index, a tensor
+outside the decoder layers) (:func:`stage_files`; layers at or above the decoder's
+count, e.g. an MTP layer, go with the last stage). ``--layers a:b`` names the
+layers ``a`` .. ``b - 1``; ``--layers node`` derives them on the node from the same
+split as the base weights' stage copy (``ssh_weights.node_stages``: the trainer's
+ranks are the island's GPUs ordered by node address, ``SKYPILOT_NODE_IPS`` /
+``SKYPILOT_NODE_RANK``; Megatron's uneven split from ``YETO_MILES_TRAIN_EXTRA_ARGV``),
+given ``--pipeline-parallel`` and ``--cards-per-node``. The overlay still lists every
+released tensor; those of other stages point at files this node does not hold, as
+the base files of other stages are absent after a stage copy. A delta release is
+rebuilt whole (its chain needs every file), and a store mount has every file already.
+
 Not restored: the optimizer state (fp32 master rebuilt from the loaded bf16
 weights, Adam moments and step from zero), the LR schedule position and the RNG.
 The reference model (``--ref-load``) is the release as well.
@@ -53,10 +67,11 @@ from .policy_release import (
     PolicyReleaseError,
     PolicyReleaseStore,
     check_release_files,
+    part_of,
     trained_releases,
 )
 from .release_delta import ReleaseDeltaError
-from .release_overlay import is_partial_release, overlay_release
+from .release_overlay import INDEX_FILE, is_partial_release, overlay_release
 
 RECORD = "INIT_RELEASE.json"
 # ``--if-released`` found no trained release: the island starts from the base checkpoint
@@ -165,26 +180,30 @@ def check_selection(release: PolicyRelease, expected_selection_sha256: str | Non
 
 
 def resolve_checked(releases: PolicyReleaseStore, release: PolicyRelease, *,
-                    verify: str | None = None) -> Path:
+                    verify: str | None = None, only: Iterable[str] | None = None) -> Path:
     """``releases.resolve(release)``, its weight files checked against the record's
     digests (``check_release_files``; ``verify``: ``YETO_VERIFY`` full / fast /
     off, None reads the environment). A delta release is not hashed again: its
     rebuild checked every file against the record (``ReleaseDeltaError``
     otherwise). A downloaded copy that fails is downloaded once more from the
     store (an earlier, damaged download on this node's disk); raises
-    :class:`InitFromReleaseError` when the files still differ."""
-    weights = Path(releases.resolve(release))
+    :class:`InitFromReleaseError` when the files still differ. ``only``: these files
+    of the release (a pipeline stage's, :func:`stage_files`), checked alone."""
+    if release.delta is not None or releases.store.objects is None:
+        only = None  # rebuilt whole / every file is in the mount
+    weights = Path(releases.resolve(release, only=only))
     if release.delta is not None:
         return weights
+    checked = release if only is None else part_of(release, only)
     try:
-        check_release_files(release, weights, mode=verify)
+        check_release_files(checked, weights, mode=verify)
         return weights
     except (PolicyReleaseError, ReleaseDeltaError) as error:
         if releases.store.objects is None:  # the store's own files: nothing to fetch again
             raise _mismatch(release, error) from error
-    weights = Path(releases.resolve(release, from_store=True))
+    weights = Path(releases.resolve(release, from_store=True, only=only))
     try:
-        check_release_files(release, weights, mode=verify)
+        check_release_files(checked, weights, mode=verify)
     except (PolicyReleaseError, ReleaseDeltaError) as error:
         raise _mismatch(release, error, downloads=2) from error
     return weights
@@ -199,18 +218,25 @@ def _mismatch(release: PolicyRelease, error: BaseException, *, downloads: int = 
 
 def prepare(releases: PolicyReleaseStore, selector: str, base_dir: str | os.PathLike[str],
             out_dir: str | os.PathLike[str], *, expected_selection_sha256: str | None = None,
-            verify: str | None = None) -> dict[str, Any]:
+            verify: str | None = None, layers: "LayerChoice | None" = None) -> dict[str, Any]:
     """Download the selected release, check its files (:func:`resolve_checked`,
     ``verify``) and make ``out_dir`` the trainer's model directory (module doc).
-    Returns the record written to ``out_dir/RECORD``; a preparation that fails
-    leaves no record (nor the overlay of an earlier one)."""
+    ``layers``: download only the files of these decoder layers (module doc,
+    pipeline stages). Returns the record written to ``out_dir/RECORD``; a
+    preparation that fails leaves no record (nor the overlay of an earlier one)."""
     release = select_release(releases.records(), selector)
     check_selection(release, expected_selection_sha256)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     (out / RECORD).unlink(missing_ok=True)  # before any download: a failure leaves none
     _remove_model_dir(out)
-    weights = resolve_checked(releases, release, verify=verify)
+    only = None
+    if layers is not None and is_partial_release(release.manifest) and release.delta is None \
+            and releases.store.objects is not None:
+        only = stage_files(releases, release, layers.resolve(base_dir))
+        print(f"[yeto-init-release] layers {layers.describe()}: {len(only)} of "
+              f"{len(release.files or {})} release files", flush=True)
+    weights = resolve_checked(releases, release, verify=verify, only=only)
     if is_partial_release(release.manifest):
         # the record stays outside the model directory: the trainer's exports copy
         # its non-weight files into every release
@@ -222,6 +248,8 @@ def prepare(releases: PolicyReleaseStore, selector: str, base_dir: str | os.Path
               "weights": str(release.weights or FULL),
               "base_dir": str(Path(base_dir)), "partial": is_partial_release(release.manifest),
               "expert_selection_sha256": (release.manifest or {}).get("expert_selection_sha256")}
+    if only is not None:
+        record["files"] = sorted(only)
     (out / RECORD).write_text(json.dumps(record, indent=1, sort_keys=True))
     return record
 
@@ -260,7 +288,7 @@ def _replace_model_dir(out: Path, build: Callable[[Path], Any]) -> Path:
 def prepare_if_released(releases: PolicyReleaseStore, base_dir: str | os.PathLike[str] | Callable[[], str],
                         out_dir: str | os.PathLike[str], *,
                         expected_selection_sha256: str | None = None,
-                        verify: str | None = None) -> dict[str, Any] | None:
+                        verify: str | None = None, layers: "LayerChoice | None" = None) -> dict[str, Any] | None:
     """``--rl-round-cuts off`` without ``--rl-init-from-release``: prepare the newest
     release when the store holds a trained one (a relaunch: :func:`prepare` with
     ``latest``), else write :data:`NO_RELEASE` (the run's first start, from the base).
@@ -281,7 +309,82 @@ def prepare_if_released(releases: PolicyReleaseStore, base_dir: str | os.PathLik
           "--rl-init-from-release latest (the newest release's weights, a fresh optimizer)", flush=True)
     base = base_dir() if callable(base_dir) else base_dir
     return prepare(releases, LATEST_SELECTOR, base, out, expected_selection_sha256=expected_selection_sha256,
-                   verify=verify)
+                   verify=verify, layers=layers)
+
+
+# ---------------------------------------------------------------- pipeline stages
+class LayerChoice:
+    """The decoder layers a node loads (module doc, pipeline stages): an explicit
+    ``a:b`` range, or ``node`` (derived on the node from its rank in the island)."""
+
+    def __init__(self, text: str, *, pipeline_parallel: int | None = None, cards_per_node: int | None = None,
+                 environ: Mapping[str, str] | None = None) -> None:
+        self.text = str(text).strip()
+        self.pipeline_parallel = pipeline_parallel
+        self.cards_per_node = cards_per_node
+        self.environ = os.environ if environ is None else environ
+        self._range: range | None = None
+        self.stages: tuple[int, ...] | None = None
+        if self.text != NODE_LAYERS:
+            start, sep, stop = self.text.partition(":")
+            if not sep or not start.strip().isdigit() or not stop.strip().isdigit() or int(stop) <= int(start):
+                raise InitFromReleaseError(f"--layers {self.text!r}: expected a:b (layers a .. b-1) or 'node'")
+            self._range = range(int(start), int(stop))
+        elif not pipeline_parallel or not cards_per_node:
+            raise InitFromReleaseError("--layers node needs --pipeline-parallel and --cards-per-node")
+
+    def resolve(self, base_dir: str | os.PathLike[str]) -> tuple[range, int]:
+        """``(layers, decoder layer count)``; the count is the base checkpoint's."""
+        from yeto.launch import ssh_weights, weights_sync
+
+        config = json.loads((Path(base_dir) / "config.json").read_text())
+        num_layers = weights_sync.num_decoder_layers(config)
+        if self._range is not None:
+            return self._range, num_layers
+        env = self.environ
+        addresses = [a.strip() for a in str(env.get("SKYPILOT_NODE_IPS") or "").splitlines() if a.strip()]
+        rank = str(env.get("SKYPILOT_NODE_RANK") or "")
+        if not addresses or not rank.isdigit() or int(rank) >= len(addresses):
+            raise InitFromReleaseError("--layers node needs SKYPILOT_NODE_IPS and SKYPILOT_NODE_RANK (the "
+                                       "island's run script sets both)")
+        pp = int(self.pipeline_parallel)
+        self.stages = ssh_weights.node_stages(addresses, int(self.cards_per_node), pp)[int(rank)]
+        first, last = ssh_weights.pipeline_split(env.get(ssh_weights.TRAIN_EXTRA_ENV))
+        ranges = weights_sync.stage_layer_ranges(num_layers, pp, first, last)
+        held = [ranges[s] for s in self.stages]
+        self._range = range(min(r.start for r in held), max(r.stop for r in held))
+        return self._range, num_layers
+
+    def describe(self) -> str:
+        if self._range is None:
+            return self.text
+        stages = "" if self.stages is None else f" (stage {','.join(map(str, self.stages))})"
+        return f"{self._range.start}:{self._range.stop}{stages}"
+
+
+NODE_LAYERS = "node"
+
+
+def stage_files(releases: PolicyReleaseStore, release: PolicyRelease, layers: tuple[range, int]) -> set[str]:
+    """The files of ``release`` a node of decoder ``layers`` needs (module doc): from
+    the release's index, those holding a tensor of these layers or a tensor outside
+    the decoder layers; every file that is not safetensors."""
+    from yeto.launch.weights_sync import LAYER_RE
+
+    wanted, num_layers = layers
+    raw = releases.read_release_file(release, INDEX_FILE)
+    if raw is None:
+        raise InitFromReleaseError(f"release {release.path} has no {INDEX_FILE}: it cannot be cut to a stage")
+    weight_map = json.loads(raw)["weight_map"]
+    last_stage = wanted.stop >= num_layers
+    out = {name for name in (release.files or {}) if not name.endswith(".safetensors")}
+    for tensor, filename in weight_map.items():
+        match = LAYER_RE.search(tensor)
+        layer = None if match is None else int(match.group(1))
+        if layer is None or layer in wanted or (layer >= num_layers and last_stage):
+            out.add(filename)
+    out.add(INDEX_FILE)
+    return out
 
 
 def read_record(out_dir: str | os.PathLike[str]) -> dict[str, Any]:
@@ -404,10 +507,19 @@ def main(argv: list[str] | None = None, environ: Mapping[str, str] | None = None
     parser.add_argument("--if-released", action="store_true",
                         help="--rl-round-cuts off: prepare the newest release only when the store "
                         "holds one (with --release latest); else mark the start from the base")
+    parser.add_argument("--layers", default=None,
+                        help="download only the release files of these decoder layers: a:b (layers a "
+                        "to b-1), or 'node' (this node's pipeline stages, with --pipeline-parallel and "
+                        "--cards-per-node); default: every file")
+    parser.add_argument("--pipeline-parallel", type=int, default=None, help="the trainer's PP (--layers node)")
+    parser.add_argument("--cards-per-node", type=int, default=None,
+                        help="the trainer's GPUs per node (--layers node)")
     args = parser.parse_args(argv)
     if args.if_released and args.release != LATEST_SELECTOR:
         raise InitFromReleaseError("--if-released selects the newest release: use --release latest")
     env = os.environ if environ is None else environ
+    layers = None if args.layers is None else LayerChoice(
+        args.layers, pipeline_parallel=args.pipeline_parallel, cards_per_node=args.cards_per_node, environ=env)
     from .resume import store_for
 
     store_path = args.store or env.get("YETO_RL_STORE_S3_STAGE")
@@ -430,12 +542,12 @@ def main(argv: list[str] | None = None, environ: Mapping[str, str] | None = None
     verify = verify_mode(env)  # YETO_VERIFY of this node, as its samplers check a release
     if args.if_released:
         record = prepare_if_released(releases, lambda: _base_path(args.model, args.model_revision), out,
-                                     expected_selection_sha256=selection, verify=verify)
+                                     expected_selection_sha256=selection, verify=verify, layers=layers)
         if record is None:
             return 0
     else:
         record = prepare(releases, args.release, _base_path(args.model, args.model_revision), out,
-                         expected_selection_sha256=selection, verify=verify)
+                         expected_selection_sha256=selection, verify=verify, layers=layers)
     print(f"[yeto-init-release] {json.dumps(record, sort_keys=True)}", flush=True)
     return 0
 
