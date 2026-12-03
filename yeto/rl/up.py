@@ -294,6 +294,42 @@ def fleet_fenced(controller: Any) -> str | None:
         return f"fleet/applied.json is written by {writer} now (not {reconciler.writer})"
     return None
 
+
+def _read_json(path: Path) -> Any:
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def plan_memory_warnings(plan: Any) -> list[str]:
+    """The trainer launch dry run's GPU memory estimates that do not fit (the plan's
+    ``island_requests[*].memory_estimate`` with ``fits`` false), as one line each. The
+    launch refuses only a calibrated estimate (``--preflight-memory error``); a model the
+    estimator is not calibrated on (``launch_preflight.memory_preflight``: constants fitted
+    on one model) is advisory there, and its WARNING stayed in preflight.log while the run
+    up said "preflight ok" (Qwen3-4B on 1 x H100: 117.7 GiB). Named here so the operator
+    sees it before anything is ordered; the run up is not refused on it."""
+    out = []
+    requests = (plan or {}).get("island_requests") if isinstance(plan, dict) else None
+    for request in requests or ():
+        est = (request or {}).get("memory_estimate") or {}
+        if not est.get("estimated") or est.get("fits", True) or est.get("estimated_by"):
+            continue
+        try:
+            peak, limit = float(est["peak_gib"]), float(est["limit_gib"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        island = est.get("learner_id", request.get("learner_id"))
+        kind = ("calibrated" if est.get("calibrated") else
+                "the estimator is not calibrated on this model, so the launch does not refuse it")
+        out.append(f"trainer launch island {island} ({est.get('gpu')} x {request.get('total_gpus', '?')}): "
+                   f"estimated GPU memory peak {peak:.1f} GiB > limit {limit:.1f} GiB per GPU "
+                   f"({est.get('margin', 0):.0%} of {est.get('gpu_mem_gib')} GiB; {kind}); it will likely "
+                   "run out of memory: use larger or more GPUs, or a shorter context "
+                   "(the parts are in preflight.log)")
+    return out
+
 class RunConfigError(ValueError):
     """The run config (or the run's state directory) cannot be used: one line for the user."""
 
@@ -1420,6 +1456,8 @@ class Run:
         else:
             ok &= self._cmd(self.yeto("launch", *self.trainer_argv(), "--dry-run", "--dry-run-plan-file",
                                       str(self.trainer_plan_path)), log="preflight.log") == 0
+            for warning in plan_memory_warnings(_read_json(self.trainer_plan_path)):
+                _log(f"preflight: WARNING: {warning}")
         for argv in (self.cfg.get("preflight") or {}).get("commands") or ():
             ok &= self._cmd([os.path.expanduser(a) for a in argv], log="preflight.log") == 0
         self.write_breakers_resolved()
