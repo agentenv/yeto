@@ -207,7 +207,9 @@ def test_the_syncer_unit_restarts_on_a_crash_only_and_stops_its_whole_group():
     assert "Restart=on-failure\n" in text
     assert "RestartPreventExitStatus=2 9 10 11\n" in text  # a refusal, the fleet's STOP, a config error, strict
     assert "SuccessExitStatus=143\n" in text  # a stop of the unit: not a failure
-    assert "KillMode=control-group\n" in text  # the syncer gets SIGTERM and checkpoints
+    # SIGTERM to the service only: it gives the syncer exactly one SIGTERM (6.7 F8: control-group signalled
+    # the syncer too, and the service's own SIGTERM was a second signal: no checkpoint)
+    assert "KillMode=mixed\n" in text and "KillMode=control-group" not in text
     assert "TimeoutStopSec=180\n" in text and fs.SYNCER_STOP_GRACE_S == 170  # SIGKILL inside the stop timeout
     assert fs.unit_name("r", "syncer") == "yeto-r-syncer.service"
     assert 1 not in fs.SYNCER_PREVENT and fs.CRASH_EXIT not in fs.SYNCER_PREVENT + fs.CONTROL_PREVENT

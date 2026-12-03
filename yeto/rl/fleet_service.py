@@ -36,10 +36,14 @@ The units (:func:`unit_text`):
   (``YETO_RUNS_DIR``) are under the host's scratch directory (``--workdir``).
 * The control unit kills only ``run up`` itself on a stop or restart (``KillMode=process``),
   and runs it with ``rollout.drain_on_exit`` false: the island launches and the sampler
-  pools it started keep running, and the next ``run up`` adopts them. The syncer unit stops
-  the whole process group: the syncer gets SIGTERM and writes its checkpoint (SIGKILL only
-  after :data:`SYNCER_STOP_GRACE_S`, inside ``TimeoutStopSec``), and the restarted service
-  resumes from it.
+  pools it started keep running, and the next ``run up`` adopts them. The syncer unit
+  (``KillMode=mixed``) sends SIGTERM to the service process only; the service stops its
+  syncer with exactly one SIGTERM, the syncer writes its checkpoint (SIGKILL only after
+  :data:`SYNCER_STOP_GRACE_S`, inside ``TimeoutStopSec``), and the restarted service resumes
+  from it. systemd's SIGKILL of whatever is left in the unit's cgroup comes only after
+  ``TimeoutStopSec``. (``KillMode=control-group`` signalled the syncer too, and the service's
+  own SIGTERM then reached it as a second signal: "second stop signal: exiting without a
+  checkpoint" on two of three restarts in rehearsal 6.7, F8.)
 
 ``yeto fleet service-run --role control|syncer --config <run.json>`` is what the units run:
 ``control`` is ``yeto run up --config`` (:func:`run_control`); ``syncer`` runs the fleet's
@@ -188,7 +192,9 @@ def unit_text(spec: ServiceSpec) -> str:
         f"RestartPreventExitStatus={' '.join(str(c) for c in prevent)}",
         f"SuccessExitStatus={SIGTERM_EXIT}",
         # control: only run up itself; its island launches keep their islands and are adopted again
-        f"KillMode={'process' if spec.role == 'control' else 'control-group'}",
+        # syncer: SIGTERM to the service only, which gives its syncer one SIGTERM (a second signal makes
+        # the syncer exit without its checkpoint); SIGKILL to the rest of the cgroup after TimeoutStopSec
+        f"KillMode={'process' if spec.role == 'control' else 'mixed'}",
         f"TimeoutStopSec={STOP_TIMEOUT_S[spec.role]}",
         "",
         "[Install]",
