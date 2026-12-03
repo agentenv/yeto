@@ -783,6 +783,16 @@ def test_a_failed_build_names_the_services_and_the_command(tmp_path: Path) -> No
 
 
 @needs_planner
+def test_an_aenv_cli_without_project_flags_is_named_too_old(tmp_path: Path) -> None:
+    # aenv 0.2.5's `compose build` takes only --file: a usage error, not the task's build.
+    build = _FakeBuild(returncode=2, stderr="error: unexpected argument '--project-directory' found")
+    with pytest.raises(ComposeInfraError) as caught:
+        plan_compose(_build_task(tmp_path), flag="f", planner=REAL_PLANNER, build_runner=build)
+    assert "install aenv >= 0.2.6" in str(caught.value)
+    assert "`aenv compose build` failed" not in str(caught.value)
+
+
+@needs_planner
 def test_a_missing_aenv_cli_is_infra(tmp_path: Path) -> None:
     def absent(argv, **kwargs):
         raise FileNotFoundError(argv[0])
