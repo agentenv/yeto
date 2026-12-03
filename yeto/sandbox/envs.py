@@ -21,7 +21,7 @@
       "agentenv_gateways": [{"name": "g1", "api_url": "https://gw.example:8443",
                              "api_key_env": "AGENTENV_API_KEY", "sandbox_url": null,
                              "import_parallel": 4, "build_parallel": 2, "validate_parallel": 4,
-                             "staging_registry": "registry.example:5000/yeto", "max_sandboxes": 256}],
+                             "max_sandboxes": 256}],
       "catalog": "./catalog.yaml"        # yeto-task-catalog/1 (see yeto.sandbox.catalog)
     }
 
@@ -29,8 +29,9 @@ AgentENV gateways stand beside the docker ``hosts``: ``yeto sandbox`` prepares t
 tasks of ``catalog`` onto a gateway (images published to it, staged copies
 rewritten to them) and records them under the readiness host key
 ``agentenv:<name>``. ``api_key_env`` names the environment variable holding the
-gateway key (the key itself never sits in the file); ``staging_registry`` is where
-images restored from archive parts are pushed before the gateway pulls them.
+gateway key (the key itself never sits in the file). Images a task ships as
+archive parts are imported straight from this machine, through no registry;
+``staging_registry`` is still read so older files load, and is not used.
 A gateway's ``max_sandboxes`` caps the microVMs of each sampler on it (unlike a
 docker host's, it is not counted across samplers).
 
@@ -140,7 +141,7 @@ class AgentenvGateway:
     import_parallel: int = 4
     build_parallel: int = 2
     validate_parallel: int = 4
-    staging_registry: str | None = None  # where archived images are pushed before ``aenv pull``
+    staging_registry: str | None = None  # no longer used: archives are imported from this machine
     max_sandboxes: int | None = None  # sandboxes of all samplers on this gateway together
 
 

@@ -15,9 +15,12 @@ published twice:
   so neither can carry a per-task name.  A reference that already is
   ``aenv/...`` is taken as published (the gateway has no image lookup; the
   first validation trial is where a missing one shows).
-* image archive in the repository: restored and loaded (once per task), its image
-  ID is the digest; tagged and pushed to the gateway's staging registry, imported
-  from there like a registry image, then removed from the local daemon.
+* image archive in the repository: joined, checked and unpacked here (once per
+  task) into its OCI layout; the image's index digest is the digest.  ``aenv
+  build --image`` imports it from a ``FROM`` of a named context that the gateway
+  builder loads from this machine (``aenv-buildctl --oci-layout``, through a
+  ``--buildctl`` wrapper: :data:`BUILDCTL_WRAPPER`), so no registry and no docker
+  daemon is involved.
 * Dockerfile: the build context's content hash (``.dockerignore`` honoured) is
   the digest; ``aenv build --image`` builds it on the gateway.
 * ``build:`` services: :func:`..agentenv_compose.build_services` (``aenv compose
@@ -38,6 +41,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -65,6 +69,7 @@ from .agentenv_types import (
 )
 
 if TYPE_CHECKING:
+    from .agentenv_images import OciArchive
     from .envs import AgentenvGateway
 
 Runner = Callable[..., Any]
@@ -76,8 +81,7 @@ AENV_PREFIX = "aenv/"
 DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 HTTP_TIMEOUT_S = 30.0
 IMPORT_TIMEOUT_S = 3600.0 + 600.0  # ``aenv build``'s deadline plus its 10 provisioning minutes
-DOCKER_TIMEOUT_S = 3600.0
-INSPECT_TIMEOUT_S = 60.0
+BUILDCTL_NAME = "aenv-buildctl"
 
 MANIFEST_ACCEPT = (
     "application/vnd.oci.image.index.v1+json, "
@@ -341,10 +345,22 @@ def _default_publish_name(task_id: str, scope: str, service: str, digest: str) -
     return publish_name(task_id, scope, service, digest)
 
 
-def _default_restore(spec: ArchiveSpec, workdir: Path, *, docker: Runner) -> list[str]:
-    from .agentenv_images import restore_archive
+def _default_restore(spec: ArchiveSpec, workdir: Path) -> OciArchive:
+    from .agentenv_images import unpack_archive
 
-    return restore_archive(spec, workdir, docker=docker)
+    return unpack_archive(spec, workdir)
+
+
+def _canonical_ref(ref: str) -> str:
+    from .agentenv_images import _canonical
+
+    return _canonical(ref)
+
+
+def _default_layout_digests(layout: Path, digest: str) -> set[str]:
+    from .agentenv_images import layout_digests
+
+    return layout_digests(layout, digest)
 
 
 def _default_build_services(*args: Any, **kwargs: Any) -> dict[str, str]:
@@ -359,6 +375,28 @@ def _default_build_services(*args: Any, **kwargs: Any) -> dict[str, str]:
 #: one exec-form no-op ``RUN`` makes the builder unpack, so fetch, every base layer.
 #: Exec form needs ``true`` in the image, not a shell.
 IMPORT_DOCKERFILE = 'FROM {source}\nRUN ["true"]\n'
+
+#: The ``FROM`` of an archive import; the wrapper below binds it to the local layout.
+ARCHIVE_CONTEXT = "yeto-archive"
+#: ``aenv build --buildctl`` wrapper: ``aenv`` provisions the gateway builder and runs
+#: ``<buildctl> --addr ... build ...``; for that build the wrapper lets BuildKit read
+#: the unpacked layout from this machine as the ``FROM`` image.  ``aenv`` has no flag
+#: for it (0.2.6); ``aenv-buildctl`` (BuildKit) has ``--oci-layout``.
+BUILDCTL_WRAPPER = """#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = build ]; then
+    exec {buildctl} "$@" --oci-layout {store}={layout} --opt {context}
+  fi
+done
+exec {buildctl} "$@"
+"""
+
+
+def buildctl_wrapper(buildctl: str, layout: Path, digest: str) -> str:
+    """:data:`BUILDCTL_WRAPPER` for the image ``digest`` of the OCI ``layout``."""
+    return BUILDCTL_WRAPPER.format(
+        buildctl=shlex.quote(buildctl), store="yeto", layout=shlex.quote(str(layout)),
+        context=shlex.quote(f"context:{ARCHIVE_CONTEXT}=oci-layout://yeto@{digest}"))
 
 
 def _aenv_ref(name: str) -> str:
@@ -379,33 +417,36 @@ def classify(message: str, item: str) -> Exception:
 class Publisher:
     """Publishes tasks' images to one gateway; :meth:`publish` is safe to call from many threads.
 
-    ``aenv`` / ``docker`` run commands (``subprocess.run``'s signature);
+    ``aenv`` runs commands (``subprocess.run``'s signature); ``buildctl`` is the
+    ``aenv-buildctl`` an archive import hands BuildKit its layout through (default:
+    beside ``aenv``, else on ``PATH``);
     ``registry_digest(ref)`` resolves a manifest digest; ``exists(aenv_ref)``
     says whether the gateway already has a name (the gateway has no lookup API:
     without it every image is published, and ``aenv/...`` references are taken
-    on trust); ``name`` / ``restore`` / ``build_services`` are
-    :func:`.agentenv_images.publish_name`, :func:`.agentenv_images.restore_archive`
-    and :func:`..agentenv_compose.build_services`.
+    on trust); ``name`` / ``restore`` / ``layout_digests`` / ``build_services`` are
+    :func:`.agentenv_images.publish_name`, :func:`.agentenv_images.unpack_archive`,
+    :func:`.agentenv_images.layout_digests` and :func:`..agentenv_compose.build_services`.
     """
 
     def __init__(self, gateway: AgentenvGateway, *, aenv: Runner = subprocess.run,
-                 docker: Runner = subprocess.run,
                  registry_digest: Callable[[str], str] = registry_digest,
                  exists: Callable[[str], bool] | None = None,
                  build_services: Callable[..., dict[str, str]] = _default_build_services,
                  name: Callable[[str, str, str, str], str] = _default_publish_name,
-                 restore: Callable[..., list[str]] = _default_restore,
-                 archive_parallel: int = 1, aenv_binary: str = "aenv",
+                 restore: Callable[[ArchiveSpec, Path], OciArchive] = _default_restore,
+                 layout_digests: Callable[[Path, str], set[str]] = _default_layout_digests,
+                 archive_parallel: int = 1, aenv_binary: str = "aenv", buildctl: str | None = None,
                  planner: str | None = None, env: Mapping[str, str] | None = None) -> None:
         self.gateway = gateway
         self._aenv = aenv
-        self._docker = docker
         self._registry_digest = registry_digest
         self._exists = exists
         self._build_services = build_services
         self._name = name
         self._restore = restore
+        self._layout_digests = layout_digests
         self._aenv_binary = aenv_binary
+        self._buildctl = buildctl
         self._planner = planner
         self._env = dict(os.environ if env is None else env)
         self._imports = threading.BoundedSemaphore(max(1, int(gateway.import_parallel)))
@@ -464,15 +505,14 @@ class Publisher:
         """``{need_key: Published}`` for every image of one task; the first failure raises.
 
         ``expected_digests`` (``need_key`` -> ``sha256:``, task.toml's
-        ``image_digest``) pins archive images: a loaded image whose ID or repo
-        digest differs is the task's fault (``B3``).
+        ``image_digest``) pins archive images: an archived image none of whose
+        index, manifest or config digests is the pin is the task's fault (``B3``).
         """
         task_dir, workdir = Path(task_dir), Path(workdir)
         workdir.mkdir(parents=True, exist_ok=True)
         expected = dict(expected_digests or {})
         published: dict[str, Published] = {}
-        loaded: list[str] = []  # archive images in the local daemon, removed at the end
-        restored: dict[ArchiveSpec, list[str]] = {}
+        restored: dict[ArchiveSpec, OciArchive] = {}  # unpacked layouts, removed at the end
         try:
             same: dict[tuple[str, str], Published] = {}  # one image used by several services
             for need in needs:
@@ -484,7 +524,7 @@ class Publisher:
                 if need.kind == REGISTRY:
                     published[key] = self._publish_registry(task_id, need, workdir)
                 elif need.kind == ARCHIVE:
-                    published[key] = self._publish_archive(task_id, need, workdir, restored, loaded,
+                    published[key] = self._publish_archive(task_id, need, workdir, restored,
                                                            expected.get(key))
                 elif need.kind == DOCKERFILE:
                     published[key] = self._publish_dockerfile(task_id, need)
@@ -499,7 +539,8 @@ class Publisher:
                     "B2", f"services {', '.join(need_key(n.scope, n.service) for n in unknown)}: "
                           f"unknown image source {unknown[0].kind!r}")
         finally:
-            self._remove_local(loaded)
+            for archive in restored.values():
+                shutil.rmtree(archive.layout, ignore_errors=True)
         return published
 
     def _publish_registry(self, task_id: str, need: ImageNeed, workdir: Path) -> Published:
@@ -534,72 +575,58 @@ class Publisher:
                       what=f"import {source} as {target}", item=item)
 
     def _publish_archive(self, task_id: str, need: ImageNeed, workdir: Path,
-                         restored: dict[ArchiveSpec, list[str]], loaded: list[str],
-                         expected: str | None) -> Published:
-        staging = self.gateway.staging_registry
-        if not staging:
-            raise TaskDefinitionError(
-                "B3", f"service {need.service}: its image ships as an archive in the repository, which "
-                      f"needs a staging registry: set staging_registry on gateway {self.gateway.name}")
+                         restored: dict[ArchiveSpec, OciArchive], expected: str | None) -> Published:
         if need.archive is None or not need.ref:
             raise TaskDefinitionError("B3", f"service {need.service}: archive source without its image")
         with self._archives:
-            images = restored.get(need.archive)
-            if images is None:
-                images = list(self._restore(need.archive, workdir, docker=self._docker))
-                restored[need.archive] = images
-                loaded.extend(image for image in images if image not in loaded)
-            if need.ref not in images:
-                raise TaskDefinitionError(
-                    "B3", f"service {need.service}: the archive holds {', '.join(images) or 'no image'}, "
-                          f"not {need.ref}")
-            image_id, repo_digests = self._inspect(need.ref)
-            if expected and expected != image_id and expected not in repo_digests:
-                raise TaskDefinitionError(
-                    "B3", f"service {need.service}: archive image {need.ref} is {image_id}, but task.toml "
-                          f"pins image_digest {expected}")
-            target = _aenv_ref(self._name(task_id, need.scope, need.service, image_id))
-            if self._known(target):
-                return Published(aenv_ref=target, source_digest=image_id, kind=ARCHIVE)
-            staged = f"{staging.rstrip('/')}/{target[len(AENV_PREFIX):]}"
-            what = f"stage {need.ref} as {staged}"
-            self._run(self._docker, ["docker", "tag", need.ref, staged], env=None,
-                      timeout=INSPECT_TIMEOUT_S, what=what, item="B3")
-            loaded.append(staged)
-            # The staging registry is the deployer's; its failures are never the task's.
-            try:
-                self._run(self._docker, ["docker", "push", staged], env=None,
-                          timeout=DOCKER_TIMEOUT_S, what=what, item="B3")
-            except TaskDefinitionError as exc:
-                raise WarmupInfraError(str(exc)) from None
-            self._remove_local([staged])
-            loaded.remove(staged)
-        self._import(target, staged, workdir, need, item="B2")
-        return Published(aenv_ref=target, source_digest=image_id, kind=ARCHIVE)
+            archive = restored.get(need.archive)
+            if archive is None:
+                archive = self._restore(need.archive, workdir)
+                restored[need.archive] = archive
+        digest = archive.digests.get(_canonical_ref(need.ref))
+        if not digest:
+            raise TaskDefinitionError(
+                "B3", f"service {need.service}: the archive holds {', '.join(sorted(archive.digests)) or 'no image'}, "
+                      f"not {need.ref}")
+        if expected and expected not in self._layout_digests(archive.layout, digest):
+            raise TaskDefinitionError(
+                "B3", f"service {need.service}: archive image {need.ref} is {digest}, but task.toml "
+                      f"pins image_digest {expected}")
+        target = _aenv_ref(self._name(task_id, need.scope, need.service, digest))
+        if not self._known(target):
+            self._import_layout(target, archive.layout, digest, workdir, need)
+        return Published(aenv_ref=target, source_digest=digest, kind=ARCHIVE)
 
-    def _inspect(self, image: str) -> tuple[str, list[str]]:
-        """``(image ID, repo digests)`` of a local image."""
-        out = self._run(self._docker, ["docker", "image", "inspect", "--format",
-                                       "{{json .Id}} {{json .RepoDigests}}", image],
-                        env=None, timeout=INSPECT_TIMEOUT_S, what=f"inspect {image}", item="B3")
+    def _import_layout(self, target: str, layout: Path, digest: str, workdir: Path, need: ImageNeed) -> None:
+        """``target`` on the gateway from the image ``digest`` of the local OCI ``layout``."""
+        context = workdir / f"import-{need.scope}-{need.service}"
+        context.mkdir(parents=True, exist_ok=True)
+        (context / "Dockerfile").write_text(IMPORT_DOCKERFILE.format(source=ARCHIVE_CONTEXT), encoding="utf-8")
+        wrapper = workdir / f"buildctl-{need.scope}-{need.service}.sh"
+        wrapper.write_text(buildctl_wrapper(self._buildctl_path(), layout, digest), encoding="utf-8")
+        wrapper.chmod(0o700)
+        argv = [self._aenv_binary, "build", "--image", "--name", target[len(AENV_PREFIX):],
+                "--buildctl", str(wrapper), "--progress", "plain", str(context)]
         try:
-            raw_id, _, raw_digests = out.strip().partition(" ")
-            image_id = json.loads(raw_id)
-            repo_digests = [entry.partition("@")[2] for entry in json.loads(raw_digests or "[]") or ()]
-        except (ValueError, TypeError):
-            raise WarmupInfraError(f"inspect {image}: unreadable `docker image inspect` output {out!r}") from None
-        if not isinstance(image_id, str) or not DIGEST_RE.fullmatch(image_id):
-            raise WarmupInfraError(f"inspect {image}: no image ID in {out!r}")
-        return image_id, repo_digests
+            with self._imports:
+                self._run(self._aenv, argv, env=self.aenv_env(), timeout=IMPORT_TIMEOUT_S,
+                          what=f"import {need.ref} from its archive as {target}", item="B3")
+        finally:
+            wrapper.unlink(missing_ok=True)
 
-    def _remove_local(self, images: Sequence[str]) -> None:
-        """Best effort: a leftover image costs disk, not correctness."""
-        for image in list(images):
-            try:
-                self._docker(["docker", "rmi", image], stdin=subprocess.DEVNULL, capture_output=True,
-                             text=True, timeout=INSPECT_TIMEOUT_S, check=False)
-            except (OSError, subprocess.SubprocessError):
-                pass
+    def _buildctl_path(self) -> str:
+        """``aenv-buildctl``: the one given, else beside ``aenv``, else on ``PATH``."""
+        if self._buildctl:
+            return self._buildctl
+        path = self.aenv_env().get("PATH")
+        aenv = shutil.which(self._aenv_binary, path=path)
+        beside = Path(aenv).resolve().parent / BUILDCTL_NAME if aenv else None
+        found = str(beside) if beside is not None and beside.is_file() else shutil.which(BUILDCTL_NAME, path=path)
+        if not found:
+            raise WarmupInfraError(
+                f"importing an image archive needs `{BUILDCTL_NAME}` (AgentENV >= 0.2.6) beside "
+                f"`{self._aenv_binary}` or on PATH")
+        return found
 
     def _publish_dockerfile(self, task_id: str, need: ImageNeed) -> Published:
         if need.context is None:
