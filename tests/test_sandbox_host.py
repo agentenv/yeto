@@ -604,7 +604,7 @@ def test_sampler_start_exits_when_the_sandbox_docker_is_unreachable(tmp_path, mo
                         "dispense": {"backend": "store", "namespace": "task-dispense"}},
             "agentic": {"envs": {"run": "r1",
                                  "hosts": [{"name": "h1", "docker_host": "ssh://a@h1", "max_sandboxes": 64}]}}}
-    with pytest.raises(entry.SamplerSpecError, match="unreachable.*docker info"):
+    with pytest.raises(entry.SamplerStartError, match="unreachable.*docker info"):  # an outage, not the spec
         entry.store_dispensed_prompts(spec, environ={SAMPLER_INCARNATION_ENV: "inc-1"})
 
 

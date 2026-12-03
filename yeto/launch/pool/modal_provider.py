@@ -1677,8 +1677,26 @@ class VolumeReader:
             if self._missing(error):
                 raise FileNotFoundError(path) from None
             raise
-        return {str(e.path).rstrip("/").rsplit("/", 1)[-1] for e in entries
-                if "DIR" in str(getattr(e, "type", "")).upper()}
+        return {str(e.path).rstrip("/").rsplit("/", 1)[-1] for e in entries if self.is_dir(e)}
+
+    @staticmethod
+    def is_dir(entry: Any) -> bool:
+        """``entry`` (a ``modal.volume.FileEntry``) is a directory. Its ``type`` is the
+        ``FileEntryType`` IntEnum, whose ``str()`` is the bare number ("2") on Python 3.11+,
+        so the member's name decides; a plain value (an older or a changed SDK) is compared
+        with ``FileEntryType.DIRECTORY`` and, failing that, read as text."""
+        kind = getattr(entry, "type", None)
+        name = getattr(kind, "name", None)
+        if isinstance(name, str):
+            return name.upper() == "DIRECTORY"
+        try:
+            from modal.volume import FileEntryType  # noqa: PLC0415
+
+            if kind == FileEntryType.DIRECTORY:
+                return True
+        except Exception:  # noqa: BLE001 - no modal here, or the type moved: read the value as text
+            pass
+        return str(kind).upper() in ("DIRECTORY", "FILEENTRYTYPE.DIRECTORY", "FILE_ENTRY_TYPE_DIRECTORY")
 
     def read(self, path: str) -> bytes:
         try:

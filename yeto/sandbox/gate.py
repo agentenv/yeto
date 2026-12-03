@@ -406,7 +406,7 @@ class SandboxGate:
                 error = exc
                 if attempt + 1 < GATEWAY_PROBE_ATTEMPTS:
                     time.sleep(GATEWAY_PROBE_PAUSE_S * (2 ** attempt))
-        raise EnvsError(
+        raise GateUnreachable(
             f"AgentENV gateway {self.gateway.name}: the control plane at {url or '(probe)'} does not answer "
             f"this sampler ({type(error).__name__}: {str(error)[:200]}); check AGENTENV_API_URL and "
             "AGENTENV_API_KEY here, or wait for the gateway before starting the sampler") from error
@@ -476,6 +476,13 @@ class SandboxGate:
         return n
 
 
+class GateUnreachable(EnvsError):
+    """The gate could not reach what it reads at start (the AgentENV gateway's control plane,
+    the readiness manifest's store): a store, network or gateway outage, not the spec. The
+    sampler exits with its start-error code (``engine_sampler_entry.SamplerStartError``),
+    which a pool treats as an infra failure, never as a refused spec."""
+
+
 def gate_from_spec(spec: Mapping[str, Any], objects: Any, *, environ: Mapping[str, str] | None = None,
                    docker_factory: Callable[[HostConfig], DockerHost] | None = None,
                    limits: Any = None) -> SandboxGate | None:
@@ -499,8 +506,8 @@ def gate_from_spec(spec: Mapping[str, Any], objects: Any, *, environ: Mapping[st
             try:
                 doc = read_manifest(objects, cfg.ready_key)
             except Exception as error:  # noqa: BLE001 - re-raised with the fix
-                raise EnvsError(f"sandbox gate: the readiness manifest {cfg.ready_key} of AgentENV gateway "
-                                f"{gateway.name} is unreadable ({error!r})") from error
+                raise GateUnreachable(f"sandbox gate: the readiness manifest {cfg.ready_key} of AgentENV gateway "
+                                      f"{gateway.name} is unreadable ({error!r})") from error
             if doc is None:
                 raise EnvsError(
                     f"sandbox gate: no readable readiness manifest at {cfg.ready_key} for AgentENV gateway "
