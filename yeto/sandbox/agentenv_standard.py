@@ -103,6 +103,9 @@ _FLAG_REF_RE = re.compile(r"\$(?:FLAG\b|\{FLAG(?:[:?\-}]))")
 # A value that is only FLAG passed through: ``${FLAG}``, ``${FLAG?msg}``, ``${FLAG:?msg}``, ``${FLAG:-}``.
 _FLAG_PASS_RE = re.compile(r"^\$(?:FLAG|\{FLAG(?::?\?[^}]*|:?-)?\})$")
 _PART_RE = re.compile(r"^(?P<base>.+)\.part-(?P<index>[0-9]+)$")
+# The joined archive's sha256 as a manifest labels it ("stream sha256: <hex>"); image,
+# recipe and build-context digests elsewhere in the manifest are not it.
+_ARCHIVE_SHA_RE = re.compile(r"^\s*(?:stream|archive)\s+sha256:?\s*`?([0-9a-f]{64})\b", re.MULTILINE | re.IGNORECASE)
 _SHA256_LINE_RE = re.compile(r"^(?P<hex>[0-9a-f]{64})\s+\*?(?P<name>\S+)\s*$")
 _MANIFEST_IMAGE_RE = re.compile(rf"^{_DOMAIN}{ac._OCI_COMPONENT}(?:/{ac._OCI_COMPONENT})*:{ac._TAG}$")
 _FROM_PLATFORM_RE = re.compile(r"^\s*FROM\s+--platform=(\S+)", re.IGNORECASE | re.MULTILINE)
@@ -717,9 +720,11 @@ def _check_archive(directory: Path, base: str, parts: Mapping[int, Path], report
 
     checksum = directory / f"{base}.sha256"
     digest = _listed_sha256(checksum, lambda name: Path(name).name == base)
+    listed_in = checksum.name
     if digest is None:  # a bank-wide list beside the image directories: "<hex>  <dir>/<base>"
         digest = _listed_sha256(directory.parent / "image-archives.sha256",
                                 lambda name: name == f"{directory.name}/{base}")
+        listed_in = "../image-archives.sha256"
     if digest is None:
         add(f"no sha256 of the whole archive: {checksum.name} is missing or names no {base}",
             f"add {checksum.name} with `sha256sum {base} > {checksum.name}` (computed before splitting)")
@@ -739,9 +744,9 @@ def _check_archive(directory: Path, base: str, parts: Mapping[int, Path], report
     if declared and int(declared[1]) != len(indexes):
         add(f"manifest.md says parts: {declared[1]} but {len(indexes)} parts are present",
             "ship every part, or correct the part count")
-    stream = re.search(r"sha256:?\s*([0-9a-f]{64})\b", _strip_image_lines(text))
+    stream = _ARCHIVE_SHA_RE.search(text)
     if digest and stream and stream[1] != digest:
-        add(f"manifest.md archive sha256 {stream[1][:12]}... differs from {checksum.name} {digest[:12]}...",
+        add(f"manifest.md archive sha256 {stream[1][:12]}... differs from {listed_in} {digest[:12]}...",
             "regenerate the checksum and the manifest from the same archive")
     if "docker load" not in text:
         add("manifest.md has no load command",
@@ -760,14 +765,6 @@ def _listed_sha256(path: Path, wanted: Callable[[str], bool]) -> str | None:
         if match and wanted(match["name"]):
             return match["hex"]
     return None
-
-
-def _strip_image_lines(text: str) -> str:
-    """The manifest without its per-image lines and field-table rows, whose ``sha256:`` are image digests."""
-    return "\n".join(line for line in text.splitlines()
-                     if not line.lstrip().startswith("|")
-                     and not any(_MANIFEST_IMAGE_RE.match(token.strip("`|"))
-                                 for token in line.split()[:1]))
 
 
 def _manifest_images(text: str) -> list[str]:

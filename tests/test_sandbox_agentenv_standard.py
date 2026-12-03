@@ -310,6 +310,13 @@ def test_a6_split_image_tar_checked_by_a_bank_wide_list(tmp_path: Path) -> None:
     listed = f"{hashlib.sha256(blob).hexdigest()}  target_1/image.tar\n"
     (env / "image-archives.sha256").write_text(listed)
     assert st.check_task(task) == []
+    with (image / "manifest.md").open("a") as manifest:  # a recipe digest is not the archive's
+        manifest.write(f"Built from the recipe (label `recipe=sha256:{'8' * 64}`).\n")
+    assert st.check_task(task) == []
+    with (image / "manifest.md").open("a") as manifest:
+        manifest.write(f"stream sha256: {'9' * 64}\n")
+    assert any("differs from ../image-archives.sha256" in f.message for f in st.check_task(task))
+    (image / "manifest.md").write_text((image / "manifest.md").read_text().replace(f"stream sha256: {'9' * 64}\n", ""))
     (env / "image-archives.sha256").write_text(listed.replace("target_1/", "other/"))
     assert any("sha256 of the whole archive" in f.message for f in st.check_task(task) if f.item == "A6")
 
