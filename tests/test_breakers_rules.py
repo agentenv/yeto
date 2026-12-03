@@ -252,7 +252,46 @@ def test_d7_warns_on_alert_at_stop_and_says_which_fires_first():
     rb = FakeResolved({"run.starvation.alert_s": 7200, "run.starvation.stop_s": 7200,
                        "trainer.sample_wait.timeout_s": 3600})
     found = run("D7", rb)
-    assert levels(found) == ["warn", "info"] and "sample wait" in found[1].message
+    assert levels(found) == ["warn", "info"] and "trainer.sample_wait 3600 s (60 min) (SampleBufferRolloutError" \
+        in found[1].message and "fires first" in found[1].message
+
+
+IDLE_DEFAULTS = {"launch.idle.warn_s": 900, "launch.idle.stop_after_warn_s": 900, "launch.idle.max_load_s": 7200}
+
+
+def test_d7_names_the_launchers_idle_guard_first_with_the_defaults():
+    """10.4: with the defaults the launcher's idle guard (15 min warn + 15 min) stopped the run
+    (breaker:launch.idle, exit 9) long before the trainer's 3600 s sample wait, while D7 named
+    the sample wait as first. The order D7 prints is the order the stops fire."""
+    rb = FakeResolved({**IDLE_DEFAULTS, "run.starvation.alert_s": 1800, "run.starvation.stop_s": 7200,
+                       "trainer.sample_wait.timeout_s": 3600})
+    (info,) = run("D7", rb)
+    assert info.level == "info" and info.message.startswith("with no group arriving, launch.idle 1800 s (30 min)")
+    assert "in order: launch.idle 1800 s < trainer.sample_wait 3600 s < run.starvation.stop_s 7200 s" in info.message
+    assert "breaker:launch.idle, exit 9" in info.message and "from the last progress event" in info.message
+    assert info.values == {"idle_stop_s": 1800, "sample_wait_s": 3600, "stop_s": 7200}
+
+
+def test_d7_order_is_the_idle_detectors_own():
+    """The idle stop D7 prints is when IdleDetector says stop for a run with no progress event
+    after its last one (the loading window closed by that event)."""
+    from yeto.cost.idle import IdleConfig, IdleDetector
+
+    detector = IdleDetector(IdleConfig(idle_after_s=900, stop_after_s=900), start=0.0)
+    detector.observe({"event": "rl_sampler_policy_loaded"}, 100.0)  # a progress event closes the load window
+    stop_at = next(t for t in range(100, 10_000, 10) if detector.verdict(float(t)).state == "stop")
+    rb = FakeResolved({**IDLE_DEFAULTS, "run.starvation.alert_s": 1800, "run.starvation.stop_s": 7200,
+                       "trainer.sample_wait.timeout_s": 3600})
+    (info,) = run("D7", rb)
+    assert stop_at - 100 == info.values["idle_stop_s"] < info.values["sample_wait_s"]
+
+
+def test_d7_without_the_cost_guard_orders_the_other_two():
+    rb = FakeResolved({**IDLE_DEFAULTS, "run.starvation.alert_s": 1800, "run.starvation.stop_s": 7200,
+                       "trainer.sample_wait.timeout_s": 3600}, off=("launch.idle",))
+    (info,) = run("D7", rb)
+    assert "launch.idle" not in info.message
+    assert "in order: trainer.sample_wait 3600 s < run.starvation.stop_s 7200 s" in info.message
 
 
 def test_d7_passes_alert_below_stop():
