@@ -3033,6 +3033,8 @@ class IslandDriver:
                         # The task dispenser has no rows left for this island.
                         # The rounds so far are trained and published: end FINISHED
                         self._emit_data_end(rollout_id, error)
+                        if rollout_id == start.rollout_id:
+                            self._refuse_zero_round_data_end(rollout_id, error)
                         data_end = error
                         break
                     state = boundary.state
@@ -3078,6 +3080,24 @@ class IslandDriver:
         may end on its own on it (a strict roster may not)."""
         return (data_end_kind(error) is not None
                 and bool(getattr(self.sync, "ends_on_data_end", True)))
+
+    def _refuse_zero_round_data_end(self, rollout_id: int, error: BaseException) -> None:
+        """The buffer ended before this incarnation trained a round (breaker
+        ``trainer.zero_rounds``): every group left was infra-failed, stale or
+        non-finite, or none came. A normal end (exit 0) would hide that, so the
+        island stops abnormally (a deterministic stop: a relaunch reads the same
+        ended buffer). Only the sample buffer's end; a task dispenser's end
+        (``dispense_ended``) ends as before."""
+        kind = data_end_kind(error)
+        if kind != "buffer_exhausted":
+            return
+        text = f"{type(error).__name__}: {error}"
+        detail = (f"0 rounds trained: the sample buffer ended at rollout {rollout_id} before this trainer "
+                  f"incarnation trained a round ({text})")
+        trainer_breakers.trip(trainer_breakers.ZERO_ROUNDS, self.emit, value=0, scope={"rollout_id": int(rollout_id)},
+                              detail=detail, legacy_event="rl_buffer_exhausted")
+        print(f"[rl] {detail}", file=sys.stderr, flush=True)
+        raise trainer_breakers.stop_error(DriverError(detail), trainer_breakers.ZERO_ROUNDS) from error
 
     def _emit_data_end(self, rollout_id: int, error: BaseException) -> None:
         kind = data_end_kind(error)

@@ -223,6 +223,13 @@ BREAKERS: tuple[Breaker, ...] = (
         legacy_events=("rl_strict_failure",),
         doc="the trainer's policy differs from the cut it applied or was rebuilt from"),
     Breaker(
+        name="trainer.zero_rounds", layer="trainer", kind="invariant", can_disable=False,
+        actions=("stop",), default_action="stop", native=STRICT, gauge="count", owner=DRIVER,
+        legacy_events=("rl_buffer_exhausted",),
+        doc="the sample buffer ended before this trainer incarnation trained a single round (every "
+            "group infra-failed, stale or non-finite): the trainer ends abnormally, not as a normal "
+            "data end"),
+    Breaker(
         name="trainer.strict_invariant", layer="trainer", kind="invariant", can_disable=False,
         actions=("stop",), default_action="stop", native=STRICT, owner=DRIVER,
         legacy_events=("rl_strict_failure",),

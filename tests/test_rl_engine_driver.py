@@ -1111,3 +1111,46 @@ def test_run_end_names_the_data_end_and_the_rounds_before_it_are_trained(tmp_pat
     assert names.index("rl_buffer_exhausted") < names.index("rl_run_end")
     end = events[names.index("rl_run_end")]
     assert (end["reason"], end["source"], end["rollout_id"]) == ("data_ended", "buffer_exhausted", 2)
+
+
+def test_a_buffer_that_ends_before_the_first_round_of_this_incarnation_fails_the_trainer(tmp_path, capsys):
+    """Every group infra-failed (or stale, or NaN) and the samplers ended: not a normal end."""
+    from yeto.rl.engine import trainer_breakers
+    from yeto.rl.engine.buffer_payload import SampleBufferExhausted
+    from yeto.rl.engine.driver import DriverError
+
+    engine = _engine()
+
+    def ending(rollout_id, **kwargs):
+        raise SampleBufferExhausted("rollout 0: the sample buffer ended with no trainable group")
+
+    engine.rollout.generate = ending
+    with pytest.raises(DriverError, match="0 rounds trained") as raised:
+        _driver(engine, LocalOnlySync(5), tmp_path).run()
+    assert trainer_breakers.breaker_of(raised.value) == trainer_breakers.ZERO_ROUNDS
+    events = _events(tmp_path / "events.jsonl")
+    names = [e["event"] for e in events]
+    assert "rl_run_end" not in names
+    assert names.index("rl_buffer_exhausted") < names.index("rl_breaker")
+    trip = events[names.index("rl_breaker")]
+    assert (trip["name"], trip["state"], trip["action"], trip["scope"]) == (
+        "trainer.zero_rounds", "trip", "stop", {"rollout_id": 0})
+    assert "0 rounds trained" in trip["detail"] and "no trainable group" in trip["detail"]
+    assert "run ends normally" not in capsys.readouterr().err
+
+
+def test_a_dispenser_that_ends_before_the_first_round_still_ends_normally(tmp_path):
+    """Only the sample buffer's end is refused (a task dispenser's end is unchanged)."""
+
+    class DispenseEnded(RuntimeError):
+        pass
+
+    engine = _engine()
+
+    def ending(rollout_id, **kwargs):
+        raise DispenseEnded("no rows left")
+
+    engine.rollout.generate = ending
+    _driver(engine, LocalOnlySync(5), tmp_path).run()
+    end = [e for e in _events(tmp_path / "events.jsonl") if e["event"] == "rl_run_end"][0]
+    assert (end["reason"], end["source"], end["rollout_id"]) == ("data_ended", "dispense_ended", 0)

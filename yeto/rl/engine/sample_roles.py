@@ -162,6 +162,9 @@ class SampleBufferConfig:
     version / skip a release while the previous upload is in flight
     (``--rl-release-every``, ``--rl-release-skip-busy``; ``sampler_island``
     ``ReleasingPublisher``);
+    ``release_keep``: trainer or convertible node, the releases its store keeps
+    (``policy_release.release_keep`` of ``--rl-max-policy-age`` and
+    ``--rl-release-every``);
     ``until_trainers_end``: sampler, generate until this many trainers that read
     the store have ended, with no fixed round count (module doc; 0: the
     island's own rounds);
@@ -180,6 +183,7 @@ class SampleBufferConfig:
     release_delta_full_every: int = 0
     release_every: int = 1
     release_skip_busy: bool = False
+    release_keep: int = 2
     until_trainers_end: int = 0
     feeds_learner: int | None = None
 
@@ -1800,6 +1804,8 @@ def resolve(args: Any, *, groups_per_round: int) -> SampleBufferConfig | None:
     if not store:
         raise ValueError(f"--rl-sample-role {role} needs the checkpoint store "
                          "(--rl-resume-store, or --rl-sample-store on a synced trainer)")
+    from .policy_release import DEFAULT_KEEP, release_keep
+
     rounds = _max_backlog_rounds(args, role)
     wait_s = getattr(args, "rl_sample_wait_s", None)
     min_round_s = getattr(args, "rl_sampler_min_round_seconds", None)
@@ -1817,6 +1823,8 @@ def resolve(args: Any, *, groups_per_round: int) -> SampleBufferConfig | None:
                                   if role == TRAINER else 0),
         release_every=_release_every(args) if role == TRAINER else 1,
         release_skip_busy=role == TRAINER and bool(getattr(args, "rl_release_skip_busy", False)),
+        release_keep=(release_keep(getattr(args, "rl_max_policy_age", 0), _release_every(args))
+                      if role in (TRAINER, CONVERTIBLE) else DEFAULT_KEEP),
         until_trainers_end=(int(getattr(args, "rl_sampler_until_trainers_end", 0) or 0)
                             if role == SAMPLER else 0),
         feeds_learner=(int(args.rl_sampler_feeds_learner)
