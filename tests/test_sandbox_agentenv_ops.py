@@ -667,3 +667,49 @@ def test_validate_names_every_task_it_skips_with_the_verdict_it_keeps(tmp_path, 
     brief = sandbox_cli._brief_gateway("validate", out)
     assert f"{HK}/bad: skipped (verdict current; --force checks again) passed=False [C1]" in brief
     assert brief.splitlines()[-1] == "skipped_cached: 2, of them failed 1"
+
+
+def test_a_holder_with_another_boot_id_is_never_judged_dead_from_here(monkeypatch):
+    """Task 11.13: two containers or VMs with one host name: the holder names its boot id and
+    PID namespace; only the same machine and namespace may judge its pid gone."""
+    import os
+    import socket
+
+    host = socket.gethostname()
+    monkeypatch.setattr(ao, "_boot_id", lambda: "boot-a")
+    assert ao._holder() == f"{host}:{os.getpid()}:boot-a"
+    monkeypatch.setattr(ao.os, "kill", lambda pid, sig: (_ for _ in ()).throw(ProcessLookupError()))
+    assert ao.holder_dead({"holder": f"{host}:4242:boot-a"})  # this machine, the pid is gone
+    assert not ao.holder_dead({"holder": f"{host}:4242:boot-b"})  # another machine of the same name
+    assert ao.holder_dead({"holder": f"{host}:4242"})  # a holder of earlier code: judged as before
+
+
+def test_a_lock_lost_to_another_holder_stops_the_manifest_writes(monkeypatch):
+    """renew() False (a taker created a later generation): the next manifest write is refused."""
+    import threading
+
+    class Lost:
+        lease_s = 3.0
+        renewed = threading.Event()
+
+        def acquire(self):
+            return True
+
+        def renew(self):
+            Lost.renewed.set()
+            return False
+
+        def release(self):
+            pass
+
+        def current(self):
+            return {"holder": "other-host:7:boot-x"}
+
+    cfg = SimpleNamespace(ready_key="sandbox/ready.json")
+    with ao._Held(cfg, object(), lambda objects, key, holder: Lost(), "prepare") as held:
+        held.check()  # still held
+        assert Lost.renewed.wait(5)
+        held._thread.join(5)
+        assert held.lost.is_set()
+        with pytest.raises(ao.GatewayLockedError, match="taken over by other-host:7:boot-x"):
+            held.check()

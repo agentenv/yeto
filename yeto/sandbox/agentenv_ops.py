@@ -92,15 +92,40 @@ def _host_entry(doc: Mapping[str, Any] | None, host_key: str, task_id: str) -> d
 # ---------------------------------------------------------------------- lock
 
 
+def _boot_id() -> str | None:
+    """This process's machine and PID namespace (Linux: the kernel's boot id and the pid
+    namespace inode), so two containers or VMs that share a host name are told apart;
+    None where neither is readable (then the holder is ``host:pid`` as before)."""
+    parts = []
+    try:
+        parts.append(Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+    except OSError:
+        pass
+    try:
+        parts.append(os.readlink("/proc/self/ns/pid").replace(":", "").replace("[", "").replace("]", ""))
+    except OSError:
+        pass
+    return "-".join(p for p in parts if p) or None
+
+
 def _holder() -> str:
-    return f"{socket.gethostname()}:{os.getpid()}"
+    boot = _boot_id()
+    return f"{socket.gethostname()}:{os.getpid()}" + (f":{boot}" if boot else "")
 
 
 def holder_dead(record: Mapping[str, Any]) -> bool:
     """Whether the lock's holder is a process of this host that no longer runs (a killed
-    prepare need not keep the store locked for a whole lease)."""
-    host, _, pid = str(record.get("holder") or "").rpartition(":")
+    prepare need not keep the store locked for a whole lease). A holder that names its
+    boot id (``host:pid:boot``) is judged only from the same machine and PID namespace;
+    from another one (a container or VM with the same host name) it is not dead: its
+    lease runs out instead."""
+    parts = str(record.get("holder") or "").split(":")
+    if len(parts) not in (2, 3):
+        return False
+    host, pid = parts[0], parts[1]
     if host != socket.gethostname() or not pid.isdigit():
+        return False
+    if len(parts) == 3 and parts[2] != (_boot_id() or ""):
         return False
     try:
         os.kill(int(pid), 0)
@@ -135,6 +160,15 @@ class _Held:
         self.what = what
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self.lost = threading.Event()  # renew found a later holder: no manifest write from here on
+
+    def check(self) -> None:
+        """Before a manifest write: refuse it once the lock went to another holder (it
+        writes the manifest now; two writers would interleave their merges)."""
+        if self.lost.is_set():
+            raise GatewayLockedError(
+                f"{self.what}: the store lock {self.key} was taken over by {_lock_holder(self.lock)} while this "
+                "run held it (its lease ran out); stopped before writing the readiness manifest again")
 
     def __enter__(self) -> _Held:
         if not self.lock.acquire():
@@ -147,9 +181,15 @@ class _Held:
         def renew() -> None:
             while not self._stop.wait(max(1.0, lease / 3)):
                 try:
-                    self.lock.renew()
+                    renewed = self.lock.renew()
                 except Exception as error:  # noqa: BLE001 - retried at the next tick
                     logger.warning("sandbox %s: lock renew failed: %r", self.what, error)
+                    continue
+                if renewed is False:
+                    self.lost.set()
+                    logger.error("sandbox %s: the store lock %s went to %s; no further manifest write",
+                                 self.what, self.key, _lock_holder(self.lock))
+                    return
 
         self._thread = threading.Thread(target=renew, name="yeto-sandbox-lock", daemon=True)
         self._thread.start()
@@ -253,7 +293,7 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
     cache = Path(cache_root).expanduser() if cache_root else stage.parent / "catalog-cache"
     work = Path(work_root).expanduser() if work_root else stage.parent / "work"
     host_key = gateway_host_key(gateway.name)
-    with _Held(cfg, objects, lock, "prepare"):
+    with _Held(cfg, objects, lock, "prepare") as held:
         if publisher is None:
             from .agentenv_publish import Publisher  # noqa: PLC0415
 
@@ -308,6 +348,7 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
             if w.ok and w.staged is not None:
                 _mark(w.staged, e.task_id, host_key, fields.get("digest"), e.commit)
             with write_lock:
+                held.check()
                 merge(objects, cfg.ready_key, cfg.run, host_key, e.task_id, fields)
                 if w.error:
                     out["unqualified"].append({"task_id": e.task_id, "error": w.error})
@@ -397,7 +438,7 @@ def validate_gateway(cfg: Any, gateway: Any, objects: Any, *, trials_dir: str | 
     merge = merge or ready_mod.merge_task
     host_key = gateway_host_key(gateway.name)
     wanted = set(only) if only else None
-    with _Held(cfg, objects, lock, "validate"):
+    with _Held(cfg, objects, lock, "validate") as held:
         doc = ready_mod.read_manifest(objects, cfg.ready_key) or ready_mod.empty(cfg.run)
         jobs: list[tuple[str, dict[str, Any]]] = []
         cached: list[dict[str, Any]] = []
@@ -428,6 +469,7 @@ def validate_gateway(cfg: Any, gateway: Any, objects: Any, *, trials_dir: str | 
             res["digest"] = e.get("digest")
             res["commit"] = e.get("commit")  # the task files it judged (ready.validation_current)
             with write_lock:
+                held.check()
                 merge(objects, cfg.ready_key, cfg.run, host_key, tid, {"validation": res})
                 results.append({"task_id": tid, "host": host_key, **res})
 
