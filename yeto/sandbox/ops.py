@@ -476,6 +476,42 @@ def harbor_trial(trials_dir: str | Path) -> TrialFn:
     return run
 
 
+def judge(run: Callable[[str], Sequence[Any]], *, items: bool = False) -> dict[str, Any]:
+    """The validation verdict of one task: ``run(agent)`` is its oracle, then nop trial,
+    ``(reward | None, error | None)``, optionally with a third ``definition_error`` flag.
+
+    Oracle 1 and nop 0: passed. Any error or missing reward: ``passed=None`` (infra,
+    retried), except a definition error (``passed=False``). With ``items`` the reasons
+    of a failed task name the standard item (C1 the environment, C2 oracle, C3 nop).
+    """
+    res: dict[str, Any] = {"at": time.time()}
+    try:
+        got = tuple(run("oracle"))
+        oracle, err_o = got[0], got[1]
+        if items and len(got) > 2 and got[2]:  # the task is wrong: nop would fail the same way
+            res.update(oracle=None, nop=None, passed=False, reason=f"[C1] {err_o}"[:1000])
+            return res
+        got = tuple(run("nop"))
+        nop, err_n = got[0], got[1]
+        if items and len(got) > 2 and got[2]:
+            res.update(oracle=oracle, nop=None, passed=False, reason=f"[C1] {err_n}"[:1000])
+            return res
+    except Exception as exc:  # noqa: BLE001
+        oracle = nop = None
+        err_o, err_n = f"{type(exc).__name__}: {exc}", None
+    tag = (lambda item: f"[{item}] ") if items else (lambda item: "")
+    res.update(oracle=oracle, nop=nop)
+    if err_o or err_n or oracle is None or nop is None:
+        res.update(passed=None, reason=f"infra: {err_o or err_n}"[:1000])
+    elif oracle < 1.0:
+        res.update(passed=False, reason=f"{tag('C2')}oracle_reward={oracle}")
+    elif nop > 0.0:
+        res.update(passed=False, reason=f"{tag('C3')}nop_reward={nop}")
+    else:
+        res.update(passed=True, reason=None)
+    return res
+
+
 def validate(cfg: EnvsConfig, objects: Any, *, trial: TrialFn, hosts: Sequence[str] | None = None,
              ids: Sequence[str] | None = None, force: bool = False) -> dict[str, Any]:
     tasks = all_tasks(cfg, ids)
@@ -492,23 +528,7 @@ def validate(cfg: EnvsConfig, objects: Any, *, trial: TrialFn, hosts: Sequence[s
 
     def check(job: tuple[TaskEnv, HostConfig, Path]) -> tuple[str, str, dict[str, Any]]:
         t, host, root = job
-        res: dict[str, Any] = {"at": time.time()}
-        try:
-            oracle, err_o = trial(t, host, root, "oracle")
-            nop, err_n = trial(t, host, root, "nop")
-        except Exception as exc:  # noqa: BLE001
-            oracle = nop = None
-            err_o, err_n = f"{type(exc).__name__}: {exc}", None
-        res.update(oracle=oracle, nop=nop)
-        if err_o or err_n or oracle is None or nop is None:
-            res.update(passed=None, reason=f"infra: {err_o or err_n}"[:1000])
-        elif oracle < 1.0:
-            res.update(passed=False, reason=f"oracle_reward={oracle}")
-        elif nop > 0.0:
-            res.update(passed=False, reason=f"nop_reward={nop}")
-        else:
-            res.update(passed=True, reason=None)
-        return t.task_id, host.name, res
+        return t.task_id, host.name, judge(lambda agent: trial(t, host, root, agent))
 
     with ThreadPoolExecutor(max_workers=cfg.validate_parallel) as pool:
         out = list(pool.map(check, jobs))

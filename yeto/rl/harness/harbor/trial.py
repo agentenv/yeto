@@ -39,9 +39,10 @@ from yeto.rl.agentic.trust import check_agent_env, task_dir
 from ...agentic.outcome import POLICY_LIMIT_EXCEPTIONS
 from . import breaker_settings
 from .capacity import SandboxLimits, process_limits
-from .pins import CODEX_VERSION, PI_VERSION
 from .codex_provider import use_yeto_codex
-from .pi_config import PI_PROCESS_ENV, PROVIDER_ID as PI_PROVIDER_ID, use_yeto_pi
+from .pi_config import PI_PROCESS_ENV, use_yeto_pi
+from .pi_config import PROVIDER_ID as PI_PROVIDER_ID
+from .pins import CODEX_VERSION, PI_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -219,6 +220,11 @@ def bind_trial_runtime(config: Any, endpoint: str) -> str | None:
     return flag
 
 
+def task_has_compose(tasks_dir: Path, task: AgentTask) -> bool:
+    """The task carries an ``environment/docker-compose.yaml`` (a compose task)."""
+    return (task_dir(tasks_dir, task) / "environment" / "docker-compose.yaml").is_file()
+
+
 def _compose_interpolation_env(env_kwargs: dict[str, Any], flag: str) -> None:
     """Put ``FLAG`` on the compose-only kwargs slot, not the container env."""
     raw = env_kwargs.get(COMPOSE_INTERPOLATION_ENV)
@@ -258,13 +264,18 @@ def build_trial_config(task: AgentTask, endpoint: str, settings: HarborSettings)
     Each trial gets a new ``FLAG`` (``secrets.token_hex(16)``). The verifier
     receives that literal in ``TrialConfig.verifier.env`` (verifier exec only).
     Docker compose interpolation receives it through
-    :data:`COMPOSE_INTERPOLATION_ENV` on ``docker`` and ``remote-docker``.
+    :data:`COMPOSE_INTERPOLATION_ENV` on ``docker`` and ``remote-docker``, and on
+    ``agentenv`` when the task carries a compose project.
     It is not placed in the agent env or ``EnvironmentConfig.env``: those are
     copied into the main container.
     """
     from harbor.models.environment_type import EnvironmentType
     from harbor.models.trial.config import (
-        AgentConfig, EnvironmentConfig, TaskConfig, TrialConfig, VerifierConfig,
+        AgentConfig,
+        EnvironmentConfig,
+        TaskConfig,
+        TrialConfig,
+        VerifierConfig,
     )
 
     try:
@@ -306,7 +317,11 @@ def build_trial_config(task: AgentTask, endpoint: str, settings: HarborSettings)
     flag = secrets.token_hex(16)
     # Shallow-copy the operator slot before writing FLAG: provider_kwargs is
     # shared by every trial in the process.
-    if task.provider == "docker" or import_path == CUSTOM_PROVIDERS["remote-docker"]:
+    compose_interpolates = (task.provider == "docker"
+                            or import_path in (CUSTOM_PROVIDERS["remote-docker"],
+                                               CUSTOM_PROVIDERS["agentenv"]))
+    if compose_interpolates and (import_path != CUSTOM_PROVIDERS["agentenv"]
+                                 or task_has_compose(settings.tasks_dir, task)):
         _compose_interpolation_env(env_kwargs, flag)
     return TrialConfig(
         task=TaskConfig(path=path),
@@ -376,9 +391,11 @@ def verdict_from_result(result: Any, *, trial_dir: str | None = None) -> TrialVe
 
 
 # Exceptions that are never retried even before the agent ran: the task or
-# the configuration is wrong, so another sandbox fails the same way.
+# the configuration is wrong, so another sandbox fails the same way.  Matched by
+# class name (Harbor records ``type(exc).__name__``), so a ValueError subclass
+# such as the agentenv ComposeDefinitionError needs its own entry.
 NOT_RETRIED_EXCEPTIONS = frozenset({"ValueError", "TypeError", "FileNotFoundError", "HarnessConfigError",
-                                    "TrustViolation", "BoatQuotaError"})
+                                    "TrustViolation", "BoatQuotaError", "ComposeDefinitionError"})
 # A provider or harness module missing from the image (boat_sdk, e2b, ...) is not
 # retried either (:func:`missing_module`), except an import that raced another
 # trial's first import of a package with an import cycle: "cannot import name ...

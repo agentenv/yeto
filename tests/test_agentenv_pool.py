@@ -6,7 +6,7 @@ import asyncio
 
 import pytest
 
-from yeto.rl.harness.harbor.agentenv_client import AgentenvQuota
+from yeto.rl.harness.harbor.agentenv_client import AgentenvError, AgentenvQuota
 from yeto.rl.harness.harbor.agentenv_pool import AgentenvSandboxPool
 from yeto.rl.harness.harbor.agentenv_sandbox import AgentenvSandbox, SandboxSpec
 
@@ -21,8 +21,8 @@ class VmFake(FakeAgentenv):
         self.dirty: set[str] = set()
         self.owner: dict[int, str] = {}
 
-    def start_command(self, sandbox_id: str, command: str, *, cwd, env, user) -> int:
-        process_id = super().start_command(sandbox_id, command, cwd=cwd, env=env, user=user)
+    def start_command(self, sandbox_id: str, command: str, *, cwd, env, user, shell=None) -> int:
+        process_id = super().start_command(sandbox_id, command, cwd=cwd, env=env, user=user, shell=shell)
         self.owner[process_id] = sandbox_id
         return process_id
 
@@ -241,6 +241,31 @@ def test_fork_falls_back_to_cold_create_without_a_seed():
         box = await pool.acquire(SPEC_A, name="t1")  # no idle seed yet -> cold create
         assert not box.forked and fake.forks == [] and pool.stats.created == 1
         await pool.release(box)
+        await pool.close()
+
+    asyncio.run(go())
+    assert not fake.live
+
+
+@pytest.mark.parametrize("use_fork", [False, True])
+def test_compose_spec_with_drives_is_refused_not_started_without_them(use_fork):
+    """A compose spec needs ``start_compose`` (DinD, drives, sizes); the pool's plain
+    start would boot a drive-less VM. It is refused before any create or quota slot,
+    and an idle microVM of the same template is not handed out either."""
+    fake = VmFake()
+    quota = AgentenvQuota(2, 60)
+    drive = {"driveID": "compose_0", "readOnly": False, "mountPath": "/mnt/compose_0",
+             "source": {"image": "sha256:" + "a" * 64}}
+    compose = SandboxSpec(template="ubuntu:22.04", workdir="/app", cpus=4, memory_mb=8192, drives=(drive,))
+
+    async def go():
+        pool = _pool(fake, quota, use_fork=use_fork)
+        await pool.release(await pool.acquire(SPEC_A, name="warm"))  # same template, idle
+        created = fake.created
+        with pytest.raises(AgentenvError, match="start_compose"):
+            await pool.acquire(compose, name="c1")
+        assert fake.created == created and pool.stats.idle == 1 and pool.stats.reused == 0
+        assert fake.forks == [] and quota._active._value == 1  # only the idle VM holds a slot
         await pool.close()
 
     asyncio.run(go())

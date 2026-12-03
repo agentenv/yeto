@@ -29,18 +29,26 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
+import json
 import logging
 import os
 import shlex
 import threading
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypeVar
+from typing import Any, TypeVar
 
-from .agentenv_client import DEFAULT_TTL_S, AgentenvClient, AgentenvError, AgentenvQuota
+from .agentenv_client import (
+    DEFAULT_TTL_S,
+    MAX_EXTRA_DRIVES,
+    AgentenvClient,
+    AgentenvError,
+    AgentenvQuota,
+)
 from .boat_sandbox import extract_dir, pack_dir  # generic tar helpers, no Harbor dep
 
 logger = logging.getLogger(__name__)
@@ -49,6 +57,63 @@ T = TypeVar("T")
 # The guest paths the task owns; recycle wipes these and checks them empty.
 STAGING_DIR = "/tmp/yeto-xfer"
 DEFAULT_WORKDIR = "/home/user"
+
+# Compose guest plumbing (mirrors aenv's crates/aenv/src/commands/compose/guest.rs).
+# Commands run with a clean environment so sandbox/envd variables cannot steer
+# Compose interpolation or its COMPOSE_* settings.
+_DOCKER = "/usr/local/bin/docker"
+_SNAPSHOTTER = "/usr/local/bin/plain-snapshotter"
+_CLEAN_ENV = ("-i", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+              "HOME=/root", "COMPOSE_ANSI=never")
+_DOCKER_POLL_INTERVAL_S = 0.2
+# `docker compose up --wait` reports its own timeout; the guest exec gets a grace
+# window to deliver that report before we give up on the transport.
+_COMPOSE_PROCESS_GRACE_S = 5.0
+_COMPOSE_DOWN_TIMEOUT_S = 60.0
+_PREFLIGHT_TIMEOUT_S = 30.0
+# MMDS v2 needs a PUT for the token; the drive's image config drives registration.
+_READ_IMAGE_CONFIGS = (
+    "token=$(curl -fsS -X PUT -H 'X-metadata-token-ttl-seconds: 60' "
+    "http://169.254.169.254/latest/api/token) && "
+    "curl -fsS -H 'Accept: application/json' -H \"X-metadata-token: $token\" "
+    "http://169.254.169.254/imageConfigs")
+# What the guest's dockerd needs from the node kernel, checked on the task's own VM
+# once Docker answers (dockerd creates docker0 during its init, before it serves
+# ``docker info``; checking earlier races that).  The compose guest image runs
+# Docker with iptables-legacy (images/compose/Dockerfile), so netfilter shows up
+# as the legacy tables Docker just created.
+_BRIDGE_CHECK = (
+    'test -d /sys/module/bridge && exit 0; '
+    'test -d /sys/class/net && for i in /sys/class/net/*; do case "${i##*/}" in '
+    'lo) ;; *) [ -d "$i/bridge" ] && exit 0 ;; esac; done; exit 1')
+_NETFILTER_CHECK = "test -s /proc/net/ip_tables_names || iptables -L -n >/dev/null 2>&1"
+_KERNEL_CHECKS = (
+    ("ipv4 bridge support (/sys/module/bridge or a bridge in /sys/class/net)", _BRIDGE_CHECK),
+    ("netfilter (/proc/net/ip_tables_names or iptables -L)", _NETFILTER_CHECK),
+)
+
+
+def _clean_command(*args: str) -> str:
+    """Quote ``args`` under ``env -i`` with the fixed guest PATH/HOME."""
+    return shlex.join(["/usr/bin/env", *_CLEAN_ENV, *args])
+
+
+def _compose_command(project: str, subcommand: Sequence[str]) -> str:
+    """The guest's ``docker compose`` invocation for the planned project's one file."""
+    mod = compose_constants()
+    return _clean_command(_DOCKER, "compose", "--project-name", project,
+                          "--env-file", "/dev/null", "--file", mod.GUEST_COMPOSE_PATH,
+                          *subcommand)
+
+
+def compose_constants() -> Any:
+    """The shared compose module (it defines the guest paths and error types).
+
+    Imported lazily so a checkout without it can still run the single-image path.
+    """
+    from . import agentenv_compose
+
+    return agentenv_compose
 
 
 # A delete that fails (the gateway is down for a moment) is tried again with a backoff;
@@ -199,7 +264,11 @@ class SandboxSpec:
     workdir: str | None = None
     cpus: int | None = None
     memory_mb: int | None = None
+    disk_size_mb: int | None = None
     env: Mapping[str, str] | None = None
+    # compose service image drives (``{"driveID", "readOnly", "mountPath", "source"}``),
+    # one per service; empty for a single-image task.
+    drives: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -221,6 +290,11 @@ class AgentenvSandbox:
         self._sleep = sleep
         self._holds_slot = False
         self._workdir = DEFAULT_WORKDIR
+        self._command_shell: list[str] | None = None
+        # The compose project once ``up`` has been tried: :meth:`close` brings it
+        # down before the delete, whoever closes (a failed start, a failed re-up in
+        # the environment, or :meth:`stop_compose`).
+        self._compose_project: str | None = None
         self.sandbox_id: str | None = None
         self.usage_seconds: float | None = None
         # ``template`` labels the current/last microVM image for pool pairing.
@@ -246,6 +320,10 @@ class AgentenvSandbox:
     async def _start(self, spec: SandboxSpec | None, *, run: bool) -> None:
         if self._holds_slot:
             raise AgentenvError("agentenv sandbox already started")
+        if spec is not None and spec.drives:
+            # A plain start would boot without them: drives exist only for a compose
+            # guest, whose start is :meth:`start_compose`.
+            raise AgentenvError("agentenv sandbox spec with image drives needs start_compose, not start")
         self.timings = {}
         await self._quota.acquire()
         self._holds_slot = True
@@ -265,17 +343,27 @@ class AgentenvSandbox:
             await self.close()
             raise
 
-    async def _create(self, template: str, spec: SandboxSpec | None) -> None:
+    async def _create(self, template: str, spec: SandboxSpec | None, *,
+                      drives: Sequence[dict[str, Any]] | None = None,
+                      cpus: int | None = None, memory_mb: int | None = None,
+                      disk_size_mb: int | None = None) -> None:
         # The create runs in a thread a cancellation cannot stop.  On cancel,
         # wait for it so the sandbox id is known and close() deletes the microVM;
         # otherwise it would run unseen until its TTL.
         env = dict(spec.env) if spec is not None and spec.env else None
         name = self._name
         _TRACKER.begin_create(name)  # before the create: the sweep never takes it meanwhile
+        extra: dict[str, Any] = {}
+        # Only what is set goes: a single-image create calls the client exactly as before.
+        if drives:
+            extra["drives"] = list(drives)
+        for key, value in (("cpus", cpus), ("memory_mb", memory_mb), ("disk_size_mb", disk_size_mb)):
+            if value is not None:
+                extra[key] = value
         create = asyncio.ensure_future(asyncio.to_thread(
             self._client.create, template=template, ttl_seconds=self._ttl_s,
             metadata=self._metadata(), env=env,
-            idempotency_key=f"yeto-{self._name}-{uuid.uuid4().hex}"))
+            idempotency_key=f"yeto-{self._name}-{uuid.uuid4().hex}", **extra))
         try:
             self.sandbox_id = await asyncio.shield(create)
         except asyncio.CancelledError:
@@ -320,6 +408,232 @@ class AgentenvSandbox:
     async def _prepare_workdir(self, spec: SandboxSpec) -> None:
         self._workdir = spec.workdir or DEFAULT_WORKDIR
         await self._checked(f"mkdir -p {shlex.quote(self._workdir)} {STAGING_DIR}", "prepare workdir")
+
+    # -- compose -------------------------------------------------------------
+
+    async def preflight_guest(self) -> None:
+        """Check what the inner Docker daemon needs from the node kernel.
+
+        Run on the task's own compose VM after :meth:`_wait_for_docker`: dockerd
+        sets up its bridge and iptables during init, so only then is a missing
+        bridge or netfilter a fact rather than a race.  Every missing item is
+        named; each is a node condition, so the failure is
+        :class:`ComposeInfraError` (retryable on another node).
+        """
+        missing = await self._missing_kernel_features()
+        if missing:
+            raise compose_constants().ComposeInfraError(
+                "compose guest preflight failed (the node kernel lacks DinD requirements): "
+                + "; ".join(missing))
+
+    async def _missing_kernel_features(self) -> list[str]:
+        self._require_started()
+        missing = []
+        for what, command in _KERNEL_CHECKS:
+            try:
+                result = await self.vm_exec(command, timeout_s=_PREFLIGHT_TIMEOUT_S)
+            except RuntimeError as exc:  # the probe itself timed out
+                missing.append(f"{what}: {exc}")
+                continue
+            if result.return_code != 0:
+                detail = (result.stderr or result.stdout).strip()[-300:]
+                missing.append(f"{what}: {detail}" if detail else what)
+        return missing
+
+    @staticmethod
+    def _check_drive_slots(drives: Sequence[dict[str, Any]]) -> None:
+        """Refuse, before any VM exists, a project the microVM cannot attach."""
+        mod = compose_constants()
+        if not drives:
+            raise mod.ComposeDefinitionError("a compose start needs at least one service image drive")
+        if len(drives) > MAX_EXTRA_DRIVES:
+            raise mod.ComposeDefinitionError(
+                f"{len(drives)} compose services exceed the {MAX_EXTRA_DRIVES} image drives a microVM can attach")
+
+    async def start_compose(self, plan: Any, spec: SandboxSpec, guest_image: str, *,
+                            env: Mapping[str, str] | None = None,
+                            startup_timeout_s: float = 300.0) -> None:
+        """Boot a compose guest, register every service image and bring the project up.
+
+        ``plan.services`` order is the planner's; each gets its writable drive so
+        services that share an image never share a filesystem.  ``startup_timeout_s``
+        bounds the Docker wait + registration + ``up --wait`` together (what is
+        left goes to ``--wait-timeout``, so Compose reports its own timeout).  Any
+        failure deletes the microVM (after a ``down`` once ``up`` was tried)
+        before re-raising.
+        """
+        if self._holds_slot:
+            raise AgentenvError("agentenv sandbox already started")
+        # One writable drive per service, in plan order; the image references
+        # come from the plan (the caller need not pre-fill ``spec.drives``).
+        drives = list(spec.drives) or [
+            {"driveID": service.drive_id, "readOnly": False,
+             "mountPath": service.mount_path, "source": {"image": service.image}}
+            for service in plan.services]
+        self._check_drive_slots(drives)
+        # The compose guest is a small image with ``/bin/sh`` and no bash. The
+        # SDK's default shell is bash, so every guest command would fail at exec.
+        self._command_shell = ["/bin/sh", "-c"]
+        mod = compose_constants()
+        self.timings = {}
+        await self._quota.acquire()
+        self._holds_slot = True
+        try:
+            started = time.monotonic()
+            if env is not None:
+                spec = dataclasses.replace(spec, env=env)
+            await self._create(guest_image, spec, drives=drives, cpus=spec.cpus,
+                               memory_mb=spec.memory_mb, disk_size_mb=spec.disk_size_mb)
+            self.timings["create_s"] = time.monotonic() - started
+            logger.info("agentenv compose sandbox %s created for %s (%s, %d services)",
+                        self.sandbox_id, self._name, guest_image, len(drives))
+            self.template = self.image = guest_image
+            await self._prepare_workdir(spec)
+            await self._checked(f"mkdir -p {shlex.quote(mod.GUEST_PROJECT_DIR)}", "mkdir compose dir")
+            await self.upload_bytes(json.dumps(plan.compose).encode(), mod.GUEST_COMPOSE_PATH)
+            deadline = time.monotonic() + startup_timeout_s
+            await self._wait_for_docker(startup_timeout_s)
+            await self.preflight_guest()
+            await self._register_service_images(plan, deadline)
+            remaining = max(1, int(deadline - time.monotonic()))
+            up_started = time.monotonic()
+            self._compose_project = plan.project_name
+            await self._compose_up(plan, remaining)
+            self.timings["compose_up_s"] = time.monotonic() - up_started
+        except BaseException as exc:
+            if isinstance(exc, asyncio.CancelledError):
+                self._compose_project = None  # a cancelled trial deletes at once, no down
+            await self.close()
+            raise
+
+    async def _wait_for_docker(self, budget_s: float) -> None:
+        """Poll until the guest daemon answers with the plain snapshotter."""
+        mod = compose_constants()
+        deadline = time.monotonic() + budget_s
+        while True:
+            result = await self.vm_exec(
+                _clean_command(_DOCKER, "info", "--format", "{{.Driver}}"), timeout_s=60.0)
+            if result.return_code == 0:
+                driver = result.stdout.strip()
+                if driver != "plain":
+                    raise mod.ComposeInfraError(
+                        f"compose guest Docker must use the plain snapshotter, got {driver!r}")
+                return
+            if time.monotonic() + _DOCKER_POLL_INTERVAL_S >= deadline:
+                # dockerd refuses to start without a bridge or netfilter: name those
+                # too, so a kernel gap is not reported as a slow daemon.
+                try:
+                    missing = await self._missing_kernel_features()
+                except Exception:  # noqa: BLE001  the diagnosis is best effort
+                    missing = []
+                kernel = f"; the node kernel also lacks: {'; '.join(missing)}" if missing else ""
+                raise mod.ComposeInfraError(
+                    "Docker did not become ready in the guest (see /var/log/agentenv-compose): "
+                    f"{(result.stderr or result.stdout).strip()[-500:]}{kernel}")
+            await self._sleep(_DOCKER_POLL_INTERVAL_S)
+
+    async def _budgeted(self, command: str, what: str, deadline: float) -> ExecOutput:
+        """``vm_exec`` bounded by what is left of the startup budget; every failure,
+        a timeout included, is :class:`ComposeInfraError` (a guest condition)."""
+        mod = compose_constants()
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise mod.ComposeInfraError(f"{what}: the compose startup budget ran out")
+        try:
+            return await self.vm_exec(command, timeout_s=left)
+        except RuntimeError as exc:
+            raise mod.ComposeInfraError(f"{what}: {exc} (the compose startup budget)") from None
+
+    async def _register_service_images(self, plan: Any, deadline: float) -> None:
+        """Read the MMDS image configs and register each service's drive image.
+
+        Registration mutates the snapshotter's shared mapping, so it stays serial.
+        """
+        mod = compose_constants()
+        what = "read image configurations from instance metadata"
+        result = await self._budgeted(_clean_command("/bin/sh", "-c", _READ_IMAGE_CONFIGS), what, deadline)
+        if result.return_code != 0:
+            raise mod.ComposeInfraError(f"{what}: {(result.stderr or result.stdout).strip()[-500:]}")
+        try:
+            entries = json.loads(result.stdout or "")
+        except ValueError as exc:
+            raise mod.ComposeInfraError(f"invalid image configurations: {exc}") from None
+        if not isinstance(entries, list):
+            raise mod.ComposeInfraError("invalid image configurations: not a list")
+        configs = {entry["driveId"]: entry["config"] for entry in entries
+                   if isinstance(entry, dict) and entry.get("driveId")}
+        for service in plan.services:
+            config = configs.get(service.drive_id)
+            if config is None:
+                raise mod.ComposeInfraError(f"service {service.name} image config is missing")
+            await self._register_image(service, config, deadline)
+
+    async def _register_image(self, service: Any, config: Any, deadline: float) -> None:
+        mod = compose_constants()
+        what = f"register service {service.name} image"
+        # The agentenv client has no stdin channel; stage the config and read it by path.
+        metadata = f"{mod.GUEST_PROJECT_DIR}/config-{service.drive_id}.json"
+        try:
+            await self.upload_bytes(json.dumps(config).encode(), metadata)
+        except AgentenvError as exc:
+            raise mod.ComposeInfraError(f"{what}: {exc}") from None
+        result = await self._budgeted(
+            _clean_command(_SNAPSHOTTER, "register", "--image-metadata", metadata,
+                           service.local_image, service.mount_path), what, deadline)
+        if result.return_code != 0:
+            raise mod.ComposeInfraError(f"{what} failed ({result.return_code}): "
+                                        f"{(result.stderr or result.stdout)[-2000:]}")
+
+    async def _compose_up(self, plan: Any, wait_timeout_s: int) -> None:
+        mod = compose_constants()
+        result = await self.vm_exec(
+            _compose_command(plan.project_name, ["up", "--detach", "--no-build",
+                                                 "--pull", "never", "--wait",
+                                                 "--wait-timeout", str(wait_timeout_s)]),
+            timeout_s=wait_timeout_s + _COMPOSE_PROCESS_GRACE_S)
+        if result.return_code != 0:
+            raise mod.ComposeInfraError(
+                f"docker compose up failed ({result.return_code}): "
+                f"{(result.stderr or result.stdout)[-2000:]}\n{await self._compose_diagnostics(plan)}")
+
+    async def _compose_diagnostics(self, plan: Any) -> str:
+        """Best-effort ``ps``/``logs`` so a failed ``up`` says which service broke."""
+        reports = []
+        for subcommand in (["ps", "-a"], ["logs", "--tail", "80"]):
+            try:
+                result = await self.vm_exec(_compose_command(plan.project_name, subcommand),
+                                            timeout_s=20.0)
+            except Exception:
+                continue
+            output = (result.stdout or result.stderr or "").strip()
+            if output:
+                reports.append(f"docker compose {' '.join(subcommand)}:\n{output[-8000:]}")
+        return "\n".join(reports)
+
+    async def stop_compose(self, plan: Any) -> None:
+        """Bring the project down, then delete the microVM.
+
+        A failed ``down`` only logs and a cancelled one still deletes (:meth:`close`
+        does both): the TTL backstops a lost delete, but a skipped one keeps
+        billing for nothing.
+        """
+        if self.sandbox_id is not None:
+            self._compose_project = plan.project_name
+        await self.close()
+
+    async def _compose_down(self, project: str) -> None:
+        """``docker compose down`` in the guest; a failure only logs (the delete follows)."""
+        try:
+            result = await self.vm_exec(
+                _compose_command(project, ["down", "--remove-orphans", "-t", "10"]),
+                timeout_s=_COMPOSE_DOWN_TIMEOUT_S)
+            if result.return_code != 0:
+                logger.warning("agentenv compose down failed on %s (%s): %s; deleting anyway",
+                               self.sandbox_id, result.return_code,
+                               (result.stderr or result.stdout).strip()[-300:])
+        except Exception:
+            logger.warning("agentenv compose down failed on %s; deleting anyway",
+                           self.sandbox_id, exc_info=True)
 
     # -- reuse ---------------------------------------------------------------
 
@@ -390,19 +704,28 @@ class AgentenvSandbox:
             _TRACKER.deleted(sandbox_id)
 
     async def close(self) -> None:
-        """Delete the microVM (idempotent).  Errors are logged: the caller is often unwinding."""
-        sandbox_id, self.sandbox_id = self.sandbox_id, None
+        """Delete the microVM (idempotent).  Errors are logged: the caller is often unwinding.
+
+        A compose project that was brought up goes ``down`` first; the delete runs
+        even when that ``down`` fails or is cancelled.
+        """
+        project, self._compose_project = self._compose_project, None
         try:
-            if sandbox_id is not None:
-                await asyncio.shield(self._read_usage_and_delete(sandbox_id))
-        except Exception:
-            _TRACKER.failed(sandbox_id, self._client)  # retried by the sweeper and at pool close
-            logger.exception("agentenv sandbox %s delete failed after %d attempts; retried later",
-                             sandbox_id, DELETE_ATTEMPTS)
+            if project is not None and self.sandbox_id is not None:
+                await self._compose_down(project)
         finally:
-            if self._holds_slot:
-                self._holds_slot = False
-                self._quota.release()
+            sandbox_id, self.sandbox_id = self.sandbox_id, None
+            try:
+                if sandbox_id is not None:
+                    await asyncio.shield(self._read_usage_and_delete(sandbox_id))
+            except Exception:
+                _TRACKER.failed(sandbox_id, self._client)  # retried by the sweeper and at pool close
+                logger.exception("agentenv sandbox %s delete failed after %d attempts; retried later",
+                                 sandbox_id, DELETE_ATTEMPTS)
+            finally:
+                if self._holds_slot:
+                    self._holds_slot = False
+                    self._quota.release()
 
     async def _read_usage_and_delete(self, sandbox_id: str) -> None:
         try:
@@ -434,8 +757,11 @@ class AgentenvSandbox:
         """
         sandbox_id = self._require_started()
         env_dict = dict(env) if env else None
+        # ``shell`` goes only for a compose guest: a single-image exec calls the
+        # client exactly as it always did.
+        extra: dict[str, Any] = {"shell": list(self._command_shell)} if self._command_shell else {}
         start = asyncio.ensure_future(asyncio.to_thread(
-            self._client.start_command, sandbox_id, command, cwd=cwd, env=env_dict, user=user))
+            self._client.start_command, sandbox_id, command, cwd=cwd, env=env_dict, user=user, **extra))
         try:
             process_id = await asyncio.shield(start)
         except asyncio.CancelledError:

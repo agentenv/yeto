@@ -152,6 +152,12 @@ ABANDON_GRACE_S = 120.0
 # WAIT_BEAT_S: the event tape keeps moving, and the wait and its cause can be read from it.
 WAIT_EVENT = "rl_agentic_waiting"
 WAIT_BEAT_S = 60.0
+# After a draw that gave no task while trials still ran (a store dispenser holding its
+# groups, no sandbox room for a whole group yet), the stream asks for the next round only
+# once a trial ended, a group settled or this long passed: before, the loop drew an empty
+# round every fraction of a second while one trial of a group ran on (measured on Modal:
+# 100 rounds for 3 groups, which used up num_rollouts and ended the shard's data).
+EMPTY_DRAW_HOLD_S = 30.0
 CLOSE_WAIT_S = 2.0  # close(): the longest wait for the cancelled trials to end
 LOOP_CLOSE_WAIT_S = 2.0  # LoopThread.close(): the longest wait for the loop's other tasks to end
 RETRY_EVENT = "rl_agentic_trial_retry"
@@ -628,6 +634,8 @@ class AgenticRound(EngineRound):
         self._gate: Any = None
         self._queue: deque[_Group] = deque()  # groups with trials not started yet
         self._running: dict[asyncio.Task, tuple[_Group, int]] = {}
+        # (trials running, clock) at the last draw that gave no task (None: it gave some)
+        self._empty_draw: tuple[int, float] | None = None
         self._finished: deque[_Group] = deque()  # groups whose trials all ended, not settled
         self._unsettled: list[_Group] = []
         self._rounds: dict[int, _RoundState] = {}
@@ -1030,7 +1038,13 @@ class AgenticRound(EngineRound):
         return group.weights_mark is None or self.weights_state()[1] != group.weights_mark
 
     def _wants_work(self) -> bool:
-        return self.reclaimed() or (not self._queue and len(self._running) < self.in_flight_cap())
+        if self.reclaimed():
+            return True
+        if self._queue or len(self._running) >= self.in_flight_cap():
+            return False
+        empty = self._empty_draw  # the last draw found nothing at this load: wait for a trial to end
+        return not (empty is not None and len(self._running) >= empty[0]
+                    and self.clock() - empty[1] < EMPTY_DRAW_HOLD_S)
 
     def in_flight_cap(self) -> int:
         """``max_in_flight``, or the warm-up cap until the trainer has trained (round_factory
@@ -1075,6 +1089,7 @@ class AgenticRound(EngineRound):
                     return
             if self._finished:
                 self._settle(self._finished.popleft(), tally)
+                self._empty_draw = None  # a settled group frees its task's room: draw again
                 continue  # one group per pass
             self._raise()
             if self._paused:
@@ -1386,6 +1401,7 @@ class AgenticRound(EngineRound):
             groups.append(_Group(rollout_id, position, item, sessions))
         started, busy, drain = self.clock(), self._busy_now(), self._drain_now()
         self._last_rollout = rollout_id
+        self._empty_draw = None if groups else (len(self._running), started)
         if groups:
             cursor = None if self.data_cursor is None else self.data_cursor(rollout_id)
             self._rounds[rollout_id] = _RoundState(cursor=cursor, open=len(groups))

@@ -349,6 +349,38 @@ def test_the_task_check_applies_to_dispensed_prompts_and_refuses_skip_there(tmp_
         build_prompts(spec, env)
 
 
+def test_agentenv_compose_tasks_without_the_planner_refuse_the_sampler_start(tmp_path, monkeypatch):
+    """A compose task on AgentENV is planned on the sampler's host (aenv-compose-plan);
+    without the planner every trial fails as infrastructure in seconds and the dispenser
+    settles the task exhausted for every sampler, so the start is refused instead."""
+    import shutil
+
+    from yeto.rl.engine.engine_sampler_entry import SamplerSpecError, build_prompts
+
+    env = _staged(tmp_path, ["plain", "web"])
+    (tmp_path / "tasks" / "web" / "environment").mkdir()
+    (tmp_path / "tasks" / "web" / "environment" / "docker-compose.yaml").write_text("services: {}\n")
+    spec = _agentic_spec(tmp_path, ["plain", "web"])
+    spec["agentic"]["task_defaults"]["provider"] = "agentenv"
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: None)
+    with pytest.raises(SamplerSpecError, match=r"1 AgentENV compose task\(s\) \(web\).*aenv-compose-plan"):
+        build_prompts(spec, env)
+    with pytest.raises(SamplerSpecError, match="aenv-compose-plan"):  # the dispenser path checks too
+        build_prompts({**spec, "prompts": {**spec["prompts"], "dispense": {"address": "127.0.0.1:1",
+                                                                          "learner_id": 0}}}, env)
+    # another provider, or only single-image tasks: nothing is refused
+    other = tmp_path / "other"
+    other.mkdir()
+    assert len(build_prompts(_agentic_spec(other, ["plain", "web"]), env).rows) == 2
+    single = tmp_path / "single"
+    single.mkdir()
+    spec_plain = _agentic_spec(single, ["plain"])
+    spec_plain["agentic"]["task_defaults"]["provider"] = "agentenv"
+    assert len(build_prompts(spec_plain, env).rows) == 1
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: f"/usr/local/bin/{name}")
+    assert len(build_prompts(spec, env).rows) == 2
+
+
 def test_a_task_id_that_names_a_path_still_stops_the_start(tmp_path):
     """The check reads task ids as AgentTask does: an id naming a path outside the
     task root is refused, never counted as a missing (skippable) task."""

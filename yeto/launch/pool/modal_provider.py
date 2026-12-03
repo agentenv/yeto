@@ -235,7 +235,29 @@ def agentic_harbor_layer(image: Any, *, python: str, provider: str | None) -> An
     script = base64.b64encode(su.HARBOR_PRUNE.encode()).decode()
     runner = f"import base64; exec(base64.b64decode('{script}').decode())"
     prune = f"PYTHONPATH= {py} -c {shlex.quote(runner)} {site} {shlex.quote(','.join(su.HARBOR_KEEP))}"
-    return image.run_commands(f"mkdir -p {site}", install, prune)
+    commands = [f"mkdir -p {site}", install, prune]
+    if provider == "agentenv":
+        commands.append(_compose_planner_install(py))
+    return image.run_commands(*commands)
+
+
+def _compose_planner_install(py: str) -> str:
+    """The RUN line that puts the pinned ``aenv-compose-plan`` on PATH (compose tasks on
+    AgentENV are planned on the sampler; the engine images have neither curl nor git)."""
+    import base64  # noqa: PLC0415
+
+    from yeto.rl.harness.harbor.pins import AENV_LINUX_X64_SHA256, AENV_LINUX_X64_URL  # noqa: PLC0415
+
+    script = (
+        "import hashlib, io, tarfile, urllib.request\n"
+        f"data = urllib.request.urlopen({AENV_LINUX_X64_URL!r}, timeout=300).read()\n"
+        f"assert hashlib.sha256(data).hexdigest() == {AENV_LINUX_X64_SHA256!r}, 'aenv release checksum'\n"
+        "with tarfile.open(fileobj=io.BytesIO(data)) as tar:\n"
+        "    member = tar.getmember('aenv-compose-plan')\n"
+        "    member.name, member.mode = 'aenv-compose-plan', 0o755\n"
+        "    tar.extract(member, '/usr/local/bin')\n")
+    encoded = base64.b64encode(script.encode()).decode()
+    return f"PYTHONPATH= {py} -c \"import base64; exec(base64.b64decode('{encoded}').decode())\""
 
 
 def _record_ledger(fn: str, *args: Any, **kw: Any) -> None:
