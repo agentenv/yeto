@@ -1517,8 +1517,10 @@ removes the fleet's STOP from the run store. Then start the unit (`systemctl sta
 - **The control unit** (`KillMode=process`): `systemctl stop` or a restart signals `yeto run up`
   only. The island launches and the sampler pools keep running, and the next `run up` adopts
   them. To end the run, stop it as above first.
-- **The syncer unit** (`KillMode=control-group`): `systemctl stop` sends the syncer SIGTERM; it
-  writes its checkpoint and is killed only after 170 s (`TimeoutStopSec=180`). The next start
+- **The syncer unit** (`KillMode=mixed`): `systemctl stop` sends SIGTERM to the service process
+  only, and the service sends its syncer exactly one SIGTERM (a second signal would make the
+  syncer exit without a checkpoint). The syncer writes its checkpoint and is killed only after
+  170 s (`TimeoutStopSec=180`); systemd kills what is left in the unit only after that. The next start
   resumes from the checkpoint. The service's own end can take longer than `TimeoutStopSec`
   when the store hangs. In the worst case it adds up as follows:
   - the syncer's stop: up to 175 s (170 s, plus 5 s for SIGKILL);
