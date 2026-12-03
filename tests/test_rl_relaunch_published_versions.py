@@ -69,7 +69,8 @@ class _RestartingSession(LocalOnlySync):
         self.continued_at: int | None = None
 
     def continue_version_account_at(self, driver, rollout_id):
-        self.continued_at = self.resumed_at = int(rollout_id)  # the rounds of this process from there
+        self.continued_at = self.resumed_at = int(rollout_id)
+        self.num_rollout += int(rollout_id)  # the rounds of this process from there (FullParameterSync)
         return SyncStart(_local_state(driver, rollout_id), rollout_id)
 
 
