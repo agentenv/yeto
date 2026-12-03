@@ -113,6 +113,8 @@ from .node_lease import TRAINER_STATE_DIR
 from .topology import island_comm_env
 from .trainer_island import (
     JOBS_FILE,
+    _init_release,
+    resume_text,
     CloudTrainerBinding,
     IslandEvents,
     TrainerIsland,
@@ -903,6 +905,8 @@ class SshTrainerIslands:
     stream (the launcher's log and echo tape); ``tape``: write the scheduler's
     per-incarnation event tape into ``events_dir``."""
 
+    init_release = False  # --rl-round-cuts off: a launch without a cut resumes from a release (resume_text)
+
     def __init__(self, spec: SshTrainerSpec, *, name: str, jobs_path: Path, ops: SshOps | None = None,
                  poll_s: float | None = None, events_dir: Path | None = None,
                  clock: Callable[[], float] = time.time, kill_grace_s: int = KILL_GRACE_S,
@@ -1057,7 +1061,7 @@ class SshTrainerIslands:
             self._pump(job, rank)
         self.jobs.append(job)
         print(f"[launcher] trainer incarnation {incarnation} on {len(self.spec.nodes)} SSH node(s) "
-              f"(resume {None if resume_from is None else resume_from.cut_id})", flush=True)
+              f"(resume {resume_text(resume_from, self.init_release)})", flush=True)
         return job
 
     def attach(self, incarnation: int) -> _SshJob:
@@ -1392,6 +1396,7 @@ def ssh_binding(args: Any, island: TrainerIsland, *, journal_dir: Path, files: A
         islands = SshTrainerIslands(spec, name=island.name, jobs_path=Path(journal_dir) / JOBS_FILE,
                                     poll_s=getattr(args, "rl_trainer_command_poll_seconds", None),
                                     events_dir=island.events_dir)
+        islands.init_release = _init_release(args)
     binding = object_store_binding(args, files, islands, journal_dir=journal_dir)
     finish = getattr(islands, "finish_leases", None)
     if finish is not None and getattr(getattr(islands, "spec", None), "leases", None) is not None:

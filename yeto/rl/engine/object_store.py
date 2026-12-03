@@ -34,6 +34,8 @@ import contextlib
 import fcntl
 import os
 import shutil
+import socket
+import sys
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
@@ -526,7 +528,12 @@ class TreeMirror:
             changed = [rel for rel, stamp in local.items() if state.get(rel) != stamp]
 
             def upload(rel: str) -> None:
-                upload_file(self.objects, rel, self.root / rel)
+                try:
+                    upload_file(self.objects, rel, self.root / rel)
+                except Exception as error:  # noqa: BLE001 - named here, raised as it was
+                    print(f"[yeto-store] upload of {rel} failed on node {socket.gethostname()}: "
+                          f"{type(error).__name__}: {error}", file=sys.stderr, flush=True)
+                    raise
                 self._update_state({rel: local[rel]})
 
             for tier in (0, 1, 2):
@@ -555,6 +562,9 @@ class TreeMirror:
         went up is marked pushed; any failure raises before the next tier."""
         written, errors = self.objects.write_files([(rel, str(self.root / rel)) for rel in files])
         self._update_state({rel: local[rel] for rel in written})
+        for rel in sorted(errors):
+            print(f"[yeto-store] upload of {rel} failed on node {socket.gethostname()}: {errors[rel]}",
+                  file=sys.stderr, flush=True)
         if errors:
             first = sorted(errors)[0]
             raise ObjectStoreError(f"{len(errors)} of {len(files)} files did not upload "

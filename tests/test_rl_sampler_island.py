@@ -920,6 +920,29 @@ def test_a_failed_background_upload_fails_the_next_publish(tmp_path):
     assert releaser.drain() >= 0.0  # the error is reported once
 
 
+def test_a_failed_background_upload_is_logged_at_once_with_node_release_and_error(capsys):
+    """The error waits for the next publish, which may never come (the trainer dies on a
+    buffer read of the same network first): the upload thread prints it at once (11.17)."""
+    import socket
+
+    from yeto.rl.engine.object_store import ObjectStoreError
+    from yeto.rl.engine.policy_release import BackgroundReleaser
+
+    releaser = BackgroundReleaser()
+
+    def fail():
+        raise ObjectStoreError("1 of 9 files did not upload (first policy-releases/r9-v8/model-00003.safetensors: "
+                               "EndpointConnectionError: Could not connect)")
+
+    releaser.submit(fail, label="v8")
+    releaser._thread.join()  # the upload ended; nobody called wait() yet
+    err = capsys.readouterr().err
+    assert (f"[yeto-release] background policy release upload of v8 failed on node {socket.gethostname()}: "
+            "ObjectStoreError: 1 of 9 files did not upload (first policy-releases/r9-v8/model-00003.safetensors"
+            ) in err
+    assert "Traceback" in err
+
+
 # ---------------------------------------------------------------- group identity
 def test_groups_from_restarted_samplers_get_unique_buffer_identities(tmp_path):
     """Two sampler processes (a restart) both number their groups from 0; the

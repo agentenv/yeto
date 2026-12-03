@@ -970,7 +970,7 @@ class ReleasingPublisher:
                                           "delta_ratio": None if delta is None else delta["ratio"]},
                                 {**stage, **self.releases.last_timings})
 
-        self.releaser.submit(upload)
+        self.releaser.submit(upload, label=f"v{version}")
         return
 
     def _positions(self, read_position: Callable[[], int | None],

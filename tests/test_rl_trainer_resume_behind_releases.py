@@ -135,7 +135,7 @@ class _UploadDuringNextRound:
         self.run_pending()
         return 0.0
 
-    def submit(self, job):
+    def submit(self, job, *, label=None):
         self.run_pending()
         self.job = job
         return 0.0
