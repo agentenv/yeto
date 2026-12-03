@@ -33,6 +33,7 @@ import dataclasses
 import json
 import logging
 import os
+import re
 import shlex
 import threading
 import time
@@ -104,6 +105,25 @@ def _compose_command(project: str, subcommand: Sequence[str]) -> str:
     return _clean_command(_DOCKER, "compose", "--project-name", project,
                           "--env-file", "/dev/null", "--file", mod.GUEST_COMPOSE_PATH,
                           *subcommand)
+
+
+# ``compose up --wait`` naming a service of the task's project as failed: its
+# healthcheck reported unhealthy, its container exited, or a one-shot dependency failed.
+_SERVICE_FAILED_RE = re.compile(r"\bis unhealthy\b|\bexited \(-?\d+\)|didn't complete successfully",
+                                re.IGNORECASE)
+# ``--wait-timeout`` ran out (Compose: "application not healthy after 1m0s").
+_WAIT_TIMEOUT_RE = re.compile(r"application not healthy after|timeout waiting", re.IGNORECASE)
+# ``compose ps`` showing a service still failing its healthcheck, or gone.
+_PS_SERVICE_BAD_RE = re.compile(r"\(unhealthy\)|\(health: starting\)|\bexited \(-?\d+\)", re.IGNORECASE)
+
+
+def _compose_service_failed(output: str, diagnostics: str) -> bool:
+    """A failed ``up --wait`` is the task's project (a service unhealthy or exited),
+    not the infrastructure: from Compose's own error, or a wait timeout whose
+    ``ps`` shows a service still unhealthy, starting its healthcheck, or exited."""
+    if _SERVICE_FAILED_RE.search(output):
+        return True
+    return bool(_WAIT_TIMEOUT_RE.search(output)) and bool(_PS_SERVICE_BAD_RE.search(diagnostics))
 
 
 def compose_constants() -> Any:
@@ -585,16 +605,31 @@ class AgentenvSandbox:
                                         f"{(result.stderr or result.stdout)[-2000:]}")
 
     async def _compose_up(self, plan: Any, wait_timeout_s: int) -> None:
+        """``docker compose up --wait``; a failure is classified for the trial.
+
+        A service that Compose reports unhealthy or exited (or still failing its
+        healthcheck when ``--wait-timeout`` ran out) is the task's own project:
+        :class:`ComposeDefinitionError`, never retried nor counted as infrastructure.
+        A gateway or transport error running the command, or any other non-zero
+        exit, is :class:`ComposeInfraError`.
+        """
         mod = compose_constants()
-        result = await self.vm_exec(
-            _compose_command(plan.project_name, ["up", "--detach", "--no-build",
-                                                 "--pull", "never", "--wait",
-                                                 "--wait-timeout", str(wait_timeout_s)]),
-            timeout_s=wait_timeout_s + _COMPOSE_PROCESS_GRACE_S)
-        if result.return_code != 0:
-            raise mod.ComposeInfraError(
-                f"docker compose up failed ({result.return_code}): "
-                f"{(result.stderr or result.stdout)[-2000:]}\n{await self._compose_diagnostics(plan)}")
+        try:
+            result = await self.vm_exec(
+                _compose_command(plan.project_name, ["up", "--detach", "--no-build",
+                                                     "--pull", "never", "--wait",
+                                                     "--wait-timeout", str(wait_timeout_s)]),
+                timeout_s=wait_timeout_s + _COMPOSE_PROCESS_GRACE_S)
+        except (AgentenvError, RuntimeError) as exc:  # gateway / HTTP, or the exec outlived its grace
+            raise mod.ComposeInfraError(f"docker compose up did not run to completion: {exc}") from exc
+        if result.return_code == 0:
+            return
+        output = (result.stderr or result.stdout)[-2000:]
+        diagnostics = await self._compose_diagnostics(plan)
+        message = f"docker compose up failed ({result.return_code}): {output}\n{diagnostics}"
+        if _compose_service_failed(output, diagnostics):
+            raise mod.ComposeDefinitionError(message)
+        raise mod.ComposeInfraError(message)
 
     async def _compose_diagnostics(self, plan: Any) -> str:
         """Best-effort ``ps``/``logs`` so a failed ``up`` says which service broke."""

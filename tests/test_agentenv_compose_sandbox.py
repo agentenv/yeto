@@ -61,6 +61,9 @@ class ComposeFakeAgentenv(FakeAgentenv):
         self.driver = "plain"
         self.image_configs: dict[str, dict] = {}
         self.up_raises_envd = False
+        self.up_stderr: str | None = None  # a failed ``up`` with this stderr
+        self.up_gateway_error: str | None = None  # the gateway fails the ``up`` status poll
+        self.ps_output = "NAME STATE\ntarget-1 running\n"
         self.mmds_ok = True
         self.register_fails = False
         self.down_fails = False
@@ -114,13 +117,16 @@ class ComposeFakeAgentenv(FakeAgentenv):
                 return CommandStatus(running=False, exit_code=1, stdout="", stderr="mapping busy")
             return CommandStatus(running=False, exit_code=0, stdout="registered", stderr="")
         if " up " in command:
+            if self.up_gateway_error is not None:
+                raise AgentenvError(self.up_gateway_error, status=502)
+            if self.up_stderr is not None:
+                return CommandStatus(running=False, exit_code=1, stdout="", stderr=self.up_stderr)
             if self.up_raises_envd:
                 return CommandStatus(running=False, exit_code=1, stdout="",
                                      stderr="dependency failed to start")
             return CommandStatus(running=False, exit_code=0, stdout="", stderr="")
         if "ps -a" in command:
-            return CommandStatus(running=False, exit_code=0,
-                                 stdout="NAME STATE\ntarget-1 running\n", stderr="")
+            return CommandStatus(running=False, exit_code=0, stdout=self.ps_output, stderr="")
         if "logs" in command:
             return CommandStatus(running=False, exit_code=0, stdout="target | ready\n", stderr="")
         if " down " in command:
@@ -256,6 +262,77 @@ def test_unhealthy_service_deletes_the_sandbox_and_never_runs_the_agent():
     # ``up`` was tried, so the project goes down before the delete.
     downs = [i for i, c in enumerate(fake.commands) if " compose " in c and " down " in c]
     assert len(downs) == 1 and fake.deleted_after == [len(fake.commands)]
+
+
+def _up_error(fake: ComposeFakeAgentenv) -> BaseException:
+    plan = _plan(("main", "target"))
+    _seed_configs(fake, plan)
+    sandbox = _sandbox(fake)
+
+    async def go():
+        with pytest.raises((agentenv_compose.ComposeDefinitionError, agentenv_compose.ComposeInfraError)) as err:
+            await sandbox.start_compose(plan, SPEC, GUEST, startup_timeout_s=60)
+        return err.value
+
+    error = asyncio.run(go())
+    assert sandbox.sandbox_id is None and not fake.live  # every failure deletes the microVM
+    return error
+
+
+def _counted_as_infra(error: BaseException) -> bool:
+    """What the trial does with this failure: retried before the agent ran, and counted
+    against the task's infra attempts (both read Harbor's recorded class name)."""
+    from yeto.rl.engine.agentic_round import infra_failure
+    from yeto.rl.harness.harbor.trial import retryable_setup_failure
+
+    name = type(error).__name__
+    result = SimpleNamespace(exception_info=SimpleNamespace(exception_type=name, exception_message=str(error)),
+                             agent_execution=None, verifier_result=None)
+    from yeto.rl.agentic import Outcome
+
+    finished = SimpleNamespace(turns=(), trajectory=SimpleNamespace(
+        outcome=Outcome.ABORTED, reason=f"{name}: {error}", verdict=SimpleNamespace(exception_type=name)))
+    retried, infra = retryable_setup_failure(result) is not None, infra_failure(finished) is not None
+    assert retried == infra
+    return infra
+
+
+@pytest.mark.parametrize("stderr", [
+    "dependency failed to start: container yeto-t-abc12345-target-1 is unhealthy",
+    "container yeto-t-abc12345-target-1 exited (1)",
+    "service \"seed\" didn't complete successfully: exit 2",
+])
+def test_unhealthy_or_exited_service_is_a_definition_error(stderr):
+    """The task's own project broke: not retried and not an infra attempt."""
+    fake = ComposeFakeAgentenv()
+    fake.up_stderr = stderr
+    error = _up_error(fake)
+    assert isinstance(error, agentenv_compose.ComposeDefinitionError)
+    assert stderr in str(error) and "docker compose ps -a" in str(error)
+    assert not _counted_as_infra(error)
+
+
+def test_wait_timeout_with_a_service_still_unhealthy_is_a_definition_error():
+    fake = ComposeFakeAgentenv()
+    fake.up_stderr = "application not healthy after 1m0s"
+    fake.ps_output = "NAME STATE\ntarget-1 Up 61 seconds (unhealthy)\n"
+    error = _up_error(fake)
+    assert isinstance(error, agentenv_compose.ComposeDefinitionError) and not _counted_as_infra(error)
+
+
+def test_wait_timeout_with_every_service_running_stays_infra():
+    fake = ComposeFakeAgentenv()
+    fake.up_stderr = "application not healthy after 1m0s"
+    error = _up_error(fake)
+    assert isinstance(error, agentenv_compose.ComposeInfraError) and _counted_as_infra(error)
+
+
+def test_gateway_5xx_during_up_is_an_infra_error():
+    fake = ComposeFakeAgentenv()
+    fake.up_gateway_error = "agentenv command_status failed: HTTP 502: upstream unavailable"
+    error = _up_error(fake)
+    assert isinstance(error, agentenv_compose.ComposeInfraError) and "HTTP 502" in str(error)
+    assert _counted_as_infra(error)
 
 
 def test_failed_up_collects_ps_and_logs_in_its_error():
