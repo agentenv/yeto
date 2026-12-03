@@ -152,6 +152,24 @@ LORA = "lora"
 WEIGHT_FORMATS = (FULL, LORA)
 _DIGEST_CHUNK = 1 << 20
 DEFAULT_CACHE_DIR = "~/.cache/yeto/policy-releases"
+DEFAULT_KEEP = 2  # releases a store keeps when nothing asks for more (one served, one loading)
+
+
+def release_keep(max_policy_age: int | None, release_every: int | None = 1) -> int:
+    """How many releases a trainer's store keeps: ``ceil(max_policy_age / release_every) + 1``,
+    at least :data:`DEFAULT_KEEP`. A buffered group of a behavior version within the
+    policy age then still has its release record after a restart (the restarted
+    trainer names versions by the records it finds; a group whose version was pruned
+    is passed over untrained as unidentified), and a sampler still downloading a
+    version inside the age does not lose it to the prune. ``max_policy_age`` 0/None
+    (no age gate): :data:`DEFAULT_KEEP`."""
+    age = int(max_policy_age or 0)
+    every = max(1, int(release_every or 1))
+    if age <= 0:
+        return DEFAULT_KEEP
+    return max(DEFAULT_KEEP, -(-age // every) + 1)
+
+
 # the yeto cache root that replaces ``~/.cache/yeto`` in the default (e.g. a process
 # whose HOME points elsewhere shares the node's cache); unset: the default as is
 CACHE_DIR_ENV = "YETO_CACHE_DIR"
@@ -548,7 +566,7 @@ class PolicyReleaseStore:
     ``release_dir``: the release directory in the store
     (:func:`~yeto.rl.quant.schemes.release_dir_for` of the scheme)."""
 
-    def __init__(self, store: CheckpointStore, *, keep: int = 2,
+    def __init__(self, store: CheckpointStore, *, keep: int = DEFAULT_KEEP,
                  clock: Callable[[], float] = time.time,
                  cache_dir: str | os.PathLike[str] = DEFAULT_CACHE_DIR,
                  release_dir: str = RELEASE_DIR,

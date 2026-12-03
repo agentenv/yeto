@@ -150,7 +150,7 @@ class _UploadDuringNextRound:
 
 def _launch(tmp_path, name, samplers, *, age, every, rounds=64, state_dir=None,
             kill_in_round=None, kill_before_safe_point=None, set_aside_before=None,
-            store=None, staged=False, init_release=None):
+            store=None, staged=False, init_release=None, keep=2):
     """One trainer launch over the run's store. ``kill_in_round`` /
     ``kill_before_safe_point``: where this process dies. ``store``: this host's
     store (default: the shared directory ``tmp_path / "store"``). ``staged``: the
@@ -188,7 +188,7 @@ def _launch(tmp_path, name, samplers, *, age, every, rounds=64, state_dir=None,
                                             install_signals=False)
     checkpoint.buffer_watermark = reader.watermark_before  # buffer_rollout.wire_sample_buffer
     checkpoint.buffer_resume = reader.reset
-    releases = PolicyReleaseStore(store)
+    releases = PolicyReleaseStore(store, keep=keep)
     resumed = si._resume_single_trainer(driver, releases, init_release=init_release)
     # k31/resume-pruned-release-groups: wire_policy_releases hands the publisher the
     # driver's published policies for the release records (absent on main)
@@ -322,6 +322,56 @@ def test_a_relaunch_behind_the_releases_passes_over_the_groups_of_pruned_release
     again = _launch(tmp_path, "launch3", samplers, age=age, every=1000, rounds=1)
     assert _run_or_raise(again) == "finished"
     assert _events(again, "rl_resume")[0]["rollout_id"] == dies_at + 3
+
+
+def test_the_store_keeps_the_releases_of_the_policy_age_window():
+    """keep = ceil(max_policy_age / release_every) + 1, at least 2 (k31 examples: age 12,
+    every 6 -> 3: the served release, the one before it, and the one being written)."""
+    from yeto.rl.engine.policy_release import release_keep
+
+    assert release_keep(12, 6) == 3
+    assert release_keep(8, 1) == 9 and release_keep(2, 1) == 3 and release_keep(13, 6) == 4
+    assert release_keep(1, 1) == 2 and release_keep(0, 6) == 2 and release_keep(None, None) == 2
+
+
+def test_age_12_every_6_keeps_three_releases(tmp_path):
+    from yeto.rl.engine.policy_release import release_keep
+
+    releases = PolicyReleaseStore(CheckpointStore(tmp_path / "store"), keep=release_keep(12, 6))
+    for version in (6, 12, 18, 24, 30):
+        releases.release(version, f"h{version}", lambda d, v=version: (d / "w.bin").write_text(str(v)))
+    assert [r.version for r in releases.records()] == [18, 24, 30]
+
+
+def test_the_trainer_config_and_its_release_store_keep_the_age_window(tmp_path):
+    from yeto.rl.engine import sample_roles
+
+    def config(role, **flags):
+        return sample_roles.resolve(SimpleNamespace(rl_sample_role=role, rl_sample_store=str(tmp_path / "store"),
+                                                    **flags), groups_per_round=GROUPS)
+
+    trainer = config("trainer", rl_max_policy_age=12, rl_release_every=6)
+    assert trainer.release_keep == 3 and si.release_store(trainer).keep == 3
+    assert config("trainer", rl_max_policy_age=2).release_keep == 3
+    assert config("sampler", rl_max_policy_age=12, rl_release_every=6).release_keep == 2
+
+
+@pytest.mark.parametrize("dies_at, age", [pytest.param(7, 8, id="K-M=3,age=8"), pytest.param(7, 2, id="K-M=3,age=2")])
+def test_a_relaunch_with_the_age_window_kept_names_every_group_inside_the_age(tmp_path, dies_at, age):
+    """The pruned-release run above with the store keeping release_keep(age, 1) releases:
+    every replayed group within the policy age still has its release record, so none
+    is passed over as unidentified (with keep 2 the same run passes over v4/v5)."""
+    from yeto.rl.engine.policy_release import release_keep
+
+    keep = release_keep(age, 1)
+    samplers = _Samplers(CheckpointStore(tmp_path / "store"))
+    first = _launch(tmp_path, "launch1", samplers, age=age, every=4, kill_in_round=dies_at, keep=keep)
+    assert _run(first) == "killed"
+    assert _release_versions(tmp_path) == list(range(max(1, dies_at - keep + 1), dies_at + 1))
+    launch = _launch(tmp_path, "launch2", samplers, age=age, every=1000, rounds=3, keep=keep)
+    assert _run_or_raise(launch) == "finished"
+    assert _unidentified(launch) == {}
+    assert sorted(_trained(launch)) == [dies_at, dies_at + 1, dies_at + 2]
 
 
 def test_an_unpublished_version_is_still_an_identity_error(tmp_path):

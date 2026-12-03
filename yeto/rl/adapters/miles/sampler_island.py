@@ -89,6 +89,7 @@ from pathlib import Path
 from typing import Any
 
 from yeto.rl.engine.policy_release import (
+    DEFAULT_KEEP,
     BASE_CHECKPOINT_KEY,
     BASE_FINGERPRINT_KEY,
     FULL,
@@ -194,6 +195,7 @@ def release_store(config: Any, environ: Any = None, *, scheme: str = BF16,
     from yeto.rl.engine.resume import store_for
 
     return PolicyReleaseStore(store_for(config.store, environ=environ),
+                              keep=int(getattr(config, "release_keep", DEFAULT_KEEP) or DEFAULT_KEEP),
                               release_dir=release_dir_for(scheme),
                               cached_latest=not config.release_legacy, mirror=mirror)
 

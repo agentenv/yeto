@@ -36,7 +36,7 @@ def test_the_trainer_layer_loads_and_its_invariants_cannot_be_disabled():
     invariants = {b.name for b in reg if b.kind == "invariant"}
     assert invariants == {"trainer.group_integrity", "trainer.sample_alignment", "trainer.compaction_round",
                           "trainer.nonfinite_reward", "trainer.gradient_flow", "trainer.policy_hash",
-                          "trainer.strict_invariant"}
+                          "trainer.strict_invariant", "trainer.zero_rounds"}
     assert all(not reg.get(name).can_disable and reg.get(name).native for name in invariants)
     assert "launch.stall" not in reg  # --rl-stall-timeout is the launch layer's
     assert set(trainer_breakers.STRICT_METRICS.values()) <= set(ENTRIES)

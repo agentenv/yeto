@@ -41,6 +41,7 @@ GROUP_INTEGRITY = "trainer.group_integrity"
 SAMPLE_ALIGNMENT = "trainer.sample_alignment"
 COMPACTION_ROUND = "trainer.compaction_round"
 STRICT_INVARIANT = "trainer.strict_invariant"
+ZERO_ROUNDS = "trainer.zero_rounds"
 
 # StrictRlInvariantError.metric -> the entry it trips (any other metric: STRICT_INVARIANT)
 STRICT_METRICS = {

@@ -138,7 +138,7 @@ BREAKER_ATTR = "yeto_breaker"
 # other trainer breaker's stop goes by its strict record or its LEAVE; a new transient breaker
 # is not read as final unless listed here (tests/test_island_deterministic_stop.py checks the list).
 BREAKER_STOPS = frozenset({"trainer.sample_wait", "trainer.buffer_damaged", "trainer.sample_alignment",
-                           "trainer.compaction_round", "trainer.release_drain"})
+                           "trainer.compaction_round", "trainer.release_drain", "trainer.zero_rounds"})
 # The strict failures that end an island the same way on every attempt (module, class): a
 # strict trainer check (``trainer.strict_invariant`` -- including a learning rate 0 before the
 # final round --, ``trainer.nan``, ``trainer.gradient_flow``, ``trainer.policy_hash``; the

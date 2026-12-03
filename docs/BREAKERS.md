@@ -189,6 +189,7 @@ later (see [CHANGELOG.md](../CHANGELOG.md)).
 | `trainer.nonfinite_reward` | invariant | - | stop | no | - | a batch with a non-finite group reward is refused before training |
 | `trainer.gradient_flow` | invariant | - | stop | no | - | grad_norm 0 while the round's advantages (or a mechanism) require a gradient |
 | `trainer.policy_hash` | invariant | - | stop | no | - | the trainer's policy differs from the cut it applied or was rebuilt from |
+| `trainer.zero_rounds` | invariant | - | stop | no | - | the sample buffer ended before this trainer incarnation trained a single round (every group infra-failed, stale or non-finite): the trainer ends abnormally, not as a normal data end |
 | `trainer.strict_invariant` | invariant | - | stop | no | - | any other strict trainer check (layout hash, LR 0 before the final round, rollout statistics) ends the trainer abnormally |
 
 ### sampler
