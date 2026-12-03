@@ -265,8 +265,11 @@ def starvation_order(ctx: Ctx) -> Iterator[Finding]:
 
 
 def slot_outage_s(ctx: Ctx, *, setup_retries: int | None = None) -> float | None:
-    """How long a gateway outage one dispense slot rides out before it is exhausted:
-    (dispense_redo + 1) x (infra_retries + 1) x one trial's infra failure time."""
+    """How long sandbox failures that count (a gateway that answers with errors: HTTP 500,
+    failed creates) take to exhaust one dispense slot: (dispense_redo + 1) x
+    (infra_retries + 1) x one trial's infra failure time. An unreachable gateway (refused
+    or timed-out connections, 502 / 503 / 504) does not count toward dispense_redo
+    (``store_dispense`` ``gateway_unreachable``): its slots wait the outage out."""
     redo = ctx.number("sampler.dispense_redo.max_n", on=False)
     if redo is None:
         return None
@@ -276,7 +279,8 @@ def slot_outage_s(ctx: Ctx, *, setup_retries: int | None = None) -> float | None
 
 @rule("D9", "slot_outage", scope="pool")
 def slot_outage(ctx: Ctx) -> Iterator[Finding]:
-    """The outage one dispense slot survives, against outage_tolerance_s when declared."""
+    """How long counted sandbox failures take to exhaust one dispense slot, against
+    outage_tolerance_s when declared; an unreachable gateway is waited out (not counted)."""
     if ctx.pool is None or not ctx.pool.agentic or ctx.pool.dispense is None:
         return
     survives = slot_outage_s(ctx)
@@ -288,20 +292,28 @@ def slot_outage(ctx: Ctx) -> Iterator[Finding]:
     shape = f"dispense_redo {redo}, infra_retries {retries}, setup_retries {setup}"
     values = {"slot_outage_s": round(survives, 1), "outage_tolerance_s": ctx.facts.outage_tolerance_s}
     tolerance = ctx.facts.outage_tolerance_s
+    from yeto.rl.engine.store_dispense import UNREACHABLE_BACKOFF_MAX_S, UNREACHABLE_BACKOFF_S  # noqa: PLC0415
+
+    unreachable = (f"an unreachable sandbox gateway (refused or timed-out connections, 502/503/504) uses up no "
+                   f"slot: its groups go back without counting toward dispense_redo and each sampler tries the "
+                   f"slot again after {fmt_s(UNREACHABLE_BACKOFF_S)}, doubling to {fmt_s(UNREACHABLE_BACKOFF_MAX_S)}, "
+                   "until the gateway answers")
     if tolerance is None or survives >= tolerance:
         yield finding("D9", "info", ctx.where(
-            f"one dispense slot rides out about {survives / 60:.0f} min of sandbox gateway outage ({shape}) before "
-            "it is exhausted" + ("" if tolerance is not None else
-                                 "; declare breakers.deps.outage_tolerance_s to check it against a target")),
+            f"{unreachable}; a gateway that answers with errors (HTTP 500, failed creates) exhausts one dispense "
+            f"slot after about {survives / 60:.0f} min of such failures ({shape})"
+            + ("" if tolerance is not None else
+               "; declare breakers.deps.outage_tolerance_s to check it against a target")),
             items=("sampler.dispense_redo", "sampler.infra_retries", "harness.setup_retries"), values=values)
         return
     need = next((n for n in range(setup + 1, 31) if (slot_outage_s(ctx, setup_retries=n) or 0) >= tolerance), None)
     advice = (f"set HARBOR_SETUP_RETRIES (harness.setup_retries.max_n) to {need} (exponential backoff)"
               if need is not None else "raise prompts.dispense.max_redo and HARBOR_SETUP_RETRIES")
     yield finding("D9", "warn", ctx.where(
-        f"one dispense slot rides out about {survives / 60:.0f} min of sandbox gateway outage ({shape}), below "
-        f"breakers.deps.outage_tolerance_s {fmt_s(tolerance)}: such an outage burns the task list (every slot "
-        f"exhausted, the sampler ends with FINISHED); {advice}"),
+        f"a sandbox gateway that answers with errors (HTTP 500, failed creates) exhausts one dispense slot after "
+        f"about {survives / 60:.0f} min of such failures ({shape}), below breakers.deps.outage_tolerance_s "
+        f"{fmt_s(tolerance)}: such failures burn the task list (every slot exhausted, the sampler ends with "
+        f"FINISHED); {advice} ({unreachable})"),
         items=("sampler.dispense_redo", "sampler.infra_retries", "harness.setup_retries"), values=values,
         suggested={"harness.setup_retries.max_n": need} if need is not None else {})
 

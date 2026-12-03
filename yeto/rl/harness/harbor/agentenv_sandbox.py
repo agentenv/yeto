@@ -850,8 +850,11 @@ class AgentenvSandbox:
         try:
             process_id = await asyncio.wait_for(asyncio.shield(start), timeout_s)
         except (asyncio.CancelledError, asyncio.TimeoutError) as exc:
-            # never wait for a start the gateway does not answer: stop it once it returns
-            self._stop_when_started(sandbox_id, start)
+            # A start that returns soon is stopped before this exec ends (the caller's close or
+            # delete comes after it); one the gateway does not answer is stopped once it returns,
+            # without waiting for it here.
+            if not await self._stop_started(sandbox_id, start):
+                self._stop_when_started(sandbox_id, start)
             if isinstance(exc, asyncio.TimeoutError):
                 raise RuntimeError(f"Command timed out after {timeout_s} seconds (it did not start)") from None
             raise
@@ -883,6 +886,20 @@ class AgentenvSandbox:
                                    STOP_COMMAND_TIMEOUT_S)
         except Exception:  # a timeout included: the microVM's delete ends the command anyway
             logger.warning("agentenv stop_command %s/%s failed", sandbox_id, process_id)
+
+    async def _stop_started(self, sandbox_id: str, start: asyncio.Future) -> bool:
+        """Wait up to :data:`STOP_COMMAND_TIMEOUT_S` for ``start`` (a start_command call) and
+        stop its command; False when it did not return by then (or failed to start)."""
+        try:
+            process_id = await asyncio.wait_for(asyncio.shield(start), STOP_COMMAND_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            return False
+        except asyncio.CancelledError:  # cancelled again while waiting: the callback stops it
+            return False
+        except Exception:  # noqa: BLE001 - nothing started, nothing to stop
+            return True
+        await asyncio.shield(self._stop_command(sandbox_id, process_id))
+        return True
 
     def _stop_when_started(self, sandbox_id: str, start: asyncio.Future) -> None:
         """Stop the command of ``start`` (a start_command call) once it returns, without

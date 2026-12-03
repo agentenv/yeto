@@ -238,6 +238,10 @@ def test_cancel_while_the_command_starts_still_stops_it():
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await task
+        # stopped before the cancelled exec returned: not by a callback that may run after
+        # the close below, or never once the loop ends (the race this test used to lose)
+        agent_pid = next(i for i, command in enumerate(fake.commands, 1) if "agent-run" in command)
+        assert fake.stopped == [agent_pid]
         await sandbox.close()
 
     asyncio.run(go())

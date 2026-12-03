@@ -308,6 +308,11 @@ def test_d9_is_a_structural_note_without_a_declared_outage():
     rb = FakeResolved(D9_VALUES)
     found = run("D9", rb, pools=(agentic_pool(rb, dispense=Dispense("ns", 1, None)),))
     assert levels(found) == ["info"] and "declare breakers.deps.outage_tolerance_s" in found[0].message
+    # an unreachable gateway no longer uses up slots (store dispenser gateway_unreachable): only a
+    # gateway that answers with errors does, and the note says which is which
+    assert "unreachable sandbox gateway" in found[0].message and "uses up no slot" in found[0].message
+    assert "answers with errors" in found[0].message and "about 3 min" in found[0].message
+    assert "rides out" not in found[0].message
     assert run("D9", rb, pools=(agentic_pool(rb),)) == []  # no store dispenser
 
 
