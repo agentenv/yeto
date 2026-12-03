@@ -144,15 +144,63 @@ def test_the_round_reports_its_drops_once_per_entry():
     tape = Tape()
     round_ = object.__new__(ar.AgenticRound)
     round_.emit, round_.min_samples, round_.infra_retries = tape, 2, 2
-    round_.retries_exhausted, round_._exhausted_reported = 5, 1
+    round_._exhausted_at = ar.deque([(12, 100.0)] * 4)
     tally = ar._Tally()
-    tally.small = 3
+    tally.small, tally.small_at = 3, [(12, 101.0), (12, 102.0), (12, 103.5)]
     round_._round_breakers(12, tally)
     small, retries = tape.breakers()
     assert (small["name"], small["count"], small["limit"]) == ("sampler.min_samples", 3, 2)
     assert (retries["name"], retries["count"]) == ("sampler.infra_retries", 4)
+    assert small["detail"] == "round 12: 3 group(s) not written"  # reported in the round it happened in
+    assert (small["rollout_id"], small["reported_rollout_id"], small["first_unix"], small["last_unix"]) == (
+        12, 12, 101.0, 103.5)
     round_._round_breakers(13, ar._Tally())  # nothing new: nothing written
     assert len(tape.breakers()) == 2
+
+
+def test_a_drop_settled_after_its_round_names_the_round_it_happened_in():
+    """10.4 rehearsal: a round-14 group dropped below min_samples after call 14 returned
+    was written as ``round 15`` at the end of call 15. Each record now carries the round of
+    the drops, the call that reported them and when they happened."""
+    tape = Tape()
+    round_ = object.__new__(ar.AgenticRound)
+    round_.emit, round_.min_samples, round_.infra_retries = tape, 2, 1
+    round_._exhausted_at = ar.deque([(14, 1796307283.19), (15, 1796307540.0)])
+    tally = ar._Tally()
+    tally.small, tally.small_at = 2, [(14, 1796307287.629), (15, 1796307548.9)]
+    round_._round_breakers(15, tally)
+    rows = [(e["name"], e["rollout_id"], e["reported_rollout_id"], e["count"], e["first_unix"], e["detail"])
+            for e in tape.breakers()]
+    assert rows == [
+        ("sampler.min_samples", 14, 15, 1, 1796307287.629,
+         "round 14: 1 group(s) not written (reported at the end of round 15)"),
+        ("sampler.min_samples", 15, 15, 1, 1796307548.9, "round 15: 1 group(s) not written"),
+        ("sampler.infra_retries", 14, 15, 1, 1796307283.19,
+         "round 14: 1 trial(s) out of retries (reported at the end of round 15)"),
+        ("sampler.infra_retries", 15, 15, 1, 1796307540.0, "round 15: 1 trial(s) out of retries")]
+    assert not round_._exhausted_at  # each exhausted slot is reported once
+    assert all(e["scope"] == {} for e in tape.breakers())  # the dashboard keys entries by scope: unchanged
+
+
+def test_a_retry_out_of_budget_is_timed_on_its_own_round(monkeypatch):
+    round_ = object.__new__(ar.AgenticRound)
+    round_._error, round_._paused, round_.infra_retries, round_.retries_exhausted = None, False, 1, 0
+    round_._exhausted_at = ar.deque()
+    monkeypatch.setattr(round_, "reclaimed", lambda: False, raising=False)
+    monkeypatch.setattr(ar, "infra_failure", lambda result: "NetworkError")
+    monkeypatch.setattr(ar.time, "time", lambda: 1796307283.19)
+    group = type("G", (), {"abandoned": False, "retries": [1], "rollout_id": 14})()
+    assert round_._retry(group, 0, object()) is False
+    assert (round_.retries_exhausted, list(round_._exhausted_at)) == (1, [(14, 1796307283.19)])
+
+
+def test_breaker_event_extra_fields_cannot_replace_the_record_fields():
+    from yeto.breakers.events import breaker_event
+
+    event = breaker_event("sampler.min_samples", state="trip", value=None, limit=2, extra={"rollout_id": 3})
+    assert event["rollout_id"] == 3
+    with pytest.raises(ValueError, match="time_unix"):
+        breaker_event("sampler.min_samples", state="trip", value=None, limit=2, extra={"time_unix": 1.0})
 
 
 def test_an_expired_claim_and_an_exhausted_slot_trip_the_dispense_entries(tmp_path):

@@ -569,6 +569,9 @@ class _Tally:
     written: int = 0
     dropped: int = 0
     small: int = 0
+    # (round the group was given out in, wall time it was dropped) per group below min_samples:
+    # a group of an earlier round can settle in this call (design 8.1, rl_breaker rollout_id)
+    small_at: list[tuple[int, float]] = dataclasses.field(default_factory=list)
     tokens: int = 0
     samples: int = 0
     lost: Counter[str] = dataclasses.field(default_factory=Counter)
@@ -581,6 +584,24 @@ class _Tally:
     no_room: int = 0  # kept trials that ended with no room for a compaction summary
     rebuild_cuts: Counter[str] = dataclasses.field(default_factory=Counter)  # COMPACTION_REBUILD_FLAGS set
     compaction: CompactionTally = dataclasses.field(default_factory=CompactionTally)  # written samples
+
+
+def _by_round(entries: Sequence[tuple[int, float]]) -> list[tuple[int, list[float]]]:
+    """``[(round, wall time)]`` -> ``[(round, [wall times])]`` by round."""
+    out: dict[int, list[float]] = {}
+    for origin, at in entries:
+        out.setdefault(int(origin), []).append(float(at))
+    return sorted(out.items())
+
+
+def _late(origin: int, reported: int, what: str) -> str:
+    """``rl_breaker`` detail of drops in round ``origin`` written at the end of call ``reported``."""
+    return f"round {origin}: {what}" + ("" if origin == reported else f" (reported at the end of round {reported})")
+
+
+def _when_fields(origin: int, reported: int, at: Sequence[float]) -> dict[str, Any]:
+    return {"rollout_id": int(origin), "reported_rollout_id": int(reported),
+            "first_unix": round(min(at), 3), "last_unix": round(max(at), 3)}
 
 
 class AgenticRound(EngineRound):
@@ -690,7 +711,8 @@ class AgenticRound(EngineRound):
         self.zero_variance_total = 0
         self.retries_total: Counter[str] = Counter()  # over the island's life (loop thread)
         self.retries_exhausted = 0
-        self._exhausted_reported = 0  # retries_exhausted at the last round's rl_breaker
+        # (round, wall time) per slot out of retries not yet in an rl_breaker (loop thread appends)
+        self._exhausted_at: deque[tuple[int, float]] = deque()
         self._retry_events: deque[dict[str, Any]] = deque()
         self.infra_streak = infra_streak
         if infra_streak is not None:
@@ -992,6 +1014,7 @@ class AgenticRound(EngineRound):
             return False
         if group.retries[j] >= self.infra_retries:
             self.retries_exhausted += 1
+            self._exhausted_at.append((int(group.rollout_id), time.time()))
             return False
         group.retries[j] += 1
         group.retry_reasons.append(name)
@@ -1343,6 +1366,7 @@ class AgenticRound(EngineRound):
         elif len(kept) < self.min_samples:
             reason = "below_min_samples"
             tally.small += 1
+            tally.small_at.append((int(rid), time.time()))
         elif self.drop_zero_variance and len({float(f.trajectory.reward) for f, *_ in kept}) <= 1:
             reason = "zero_variance"  # no GRPO advantage (spec drop_zero_variance_groups)
             tally.zero_variance += 1
@@ -1486,16 +1510,27 @@ class AgenticRound(EngineRound):
         self._round_breakers(rollout_id, tally)
 
     def _round_breakers(self, rollout_id: int, tally: _Tally) -> None:
-        """The round's drops, one ``rl_breaker`` per entry (design 8.1, aggregated per
-        round): groups below ``min_samples`` and trials whose infra retries ran out."""
-        if tally.small:
-            trip(self.emit, "sampler.min_samples", None, self.min_samples, count=tally.small,
-                 legacy_event=GROUP_EVENT, detail=f"round {rollout_id}: {tally.small} group(s) not written")
-        exhausted = self.retries_exhausted - self._exhausted_reported  # the loop thread counts
-        if exhausted > 0:
-            self._exhausted_reported += exhausted
-            trip(self.emit, "sampler.infra_retries", self.infra_retries, self.infra_retries, count=exhausted,
-                 legacy_event=RETRY_EVENT, detail=f"round {rollout_id}: {exhausted} trial(s) out of retries")
+        """The drops this call settled, one ``rl_breaker`` per entry and per round they
+        happened in (design 8.1, aggregated per round): groups below ``min_samples`` and
+        trials whose infra retries ran out. Written at the end of call ``rollout_id``, they
+        can belong to an earlier round (a group settles after its own call returned): each
+        record carries that round (``rollout_id``), the call that reported it
+        (``reported_rollout_id``) and when the drops happened (``first_unix`` / ``last_unix``;
+        ``time_unix`` stays the time of the record)."""
+        exhausted: list[tuple[int, float]] = []
+        while True:  # the loop thread appends: take what is there now
+            try:
+                exhausted.append(self._exhausted_at.popleft())
+            except IndexError:
+                break
+        for origin, at in _by_round(tally.small_at):
+            trip(self.emit, "sampler.min_samples", None, self.min_samples, count=len(at),
+                 legacy_event=GROUP_EVENT, detail=_late(origin, rollout_id, f"{len(at)} group(s) not written"),
+                 extra=_when_fields(origin, rollout_id, at))
+        for origin, at in _by_round(exhausted):
+            trip(self.emit, "sampler.infra_retries", self.infra_retries, self.infra_retries, count=len(at),
+                 legacy_event=RETRY_EVENT, detail=_late(origin, rollout_id, f"{len(at)} trial(s) out of retries"),
+                 extra=_when_fields(origin, rollout_id, at))
 
     # ------------------------------------------------------------------ round
     def __call__(self, rollout_id: int) -> None:
