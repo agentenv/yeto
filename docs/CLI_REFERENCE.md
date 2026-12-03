@@ -459,7 +459,7 @@ Local checks that run before any cloud resource is created.
 | `--preflight-thread-start` | `2800` | launch only below this many user threads |
 | `--preflight-thread-hard` | `3000` | stop at once at this many threads or more |
 | `--preflight-thread-wait-s` | `1800.0` | wait limit for `--preflight-threads wait` |
-| `--preflight-memory` | `error` | per-GPU peak memory estimate of each RL island: `error`, `warn`, `off` |
+| `--preflight-memory` | `error` | per-GPU peak memory estimate of each RL island, the host memory of `ssh:` trainer nodes (synced islands: per node, with the sync anchors) and the syncer host of synced Kimi-K3.1 islands (`--syncer-memory`): `error`, `warn`, `off` |
 | `--preflight-memory-margin` | `0.9` | allowed peak as a fraction of GPU memory |
 | `--skip-preflight` | off | do not run the cluster preflight of an `ssh:` trainer island (`yeto preflight --no-bench`) before the launch |
 | `--rl-island-sample-role` | — | `M:ROLE` per island (`sampler` or `trainer`): sampler islands plus one trainer island over one `--rl-checkpoint-store`; needs `--rl-single-island-no-sync` |

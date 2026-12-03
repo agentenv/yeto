@@ -1605,6 +1605,16 @@ def _prepare_rl_args(
     from .k31_checks import check_full_form
 
     args._kimi_k31_full = check_full_form(args, specs)  # selection validity + rough memory
+    from .diloco_preflight import check_offload_masters, syncer_memory
+
+    check_offload_masters(args, per_island, specs)  # synced islands: offload over replicated masters
+    if args._kimi_k31_full is not None:  # synced K3.1 islands: the layout and the syncer host (plan record)
+        fragments = getattr(args, "_k31_fragment_plan", None)
+        syncer = syncer_memory(args, specs, num_learners=learners)
+        if fragments is not None:
+            args._kimi_k31_full["fragments"] = fragments
+        if syncer is not None:
+            args._kimi_k31_full["syncer_memory"] = syncer
     check_peer_recovery(args, clouds={spec.cloud for spec in specs})
     if args.spot:
         _rl_checkpoint_mount(args.rl_completed_groups_path)

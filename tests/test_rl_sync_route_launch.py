@@ -34,7 +34,14 @@ from test_rl_full_parameter_async import (
     _wait,
     syncer_binary,  # noqa: F401
 )
-from test_rl_k31_synced_cpu import STORE, _island_hmac_key, _selection, _tis_spec  # noqa: F401
+from test_rl_k31_synced_cpu import (  # noqa: F401
+    K31_FRAGMENTS,
+    K31_SYNCER_MEMORY,
+    STORE,
+    _island_hmac_key,
+    _selection,
+    _tis_spec,
+)
 from yeto.launch.dispense_evidence import DISPENSE_LOG
 
 LAYOUT = "e" * 64
@@ -62,7 +69,8 @@ def _k31(tmp_path) -> tuple[str, ...]:
             "--expert-parallel", "8", "--tensor-parallel", "1", "--rl-sample-role", "trainer",
             "--rl-checkpoint-store", STORE, "--rl-max-policy-age", "2", "--rl-rollout-top-logprobs-num", "128",
             "--rl-algorithm-spec", str(_tis_spec(tmp_path)), "--cluster-prefix", "k31-synced",
-            "--rl-parameter-layout-sha256", LAYOUT, "--fragments", "2", "--local-rl-rounds-per-sync", "2")
+            "--rl-parameter-layout-sha256", LAYOUT, "--fragments", str(K31_FRAGMENTS),
+            "--local-rl-rounds-per-sync", "2", "--syncer-memory", K31_SYNCER_MEMORY)
 
 
 def _prepare(flags, gpu):

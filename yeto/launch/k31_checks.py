@@ -427,6 +427,57 @@ SCRATCH_RELEASE_COPIES = 2
 SCRATCH_SLACK = 1.1
 
 
+# --- synced (decoupled DiLoCo / full-parameter sync) trainer islands: what the sync holds on the host --
+# Where the island's authoritative fragments (the anchor of every fragment, 4 B x its parameters) sit:
+#   "node0": the island driver ray.put()s every received broadcast's anchor into node 0's object store
+#            (Miles full_parameter_transport + yeto full_parameter_stream._anchors), so node 0 holds
+#            4 B x every trainable parameter of the island; the current code.
+#   "owner": each anchor sits on the node of its owner rank (OpenSpec k31-scale-chain-fixes task 9.6:
+#            node-affine store / delta tasks in chunked_full_parameter.py), so a node holds 4 B x the
+#            parameters its own ranks own, and the in-flight broadcasts are staged on the owner nodes.
+# Switch the default to "owner" in the change that lands 9.6.
+SYNCED_ANCHOR_PLACEMENTS = ("node0", "owner")
+SYNCED_ANCHOR_PLACEMENT = "node0"
+SYNCED_ANCHOR_BYTES = 4  # FP32 anchor per trainable parameter
+SYNCED_DEFAULT_PIPELINE = 2  # run_flags.FULL_PARAMETER_ASYNC_DEFAULT_PIPELINE (--rl-sync-fragment-pipeline)
+SYNCED_DEFAULT_FRAGMENT_BYTES = 2 << 30  # --rl-sync-fragment-max-bytes default (rl_args)
+
+
+def synced_full_parameter_island(args) -> bool:
+    """A trainer island behind the full-parameter sync (``--tuning full`` with the
+    ``full-parameter`` preset, not ``--rl-single-island-no-sync``): it keeps an FP32 anchor
+    of every fragment and stages broadcasts on the host. A buffer trainer (no sync) never is."""
+    from ..rl.engine.selection import FULL_PARAMETER_SYNC_PRESET
+
+    return (getattr(args, "tuning", None) == "full"
+            and getattr(args, "rl_sync_preset", None) == FULL_PARAMETER_SYNC_PRESET
+            and not getattr(args, "rl_single_island_no_sync", False)
+            and getattr(args, "rl_sample_role", None) != "sampler")
+
+
+def _synced_terms(args, owned_params: list[float], *, placement: str) -> dict[str, Any]:
+    """Per node GiB the full-parameter sync adds on a synced island's hosts: the anchors and
+    the in-flight broadcasts (``--rl-sync-fragment-pipeline`` fragments of at most
+    ``--rl-sync-fragment-max-bytes``), placed per ``placement`` (SYNCED_ANCHOR_PLACEMENTS)."""
+    if placement not in SYNCED_ANCHOR_PLACEMENTS:
+        raise ValueError(f"anchor placement {placement!r}: expected one of {SYNCED_ANCHOR_PLACEMENTS}")
+    gib = 1024 ** 3
+    pipeline = max(1, int(getattr(args, "rl_sync_fragment_pipeline", None) or SYNCED_DEFAULT_PIPELINE))
+    fragment = int(getattr(args, "rl_sync_fragment_max_bytes", None) or SYNCED_DEFAULT_FRAGMENT_BYTES)
+    inflight = pipeline * fragment / gib
+    nodes = len(owned_params)
+    if placement == "node0":
+        whole = sum(owned_params) * SYNCED_ANCHOR_BYTES / gib
+        anchor = [whole if n == 0 else 0.0 for n in range(nodes)]
+        staged = [inflight if n == 0 else 0.0 for n in range(nodes)]
+    else:
+        anchor = [p * SYNCED_ANCHOR_BYTES / gib for p in owned_params]
+        staged = [inflight] * nodes  # a node may stage every in-flight fragment (all owned there)
+    return {"anchor_placement": placement, "anchor_gib_per_node": anchor, "inflight_broadcast_gib_per_node": staged,
+            "pipeline": pipeline, "fragment_max_bytes": fragment,
+            "trainable_params": int(round(sum(owned_params)))}
+
+
 def release_bytes(num_trainable: int, moe_layers: int, expert_params: int = 33_030_144) -> float:
     """Bytes of one K3.1 policy release: the trainable experts in MXFP4 (4.25 bits a value; the
     release carries no other trainable tensor). 128 experts x 92 layers: 206.6 GB (measured 207).
@@ -448,7 +499,7 @@ def _inflight_gib(env: dict[str, str]) -> tuple[float, bool]:
 
 
 def host_estimate(args, *, num_trainable: int, moe_layers: int, num_nodes: int,
-                  cards_per_node: int) -> dict[str, Any]:
+                  cards_per_node: int, anchor_placement: str | None = None) -> dict[str, Any]:
     """Host memory (GiB) of every node of a K3.1 full-form trainer of ``num_nodes`` x
     ``cards_per_node`` cards; no ``config.json`` needed (``kimi_k31.model`` constants).
 
@@ -459,7 +510,14 @@ def host_estimate(args, *, num_trainable: int, moe_layers: int, num_nodes: int,
     O(node) = sum over its cards of MoE layers x num_trainable / EP x expert params x 12 B x F / EDP
     (6 B with --rl-precision-aware-optimizer). Need(node) = HOST_FIT through O, node 0 plus the
     sample-buffer read-ahead cap and NODE0_BASE_GIB. The EDP sharding is derived from
-    Megatron's distributed optimizer, not measured (every fit point ran EDP 1)."""
+    Megatron's distributed optimizer, not measured (every fit point ran EDP 1).
+
+    A synced island (:func:`synced_full_parameter_island`: the full-parameter sync, e.g. a
+    decoupled DiLoCo learner) also holds the sync's FP32 anchors (4 B x trainable parameter)
+    and its in-flight broadcasts (pipeline x fragment bound) on the host, placed per
+    ``anchor_placement`` (None: SYNCED_ANCHOR_PLACEMENT); they add to Need(node) and the
+    record gains ``synced`` (also the audit's raw sum: anchor + O + in-flight, no fit). A
+    buffer trainer's record is unchanged."""
     from ..rl.engine import backends
 
     k31 = backends.module("kimi_k31_model", "miles")
@@ -488,6 +546,16 @@ def host_estimate(args, *, num_trainable: int, moe_layers: int, num_nodes: int,
     inflight, assumed = _inflight_gib(env)
     fit = [HOST_FIT[0] + HOST_FIT[1] * o for o in host_o]
     need = [f + (inflight + NODE0_BASE_GIB if n == 0 else 0.0) for n, f in enumerate(fit)]
+    synced = None
+    if synced_full_parameter_island(args):
+        # the parameters each node's ranks own (one owner per EDP group): card_state / state bytes / EDP
+        owned = [sum(card_state[c] for c in range(n * cards, (n + 1) * cards)) * gib / state_bytes
+                 for n in range(nodes)]
+        synced = _synced_terms(args, owned, placement=anchor_placement or SYNCED_ANCHOR_PLACEMENT)
+        extra = [a + b for a, b in zip(synced["anchor_gib_per_node"], synced["inflight_broadcast_gib_per_node"])]
+        need = [v + e for v, e in zip(need, extra)]
+        synced["audit_raw_gib_per_node"] = [
+            o + e + (inflight + NODE0_BASE_GIB if n == 0 else 0.0) for n, (o, e) in enumerate(zip(host_o, extra))]
     busiest = max(range(nodes), key=lambda n: need[n])
     notes, warnings = [], []
     if edp > 1:
@@ -504,7 +572,7 @@ def host_estimate(args, *, num_trainable: int, moe_layers: int, num_nodes: int,
         notes.append(f"{INFLIGHT_ENV} unset (or 0): node 0's sample-buffer read-ahead is taken as "
                      f"{DEFAULT_INFLIGHT_GIB:g} GiB")
     rnd = lambda v: round(v, 1)  # noqa: E731
-    return {
+    record = {
         "need_gib_per_node": rnd(need[busiest]),
         "busiest_node": busiest,
         "nodes_gib": [rnd(v) for v in need],
@@ -524,6 +592,16 @@ def host_estimate(args, *, num_trainable: int, moe_layers: int, num_nodes: int,
         "notes": notes,
         "warnings": warnings,
     }
+    if synced is not None:
+        for key in ("anchor_gib_per_node", "inflight_broadcast_gib_per_node", "audit_raw_gib_per_node"):
+            synced[key] = [rnd(v) for v in synced[key]]
+        synced["basis"] = (f"+ {SYNCED_ANCHOR_BYTES} B x {synced['trainable_params']:,} trainable parameters of FP32 "
+                           f"anchors ({'all on node 0' if synced['anchor_placement'] == 'node0' else 'on the owner nodes'})"
+                           f" + {synced['pipeline']} in-flight broadcast fragments of at most "
+                           f"{synced['fragment_max_bytes'] / 1024 ** 3:g} GiB")
+        record["synced"] = synced
+        record["basis"] += " " + synced["basis"]
+    return record
 
 
 def scratch_need(host: dict[str, Any], *, num_trainable: int, moe_layers: int) -> dict[str, Any]:
@@ -647,5 +725,6 @@ def check_full_form(args, specs) -> dict[str, Any] | None:
     return record
 
 
-__all__ = ["check_expert_selection", "check_full_form", "host_estimate", "host_estimate_for_launch",
-           "memory_estimate", "release_bytes", "scratch_need", "scratch_need_for_launch"]
+__all__ = ["SYNCED_ANCHOR_PLACEMENT", "SYNCED_ANCHOR_PLACEMENTS", "check_expert_selection", "check_full_form",
+           "host_estimate", "host_estimate_for_launch", "memory_estimate", "release_bytes", "scratch_need",
+           "scratch_need_for_launch", "synced_full_parameter_island"]

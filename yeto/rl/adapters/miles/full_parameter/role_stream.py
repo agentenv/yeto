@@ -57,7 +57,7 @@ from yeto.rl.engine.full_parameter_stream import (  # noqa: F401 - the stream's 
 from yeto.rl.engine.shape_free_layout import LAYOUT_SHAPE_FREE
 from yeto.rl.host_info import print_host_report, report_rank_hosts
 from yeto.rl.local_learner import layout_stream_role
-from yeto.rl.moe_layout import RoutedTokens, check_expert_partition
+from yeto.rl.moe_layout import RoutedTokens, check_expert_partition, is_expert_parameter
 
 
 def role_stream_session_contract_hash(
@@ -176,7 +176,10 @@ class MilesFullParameterRoleStream(FullParameterRoleStream):
         )
 
     async def _install_routed_token_counter(self, group, adapter) -> None:
-        if check_expert_partition(adapter.layout.specs, subset=self.config.expert_subset) is None:
+        # A Kimi-K3.1 split layer's trainable experts (``.experts.trainable.``, named by slot)
+        # pass the partition check but carry no routed-token tag (``expert_of``): no token weights.
+        if (check_expert_partition(adapter.layout.specs, subset=self.config.expert_subset) is None
+                or not any(is_expert_parameter(spec.name) for spec in adapter.layout.specs)):
             raise ValueError(
                 f"{self.config.role}: expert token weights need a mixture-of-experts layout"
             )

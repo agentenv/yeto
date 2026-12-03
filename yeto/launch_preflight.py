@@ -433,6 +433,21 @@ def host_memory_preflight(args, specs, islands: list[dict], *, mode: str, out) -
             fix = ("train fewer experts (a selection with a smaller --num-trainable), lower "
                    "--rl-optimizer-offload-fraction (that share of the state then sits on the GPUs), use "
                    "nodes with more host memory, or pass --preflight-memory warn")
+            synced = k31.get("synced")
+            if synced is not None:  # a synced (full-parameter sync) island: the sync's host share, per part
+                node0 = k31["node0_extra_gib"]
+                parts = [f"optimizer offload (fit) {k31['fit_gib'][busiest]:g}",
+                         f"FP32 sync anchors {synced['anchor_gib_per_node'][busiest]:g}",
+                         f"in-flight broadcasts {synced['inflight_broadcast_gib_per_node'][busiest]:g}"]
+                if busiest == 0:
+                    parts += [f"sample-buffer read-ahead {node0['sample_buffer_inflight']:g}",
+                              f"Ray head and processes {node0['base']:g}"]
+                what += (f"; synced island, node {busiest} parts (GiB): " + ", ".join(parts)
+                         + f"; anchors {'all on node 0' if synced['anchor_placement'] == 'node0' else 'on owner nodes'}"
+                         f" (raw sum without the host fit: {synced['audit_raw_gib_per_node'][busiest]:g} GiB)")
+                fix = ("train fewer experts (a selection with a smaller --num-trainable), lower "
+                       "--rl-optimizer-offload-fraction, spread the island over more nodes, use nodes with more "
+                       "host memory, or pass --preflight-memory warn")
         else:
             cards, per_card, basis = host["cards"], host["per_card_gib"], host["basis"]
             share = per_card * cards
@@ -499,8 +514,10 @@ def add_cli_args(p) -> None:
     g.add_argument("--preflight-memory", choices=MEMORY_MODES, default=DEFAULT_MEMORY_MODE,
                    help="per-GPU memory peak estimate of each RL island (a Kimi-K3.1 full-form trainer: "
                    "its busiest pipeline stage against the B300 budget with / without expandable "
-                   "segments) and the host memory of each ssh: trainer node: error (default) stops "
-                   "when above the limit, warn prints and continues, off skips it (recorded)")
+                   "segments), the host memory of each ssh: trainer node (a synced full-parameter island: per "
+                   "node, with the sync's anchors and in-flight broadcasts) and the syncer host of synced "
+                   "Kimi-K3.1 islands (--syncer-memory): error (default) stops when above the limit, warn "
+                   "prints and continues, off skips it (recorded)")
     g.add_argument("--preflight-memory-margin", type=float, default=DEFAULT_MEMORY_MARGIN,
                    metavar="F", help="allowed peak as a fraction of GPU memory (default 0.9)")
     g.add_argument("--preflight-model", choices=("check", "warn", "off"), default=None,

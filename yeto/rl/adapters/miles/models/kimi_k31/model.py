@@ -65,6 +65,16 @@ MODEL_CONFIG = register_model(PartialExpertModelConfig(
 ))
 
 
+def expert_subset(selection: Any):
+    """The layout check's subset of a ``slot_order`` selection (``yeto.rl.moe_layout``):
+    the trainable ids per MoE layer and the slot -> original id table that maps a
+    ``.mlp.experts.trainable.`` parameter's slot index (Miles names the trainable half
+    by global EP slot, ``permute.SlotLayout``) back to its expert."""
+    from yeto.rl.moe_layout import ExpertSubset
+
+    return ExpertSubset.of(selection.num_experts, selection.trainable, slot_orders=selection.slot_orders)
+
+
 def moe_layers() -> tuple[int, ...]:
     """HF indices of the MoE layers (1..92)."""
 
