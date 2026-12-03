@@ -27,6 +27,8 @@ TEMPLATES = ("run.own-trainer-sky-sampler.json", "run.own-trainer-modal-sampler.
 ENDPOINT = "https://acct.r2.example"
 SAMPLER_IMAGE = "ghcr.io/example/vllm-qwen3@sha256:" + "0" * 64
 TRAINER_IMAGE = "ghcr.io/example/yeto-miles@sha256:" + "1" * 64
+# the Kimi-K3.1 16 x 8 B300 example (its own placeholders and fakes: test_k31_own_cluster_16node_dry_run.py)
+K31_EXAMPLE = ("run.own-b300-16x8-k31-262k.json", "inventory.own-b300-16x8-k31.yaml")
 
 
 def _probe_url(body: str) -> str:
@@ -72,6 +74,8 @@ def _fill(tmp_path: Path) -> dict[str, Path]:
             fill[f"<{path.name}>"] = str(tmp_path / path.name)
     out = {}
     for path in KIT.iterdir():
+        if path.name in K31_EXAMPLE:  # the K3.1 16-node example: tests/test_k31_own_cluster_16node_dry_run.py
+            continue
         text = path.read_text()
         for key, value in sorted(fill.items(), key=lambda kv: -len(kv[0])):
             text = text.replace(key, value)

@@ -2,32 +2,32 @@
  "k31-baremetal-trainer": [
   {
    "incarnation": 0,
-   "script": "set -eu\nexport __yeto_state_home=\"$HOME\"\nexport CUDA_DEVICE_MAX_CONNECTIONS=1\nexport CYBERGYM_AGENT_ID=yeto_agent\nexport CYBERGYM_TIMEOUT=60.0\nexport CYBERGYM_URL=http://127.0.0.1:8666\nexport GLOO_SOC...<1166469 bytes, sha256 1702a6ee4bbed9ca7ca409c88e65afe74d1f55e2e168a142fbc4f433b7f863cc>",
+   "script": "set -eu\nexport __yeto_state_home=\"$HOME\"\nexport CUDA_DEVICE_MAX_CONNECTIONS=1\nexport CYBERGYM_AGENT_ID=yeto_agent\nexport CYBERGYM_TIMEOUT=60.0\nexport CYBERGYM_URL=http://127.0.0.1:8666\nexport GLOO_SOC...<1166468 bytes, sha256 4eccf25079a58b3676d0785178637674ef65d6d626e478400ee80a2e7ee4f090>",
    "ssh_start": "b300-0"
   },
   {
    "incarnation": 0,
-   "script": "set -eu\nexport __yeto_state_home=\"$HOME\"\nexport CUDA_DEVICE_MAX_CONNECTIONS=1\nexport CYBERGYM_AGENT_ID=yeto_agent\nexport CYBERGYM_TIMEOUT=60.0\nexport CYBERGYM_URL=http://127.0.0.1:8666\nexport GLOO_SOC...<1166469 bytes, sha256 72698b94a218d76ebe37dc8361ddd65aaa4df75ba92a0b04dff0d8911938f63f>",
+   "script": "set -eu\nexport __yeto_state_home=\"$HOME\"\nexport CUDA_DEVICE_MAX_CONNECTIONS=1\nexport CYBERGYM_AGENT_ID=yeto_agent\nexport CYBERGYM_TIMEOUT=60.0\nexport CYBERGYM_URL=http://127.0.0.1:8666\nexport GLOO_SOC...<1166468 bytes, sha256 be8f3009a50b056b9e0324e6b3f8083921f91f4208c8bd8e8c8903dd2b7d5b81>",
    "ssh_start": "b300-1"
   },
   {
    "incarnation": 0,
-   "script": "set -eu\nexport __yeto_state_home=\"$HOME\"\nexport CUDA_DEVICE_MAX_CONNECTIONS=1\nexport CYBERGYM_AGENT_ID=yeto_agent\nexport CYBERGYM_TIMEOUT=60.0\nexport CYBERGYM_URL=http://127.0.0.1:8666\nexport GLOO_SOC...<1166469 bytes, sha256 2684caad2ec9544d01e4413689da7d79bd8253d5e193b445aaab050bff0a7b38>",
+   "script": "set -eu\nexport __yeto_state_home=\"$HOME\"\nexport CUDA_DEVICE_MAX_CONNECTIONS=1\nexport CYBERGYM_AGENT_ID=yeto_agent\nexport CYBERGYM_TIMEOUT=60.0\nexport CYBERGYM_URL=http://127.0.0.1:8666\nexport GLOO_SOC...<1166468 bytes, sha256 30602d095b03d1205f82a317d1f81b6bd72bfd5d50be24a7ee4fcb7df0e34aee>",
    "ssh_start": "b300-2"
   },
   {
    "incarnation": 0,
-   "script": "set -eu\nexport __yeto_state_home=\"$HOME\"\nexport CUDA_DEVICE_MAX_CONNECTIONS=1\nexport CYBERGYM_AGENT_ID=yeto_agent\nexport CYBERGYM_TIMEOUT=60.0\nexport CYBERGYM_URL=http://127.0.0.1:8666\nexport GLOO_SOC...<1166469 bytes, sha256 2096a97c2ceb9f07e5d072af41511e974d0dbcbfc92158a4cd2600cf60edd981>",
+   "script": "set -eu\nexport __yeto_state_home=\"$HOME\"\nexport CUDA_DEVICE_MAX_CONNECTIONS=1\nexport CYBERGYM_AGENT_ID=yeto_agent\nexport CYBERGYM_TIMEOUT=60.0\nexport CYBERGYM_URL=http://127.0.0.1:8666\nexport GLOO_SOC...<1166468 bytes, sha256 f514f8af94d2d1c1661639e84e03eec769e27a2e2e9a5bcdcf3bba4f13612692>",
    "ssh_start": "b300-3"
   },
   {
    "incarnation": 0,
-   "script": "set -eu\nexport __yeto_state_home=\"$HOME\"\nexport CUDA_DEVICE_MAX_CONNECTIONS=1\nexport CYBERGYM_AGENT_ID=yeto_agent\nexport CYBERGYM_TIMEOUT=60.0\nexport CYBERGYM_URL=http://127.0.0.1:8666\nexport GLOO_SOC...<1166469 bytes, sha256 5d185e5da1cdbe2cd83de05537e00e6d2e8fc21d6b0b5b9b45116ec66d49d95c>",
+   "script": "set -eu\nexport __yeto_state_home=\"$HOME\"\nexport CUDA_DEVICE_MAX_CONNECTIONS=1\nexport CYBERGYM_AGENT_ID=yeto_agent\nexport CYBERGYM_TIMEOUT=60.0\nexport CYBERGYM_URL=http://127.0.0.1:8666\nexport GLOO_SOC...<1166468 bytes, sha256 7b39dcbca3e2bdb8fddf792b8eb11ef9f79857afbe1d198944d015f62c224bce>",
    "ssh_start": "b300-4"
   },
   {
    "incarnation": 0,
-   "script": "set -eu\nexport __yeto_state_home=\"$HOME\"\nexport CUDA_DEVICE_MAX_CONNECTIONS=1\nexport CYBERGYM_AGENT_ID=yeto_agent\nexport CYBERGYM_TIMEOUT=60.0\nexport CYBERGYM_URL=http://127.0.0.1:8666\nexport GLOO_SOC...<1166469 bytes, sha256 a9058728e0206feabd44944e36886404b9370727822607ab73fac2c4145b9991>",
+   "script": "set -eu\nexport __yeto_state_home=\"$HOME\"\nexport CUDA_DEVICE_MAX_CONNECTIONS=1\nexport CYBERGYM_AGENT_ID=yeto_agent\nexport CYBERGYM_TIMEOUT=60.0\nexport CYBERGYM_URL=http://127.0.0.1:8666\nexport GLOO_SOC...<1166468 bytes, sha256 f35cd0fdaf20a3d7db4374caa213173e4e9a9f7f4ab065744dca14806cb8ddc5>",
    "ssh_start": "b300-5"
   }
  ],
@@ -100,7 +100,7 @@
     "region": null,
     "registry_login": false,
     "retries": 10,
-    "run_script": "[ -f ~/.cache/huggingface/token ] && [ -n \"$HF_HOME\" ] && mkdir -p $HF_HOME && cp -n ~/.cache/huggingface/token $HF_HOME/token || true\nif [ -f /mnt/yeto-models/hf/Kimi-K3.1-Pro/aaaaaaaa/MANIFEST.json ...<7608 bytes, sha256 e4592fba4c83799f21049b856a6174591797fbdfcb0f8ce36615dc56dbc88de6>",
+    "run_script": "[ -f ~/.cache/huggingface/token ] && [ -n \"$HF_HOME\" ] && mkdir -p $HF_HOME && cp -n ~/.cache/huggingface/token $HF_HOME/token || true\nif [ -f /mnt/yeto-models/hf/Kimi-K3.1-Pro/aaaaaaaa/MANIFEST.json ...<7607 bytes, sha256 52c7a0d00d8636583976279311c74f287a11534d38edb5b7b3cbd05c750ef8a6>",
     "setup_script": "rm -rf \"$HOME/.yeto-start-phases\" >/dev/null 2>&1 || true\n{ mkdir -p \"$HOME/.yeto-start-phases\" && date +%s.%N > \"$HOME/.yeto-start-phases/container_ready\"; } >/dev/null 2>&1 || true\nsudo modprobe tcp...<8601 bytes, sha256 50adca81b42adeefad332e88a22d644917cf168c477c0f534104133fce429a08>",
     "tape_subdir": null,
     "tape_volume_name": null,

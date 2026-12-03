@@ -103,7 +103,7 @@
       "--rl-round-cuts",
       "off",
       "--inner-lr",
-      "1e-4",
+      "1e-6",
       "--rl-lr-schedule",
       "constant",
       "--rl-max-policy-age",

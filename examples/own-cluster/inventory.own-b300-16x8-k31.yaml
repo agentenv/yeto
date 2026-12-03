@@ -1,0 +1,68 @@
+# Our own 16 x 8 B300 cluster as one SSH node inventory for the Kimi K3.1 full-parameter
+# trainer of run.own-b300-16x8-k31-262k.json (PP4 x TP8 x CP4 x EP32, 256 trainable experts,
+# 262k). Runbook: docs/K31_BARE_METAL_B300.md (section 4 explains every field; it is written
+# for 6 nodes, the fields are the same for 16) and README.md in this directory.
+#
+# PLACEHOLDERS (fill in when the nodes arrive; the values below are defaults that pass the
+# dry run):
+#   host / address     documentation addresses (192.0.2.x management, 198.51.100.x cluster
+#                      network): replace with each node's SSH target and cluster IP.
+#   interface          the NIC that carries the cluster IP (bond0 here).
+#   host_memory_gib    2048 per node (the default the examples are sized for): replace with
+#                      the measured value (`free -g`). The trainer dry run computes the need
+#                      from the run's own plan (kimi_k31_full.memory.host_need_gib_per_node)
+#                      and refuses a node below it.
+#   fabric             ib (InfiniBand). RoCE: set `roce` and uncomment NCCL_IB_GID_INDEX /
+#                      NCCL_IB_TC below.
+#   NCCL_IB_HCA        the compute HCAs only (`ibv_devinfo -l`).
+#   scratch, mounts    the NVMe paths of each node.
+#
+# Check the file without touching a node:
+#   python -c "from yeto.launch.node_inventory import load_inventory; \
+#     print(len(load_inventory('inventory.own-b300-16x8-k31.yaml')))"
+#
+# Node 0 (the first entry) is the Ray head and the rendezvous node. With PP4 each pipeline
+# stage holds four consecutive nodes: stage = rank // (128 / 4), nodes 0-3 run stage 0, ...,
+# nodes 12-15 stage 3. scratch_min_free_gib is left out: the preflight derives it from the
+# release size (one cut stage and two 256-expert releases).
+
+nodes:
+  - &b300
+    name: own-b300-0
+    host: ops@192.0.2.40              # PLACEHOLDER: SSH target from the control host
+    address: 198.51.100.40            # PLACEHOLDER: this node's IP on the cluster network
+    interface: bond0                  # PLACEHOLDER: NIC of the cluster IP (Ray, NCCL bootstrap)
+    device_family: cuda
+    cpu_arch: x86_64
+    card: B300
+    cards_per_node: 8
+    hbm_gib: 288
+    host_memory_gib: 2048             # PLACEHOLDER: default 2048; fill in the measured value on arrival
+    fabric: ib                        # PLACEHOLDER: ib or roce, fill in on arrival
+    runtime: docker
+    docker_args: [--gpus, all, --device, /dev/infiniband, --ulimit, "memlock=-1:-1",
+                  --ulimit, stack=67108864, --cap-add, IPC_LOCK]
+    scratch: /mnt/nvme/yeto           # PLACEHOLDER: NVMe directory, run data under <scratch>/<run>
+    mounts:
+      /mnt/nvme/models: /data/models  # PLACEHOLDER: the K3.1 weights copy (runbook section 6)
+    roles: [trainer]
+    env:
+      NCCL_IB_HCA: "=mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7"  # PLACEHOLDER
+      # RoCE only (fabric: roce):
+      # NCCL_IB_GID_INDEX: 3
+      # NCCL_IB_TC: 106
+  - {<<: *b300, name: own-b300-1, host: ops@192.0.2.41, address: 198.51.100.41}
+  - {<<: *b300, name: own-b300-2, host: ops@192.0.2.42, address: 198.51.100.42}
+  - {<<: *b300, name: own-b300-3, host: ops@192.0.2.43, address: 198.51.100.43}
+  - {<<: *b300, name: own-b300-4, host: ops@192.0.2.44, address: 198.51.100.44}
+  - {<<: *b300, name: own-b300-5, host: ops@192.0.2.45, address: 198.51.100.45}
+  - {<<: *b300, name: own-b300-6, host: ops@192.0.2.46, address: 198.51.100.46}
+  - {<<: *b300, name: own-b300-7, host: ops@192.0.2.47, address: 198.51.100.47}
+  - {<<: *b300, name: own-b300-8, host: ops@192.0.2.48, address: 198.51.100.48}
+  - {<<: *b300, name: own-b300-9, host: ops@192.0.2.49, address: 198.51.100.49}
+  - {<<: *b300, name: own-b300-10, host: ops@192.0.2.50, address: 198.51.100.50}
+  - {<<: *b300, name: own-b300-11, host: ops@192.0.2.51, address: 198.51.100.51}
+  - {<<: *b300, name: own-b300-12, host: ops@192.0.2.52, address: 198.51.100.52}
+  - {<<: *b300, name: own-b300-13, host: ops@192.0.2.53, address: 198.51.100.53}
+  - {<<: *b300, name: own-b300-14, host: ops@192.0.2.54, address: 198.51.100.54}
+  - {<<: *b300, name: own-b300-15, host: ops@192.0.2.55, address: 198.51.100.55}

@@ -447,7 +447,8 @@ node. That is an inference: it misses a fallback to `NET/Socket` that only that
 one pair has. `all`, the default, runs every pair and judges each pair by its own
 run. `ib_write_bw` runs on every pair either way.
 
-Pairs grow as n(n-1)/2: 6 nodes are 15 pairs in 5 rounds of disjoint pairs, and
+Pairs grow as n(n-1)/2 in n-1 rounds of disjoint pairs (n rounds when n is odd):
+6 nodes are 5 rounds of 3 pairs, 16 nodes 15 rounds of 8 pairs (120 in all), and
 the dry run prints an estimate. The fabric rarely changes, so probe once when the
 machines arrive and again after recabling or a switch change, not before every
 run.
