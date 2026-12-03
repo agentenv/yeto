@@ -156,11 +156,12 @@
      "learner_id": 0,
      "memory_estimate": {
       "estimated": false,
+      "estimated_by": "kimi_k31_full",
       "gpu": "B300",
       "learner_id": 0,
       "margin": 0.9,
       "model": "moonshotai/Kimi-K3.1-Pro",
-      "reason": "model structure of 'moonshotai/Kimi-K3.1-Pro' unknown (no local or cached config.json)"
+      "reason": "Kimi-K3.1 full form: estimated per pipeline stage by its own model (the plan's kimi_k31_full.memory; the launch refuses an over-budget stage there)"
      },
      "num_nodes": 6,
      "placement": {
@@ -520,6 +521,7 @@
      "learner_id": 0,
      "memory_estimate": {
       "estimated": false,
+      "estimated_by": "kimi_k31_full",
       "gpu": "B300",
       "host_memory_gib": 2048.0,
       "host_need_gib": 1490.0,
@@ -527,7 +529,7 @@
       "learner_id": 0,
       "margin": 0.9,
       "model": "moonshotai/Kimi-K3.1-Pro",
-      "reason": "model structure of 'moonshotai/Kimi-K3.1-Pro' unknown (no local or cached config.json)"
+      "reason": "Kimi-K3.1 full form: estimated per pipeline stage by its own model (the plan's kimi_k31_full.memory; the launch refuses an over-budget stage there)"
      },
      "num_nodes": 6,
      "placement": {
@@ -1375,6 +1377,7 @@
      "learner_id": 0,
      "memory_estimate": {
       "estimated": false,
+      "estimated_by": "kimi_k31_full",
       "gpu": "B300",
       "host_memory_gib": 2048.0,
       "host_need_gib": 1490.0,
@@ -1382,7 +1385,7 @@
       "learner_id": 0,
       "margin": 0.9,
       "model": "moonshotai/Kimi-K3.1-Pro",
-      "reason": "model structure of 'moonshotai/Kimi-K3.1-Pro' unknown (no local or cached config.json)"
+      "reason": "Kimi-K3.1 full form: estimated per pipeline stage by its own model (the plan's kimi_k31_full.memory; the launch refuses an over-budget stage there)"
      },
      "num_nodes": 6,
      "placement": {

@@ -228,6 +228,9 @@ class SshTrainerSpec:
     activate: tuple[str, ...] = ()
     # node_lease.NodeLeases holding ``nodes`` across runs (inventory lease_store); None: not leased
     leases: Any = field(default=None, compare=False, repr=False)
+    # (GiB, basis) of the launch plan's scratch floor for nodes without scratch_min_free_gib (a
+    # Kimi-K3.1 full form: k31_checks.scratch_need, the cluster preflight's floor); None: none
+    scratch_floor: tuple[float, str] | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if not self.nodes:
@@ -971,7 +974,8 @@ class SshTrainerIslands:
 
     def _check_scratch(self, node: Node) -> None:
         """The node's scratch directory exists, is writable and has the free space
-        the inventory asks for; its store env file is owner-only (ssh_node_storage)."""
+        the inventory asks for (else the launch plan's floor, ``spec.scratch_floor``); its
+        store env file is owner-only (ssh_node_storage)."""
         script = ssh_node_storage.env_file_preflight_script(node)
         if script is not None:
             done = self.ops.run(node, script, timeout=60.0)
@@ -985,7 +989,8 @@ class SshTrainerIslands:
         done = self.ops.run(node, script, timeout=120.0)
         try:
             free = ssh_node_storage.check_preflight(node, done.returncode, done.stdout or "",
-                                                    getattr(done, "stderr", "") or "")
+                                                    getattr(done, "stderr", "") or "",
+                                                    plan_floor=self.spec.scratch_floor)
         except ssh_node_storage.ScratchError as error:
             raise SshIslandError(str(error)) from None
         print(f"[launcher] node {node.name}: scratch {node.scratch} has {free:.0f} GiB free", flush=True)
@@ -1858,4 +1863,16 @@ def island_spec_from_inventory(args: Any, island: Any, task: Any, *, name: str |
                           activate=tuple(getattr(args, "rl_ssh_trainer_activate", None) or ()),
                           # sky runs setup and run as two scripts; a failed setup ends the job
                           run_script=f"bash -c {shlex.quote(setup)} || exit $?\n{run}" if setup.strip() else run,
-                          env=env, files=files, weights=weights, leases=leases)
+                          env=env, files=files, weights=weights, leases=leases,
+                          scratch_floor=launch_scratch_floor(args, island))
+
+
+def launch_scratch_floor(args: Any, island: Any) -> tuple[float, str] | None:
+    """``(GiB, basis)`` of the scratch floor the launch plan sets for the island's nodes
+    without ``scratch_min_free_gib`` (a Kimi-K3.1 full form: ``k31_checks.scratch_need``, the
+    floor the cluster preflight's ``disk_scratch`` check takes from ``yeto preflight --plan``);
+    None for any other launch."""
+    from .k31_checks import scratch_need_for_launch
+
+    scratch = scratch_need_for_launch(args, island)
+    return None if scratch is None else (float(scratch["need_gib"]), str(scratch["basis"]))

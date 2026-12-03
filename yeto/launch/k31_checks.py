@@ -538,21 +538,36 @@ def scratch_need(host: dict[str, Any], *, num_trainable: int, moe_layers: int) -
                       f"({num_trainable} trainable experts x {moe_layers} MoE layers)")}
 
 
-def host_estimate_for_launch(args, spec) -> dict[str, Any] | None:
-    """:func:`host_estimate` of the trainer island ``spec`` of a K3.1 full-form launch (a valid
-    ``slot_order`` ``--rl-expert-selection``), else None (an invalid selection: the launch
-    checks refuse it with their own message)."""
+def _launch_selection(args) -> dict[str, Any] | None:
+    """The selection summary of a K3.1 full-form launch (a valid ``slot_order``
+    ``--rl-expert-selection``), else None (an invalid selection: the launch checks refuse it
+    with their own message)."""
     if getattr(args, "rl_model_recipe", None) != "kimi_k31" or getattr(args, "tuning", None) != "full":
         return None
     try:
-        summary = check_expert_selection(args)
+        return check_expert_selection(args)
     except ValueError:
         return None
+
+
+def host_estimate_for_launch(args, spec) -> dict[str, Any] | None:
+    """:func:`host_estimate` of the trainer island ``spec`` of a K3.1 full-form launch, else None."""
+    summary = _launch_selection(args)
     if summary is None:
         return None
     return host_estimate(args, num_trainable=summary["num_trainable"], moe_layers=summary["moe_layers"],
                          num_nodes=int(getattr(spec, "num_nodes", 1) or 1),
                          cards_per_node=int(getattr(spec, "gpus_per_node", 1) or 1))
+
+
+def scratch_need_for_launch(args, spec) -> dict[str, Any] | None:
+    """:func:`scratch_need` of the trainer island ``spec`` of a K3.1 full-form launch (the floor
+    its dry-run plan carries as ``scratch_need_gib``), else None."""
+    summary = _launch_selection(args)
+    host = host_estimate_for_launch(args, spec) if summary is not None else None
+    if host is None:
+        return None
+    return scratch_need(host, num_trainable=summary["num_trainable"], moe_layers=summary["moe_layers"])
 
 
 def _refusal(estimate: dict[str, Any], gpu: str | None) -> str:
@@ -630,4 +645,4 @@ def check_full_form(args, specs) -> dict[str, Any] | None:
 
 
 __all__ = ["check_expert_selection", "check_full_form", "host_estimate", "host_estimate_for_launch",
-           "memory_estimate", "release_bytes", "scratch_need"]
+           "memory_estimate", "release_bytes", "scratch_need", "scratch_need_for_launch"]

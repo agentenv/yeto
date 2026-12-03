@@ -31,6 +31,7 @@ preflight: WARNING: one buffer group can reach 10.4 GiB (8 trials x 262144 token
       "learner_id": 0,
       "memory_estimate": {
         "estimated": false,
+        "estimated_by": "kimi_k31_full",
         "gpu": "B300",
         "host_memory_gib": 2048.0,
         "host_need_gib": 1490.0,
@@ -38,7 +39,7 @@ preflight: WARNING: one buffer group can reach 10.4 GiB (8 trials x 262144 token
         "learner_id": 0,
         "margin": 0.9,
         "model": "moonshotai/Kimi-K3.1-Pro",
-        "reason": "model structure of 'moonshotai/Kimi-K3.1-Pro' unknown (no local or cached config.json)"
+        "reason": "Kimi-K3.1 full form: estimated per pipeline stage by its own model (the plan's kimi_k31_full.memory; the launch refuses an over-budget stage there)"
       },
       "num_nodes": 6,
       "placement": {
@@ -659,5 +660,5 @@ dry run: preflight ok, nothing ordered
 [launcher] WARNING: --rl-allow-cross-node-tp: the trainer TP*CP group (16) spans nodes: every TP group (tp=8) stays inside a node; only the CP groups (cp=2) span nodes (Megatron rank order tp-cp-ep-dp-pp); journaled as topology.layout.cross_node_tp=1
 [launcher] warning: Kimi-K3.1 full form (128 trainable experts/layer, 16384 tokens per GPU, TP8 PP3 (31/31/31) EP16 CP2): stage 1 peaks at about 158 GiB allocated per GPU, +8 GiB from the 166 GiB budget (without expandable segments; the model is within about 6 %); watch nvidia-smi on that stage and stop before it runs out
 [yeto] dry run: the launch would first run the cluster preflight: yeto preflight --gpu ssh:6x8xb300 --rl-node-inventory <TMP>/inventory.b300-6x8-baremetal.yaml --image docker:ghcr.io/agentenv/yeto-miles-k31@sha256:<SHA256> --no-bench --cluster-prefix bmkit
-[preflight] WARNING: GPU memory not estimated for island 0: model structure of 'moonshotai/Kimi-K3.1-Pro' unknown (no local or cached config.json)
+[preflight] island 0 B300: Kimi-K3.1 full form: estimated per pipeline stage by its own model (the plan's kimi_k31_full.memory; the launch refuses an over-budget stage there)
 [launch] --rl-round-cuts off: every trainer node continues from the store's newest policy release when it holds one (--rl-init-from-release latest, added on the node before Ray starts); a first launch starts from the base

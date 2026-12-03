@@ -697,6 +697,18 @@ def request_from_args(args, spec, arch: ModelArch, cfg: dict | None = None) -> M
     )
 
 
+K31_ESTIMATED_BY = "kimi_k31_full"
+K31_REASON = ("Kimi-K3.1 full form: estimated per pipeline stage by its own model (the plan's "
+              "kimi_k31_full.memory; the launch refuses an over-budget stage there)")
+
+
+def k31_full_form(args) -> bool:
+    """A Kimi-K3.1 full-form trainer (``--rl-model-recipe kimi_k31 --tuning full`` with an expert
+    selection): ``yeto.launch.k31_checks`` estimates its GPU and host memory."""
+    return (getattr(args, "rl_model_recipe", None) == "kimi_k31" and getattr(args, "tuning", None) == "full"
+            and bool(getattr(args, "rl_expert_selection", None)))
+
+
 def estimate_for_launch(args, spec, *, margin: float) -> dict[str, Any]:
     """The per-island record used by the memory preflight, dry-run and manifest."""
     model = str(getattr(args, "model", ""))
@@ -711,6 +723,10 @@ def estimate_for_launch(args, spec, *, margin: float) -> dict[str, Any]:
                        "hand from npu-smi info, e.g. weights 2 bytes/param / (TP x PP) plus "
                        "the vllm-ascend sleep-level-1 engine share)")
         return {**base, "estimated": False, "reason": reason}
+    if k31_full_form(args) and not is_sampler_island(args):
+        # the generic model knows neither the MXFP4 frozen experts nor the slot_order selection
+        # (it took every parameter as trained: ~1.5 TB per GPU and a TP8 x PP32 hint)
+        return {**base, "estimated": False, "estimated_by": K31_ESTIMATED_BY, "reason": K31_REASON}
     arch, repo, source, cfg = _resolve(model)
     if arch is None:
         return {**base, "estimated": False,

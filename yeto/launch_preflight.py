@@ -354,6 +354,9 @@ def memory_preflight(args, specs, *, out=None) -> dict:
     report = MemoryReport(mode, margin, island_memory_estimates(args, specs, margin=margin))
     over = []
     for rec in report.islands:
+        if rec.get("estimated_by"):  # the Kimi-K3.1 full form: k31_checks (kimi_k31_full.memory)
+            print(f"[preflight] island {rec['learner_id']} {rec['gpu']}: {rec.get('reason')}", file=out, flush=True)
+            continue
         if not rec.get("estimated"):
             print(f"[preflight] WARNING: GPU memory not estimated for island {rec['learner_id']} "
                   f"(memory not estimated): {rec.get('reason')}", file=out, flush=True)
@@ -731,7 +734,10 @@ def print_dry_run_memory(memory: list[dict] | None, *, out=None) -> None:
     result and the real launch's ``--preflight-memory`` decision are unchanged)."""
     out = sys.stderr if out is None else out
     for rec in memory or ():
-        if not rec.get("estimated"):
+        if rec.get("estimated_by"):  # the Kimi-K3.1 full form: k31_checks (kimi_k31_full.memory)
+            print(f"[preflight] island {rec.get('learner_id')} {rec.get('gpu')}: {rec.get('reason')}",
+                  file=out, flush=True)
+        elif not rec.get("estimated"):
             print(f"[preflight] WARNING: GPU memory not estimated for island {rec.get('learner_id')}: "
                   f"{rec.get('reason')}", file=out, flush=True)
         elif not rec.get("fits"):

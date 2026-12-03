@@ -75,8 +75,10 @@ def test_the_16x8_512_expert_full_offload_layout_is_refused_and_warn_lets_it_pas
     monkeypatch.setattr(bm, "_fill", _scaled_fill(16, 512))
     lines = bm._run_up(tmp_path, monkeypatch, capsys, rc_expected=2)
     assert "preflight failed: nothing ordered" in " ".join(lines)
-    assert any("[preflight] STOP: Kimi-K3.1 full form: stage 0 of 24/23/23/23 layers peaks at about 230.5 GiB "
-               "allocated per GPU, above the 213.4 GiB budget" in line for line in lines)
+    assert any(line.startswith("[yeto] launch preflight refused: [preflight] STOP: Kimi-K3.1 full form: stage 0 "
+                               "of 24/23/23/23 layers peaks at about 230.5 GiB allocated per GPU, above the 213.4 "
+                               "GiB budget") for line in lines)
+    assert not any("provenance validation failed" in line for line in lines)
     assert bm.ReachableNodes.calls == []
     monkeypatch.setattr(bm, "_fill", _scaled_fill(16, 512, extra=("--preflight-memory", "warn")))
     (tmp_path / "warn").mkdir()
@@ -106,6 +108,11 @@ def test_the_customer_host_estimate_does_not_depend_on_the_model_config(tmp_path
         stripped = [line.strip() for line in lines]
         assert '"host_need_gib": 1490.0,' in stripped and '"host_verdict": "ok",' in stripped
         assert not any(re.search(r'"host_need_gib": \d{5}', line) for line in lines)
+        # the generic GPU estimate leaves the K3.1 full form to kimi_k31_full (no ~1.5 TB advisory, no TP8 x PP32)
+        assert '"estimated_by": "kimi_k31_full",' in stripped
+        assert not any("model not calibrated" in line or "hint: model parallel" in line for line in lines)
+        assert any(line.startswith("[preflight] island 0 B300: Kimi-K3.1 full form: estimated per pipeline stage")
+                   for line in lines)
 
 
 def test_the_host_memory_preflight_refuses_512_experts_on_2048_gib_nodes(tmp_path, monkeypatch, capsys):
@@ -162,3 +169,37 @@ def test_a_16_node_256_expert_plan_sets_the_cluster_preflight_host_floor(tmp_pat
     req, sources = cp.requirements_for(cp.load_plan(plan), environ={})
     assert req.min_host_memory_gib == need != cp.Requirements().min_host_memory_gib
     assert sources["min_host_memory_gib"] == "plan" and req.min_scratch_free_gib == 2000.0
+
+
+def test_the_node_scratch_check_takes_the_plan_floor_unless_the_inventory_sets_one(tmp_path, monkeypatch):
+    """ssh_node_storage.check_preflight (the launch's own scratch check on every node) uses the
+    floor the cluster preflight takes from the plan: 2780 GiB for 512 experts, not 2000."""
+    from yeto.gpu_spec import parse_gpu_spec
+    from yeto.launch import ssh_node_storage
+    from yeto.launch.node_inventory import Node
+    from yeto.launch.ssh_trainer_island import launch_scratch_floor
+    from yeto.rl.adapters.miles.models.partial_experts.selection import ExpertSelection
+
+    monkeypatch.delenv(k31_checks.INFLIGHT_ENV, raising=False)
+    sel = tmp_path / "sel.json"
+    ExpertSelection.synthetic("uniform", model="kimi_k31", num_experts=896, num_trainable=512, ep_size=16,
+                              layers=range(1, 93)).write(sel)
+    args = SimpleNamespace(rl_model_recipe="kimi_k31", tuning="full", rl_expert_selection=str(sel),
+                           model="moonshotai/Kimi-K3.1-Pro", tensor_parallel=8, pipeline_parallel=4,
+                           expert_parallel=16, context_parallel=2, rl_optimizer_offload_fraction=1.0,
+                           island_env=[], modal_env=[])
+    (island,) = parse_gpu_spec("ssh:16x8xb300")
+    floor = launch_scratch_floor(args, island)
+    assert floor is not None and floor[0] == 2780.3 and "one cut stage" in floor[1]
+    assert launch_scratch_floor(SimpleNamespace(rl_model_recipe=None), island) is None
+    base = dict(name="b300-0", host="ops@b300-0", device_family="cuda", cpu_arch="x86_64", card="B300",
+                cards_per_node=8, hbm_gib=288.0, host_memory_gib=2048.0, fabric="ib", interface="bond0",
+                address="192.0.2.10", runtime="docker", scratch="/mnt/nvme/yeto")
+    node = Node(**base)
+    df = str(2500 * 1024 * 1024)  # 2500 GiB free, in KiB
+    with pytest.raises(ssh_node_storage.ScratchError, match="2500 GiB free, the launch plan asks for .*2780 GiB"):
+        ssh_node_storage.check_preflight(node, 0, df, plan_floor=floor)
+    assert ssh_node_storage.check_preflight(node, 0, df) == pytest.approx(2500)  # no plan, no floor: as before
+    explicit = Node(**base, scratch_min_free_gib=2000)
+    assert ssh_node_storage.check_preflight(explicit, 0, df, plan_floor=floor) == pytest.approx(2500)
+    assert ssh_node_storage.scratch_floor(explicit, floor) == (2000.0, "the inventory asks for")
