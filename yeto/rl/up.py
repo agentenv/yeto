@@ -4747,10 +4747,11 @@ class Run:
         return holder is None
 
     def down(self) -> bool:
+        """Stop the run: everything that bills first (the trainer, the island launches, the
+        pools, the sandboxes), then the checks and the verdict; the dashboard's read-only copy
+        comes last (:meth:`export_dashboard_copy`: bounded, and never the verdict's)."""
         self.lock_for_down()
         failed: list[str] = []  # the checks that did not pass, named in the verdict
-        self._cmd(self.yeto("dashboard", "export", *self.dashboard_args(), "-o",
-                            str(self.dir / "dashboard.html")), log="down.log", timeout=600)  # read-only copy
         dash = (self.state.get("procs") or {}).get("dashboard")
         if dash and _alive(dash["pid"]):
             _signal(dash["pid"], signal.SIGTERM)
@@ -4798,7 +4799,28 @@ class Run:
         self.end_up()
         self.mark("down", ok=ok)
         _log("down: " + ("verified" if ok else f"NOT verified ({'; '.join(failed)}), see down.log"))
+        self.export_dashboard_copy()
         return bool(ok)
+
+    def export_dashboard_copy(self) -> bool:
+        """``dashboard.html``, the run's read-only dashboard copy, after down stopped what bills
+        and recorded its verdict (a down that a timeout kills here has nothing left running;
+        the export reads the run store, which down keeps, and the ended up periods). Cut off
+        after :data:`DOWN_EXPORT_TIMEOUT_S`; a copy that fails or times out is a warning only:
+        ``yeto dashboard export`` writes it later. False: no copy written."""
+        path = self.dir / "dashboard.html"
+        try:
+            argv = self.yeto("dashboard", "export", *self.dashboard_args(), "-o", str(path))
+            rc = self._cmd(argv, log="down.log", timeout=DOWN_EXPORT_TIMEOUT_S)
+        except Exception as error:  # noqa: BLE001 - the copy only; down's own work is done
+            rc, argv = f"{type(error).__name__}: {error}", None
+        if rc == 0:
+            _log(f"down: dashboard copy written to {path}")
+            return True
+        why = f"timed out after {DOWN_EXPORT_TIMEOUT_S:.0f}s" if rc == 124 else f"rc {rc}"
+        _log(f"down: WARNING: the dashboard copy was not written ({why}, see down.log); down itself is done"
+             + (f"; write it later with: {' '.join(argv)}" if argv else ""))
+        return False
 
     def _store_pools_for_down(self) -> list[str]:
         """Store control plane: ``run down`` stops every pool the fleet drives (the desired
@@ -5220,6 +5242,9 @@ def _worker_alive(run: str) -> bool:
 
 
 DOWN_GRACE_S = 60.0
+# run down's dashboard copy (the last step, after everything that bills is stopped): about 3 min
+# measured on a K3.1 run; past this it is cut off and down ends without it
+DOWN_EXPORT_TIMEOUT_S = 300.0
 
 
 def _parse_lock_holder(text: str) -> dict[str, Any]:

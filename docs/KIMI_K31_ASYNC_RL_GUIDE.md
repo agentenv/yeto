@@ -1933,14 +1933,17 @@ yeto run down --config <run.json>
 
 `down` performs, in order:
 
-1. writes a read-only dashboard export to `~/.yeto/rl-up/<run>/dashboard.html`;
-2. stops the dashboard and the trainer (`yeto down <run>`);
-3. releases the NC pool (`pool-stop`);
-4. tears down the sandboxes (`yeto sandbox teardown`) and removes this run's
+1. stops the dashboard and the trainer (`yeto down <run>`);
+2. releases the NC pool (`pool-stop`);
+3. tears down the sandboxes (`yeto sandbox teardown`) and removes this run's
    trial containers (label `ai.yeto.run=<run>`) and their compose networks;
    containers of other runs are not touched;
-5. verifies with `pool-status` and reports `down: verified` or
-   `down: NOT verified, see down.log`.
+4. verifies with `pool-status` and reports `down: verified` or
+   `down: NOT verified, see down.log`;
+5. writes a read-only dashboard export to `~/.yeto/rl-up/<run>/dashboard.html`.
+   This comes last, after everything that bills is stopped. It is cut off
+   after 5 minutes. A failed or timed-out export only prints a warning with
+   the command that writes it later; it does not change the verdict.
 
 Recommended practice: run `down` when you finish. NC leases bill until their
 tickets are deleted. `pool-stop` alone releases only the NC nodes
