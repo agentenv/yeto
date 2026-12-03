@@ -1477,6 +1477,13 @@ def cmd_launch(args) -> int:
             print(f"[yeto] dry run rejected: {exc}", file=sys.stderr)
             return 1
         print(json.dumps(plan, indent=2, sort_keys=True))
+        if getattr(args, "dry_run_plan_file", None):  # yeto run up: the cluster preflight's --plan
+            try:
+                with open(os.path.expanduser(args.dry_run_plan_file), "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps(plan, indent=2, sort_keys=True) + "\n")
+            except OSError as exc:
+                print(f"[yeto] --dry-run-plan-file {args.dry_run_plan_file}: {exc.strerror or exc}", file=sys.stderr)
+                return 1
         from .launch_preflight import breaker_rules
 
         return breaker_rules(args)  # the dependency rules between the launch's breaker thresholds

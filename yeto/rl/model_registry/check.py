@@ -19,7 +19,8 @@ The ``launcher`` items mirror ``yeto/launch/rl_args.py`` and
 runs the launcher on ``launch_argv`` for every fixture model, form, preset and
 backend and fails when the two disagree. ``PENDING`` names the cells that open
 work changes ("not on main yet"); the matrix test fails when a key no longer
-reaches a failing cell. Import-light: stdlib and the model registry only.
+reaches a failing cell. Import-light: stdlib and the model registry only (the Kimi-K3.1
+GPU item imports ``yeto.launch.k31_checks`` when it runs).
 """
 
 from __future__ import annotations
@@ -509,6 +510,33 @@ def _memory(req: CheckRequest, recipe: str, profile: ModelSyncProfile, cfg: dict
     return out
 
 
+def _k31_gpu_memory_item(req: CheckRequest, recipe: str) -> CheckItem | None:
+    """The Kimi-K3.1 full form's per-stage GPU estimate (``yeto.launch.k31_checks``), which the
+    launcher applies to ``--rl-model-recipe kimi_k31 --tuning full`` and refuses over its budget
+    (``--preflight-memory error``, the default): a ``launcher`` FAIL then. The cell's selection
+    trains the recipe's default count of experts (128); the cell's argv sets no optimizer offload."""
+    if recipe != "kimi_k31" or req.form != "partial-moe":
+        return None
+    from types import SimpleNamespace
+
+    from yeto.launch import k31_checks
+
+    args = SimpleNamespace(tensor_parallel=req.tensor_parallel, pipeline_parallel=req.pipeline_parallel,
+                           expert_parallel=req.expert_parallel or 8, context_parallel=1, seq_len=req.seq_len,
+                           island_env=[], modal_env=[])
+    try:
+        estimate = k31_checks.memory_estimate(args, num_trainable=128, moe_layers=92, gpu=req.card)
+    except (KeyError, ValueError, ZeroDivisionError):
+        return None
+    if estimate["verdict"] not in k31_checks.VERDICTS_REFUSED:
+        return None
+    budget = (estimate["budget_gib"] or {}).get("expandable_segments")
+    return CheckItem("gpu-memory", FAIL, f"Kimi-K3.1 full form: stage {estimate['busiest_stage']} peaks at about "
+                     f"{estimate['per_gpu_gib']:g} GiB allocated per GPU ({estimate['verdict']}; budget "
+                     f"{budget:g} GiB with expandable segments)", "more --pipeline-parallel / --context-parallel, "
+                     "fewer trainable experts, or --preflight-memory warn", LAUNCHER)
+
+
 def sampler_memory(req: CheckRequest, cfg: dict, capacity: float) -> dict[str, Any]:
     """A sampler island's SGLang engine (the launch preflight's sampler estimate,
     :func:`yeto.memory_estimate.estimate_engine`): the narrowest engine TP, at the
@@ -706,6 +734,9 @@ def check_model(hf_config: dict, request: CheckRequest, *, model: str = "<model>
     shape = island_shape_item(req, recipe)
     if shape is not None:
         items.append(shape)
+    k31_memory = _k31_gpu_memory_item(req, recipe)
+    if k31_memory is not None:
+        items.append(k31_memory)
     report = CheckReport(model=model, request=replace(req, preset="decoupled") if routed else req, recipe=recipe,
                          profile=profile, items=items)
     report._config = hf_config  # type: ignore[attr-defined]

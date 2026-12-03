@@ -232,6 +232,31 @@ def merge_counts(*parts: Counts) -> Counts:
 # --------------------------------------------------------------------------
 
 
+def legal_trainable_counts(num_experts: int, ep_size: int) -> list[int]:
+    """Trainable counts a ``slot_order`` selection can have: powers of two (the EP-independent
+    :func:`trainable_order` needs one) that ``ep_size`` divides, below ``num_experts``. K3.1
+    (896 experts) at EP 16: 16, 32, 64, 128, 256, 512."""
+
+    out, k = [], 1
+    while k < num_experts:
+        if ep_size > 0 and k % ep_size == 0:
+            out.append(k)
+        k *= 2
+    return out
+
+
+def check_num_trainable(num_trainable: int, *, num_experts: int, ep_size: int) -> None:
+    """Raise :class:`SelectionError` naming every legal value when ``num_trainable`` is not one
+    of :func:`legal_trainable_counts`."""
+
+    legal = legal_trainable_counts(num_experts, ep_size)
+    if num_trainable not in legal:
+        raise SelectionError(
+            f"num_trainable {num_trainable} is not usable with {num_experts} experts and EP {ep_size}: it "
+            f"must be a power of two that EP divides, below {num_experts}; legal values: "
+            f"{', '.join(map(str, legal)) or f'none (EP {ep_size} divides no power of two below {num_experts})'}")
+
+
 def select_top_k(row: Sequence[int | float], k: int) -> list[int]:
     """Top-``k`` ids by count, ties to the lower id, ascending."""
 
@@ -514,6 +539,7 @@ class ExpertSelection:
         if len(num_experts) != 1:
             raise SelectionError("layers disagree on the expert count")
         (n,) = num_experts
+        check_num_trainable(int(num_trainable), num_experts=n, ep_size=int(ep_size))
         trainable = {layer: tuple(select_top_k(row, num_trainable)) for layer, row in counts.items()}
         orders = {
             layer: tuple(slot_order(ids, num_experts=n, ep_size=ep_size, load=counts[layer], placement=placement))
@@ -552,8 +578,7 @@ class ExpertSelection:
             raise SelectionError(f"mode must be one of {SYNTHETIC_METHODS}, got {mode!r}")
         if not layers:
             raise SelectionError("synthetic selection needs at least one layer")
-        if not 0 < num_trainable < num_experts:
-            raise SelectionError(f"num_trainable {num_trainable} must be in (0, {num_experts})")
+        check_num_trainable(int(num_trainable), num_experts=int(num_experts), ep_size=int(ep_size))
         trainable: dict[int, tuple[int, ...]] = {}
         for layer in layers:
             if mode == METHOD_UNIFORM:
@@ -977,6 +1002,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps({"sha256": selection.sha256, "trainable_sha256": selection.trainable_sha256,
                           "layers": len(selection.trainable), "ep_size": selection.ep_size}))
         return 0
+    try:
+        selection = _main_slot_order(args)
+    except SelectionError as exc:
+        print(f"invalid: {exc}", file=sys.stderr)
+        return 1
+    return _emit(selection, args)
+
+
+def _main_slot_order(args) -> ExpertSelection:
     if args.input:
         selection = ExpertSelection.load_file(args.input).with_ep_size(args.ep_size, placement=args.placement)
     elif args.mode:
@@ -1008,7 +1042,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     if not args.skip_layer_check:
         _check_model_layers(selection, moe_layer_offset=args.moe_layer_offset)
-    return _emit(selection, args)
+    return selection
 
 
 def _emit(selection: ExpertSelection, args) -> int:

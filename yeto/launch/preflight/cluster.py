@@ -124,6 +124,10 @@ class Requirements:
     min_host_memory_gib: float = 1554.0  # PP3 x 48 cards x 262k, measured fit per node
     rec_host_memory_gib: float = 1800.0  # headroom below this is a WARN
     min_disk_free_gib: float = 2000.0  # weights ~1.5 TB + one cut stage ~0.9 TB
+    # the scratch floor of a node without scratch_min_free_gib (None: min_disk_free_gib); a
+    # launch plan sets it from its release size (k31_checks.scratch_need), with its basis
+    min_scratch_free_gib: float | None = None
+    scratch_basis: str = ""
     rec_disk_free_gib: float = 6000.0  # weights, two cut stages, releases, Ray spill
     min_image_root_free_gib: float = 120.0  # an unpacked trainer image ~85-100 GB
     warn_clock_skew_s: float = 1.0
@@ -166,6 +170,74 @@ def requirements_from_env(environ: Mapping[str, str] | None = None) -> Requireme
             raise ValueError(f"{var} must be >= 0, got {raw!r}")
         kwargs[name] = value
     return Requirements(**kwargs)
+
+
+def plan_floors(plan: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The node floors a launch dry-run plan (``yeto launch --dry-run`` JSON) carries: the
+    Kimi-K3.1 full form's ``kimi_k31_full.memory.host_need_gib_per_node`` and
+    ``scratch_need_gib`` (with its basis); {} for a plan without them."""
+    memory = ((plan or {}).get("kimi_k31_full") or {}).get("memory") or {}
+    out: dict[str, Any] = {}
+    if memory.get("host_need_gib_per_node") is not None:
+        out["min_host_memory_gib"] = float(memory["host_need_gib_per_node"])
+    if memory.get("scratch_need_gib") is not None:
+        out["min_scratch_free_gib"] = float(memory["scratch_need_gib"])
+        out["scratch_basis"] = str((memory.get("scratch") or {}).get("basis") or "")
+    return out
+
+
+def load_plan(path: str | Path) -> dict[str, Any]:
+    """A launch dry-run plan file (``yeto launch --dry-run --dry-run-plan-file``, or the JSON
+    ``yeto launch --dry-run`` prints)."""
+    try:
+        text = Path(path).expanduser().read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"--plan {path}: {exc.strerror or exc}") from None
+    try:
+        plan = json.loads(text[text.index("{"):text.rindex("}") + 1])
+    except ValueError:
+        raise ValueError(f"--plan {path}: not a launch dry-run plan (no JSON object)") from None
+    if not isinstance(plan, dict):
+        raise ValueError(f"--plan {path}: not a launch dry-run plan (no JSON object)")
+    return plan
+
+
+def requirements_for(plan: Mapping[str, Any] | None = None, *, environ: Mapping[str, str] | None = None,
+                     min_host_memory_gib: float | None = None, min_disk_free_gib: float | None = None,
+                     **fixed: Any) -> tuple[Requirements, dict[str, str]]:
+    """``(Requirements, sources)``: each floor from an explicit value (``yeto preflight
+    --min-host-memory-gib`` / ``--min-disk-free-gib``) or its :data:`REQ_ENV` variable, else the
+    launch plan (:func:`plan_floors`), else the default; an explicit or environment disk floor
+    also stands for the scratch. ``sources`` names where the host-memory and scratch floors came
+    from (``explicit`` / ``env`` / ``plan`` / ``default``)."""
+    import os
+
+    environ = os.environ if environ is None else environ
+    env_req = requirements_from_env(environ)
+    floors = plan_floors(plan)
+    kwargs: dict[str, Any] = dict(fixed)
+    sources: dict[str, str] = {}
+    for name, given in (("min_host_memory_gib", min_host_memory_gib), ("min_disk_free_gib", min_disk_free_gib)):
+        if given is not None:
+            kwargs[name], sources[name] = float(given), "explicit"
+        elif str(environ.get(REQ_ENV[name], "") or "").strip():
+            kwargs[name], sources[name] = getattr(env_req, name), "env"
+        elif name in floors:
+            kwargs[name], sources[name] = floors[name], "plan"
+        else:
+            sources[name] = "default"
+    if sources["min_host_memory_gib"] == "plan":  # the headroom WARN keeps the defaults' ratio (1800 / 1554)
+        default = Requirements()
+        kwargs.setdefault("rec_host_memory_gib", round(
+            kwargs["min_host_memory_gib"] * default.rec_host_memory_gib / default.min_host_memory_gib, 1))
+    if sources["min_disk_free_gib"] in ("explicit", "env"):
+        sources["scratch"] = sources["min_disk_free_gib"]
+    elif "min_scratch_free_gib" in floors:
+        kwargs.update(min_scratch_free_gib=floors["min_scratch_free_gib"], scratch_basis=floors["scratch_basis"])
+        sources["scratch"] = "plan"
+    else:
+        sources["scratch"] = "default"
+    return Requirements(**kwargs), sources
 
 
 @dataclass
@@ -686,7 +758,8 @@ def host_checks(state: NodeState, req: Requirements, *, multi: bool, image: str 
         detail = f"MemTotal {total:.0f} GiB, MemAvailable {avail or 0:.0f} GiB (inventory {node.host_memory_gib:g})"
         if total < req.min_host_memory_gib:
             add("host_memory", FAIL, detail + f" < {req.min_host_memory_gib:g} GiB needed",
-                "use nodes with >= 1.6 TB of host memory (2 TB recommended)", total_gib=total)
+                f"use nodes with >= {req.min_host_memory_gib:g} GiB of host memory "
+                f"({req.rec_host_memory_gib:g} GiB recommended)", total_gib=total)
         elif avail is not None and avail < req.min_host_memory_gib:
             add("host_memory", WARN, detail + f": less than {req.min_host_memory_gib:g} GiB available",
                 "stop what holds host memory (page cache is fine; check for leftover trainers / ray)",
@@ -799,8 +872,17 @@ def _on_nvme_fix(d: Disk, req: Requirements) -> str:
 
 def _scratch_check(node: Node, req: Requirements, by_path: Mapping[str, Disk], missing: Sequence[str],
                    add: Callable[..., None]) -> None:
-    """The inventory's ``scratch`` (the run's node-local data): its disk, whatever disk it is on."""
-    want = node.scratch_min_free_gib if node.scratch_min_free_gib is not None else req.min_disk_free_gib
+    """The inventory's ``scratch`` (the run's node-local data): its disk, whatever disk it is on.
+    The floor: the node's ``scratch_min_free_gib``, else the plan's (``min_scratch_free_gib``,
+    its basis in the detail), else ``min_disk_free_gib``."""
+    basis = ""
+    if node.scratch_min_free_gib is not None:
+        want = node.scratch_min_free_gib
+    elif req.min_scratch_free_gib is not None:
+        want = req.min_scratch_free_gib
+        basis = f"; floor from the launch plan: {req.scratch_basis}" if req.scratch_basis else ""
+    else:
+        want = req.min_disk_free_gib
     d = by_path.get(str(node.scratch))
     if d is None:
         if node.scratch in missing:
@@ -809,13 +891,14 @@ def _scratch_check(node: Node, req: Requirements, by_path: Mapping[str, Disk], m
         return
     detail = f"scratch {node.scratch} on {d.mountpoint} ({d.fstype} {d.device}) {d.free_gib:.0f} GiB free"
     if d.free_gib < want:
-        add("disk_scratch", FAIL, detail + f" < {want:g} GiB needed",
+        add("disk_scratch", FAIL, detail + f" < {want:g} GiB needed" + basis,
             (f"free space on {d.mountpoint}" if _on_nvme(d) else "put scratch on a local NVMe")
             + f" (>= {want:g} GiB free; scratch_min_free_gib in the inventory sets the limit)", free_gib=d.free_gib)
     elif d.fstype in ("tmpfs", "overlay"):
-        add("disk_scratch", WARN, detail + f"; {d.fstype}", "put scratch on a local NVMe", free_gib=d.free_gib)
+        add("disk_scratch", WARN, detail + f"; {d.fstype}" + basis, "put scratch on a local NVMe",
+            free_gib=d.free_gib)
     else:
-        add("disk_scratch", PASS, detail, free_gib=d.free_gib)
+        add("disk_scratch", PASS, detail + (f" (>= {want:g} GiB{basis})" if basis else ""), free_gib=d.free_gib)
 
 
 def _cuda_checks(state: NodeState, req: Requirements, add: Callable[..., None], *, rdma: bool) -> None:
@@ -1877,11 +1960,32 @@ def add_parser(sub: Any) -> argparse.ArgumentParser:
     p.add_argument("--nccl-pairs-only", action="store_true", help="skip the all-node collectives run")
     p.add_argument("--min-driver", type=int, default=Requirements.min_driver_major)
     p.add_argument("--min-host-memory-gib", type=float, default=None,
-                   help=f"default {Requirements.min_host_memory_gib:g}, or ${REQ_ENV['min_host_memory_gib']}")
+                   help=f"host memory floor per node; else ${REQ_ENV['min_host_memory_gib']}, else the --plan's "
+                   f"estimate, else {Requirements.min_host_memory_gib:g}")
     p.add_argument("--min-disk-free-gib", type=float, default=None,
-                   help=f"default {Requirements.min_disk_free_gib:g}, or ${REQ_ENV['min_disk_free_gib']}")
+                   help=f"free disk floor of the mounts (and of a scratch without scratch_min_free_gib); else "
+                   f"${REQ_ENV['min_disk_free_gib']}, else {Requirements.min_disk_free_gib:g} (the scratch: the "
+                   "--plan's floor)")
+    p.add_argument("--plan", default=None, metavar="JSON",
+                   help="the trainer's launch dry-run plan (yeto launch ... --dry-run --dry-run-plan-file JSON; "
+                   "yeto run up passes it): a Kimi-K3.1 full-form plan sets the host memory floor "
+                   "(kimi_k31_full.memory.host_need_gib_per_node) and the scratch floor of nodes without "
+                   "scratch_min_free_gib (scratch_need_gib); an explicit floor or its environment variable wins")
     p.add_argument("--json", action="store_true", help="print the report as JSON")
     return p
+
+
+FLOOR_SOURCES = {"explicit": "--min-host-memory-gib", "env": f"${REQ_ENV['min_host_memory_gib']}",
+                 "default": "the default"}
+
+
+def floor_line(req: Requirements, sources: Mapping[str, str], plan: str = "the launch plan") -> str:
+    """One line naming the host memory and scratch floors and where each came from."""
+    where = FLOOR_SOURCES.get(sources["min_host_memory_gib"], plan)
+    line = f"[yeto] preflight: host memory floor {req.min_host_memory_gib:g} GiB per node ({where})"
+    if sources.get("scratch") == "plan":
+        line += f"; scratch floor {req.min_scratch_free_gib:g} GiB where the inventory sets none ({req.scratch_basis})"
+    return line
 
 
 def trainer_image(image: str | None, nodes: Sequence[Node]) -> str | None:
@@ -1919,15 +2023,14 @@ def main(args: argparse.Namespace, *, ops: SshOps | None = None) -> int:
                   nccl=bench and not args.no_nccl, ib_pairs=args.ib_pairs, nccl_sizes=args.nccl_sizes,
                   nccl_iters=args.nccl_iters, nccl_all=not args.nccl_pairs_only)
     try:
-        env_req = requirements_from_env()
+        plan_path = getattr(args, "plan", None)
+        plan = load_plan(plan_path) if plan_path else None
+        req, sources = requirements_for(plan, min_host_memory_gib=args.min_host_memory_gib,
+                                        min_disk_free_gib=args.min_disk_free_gib, min_driver_major=args.min_driver)
     except ValueError as exc:
         print(f"[yeto] preflight: {exc}", file=sys.stderr)
         return 2
-    memory = args.min_host_memory_gib
-    disk = args.min_disk_free_gib
-    req = Requirements(min_driver_major=args.min_driver,
-                       min_host_memory_gib=env_req.min_host_memory_gib if memory is None else memory,
-                       min_disk_free_gib=env_req.min_disk_free_gib if disk is None else disk)
+    print(floor_line(req, sources, f"the launch plan {plan_path}"), file=sys.stderr)
     pf = ClusterPreflight(nodes, image=image, ops=ops, req=req, steps=steps, out_dir=out_dir, inventory=every)
     report = pf.run()
     print(json.dumps(report.to_json(), indent=2) if args.json else report.table(), end="" if not args.json else "\n")

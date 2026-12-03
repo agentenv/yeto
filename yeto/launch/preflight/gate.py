@@ -30,7 +30,8 @@ from .cluster import (
     Endpoint,
     Report,
     Steps,
-    requirements_from_env,
+    floor_line,
+    requirements_for,
     resolve_nodes,
     trainer_image,
 )
@@ -356,7 +357,12 @@ def launch_gate(args: Any, *, ops: Any = None, out: IO[str] | None = None,
                   f"{SKIP_FLAG} skips it) -> {out_dir}")
         from ..ray_cpu_check import need as ray_cpu_need
 
-        report = ClusterPreflight(nodes, image=image, ops=ops, req=requirements_from_env(), steps=GATE_STEPS,
+        # the floors of this launch's own plan (a Kimi-K3.1 full form: its host / scratch estimate)
+        k31 = getattr(args, "_kimi_k31_full", None)
+        req, sources = requirements_for({"kimi_k31_full": k31} if k31 else None)
+        if "plan" in sources.values():
+            _say(out, floor_line(req, sources, "this launch's plan"))
+        report = ClusterPreflight(nodes, image=image, ops=ops, req=req, steps=GATE_STEPS,
                                   out_dir=out_dir, log=lambda m: _say(out, m), clock=clock,
                                   inventory=getattr(args, "rl_node_inventory_nodes", None),
                                   ray_cpus=ray_cpu_need(args, nodes, entry)).run()

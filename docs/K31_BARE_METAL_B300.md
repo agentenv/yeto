@@ -86,9 +86,32 @@ it.
 | NVIDIA driver | 580 or later, open kernel modules. The image is CUDA 13.0 (`NVIDIA_REQUIRE_CUDA=cuda>=13.0`); no CUDA toolkit is needed on the host | `nvidia-smi` (driver version) |
 | NVLink fabric | Fabric Manager (and NVLSM on HGX B300) installed and running, matching the driver version | `systemctl status nvidia-fabricmanager`; `nvidia-smi -q \| grep -A2 Fabric` shows `Completed` |
 | GPU memory | `nvidia-smi` reports about 275,000 MiB per GPU (the inventory declares 288 GiB; an 8% tolerance applies) | `nvidia-smi --query-gpu=memory.total --format=csv` |
-| Host memory | At least 1.6 TB (1,600 GiB) per node; 2 TB (2,048 GiB) recommended. The optimizer state is offloaded to host memory (`--rl-optimizer-offload-fraction 1.0`); the fitted estimate for this layout is about 1,550 GiB per node at 262k, and the 64-expert run used 1.9 TB of 2 TB | `free -g` |
+| Host memory | Computed by the preflight from the run's own plan (see below); for this layout (128 trainable experts, PP3, full optimizer offload) about 1,490 GiB on node 0. 2 TB (2,048 GiB) per node recommended | `free -g` |
 | `/dev/shm` | Leave it at the distribution default (half of RAM). The containers share the host IPC namespace (`--ipc host`), so Ray's object store and NCCL use the host `/dev/shm` | `df -h /dev/shm` |
 | Local NVMe | At least 6 TB per node, one file system mounted at the same path on every node (the template uses `/mnt/nvme`). Holds the weights (1.56 TB), the store stage (releases about 207 GB each; a round cut, when enabled, about 0.9 TB per node), the Docker / containerd image store (about 100 GB unpacked), Ray spill and logs | `df -h /mnt/nvme` |
+
+**Host memory is estimated per run.** The optimizer state is offloaded to
+host memory (`--rl-optimizer-offload-fraction 1.0`). The launch preflight
+estimates each node's need from the trainer arguments, without the model's
+`config.json`: the fp32 master and Adam state of the trainable experts on the
+node (12 bytes per parameter x the offload fraction, shared over the expert
+data-parallel group), through the fit of the measured host peaks
+(58.6 + 1.918 x that state, in GiB), plus the sample-buffer read-ahead
+(`YETO_SAMPLE_BUFFER_MAX_INFLIGHT_BYTES`, 64 GiB assumed when unset) and the
+Ray head on node 0. The trainer dry run records it as
+`kimi_k31_full.memory.host_need_gib_per_node` and checks it against the
+inventory's `host_memory_gib`: above 90% of it the launch is refused, above
+80% it warns. `yeto run up` hands the same plan to the cluster preflight
+(`yeto preflight ... --plan <run dir>/trainer-plan.json`), so the `host_memory`
+check of each node uses this estimate as its floor; a node checked without a
+plan keeps the fixed floor of 1,554 GiB. `--min-host-memory-gib` or
+`YETO_PREFLIGHT_MIN_HOST_MEMORY_GIB` overrides the floor.
+
+The same plan also refuses a GPU layout whose busiest pipeline stage is
+estimated above the B300 budget (about 213 GiB allocated with expandable
+segments, 166 GiB without them; section 8). To launch anyway, for example to
+measure a layout, add `--preflight-memory warn` to the trainer `argv`: both
+refusals become warnings. `--preflight-memory off` skips the memory checks.
 
 ### 3.2 Docker
 

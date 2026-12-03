@@ -5,14 +5,23 @@ Both run before any cloud resource (``yeto launch`` and ``--dry-run``):
 * :func:`check_expert_selection` loads ``--rl-expert-selection`` through the
   same validator the selection tool's ``--validate`` uses and checks it against
   the launch (model, ``--expert-parallel``, the checkpoint's MoE layers when its
-  ``config.json`` is readable). Any trainable count that EP divides is
-  accepted (64 and 128 of 896 are the usual forms).
+  ``config.json`` is readable). The trainable count must be a power of two that
+  EP divides, below the experts per layer (:func:`legal_trainable_counts`;
+  64, 128, 256 and 512 of 896 are the usual forms).
 * :func:`memory_estimate` is the per-GPU allocated peak of every pipeline
   stage of the full form (weights, full-recompute checkpoints with the
   attention-residual bank, one layer's recompute + backward working set),
-  calibrated on measured runs (``MEMORY_CALIBRATION``, within about 6 %). It
-  never refuses a launch; it returns warnings the launcher prints when the
-  busiest stage nears or passes what runs on the GPU.
+  calibrated on measured runs (``MEMORY_CALIBRATION``, within about 6 %), and
+  its ``verdict`` against what runs on the GPU. :func:`check_full_form` refuses
+  a busiest stage over the budget (``--preflight-memory error``, the default),
+  or only warns (``warn``), or skips the check (``off``).
+* :func:`host_estimate` is the host memory of every trainer node: the fp32
+  master and Adam state the optimizer offload keeps on the host (sharded over
+  the expert data-parallel group), through the fit of the measured host peaks
+  (``HOST_FIT``), plus node 0's sample-buffer read-ahead and Ray head. It needs
+  no ``config.json``; the launch's host-memory preflight
+  (``launch_preflight.host_memory_preflight``) and ``yeto preflight --plan``
+  read it, and the node scratch floor (:func:`scratch_need`) follows from it.
 """
 
 from __future__ import annotations
@@ -67,6 +76,7 @@ def check_expert_selection(args) -> dict[str, Any] | None:
 
     hint = ("generate one with python -m yeto.rl.adapters.miles.models.partial_experts.selection "
             "--model kimi_k31 --num-trainable 64 --ep-size <EP> ... and check it with --validate")
+    ep = int(getattr(args, "expert_parallel", 0) or 0)
     try:
         selection = sel.ExpertSelection.load_file(os.path.expanduser(str(path)))
     except FileNotFoundError:
@@ -78,7 +88,13 @@ def check_expert_selection(args) -> dict[str, Any] | None:
                          f"permutes experts into EP slots and needs a slot_order selection; {hint}")
     if selection.model != k31.MODEL_TYPE:
         raise ValueError(f"--rl-expert-selection is for model {selection.model!r}, not {k31.MODEL_TYPE!r}")
-    ep = int(getattr(args, "expert_parallel", 0) or 0)
+    legal = sel.legal_trainable_counts(selection.num_experts, ep or selection.ep_size)
+    if selection.num_trainable not in legal:
+        raise ValueError(
+            f"--rl-expert-selection trains {selection.num_trainable} experts per layer; with "
+            f"{selection.num_experts} experts and EP {ep or selection.ep_size} the trainable count must be "
+            f"a power of two that EP divides, below {selection.num_experts}: "
+            f"{', '.join(map(str, legal)) or 'none'}; {hint}")
     if ep and selection.ep_size != ep:
         raise ValueError(
             f"--rl-expert-selection was built for EP {selection.ep_size} but the launch uses "
@@ -139,6 +155,14 @@ NO_ES_ALLOC_FRACTION = 166.3 / 267.68
 ES_SLACK_GIB = 17.0
 ES_MARGIN_GIB = 15.0
 THIN_MARGIN = 0.90  # warn from this fraction of the no-ES budget on (model error up to ~6 %)
+# memory_estimate()["verdict"]: the busiest stage against the budgets. check_full_form refuses
+# the two "over" verdicts under --preflight-memory error; "thin" only warns.
+VERDICT_OK = "ok"
+VERDICT_THIN = "thin"                # within THIN_MARGIN of the budget that applies
+VERDICT_OVER_NO_ES = "over_no_es"    # over the no-ES budget, expandable segments off
+VERDICT_OVER_ES = "over_es"          # over the budget even with expandable segments
+VERDICT_UNKNOWN = "unknown"          # no budget known for the GPU
+VERDICTS_REFUSED = (VERDICT_OVER_NO_ES, VERDICT_OVER_ES)
 # (name, num_layers, stage layers [a, b), in-flight microbatches, tokens/GPU, TP, EP, trainable,
 #  measured allocated peak GiB): trainer-1m d1/a3/c1, mfu-16l a0b (rank 8, real routing), the
 #  historical 524k/CP2 PP3 32/28/33 run (balanced mock routing)
@@ -225,15 +249,16 @@ def pipeline_split(num_layers: int, pp: int, first: int | None = None,
     return [base + (1 if s < extra else 0) for s in range(pp)]
 
 
+INFLIGHT_ENV = "YETO_SAMPLE_BUFFER_MAX_INFLIGHT_BYTES"  # batch_reader.MAX_INFLIGHT_BYTES_ENV
+ENV_KEYS = ("YETO_MILES_TRAIN_EXTRA_ARGV", "PYTORCH_CUDA_ALLOC_CONF", INFLIGHT_ENV)
+
+
 def _env_settings(args) -> dict[str, str]:
-    """The island environment the launch sets (--modal-env K=V), over this process's."""
-    env = {k: v for k, v in os.environ.items()
-           if k in ("YETO_MILES_TRAIN_EXTRA_ARGV", "PYTORCH_CUDA_ALLOC_CONF")}
-    for item in getattr(args, "modal_env", None) or ():
-        key, sep, value = str(item).partition("=")
-        if sep:
-            env[key] = value
-    return env
+    """The trainer environment the launch sets (``launch.island_env_view``: this process's,
+    then --island-env, then --modal-env K=V; the later wins, as on the island)."""
+    from . import island_env_view
+
+    return island_env_view(args, ENV_KEYS)
 
 
 def _split_flags(raw: str) -> tuple[int | None, int | None]:
@@ -309,6 +334,7 @@ def memory_estimate(args, *, num_trainable: int, moe_layers: int, gpu: str | Non
     es_on = "expandable_segments:true" in env.get("PYTORCH_CUDA_ALLOC_CONF", "").replace(" ", "").lower()
     budgets = None
     warnings = []
+    verdict = VERDICT_UNKNOWN  # no budget for this GPU
     shape = (f"Kimi-K3.1 full form ({num_trainable} trainable experts/layer, {tokens_per_gpu:.0f} tokens "
              f"per GPU, TP{tp} PP{pp} ({'/'.join(map(str, split))}) EP{ep} CP{cp})")
     if visible is not None:
@@ -316,17 +342,21 @@ def memory_estimate(args, *, num_trainable: int, moe_layers: int, gpu: str | Non
                    "expandable_segments": visible - NON_TORCH_GIB - ES_SLACK_GIB - ES_MARGIN_GIB}
         no_es, with_es = budgets["no_expandable_segments"], budgets["expandable_segments"]
         where = f"stage {busiest} peaks at about {peak:.0f} GiB allocated per GPU"
+        verdict = VERDICT_OK
         if peak > with_es:
+            verdict = VERDICT_OVER_ES
             warnings.append(
                 f"{shape}: {where}, above what fits on {gpu} even with expandable segments "
                 f"({with_es:.0f} GiB); raise --context-parallel or --pipeline-parallel, rebalance the "
                 "split, lower --seq-len, or train fewer experts")
         elif peak > no_es and not es_on:
+            verdict = VERDICT_OVER_NO_ES
             warnings.append(
                 f"{shape}: {where}, above the {no_es:.0f} GiB that ran on {gpu} without expandable "
-                "segments; set PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True (--modal-env) or "
-                "shrink the stage")
+                "segments; set PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True (--island-env or "
+                "--modal-env) or shrink the stage")
         elif peak > THIN_MARGIN * (with_es if es_on else no_es):
+            verdict = VERDICT_THIN
             limit = with_es if es_on else no_es
             warnings.append(
                 f"{shape}: {where}, {limit - peak:+.0f} GiB from the {limit:.0f} GiB budget "
@@ -361,6 +391,7 @@ def memory_estimate(args, *, num_trainable: int, moe_layers: int, gpu: str | Non
         "capacity_gib": None if visible is None else rnd(visible),
         "budget_gib": None if budgets is None else {k: rnd(v) for k, v in budgets.items()},
         "expandable_segments": es_on,
+        "verdict": verdict,
         "parts_gib": {k: rnd(stages[busiest][k]) for k in ("weights", "checkpoints", "transient", "residual")},
         "assumptions": [
             "per_gpu_gib is the torch allocated peak of the busiest pipeline stage (not nvidia-smi: "
@@ -374,11 +405,182 @@ def memory_estimate(args, *, num_trainable: int, moe_layers: int, gpu: str | Non
     }
 
 
-def check_full_form(args, specs) -> dict[str, Any] | None:
-    """Selection check + memory estimate of a K3.1 ``--tuning full`` launch.
+# --- host memory of the full form (trainer-1m host memory section, measured) ---------------------
+# Host peak of a trainer node ~ HOST_FIT[0] + HOST_FIT[1] x O GiB, O the node's host optimizer state
+# (12 B x trainable parameters x --rl-optimizer-offload-fraction): fitted on c1, a3 and d1 (one node,
+# DP 1, so EDP 1), within 4.1 %. Beyond HOST_FIT_MAX_O_GIB of O the fit is extrapolated.
+HOST_FIT = (58.6, 1.918)
+HOST_FIT_MAX_O_GIB = 354.4
+# (name, O GiB, measured host peak GiB) of those runs
+HOST_FIT_POINTS = (("c1-l4-tp4cp2-ep8", 35.4, 126.5), ("a3-l4-tp8cp1-ep8", 70.9, 186.9),
+                   ("d1-l16-tp8cp1-ep8", 354.4, 738.3))
+# node 0 also reads the sample buffer ahead (YETO_SAMPLE_BUFFER_MAX_INFLIGHT_BYTES; unset: the
+# recommended 262k cap is assumed, batch_reader.RECOMMENDED_262K_INFLIGHT_BYTES) and runs the Ray head
+DEFAULT_INFLIGHT_GIB = 64.0
+# Ray head, the trainer processes and the launcher's containers: image_smoke.HOST_BASE_GIB (not imported:
+# image_smoke reaches this module back through modal_islands; a test keeps the two equal)
+NODE0_BASE_GIB = 8.0
+# the node scratch floor: what an inventory without scratch_min_free_gib gets, at least the
+# preflight's old fixed floor; a cut stage is the node's optimizer state, a release is staged twice
+SCRATCH_FLOOR_GIB = 2000.0
+SCRATCH_RELEASE_COPIES = 2
+SCRATCH_SLACK = 1.1
 
-    Prints every warning to stderr and returns the record the dry-run plan
-    carries (``kimi_k31_full``)."""
+
+def release_bytes(num_trainable: int, moe_layers: int, expert_params: int = 33_030_144) -> float:
+    """Bytes of one K3.1 policy release: the trainable experts in MXFP4 (4.25 bits a value; the
+    release carries no other trainable tensor). 128 experts x 92 layers: 206.6 GB (measured 207)."""
+    return float(num_trainable) * moe_layers * expert_params * MXFP4_BYTES
+
+
+def _inflight_gib(env: dict[str, str]) -> tuple[float, bool]:
+    """(GiB, assumed) of node 0's sample-buffer read-ahead cap; unset, 0 or unreadable: the default."""
+    from ..rl.engine.batch_reader import inflight_bytes_limit
+
+    try:
+        limit = inflight_bytes_limit(env)
+    except ValueError:
+        limit = None
+    return (DEFAULT_INFLIGHT_GIB, True) if not limit else (limit / 1024 ** 3, False)
+
+
+def host_estimate(args, *, num_trainable: int, moe_layers: int, num_nodes: int,
+                  cards_per_node: int) -> dict[str, Any]:
+    """Host memory (GiB) of every node of a K3.1 full-form trainer of ``num_nodes`` x
+    ``cards_per_node`` cards; no ``config.json`` needed (``kimi_k31.model`` constants).
+
+    Card r sits on pipeline stage r // (world / PP) (Megatron rank order tp-cp-ep-dp-pp) and holds
+    num_trainable / EP trainable experts of each MoE layer of its stage. Megatron's distributed
+    optimizer shards their fp32 master and Adam moments over the expert data-parallel group,
+    EDP = TP x CP x DP / EP ranks, and --rl-optimizer-offload-fraction F of that sits on the host:
+    O(node) = sum over its cards of MoE layers x num_trainable / EP x expert params x 12 B x F / EDP
+    (6 B with --rl-precision-aware-optimizer). Need(node) = HOST_FIT through O, node 0 plus the
+    sample-buffer read-ahead cap and NODE0_BASE_GIB. The EDP sharding is derived from
+    Megatron's distributed optimizer, not measured (every fit point ran EDP 1)."""
+    from ..rl.engine import backends
+
+    k31 = backends.module("kimi_k31_model", "miles")
+    tp = max(1, int(getattr(args, "tensor_parallel", 1) or 1))
+    pp = max(1, int(getattr(args, "pipeline_parallel", 1) or 1))
+    ep = max(1, int(getattr(args, "expert_parallel", 1) or 1))
+    cp = max(1, int(getattr(args, "context_parallel", 1) or 1))
+    nodes, cards = max(1, int(num_nodes)), max(1, int(cards_per_node))
+    world = nodes * cards
+    dp = max(1, world // (tp * pp * cp))
+    edp = max(1, tp * cp * dp // ep)
+    num_layers = moe_layers + 1  # first_k_dense_replace = 1
+    env = _env_settings(args)
+    split = pipeline_split(num_layers, pp, *_split_flags(env.get("YETO_MILES_TRAIN_EXTRA_ARGV", "")))
+    starts = [sum(split[:s]) for s in range(len(split))]
+    moe_per_stage = [sum(1 for layer in range(a, a + n) if _layer_kind(layer, num_layers) != "dense")
+                     for a, n in zip(starts, split)]
+    offload = min(1.0, max(0.0, float(getattr(args, "rl_optimizer_offload_fraction", 0.0) or 0.0)))
+    state_bytes = 6 if getattr(args, "rl_precision_aware_optimizer", False) else 12
+    gib = 1024 ** 3
+    per_stage_ranks = max(1, world // pp)
+    card_state = [moe_per_stage[min(pp - 1, r // per_stage_ranks)] * num_trainable / ep
+                  * k31.EXPERT_PARAMETERS * state_bytes / edp / gib for r in range(world)]
+    state = [sum(card_state[n * cards:(n + 1) * cards]) for n in range(nodes)]  # whole state, F = 1
+    host_o = [s * offload for s in state]
+    inflight, assumed = _inflight_gib(env)
+    fit = [HOST_FIT[0] + HOST_FIT[1] * o for o in host_o]
+    need = [f + (inflight + NODE0_BASE_GIB if n == 0 else 0.0) for n, f in enumerate(fit)]
+    busiest = max(range(nodes), key=lambda n: need[n])
+    notes, warnings = [], []
+    if edp > 1:
+        notes.append(f"derived: the optimizer state is sharded over EDP {edp} (TP{tp} x CP{cp} x DP{dp} / EP{ep}) "
+                     "as Megatron's distributed optimizer does; every measured point ran EDP 1")
+        warnings.append(
+            f"Kimi-K3.1 host memory: EDP {edp} shards the host optimizer state ({max(host_o):.0f} GiB per node "
+            "after sharding); derived from Megatron's distributed optimizer, not measured: sample "
+            "/proc/meminfo on node 0 in the first steps")
+    if max(host_o) > HOST_FIT_MAX_O_GIB:
+        notes.append(f"extrapolated: {max(host_o):.0f} GiB of host optimizer state per node is beyond the "
+                     f"largest measured point ({HOST_FIT_MAX_O_GIB:g} GiB)")
+    if assumed:
+        notes.append(f"{INFLIGHT_ENV} unset (or 0): node 0's sample-buffer read-ahead is taken as "
+                     f"{DEFAULT_INFLIGHT_GIB:g} GiB")
+    rnd = lambda v: round(v, 1)  # noqa: E731
+    return {
+        "need_gib_per_node": rnd(need[busiest]),
+        "busiest_node": busiest,
+        "nodes_gib": [rnd(v) for v in need],
+        "host_optimizer_gib_per_node": [rnd(v) for v in host_o],
+        "optimizer_state_gib_per_node": [rnd(v) for v in state],
+        "fit_gib": [rnd(v) for v in fit],
+        "node0_extra_gib": {"sample_buffer_inflight": rnd(inflight), "base": NODE0_BASE_GIB},
+        "offload_fraction": offload,
+        "edp": edp,
+        "data_parallel": dp,
+        "pipeline_split": split,
+        "derived": edp > 1,
+        "extrapolated": max(host_o) > HOST_FIT_MAX_O_GIB,
+        "basis": (f"{HOST_FIT[0]:g} + {HOST_FIT[1]:g} x O GiB (O = {state_bytes} B x trainable params on the node x "
+                  f"offload {offload:g} / EDP {edp}); node 0 + {inflight:g} GiB sample-buffer read-ahead "
+                  f"+ {NODE0_BASE_GIB:g} GiB"),
+        "notes": notes,
+        "warnings": warnings,
+    }
+
+
+def scratch_need(host: dict[str, Any], *, num_trainable: int, moe_layers: int) -> dict[str, Any]:
+    """The node scratch floor of an inventory without ``scratch_min_free_gib``: one cut
+    stage (the node's whole optimizer state, ``host["optimizer_state_gib_per_node"]``) and
+    SCRATCH_RELEASE_COPIES staged releases (:func:`release_bytes`) with SCRATCH_SLACK, at least
+    SCRATCH_FLOOR_GIB."""
+    release = release_bytes(num_trainable, moe_layers) / 1024 ** 3
+    cut = max(host["optimizer_state_gib_per_node"])
+    derived = cut + SCRATCH_RELEASE_COPIES * release * SCRATCH_SLACK
+    need = max(SCRATCH_FLOOR_GIB, derived)
+    return {"need_gib": round(need, 1), "release_gib": round(release, 1), "cut_stage_gib": round(cut, 1),
+            "basis": (f"max({SCRATCH_FLOOR_GIB:g}, one cut stage {cut:.0f} GiB + {SCRATCH_RELEASE_COPIES} "
+                      f"releases x {release:.0f} GiB x {SCRATCH_SLACK:g} = {derived:.0f}) GiB "
+                      f"({num_trainable} trainable experts x {moe_layers} MoE layers)")}
+
+
+def host_estimate_for_launch(args, spec) -> dict[str, Any] | None:
+    """:func:`host_estimate` of the trainer island ``spec`` of a K3.1 full-form launch (a valid
+    ``slot_order`` ``--rl-expert-selection``), else None (an invalid selection: the launch
+    checks refuse it with their own message)."""
+    if getattr(args, "rl_model_recipe", None) != "kimi_k31" or getattr(args, "tuning", None) != "full":
+        return None
+    try:
+        summary = check_expert_selection(args)
+    except ValueError:
+        return None
+    if summary is None:
+        return None
+    return host_estimate(args, num_trainable=summary["num_trainable"], moe_layers=summary["moe_layers"],
+                         num_nodes=int(getattr(spec, "num_nodes", 1) or 1),
+                         cards_per_node=int(getattr(spec, "gpus_per_node", 1) or 1))
+
+
+def _refusal(estimate: dict[str, Any], gpu: str | None) -> str:
+    """The text of a refused busiest stage: its estimate, the budget, what to change."""
+    budget = estimate["budget_gib"] or {}
+    stage = estimate["busiest_stage"]
+    if estimate["verdict"] == VERDICT_OVER_ES:
+        what = (f"above the {budget['expandable_segments']:g} GiB budget of {gpu} even with expandable "
+                "segments; raise --context-parallel or --pipeline-parallel, rebalance the split "
+                "(--decoder-first/last-pipeline-num-layers in YETO_MILES_TRAIN_EXTRA_ARGV), lower --seq-len "
+                "or --rl-max-tokens-per-gpu, or train fewer experts")
+    else:
+        what = (f"above the {budget['no_expandable_segments']:g} GiB that ran on {gpu} without expandable "
+                f"segments (with them: {budget['expandable_segments']:g} GiB); set "
+                "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True (--island-env or --modal-env) or shrink "
+                "the stage")
+    return (f"Kimi-K3.1 full form: stage {stage} of {'/'.join(map(str, estimate['pipeline_split']))} "
+            f"layers peaks at about {estimate['per_gpu_gib']:g} GiB allocated per GPU, {what}")
+
+
+def check_full_form(args, specs) -> dict[str, Any] | None:
+    """Selection check + memory estimates of a K3.1 ``--tuning full`` launch.
+
+    Refuses (``PreflightError``) a busiest stage over the GPU budget under
+    ``--preflight-memory error`` (the default; ``warn``: a warning, ``off``: not checked), prints
+    every other warning to stderr and returns the record the dry-run plan carries
+    (``kimi_k31_full``; ``memory.host_need_gib_per_node`` is the host floor ``yeto preflight
+    --plan`` reads)."""
     import sys
 
     if getattr(args, "rl_model_recipe", None) != "kimi_k31" or getattr(args, "tuning", None) != "full":
@@ -386,9 +588,30 @@ def check_full_form(args, specs) -> dict[str, Any] | None:
     summary = check_expert_selection(args)
     if summary is None:
         return None
+    from ..launch_preflight import PreflightError, memory_config
+
+    mode, _margin = memory_config(args)
     gpu = specs[0].gpu if specs else None
     estimate = memory_estimate(args, num_trainable=summary["num_trainable"],
                                moe_layers=summary["moe_layers"], gpu=gpu)
+    if estimate["verdict"] in VERDICTS_REFUSED and mode != "off":
+        text = _refusal(estimate, gpu)
+        if mode == "error":
+            raise PreflightError(f"[preflight] STOP: {text}\n[preflight]   no cloud resource was created; "
+                                 "switch: --preflight-memory {error,warn,off}")
+        estimate["warnings"] = [w for w in estimate["warnings"] if not w.startswith("Kimi-K3.1 full form (")]
+        estimate["warnings"].insert(0, f"{text} (--preflight-memory warn: continuing anyway)")
+    elif mode == "off":
+        estimate["warnings"] = [w for w in estimate["warnings"] if not w.startswith("Kimi-K3.1 full form (")]
+    host_warnings: list[str] = []
+    if specs:
+        host = host_estimate(args, num_trainable=summary["num_trainable"], moe_layers=summary["moe_layers"],
+                             num_nodes=int(getattr(specs[0], "num_nodes", 1) or 1),
+                             cards_per_node=int(getattr(specs[0], "gpus_per_node", 1) or 1))
+        scratch = scratch_need(host, num_trainable=summary["num_trainable"], moe_layers=summary["moe_layers"])
+        estimate.update(host_need_gib_per_node=host["need_gib_per_node"], host=host,
+                        scratch_need_gib=scratch["need_gib"], scratch=scratch)
+        host_warnings = host["warnings"]
     from ..cost.guard import K31_FULL_LOAD_GRACE_MINUTES, default_load_grace_minutes
 
     given = getattr(args, "load_grace_minutes", None)
@@ -401,9 +624,10 @@ def check_full_form(args, specs) -> dict[str, Any] | None:
             f"(default for this recipe {K31_FULL_LOAD_GRACE_MINUTES:g})")
     record = {"expert_selection": summary, "memory": estimate,
               "cost_guard": {"load_grace_minutes": grace, "warnings": load_warnings}}
-    for message in (*summary["warnings"], *estimate["warnings"], *load_warnings):
+    for message in (*summary["warnings"], *estimate["warnings"], *host_warnings, *load_warnings):
         print(f"[launcher] warning: {message}", file=sys.stderr)
     return record
 
 
-__all__ = ["check_expert_selection", "check_full_form", "memory_estimate"]
+__all__ = ["check_expert_selection", "check_full_form", "host_estimate", "host_estimate_for_launch",
+           "memory_estimate", "release_bytes", "scratch_need"]
