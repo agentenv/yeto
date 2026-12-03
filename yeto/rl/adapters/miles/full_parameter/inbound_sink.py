@@ -43,6 +43,9 @@ class _MilesInboundTransaction:
     descriptors: list[object] = field(default_factory=list)
     refs: list[object | None] = field(default_factory=list)
     finished: bool = False
+    # The put of this fragment's typed chunks (on its owner node with
+    # owner-node sync, else the driver's put).
+    put: object | None = None
 
 
 def _chunk_put(ray_module):
@@ -92,6 +95,15 @@ class MilesRayInboundChunkSink:
         self._put = _chunk_put(self.ray)
         self._lock = threading.Lock()
 
+    def _fragment_put(self, topology: object):
+        """Where the typed chunks of a fragment owned by ``topology`` are
+        stored: its owner node with owner-node sync (``owner_nodes``), else
+        the driver's object store."""
+        owners = getattr(self.sink, "owner_nodes", None)
+        if owners is None:
+            return self._put
+        return _chunk_put(owners.ray_for(topology, self.sink.ray_module))
+
     @staticmethod
     def _fragment_row(reference_cut: object, fragment_id: int) -> tuple[object, object]:
         matches = [
@@ -137,6 +149,7 @@ class MilesRayInboundChunkSink:
         transaction.expected_payload_bytes = payload_bytes
         transaction.shard = shard
         transaction.reference_descriptor = descriptor
+        transaction.put = self._fragment_put(shard.topology)
         transaction.wire_hasher = hashlib.sha256()
         transaction.fragment_hasher = _fragment_hasher(
             fragment_id,
@@ -299,7 +312,7 @@ class MilesRayInboundChunkSink:
                 plan_hash=transaction.shard.plan_hash,
             ),
         )
-        reference = self._put(value)
+        reference = (transaction.put or self._put)(value)
         if reference is None:
             raise RuntimeError("Ray returned no typed inbound chunk reference")
         transaction.descriptors.append(descriptor)

@@ -15,6 +15,7 @@ import asyncio
 from typing import Any
 
 from yeto.rl.adapters.miles.full_parameter.inbound_sink import MilesRayInboundChunkSink
+from yeto.rl.adapters.miles.full_parameter.owner_nodes import OwnerNodes, discover_owner_nodes
 from yeto.rl.adapters.miles.full_parameter.peer_recovery import PeerRecoveryOptions  # noqa: F401 - re-export
 from yeto.rl.adapters.miles.full_parameter.rank_stats import report_rank_stats
 from yeto.rl.adapters.miles.models.chunked_full_parameter import (
@@ -75,7 +76,19 @@ class MilesFullParameterRoleStream(FullParameterRoleStream):
 
     stored_fragment_type = StoredAuthoritativeFragment
 
+    # Owner-node sync (owner_nodes module): the owner node of every fragment
+    # on a multi-node island, None on the driver path.
+    owner_nodes: OwnerNodes | None = None
+
     async def _initialize_adapter(self, group) -> tuple[MilesChunkedFullParameterAdapter, ReferencedPolicyCut]:
+        adapter, initial = await self._initialize_miles_adapter(group)
+        owners = tuple(plan.topology for plan in getattr(adapter, "plans", ()))
+        self.owner_nodes = None if not owners else await discover_owner_nodes(
+            group, owners, ray_module=self.ray_module,
+            label=f"{self.config.role} learner {self.config.learner_id}")
+        return adapter, initial
+
+    async def _initialize_miles_adapter(self, group) -> tuple[MilesChunkedFullParameterAdapter, ReferencedPolicyCut]:
         return await MilesChunkedFullParameterAdapter.initialize(
             group,
             policy_version=0,
@@ -97,7 +110,21 @@ class MilesFullParameterRoleStream(FullParameterRoleStream):
         )
 
     def _inbound_chunk_sink(self, sink) -> MilesRayInboundChunkSink:
+        sink.owner_nodes = self.owner_nodes
         return MilesRayInboundChunkSink(sink)
+
+    def _owner_encoded_push(self, candidate: RoleSubmissionCandidate, timings: dict[str, float]) -> Any:
+        owners = self.owner_nodes
+        client = self.client
+        if (owners is None or self.error_feedback is not None
+                or not callable(getattr(client, "push_codec", None))
+                or not getattr(client, "push_codec_deterministic", False)):
+            return None
+        fragment_id = candidate.permit.fragment_id
+        return self.adapter.encode_delta_on_owner(
+            candidate.anchor, candidate.submission_cut, fragment_id,
+            codec=client.push_codec(fragment_id), owner_nodes=owners, timings=timings,
+            local_descriptor=candidate.local_descriptor)
 
     def _session_contract_hash(self, layout_hash: str) -> bytes:
         return role_stream_session_contract_hash(layout_hash, self.config)
@@ -131,7 +158,9 @@ class MilesFullParameterRoleStream(FullParameterRoleStream):
         # names the checked fragments (Miles transport feature verified_apply).
         if not verified_apply_supported(group):
             return None
-        return StoredFragmentVerifier(ray_module=self.ray_module)
+        verifier = StoredFragmentVerifier(ray_module=self.ray_module)
+        verifier.owner_nodes = self.owner_nodes
+        return verifier
 
     async def _optimizer_states(self) -> tuple[Any, ...]:
         return tuple(await self.group.full_parameter_optimizer_states(**self._proof_kwargs()))
