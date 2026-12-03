@@ -91,11 +91,12 @@ def test_a_split_set_in_the_miles_argv_stays_a_warning_naming_why(monkeypatch, c
 # -- F6: the syncer's host memory
 
 def _syncer_args(memory: float, *, model: str = "Qwen/Qwen3-0.6B", **extra):
-    return SimpleNamespace(tuning="full", rl_sync_preset="full-parameter", rl_single_island_no_sync=False,
-                           rl_sample_role="trainer", rl_model_recipe="generic", model=model, fragments=4,
-                           syncer_memory=memory, syncer_shards=None, preflight_memory=None,
-                           preflight_memory_margin=None, training_mode="rl", seq_len=2048,
-                           rollout_max_response_len=1024, gpu="ssh:2x1xa10g", pipeline_parallel=2, **extra)
+    return SimpleNamespace(**{"tuning": "full", "rl_sync_preset": "full-parameter", "rl_single_island_no_sync": False,
+                              "rl_sample_role": "trainer", "rl_model_recipe": "generic", "model": model,
+                              "fragments": 4, "syncer_memory": memory, "syncer_shards": None,
+                              "preflight_memory": None, "preflight_memory_margin": None, "training_mode": "rl",
+                              "seq_len": 2048, "rollout_max_response_len": 1024, "gpu": "ssh:2x1xa10g",
+                              "pipeline_parallel": 2, **extra})
 
 
 def _big(me):
@@ -143,3 +144,33 @@ def test_a_model_unknown_offline_is_not_checked(monkeypatch):
 
     monkeypatch.setattr(me, "_resolve", lambda model: (None, model, "none", None))
     assert diloco_preflight.syncer_memory(_syncer_args(16, model="org/unknown"), [], num_learners=1) is None
+
+
+# Qwen/Qwen3-4B config.json, the fields that shape parameters
+QWEN3_4B = {"architectures": ["Qwen3ForCausalLM"], "attention_bias": False, "head_dim": 128, "hidden_size": 2560,
+            "intermediate_size": 9728, "model_type": "qwen3", "num_attention_heads": 32, "num_hidden_layers": 36,
+            "num_key_value_heads": 8, "tie_word_embeddings": True, "vocab_size": 151936}
+
+
+def test_the_two_island_fleet_example_sizes_its_syncer(monkeypatch):
+    """examples/fleet/run.two-islands.json (Qwen3-4B, two islands): its --syncer-memory holds
+    the syncer's estimate without a warning; the 32 GB default would not."""
+    import json
+    from pathlib import Path
+
+    from yeto import memory_estimate as me
+
+    doc = json.loads((Path(__file__).resolve().parents[1] / "examples/fleet/run.two-islands.json").read_text())
+    argv = doc["fleet"]["trainer_argv"]
+    memory = float(argv[argv.index("--syncer-memory") + 1])
+    arch = me.arch_from_hf_config(QWEN3_4B)
+    monkeypatch.setattr(me, "_resolve", lambda model: (arch, model, "test", QWEN3_4B))
+    specs = parse_gpu_spec("modal:1x2xh100")
+    learners = len(doc["islands"])
+    out = io.StringIO()
+    record = diloco_preflight.syncer_memory(_syncer_args(memory, model="Qwen/Qwen3-4B", gpu="modal:1x2xh100"),
+                                            specs, num_learners=learners, out=out)
+    assert record["verdict"] == "ok" and out.getvalue() == ""
+    default = diloco_preflight.syncer_memory(_syncer_args(32, model="Qwen/Qwen3-4B", gpu="modal:1x2xh100"),
+                                             specs, num_learners=learners, out=io.StringIO())
+    assert default["verdict"] == "refuse" and default["min_syncer_memory_gb"] <= memory

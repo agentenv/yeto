@@ -1864,6 +1864,42 @@ def test_the_end_waits_for_a_call_in_flight_before_its_final_heartbeat_and_relea
         assert leases[-1]["released"] is True and StoreLock.holder_of(directory, fleet_syncer.SERVICE_LOCK) is None
 
 
+def test_a_heartbeat_of_the_beat_thread_past_its_stop_check_never_lands_after_the_final(tmp_path):
+    """M-a: the beat thread past its loop's stop check but not yet in its heartbeat call when the
+    service stops, and still there when the end's wait for it runs out (call_s 0.05 s): the end
+    writes the final heartbeat, and the beat thread's heartbeat (admitted only until the stop) is
+    never written after it. Event-driven: the beat thread is held there until the end is done."""
+    import threading
+
+    from yeto.launch.pool.store_lock import StoreLock
+
+    directory = DirectoryObjectStore(tmp_path / "store")
+    gated = GateStore(directory, "never-matches")
+    lock = StoreLock.acquire(gated, fleet_syncer.SERVICE_LOCK, holder="h", ttl_s=60)
+    beat_ = fs.Heartbeat(gated, "h", "kid", lock=lock, generation=lock.token, every_s=0.01, call_s=0.05,
+                         log=lambda m: None)
+    beat_.set(fleet_syncer.SERVICE_RUNNING)
+    entered, go = threading.Event(), threading.Event()
+    real_beat = beat_.beat
+
+    def beat(*args, **kwargs):
+        if threading.current_thread().name == "syncer-service-beat" and not go.is_set():
+            entered.set()
+            go.wait(10)
+        return real_beat(*args, **kwargs)
+
+    beat_.beat = beat
+    beat_._thread.start()
+    assert entered.wait(10)  # past the stop check, before its heartbeat call
+    beat_.stop()
+    beat_.finish(fleet_syncer.SERVICE_FINISHED, None, release=True)  # its wait for the beat thread runs out
+    assert beat_._thread.is_alive()
+    go.set()  # the held heartbeat goes on only now, after the final one
+    beat_._thread.join(15)
+    status = [d for k, d in gated.writes if "island_syncer_service" in k]
+    assert status[-1]["state"] == "finished"  # never a late "running" over it
+
+
 def test_the_end_waits_for_a_beat_thread_that_is_about_to_renew(tmp_path):
     """M-a: the beat thread past its wait but not yet in its store call (the lease read before
     the renewal) is joined first: its renewal lands before the release, never after it."""
