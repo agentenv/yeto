@@ -47,8 +47,13 @@ def breaker_event(name: str, *, state: str, value: float | None, limit: float | 
                   scope: Mapping[str, Any] | None = None, count: int = 1, detail: str = "",
                   legacy_event: str | None = None, config_source: str | None = None,
                   stop_reason: str | None = None, run: str | None = None, unit: str | None = None,
-                  now: float | None = None, registry: Registry | None = None) -> dict[str, Any]:
-    """One ``rl_breaker`` record (design 8.1); layer, kind, unit, direction from the registry."""
+                  now: float | None = None, registry: Registry | None = None,
+                  extra: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """One ``rl_breaker`` record (design 8.1); layer, kind, unit, direction from the registry.
+
+    ``extra``: site-specific fields added as they are (a trip reported after the fact says
+    which round it happened in, ``rollout_id``, and when, ``first_unix`` / ``last_unix``);
+    a key of the record itself is refused (a ``ValueError``)."""
     if state not in STATES:
         raise ValueError(f"breaker event state {state!r} is not one of {STATES}")
     spec = _spec(name, registry)
@@ -66,7 +71,16 @@ def breaker_event(name: str, *, state: str, value: float | None, limit: float | 
                              ("config_source", config_source), ("stop_reason", stop_reason), ("run", run)):
         if field_value:
             event[key] = field_value
+    for key, field_value in (extra or {}).items():
+        if key in event or key in _CORE_KEYS:
+            raise ValueError(f"breaker event extra field {key!r} is one of the record's own fields")
+        event[key] = field_value
     return event
+
+
+_CORE_KEYS = frozenset(("event", "schema", "name", "layer", "kind", "state", "action", "value", "limit", "unit",
+                        "direction", "scope", "count", "time_unix", "detail", "legacy_event", "config_source",
+                        "stop_reason", "run"))
 
 
 def _unit(spec: Breaker) -> str:
