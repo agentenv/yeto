@@ -545,6 +545,9 @@ def _run_compose_build(planner: str, planner_file: Path, compose_path: Path, pro
                 f"{compose_path}: `aenv compose build` timed out after {BUILD_TIMEOUT_S:.0f} s") from None
         if result.returncode != 0:
             tail = sanitize_stderr((result.stderr or "") + "\n" + (result.stdout or ""))
+            if "unexpected argument" in tail:  # usage error: the CLI, not the task
+                raise ComposeInfraError(
+                    f"{binary} predates `compose build --project-directory/-p`, install aenv >= 0.2.6: {tail}")
             raise ComposeInfraError(
                 f"{compose_path}: `aenv compose build` failed ({result.returncode}) for services "
                 f"{', '.join(sorted(wanted))}; reproduce with `aenv compose build -f {compose_path}`: "

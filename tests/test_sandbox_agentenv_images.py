@@ -222,6 +222,17 @@ def test_paper_shipped_image_tar_is_an_archive(tmp_path):
     assert target.archive.sha256 == "6" * 64 and target.archive.images == (PAPER_TARGET,)
 
 
+def test_paper_split_image_tar_is_an_archive(tmp_path):
+    task = task_paper(tmp_path)
+    target = tmp_path / "papers" / "environment" / PAPER_TARGET.replace(":", "_")
+    for index in (1, 0):
+        _write(target / f"image.tar.part-0{index}", b"tar")
+    needs, findings = ai.discover(task, repo_root=tmp_path / "papers")
+    need = _by_key(needs)["environment", "target"]
+    assert findings == [] and need.kind == ARCHIVE and need.archive.sha256 == "6" * 64
+    assert [Path(p).name for p in need.archive.parts] == ["image.tar.part-00", "image.tar.part-01"]
+
+
 def test_arvo_single_prepublished_image(tmp_path):
     needs, findings = ai.discover(task_arvo(tmp_path))
     assert findings == []

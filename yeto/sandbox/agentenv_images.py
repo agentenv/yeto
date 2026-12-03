@@ -278,8 +278,9 @@ def read_image_manifest(directory: Path) -> tuple[ArchiveSpec | None, dict[str, 
         name = fields["name:tag"]
         archive = directory / SINGLE_ARCHIVE
         listed = _listed_sums(directory.parent / ARCHIVE_SUMS).get(f"{directory.name}/{SINGLE_ARCHIVE}")
-        if archive.is_file() and listed:
-            return ArchiveSpec(parts=(archive,), sha256=listed, images=(name,)), {}
+        parts = [archive] if archive.is_file() else _parts_of(directory, SINGLE_ARCHIVE)
+        if parts and listed:
+            return ArchiveSpec(parts=tuple(parts), sha256=listed, images=(name,)), {}
         registry = fields.get("registry", "").split()[0] if fields.get("registry") else ""
         if registry and registry.lower() != "none":
             digest = _bare_sha(fields.get("registry digest"))
