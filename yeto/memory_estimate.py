@@ -82,6 +82,7 @@ import os
 import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 GIB = float(1 << 30)
@@ -761,7 +762,12 @@ def host_estimate_for_launch(args, spec) -> dict[str, Any] | None:
       selection): ``yeto.launch.k31_checks.host_estimate``, from the model's constants (no
       ``config.json``): ``{"k31": <that record>, "need_gib": its busiest node}``;
     * any other: :func:`host_state_gib_per_card` x the island's cards per node plus
-      ``image_smoke.HOST_BASE_GIB``: ``{"per_card_gib", "basis", "cards", "need_gib"}``."""
+      ``image_smoke.HOST_BASE_GIB``: ``{"per_card_gib", "basis", "cards", "need_gib"}``. A synced
+      full-parameter island (``k31_checks.synced_full_parameter_island``) also counts what the
+      sync holds on the host, per node as the Kimi-K3.1 check does (:func:`generic_synced_terms`):
+      ``"synced"`` (``k31_checks._synced_terms``' record), ``"nodes_gib"`` and ``"busiest_node"``;
+      ``need_gib`` is then the busiest node's (node 0: the anchors of the driver path, the
+      chunks it forwards on the owner path; rehearsal 6.7 F5, a 16 GiB node 0 OOM-killed)."""
     if getattr(args, "training_mode", "sft") != "rl":
         return None
     from .launch.k31_checks import host_estimate_for_launch as k31_host_estimate
@@ -776,10 +782,44 @@ def host_estimate_for_launch(args, spec) -> dict[str, Any] | None:
         return None
     from .launch.image_smoke import HOST_BASE_GIB
 
-    per_card, basis = host_state_gib_per_card(request_from_args(args, spec, arch, cfg))
+    req = request_from_args(args, spec, arch, cfg)
+    per_card, basis = host_state_gib_per_card(req)
     cards = int(spec.gpus_per_node)
-    return {"per_card_gib": per_card, "basis": basis, "cards": cards,
-            "need_gib": round(per_card * cards + HOST_BASE_GIB, 1)}
+    base = per_card * cards + HOST_BASE_GIB
+    rec: dict[str, Any] = {"per_card_gib": per_card, "basis": basis, "cards": cards, "need_gib": round(base, 1)}
+    synced = generic_synced_terms(args, spec, req)
+    if synced is not None:
+        extra = [a + b for a, b in zip(synced["anchor_gib_per_node"], synced["inflight_broadcast_gib_per_node"])]
+        nodes = [base + e for e in extra]
+        busiest = max(range(len(nodes)), key=lambda n: nodes[n])
+        rec.update(synced=synced, nodes_gib=[round(v, 1) for v in nodes], busiest_node=busiest,
+                   need_gib=round(nodes[busiest], 1))
+    return rec
+
+
+def generic_synced_terms(args, spec, req: "MemoryRequest") -> dict[str, Any] | None:
+    """What the full-parameter sync holds on the hosts of a synced island of a generic model
+    (``k31_checks._synced_terms``: FP32 anchors and in-flight broadcasts, placed by
+    ``YETO_FULL_PARAMETER_OWNER_NODE_SYNC``), or None for any other island. The trainable
+    parameters (all of the model, or the selection's) are owned by the nodes of one model
+    replica (TP x PP x CP cards), evenly; a broadcast fragment is at most
+    ``--rl-sync-fragment-max-bytes`` and at most the anchors over ``--fragments``."""
+    from .launch import k31_checks as kc
+
+    if not kc.synced_full_parameter_island(args):
+        return None
+    nodes = max(1, int(getattr(spec, "num_nodes", 1) or 1))
+    cards = max(1, int(getattr(spec, "gpus_per_node", 1) or 1))
+    replica_nodes = max(1, min(nodes, -(-max(1, req.tp * req.pp * req.cp) // cards)))
+    total = float(req.trainable_params if req.trainable_params is not None else req.arch.params)
+    owned = [total / replica_nodes if n < replica_nodes else 0.0 for n in range(nodes)]
+    fragments = max(1, int(getattr(args, "fragments", None) or 1))
+    max_bytes = int(getattr(args, "rl_sync_fragment_max_bytes", None) or kc.SYNCED_DEFAULT_FRAGMENT_BYTES)
+    fragment = max(1, min(max_bytes, int(total * kc.SYNCED_ANCHOR_BYTES / fragments)))
+    view = SimpleNamespace(rl_sync_fragment_pipeline=getattr(args, "rl_sync_fragment_pipeline", None),
+                           rl_sync_fragment_max_bytes=fragment)
+    env = kc._env_settings(args)  # noqa: SLF001 - the K3.1 check's own reading of the island env
+    return kc._synced_terms(view, owned, placement=kc.synced_anchor_placement(env), env=env)  # noqa: SLF001
 
 
 SAMPLER = "sampler"
