@@ -747,3 +747,25 @@ def test_dashboard_reads_the_run_up_tape_next_to_its_state(make_run, monkeypatch
     paths = cli._paths(args)
     assert str(run.state_path.parent / "events.jsonl") in paths
     assert not any("elsewhere" in x for x in paths)
+
+
+def _plan_with(gpu, gpu_mem_gib, limit_gib, fits, peak=117.664, calibrated=False):
+    return {"island_requests": [{"learner_id": 0, "total_gpus": 1, "memory_estimate": {
+        "estimated": True, "calibrated": calibrated, "fits": fits, "gpu": gpu, "gpu_mem_gib": gpu_mem_gib,
+        "limit_gib": limit_gib, "margin": 0.9, "peak_gib": peak, "learner_id": 0}}]}
+
+
+def test_run_up_names_a_trainer_that_does_not_fit_its_gpu():
+    """Qwen3-4B (generic recipe, not calibrated) on 1 x H100: 117.7 GiB > 71.6; the launch dry
+    run only warned into preflight.log and run up said "preflight ok" (k31 rehearsal 10.2)."""
+    from yeto.rl.up import plan_memory_warnings
+
+    (line,) = plan_memory_warnings(_plan_with("H100", 79.6, 71.64, False))
+    assert "island 0 (H100 x 1): estimated GPU memory peak 117.7 GiB > limit 71.6 GiB" in line
+    assert "not calibrated" in line and "out of memory" in line
+    assert plan_memory_warnings(_plan_with("H200", 139.8, 125.82, True)) == []  # 1 x H200 fits
+    assert plan_memory_warnings(None) == [] and plan_memory_warnings({"island_requests": [{}]}) == []
+    # the Kimi-K3.1 full form has its own check (k31_checks): not repeated here
+    k31 = _plan_with("B300", 268.0, 241.0, False)
+    k31["island_requests"][0]["memory_estimate"]["estimated_by"] = "k31_checks"
+    assert plan_memory_warnings(k31) == []
