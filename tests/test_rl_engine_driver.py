@@ -1154,3 +1154,15 @@ def test_a_dispenser_that_ends_before_the_first_round_still_ends_normally(tmp_pa
     _driver(engine, LocalOnlySync(5), tmp_path).run()
     end = [e for e in _events(tmp_path / "events.jsonl") if e["event"] == "rl_run_end"][0]
     assert (end["reason"], end["source"], end["rollout_id"]) == ("data_ended", "dispense_ended", 0)
+@pytest.mark.parametrize("resumed, trained", [(6, 18), (24, 0), (30, 0)])
+def test_a_resumed_account_ends_at_total_steps(tmp_path, resumed, trained):
+    """--rl-round-cuts off, relaunched at vK: the run ends at rollout total (24), not K + 24;
+    K >= total ends at once with rl_run_end (reason total_steps)."""
+    sync = LocalOnlySync(24)
+    sync.resume_at(resumed)
+    _driver(_engine(), sync, tmp_path).run()
+    events = _events(tmp_path / "events.jsonl")
+    rounds = [e for e in events if e["event"] == "rl_local_round"]
+    assert len(rounds) == trained
+    (end,) = [e for e in events if e["event"] == "rl_run_end"]
+    assert (end["reason"], end["rollout_id"], end["num_rollout"]) == ("total_steps", max(24, resumed), 24)

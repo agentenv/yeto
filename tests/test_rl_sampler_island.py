@@ -329,7 +329,7 @@ def test_a_single_trainer_relaunched_without_a_cut_continues_above_the_store(tmp
     releases = PolicyReleaseStore(CheckpointStore(tmp_path), keep=4)
     releases.release(1, "h1", _write_weights)
     releases.release(2, "h2", _write_weights)
-    sync = LocalOnlySync(1)
+    sync = LocalOnlySync(3)  # --total-steps 3: the round left after v2 is round 2
     driver = SimpleNamespace(
         publisher=SimpleNamespace(publish=lambda s: None), sync=sync, _max_policy_age=lambda: 1,
         emit=lambda event, **fields: None,
@@ -342,7 +342,7 @@ def test_a_single_trainer_relaunched_without_a_cut_continues_above_the_store(tmp
         runner=SimpleNamespace(run=lambda value: value))
     br._ACTIVE.pop(br.TRAINER, None)
     start = sync.start(driver)
-    assert start.rollout_id == 2 and sync._end() == 3
+    assert start.rollout_id == 2 and sync._end() == 3 and not start.finished
     wired.publish(start.state)
     wired.publish(_State(3, "h3"))
     assert [(r.version, r.policy_hash) for r in releases.records()] == [(2, "h2"), (3, "h3")]

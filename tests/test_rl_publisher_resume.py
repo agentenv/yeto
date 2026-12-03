@@ -134,17 +134,25 @@ def test_a_window_wider_than_the_account_stops_at_zero():
     assert resumed.window() == {0: "h0", 1: "h1"} and resumed.known_versions() == (0, 1, 2)
 
 
-def test_local_only_sync_runs_its_rounds_from_the_resumed_version():
+def test_local_only_sync_trains_the_rounds_left_of_total_steps_from_the_resumed_version():
+    """--total-steps counts the run's rounds: a relaunch that continues at vK trains rounds
+    K .. total-1 (k31 rehearsal 6.4: total 24, resumed at v6, ran on to v30)."""
     driver = SimpleNamespace(
         export_local_resident=lambda *, policy_version: SimpleNamespace(policy_version=policy_version))
-    sync = LocalOnlySync(2)
-    sync.resume_at(3)
+    sync = LocalOnlySync(24)
+    sync.resume_at(6)
     start = sync.start(driver)
-    assert (start.rollout_id, start.state.policy_version, start.finished) == (3, 3, False)
-    # the round budget counts the rounds of this process: 3 and 4, the last one final
-    assert sync._end() == 5
-    assert not sync.is_final_round(driver, rollout_id=3)
-    assert sync.is_final_round(driver, rollout_id=4)
+    assert (start.rollout_id, start.state.policy_version, start.finished) == (6, 6, False)
+    assert sync._end() == 24
+    assert not sync.is_final_round(driver, rollout_id=22)
+    assert sync.is_final_round(driver, rollout_id=23)
+    # resumed at or above the total: nothing left to train, the run ends at once
+    done = LocalOnlySync(24)
+    done.resume_at(24)
+    assert done.start(driver).finished is True
+    over = LocalOnlySync(24)
+    over.resume_at(30)
+    assert over.start(driver).finished is True
     fresh = LocalOnlySync(2)
     assert (fresh.start(driver).rollout_id, fresh._end()) == (0, 2)
 

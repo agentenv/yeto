@@ -190,6 +190,9 @@ def _launch(tmp_path, name, samplers, *, age, every, rounds=64, state_dir=None,
     checkpoint.buffer_resume = reader.reset
     releases = PolicyReleaseStore(store, keep=keep)
     resumed = si._resume_single_trainer(driver, releases, init_release=init_release)
+    # ``rounds``: the rounds this launch runs past the version account it continues
+    # (--total-steps counts the run's rounds, LocalOnlySync._end)
+    driver.sync.num_rollout += driver.sync.resumed_at
     # k31/resume-pruned-release-groups: wire_policy_releases hands the publisher the
     # driver's published policies for the release records (absent on main)
     published_of = getattr(si, "_published_of", None)

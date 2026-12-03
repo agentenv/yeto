@@ -3125,8 +3125,7 @@ class IslandDriver:
         if data_end is not None:
             fields.update(reason="data_ended", source=data_end_kind(data_end))
         elif isinstance(num_rollout, int) and not isinstance(num_rollout, bool):
-            end = num_rollout + int(getattr(self.sync, "resumed_at", 0) or 0)
-            fields.update(reason="total_steps" if rollout_id >= end else
+            fields.update(reason="total_steps" if rollout_id >= num_rollout else
                           "stop_after_rounds" if getattr(self.sync, "stop_after", None) is not None else "stopped",
                           num_rollout=num_rollout)
         else:

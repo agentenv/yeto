@@ -166,7 +166,8 @@ def _counts_from_zero(rounds):
 
     class CountsFromZero(LocalOnlySync):
         def continue_version_account_at(self, driver, rollout_id):
-            self.resumed_at = int(rollout_id)  # this process still runs ``rounds`` rounds
+            self.resumed_at = int(rollout_id)
+            self.num_rollout += int(rollout_id)  # this process still runs ``rounds`` rounds (FullParameterSync)
             return SyncStart(_local_state(driver, int(rollout_id)), int(rollout_id))
 
     return CountsFromZero(rounds)

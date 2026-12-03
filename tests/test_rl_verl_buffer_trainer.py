@@ -297,6 +297,9 @@ def _trainer(tmp_path, store_dir, actor, *, rounds, required, base, buffer=None,
         capabilities=verl_capabilities("sha256:" + "0" * 64, fully_async_limit=1),
         algorithm=TOLERANT, sync=LocalOnlySync(rounds), events=tape, profile=profile)
     publisher.bind(driver)  # as trainer.run_fully_async_island does for a buffer trainer
+    # ``rounds``: the rounds this launch runs past the version account it continues
+    # (--total-steps counts the run's rounds, LocalOnlySync._end)
+    driver.sync.num_rollout += driver.sync.resumed_at
     driver.round_phases = True  # as trainer.run_fully_async_island does
     return driver, island, publisher
 

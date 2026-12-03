@@ -203,8 +203,9 @@ class LocalOnlySync(RoundCutHooks):
         """Continue the version account at ``version`` K instead
         of at 0, for a buffer trainer that found releases up to vK in its store
         (``merged_release.ResumedReleases``): its first publication is vK, its rounds
-        are K, K+1, ..., and ``num_rollout`` stays the rounds *this process* runs,
-        counted from K.
+        are K, K+1, ..., up to ``num_rollout`` (``--total-steps``, the run's rounds,
+        not this process's): the process trains the ``num_rollout - K`` rounds left
+        and ends at once when ``K >= num_rollout``, as a round-cut resume does.
 
         Refused when the round cuts are wired first. Wired before them (a buffer
         trainer binds its publisher first), a round cut behind ``version`` continues
@@ -244,14 +245,14 @@ class LocalOnlySync(RoundCutHooks):
         return None if cursor is None else dict(cursor)
 
     def _end(self) -> int:
-        end = self.num_rollout if self.stop_after is None else min(self.num_rollout, int(self.stop_after))
-        return end + self.resumed_at  # the rounds of this process, counted from the start version
+        # the run's rounds (rollout ids are the version account's, also after resume_at)
+        return self.num_rollout if self.stop_after is None else min(self.num_rollout, int(self.stop_after))
 
     def _cut_final(self, rollout_id: int) -> bool:
         return rollout_id >= self._end()
 
     def is_final_round(self, driver, *, rollout_id: int) -> bool:
-        return rollout_id + 1 >= self.num_rollout + self.resumed_at
+        return rollout_id + 1 >= self.num_rollout
 
     def boundary(self, driver, *, rollout_id, stats) -> SyncBoundary:
         check = getattr(self.round_cuts, "check_first_round", None)
