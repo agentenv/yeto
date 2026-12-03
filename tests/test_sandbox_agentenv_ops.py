@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -713,3 +714,110 @@ def test_a_lock_lost_to_another_holder_stops_the_manifest_writes(monkeypatch):
         assert held.lost.is_set()
         with pytest.raises(ao.GatewayLockedError, match="taken over by other-host:7:boot-x"):
             held.check()
+
+
+# ------------------------------------------------- 11.20: status commits, validate scope, timeout, owner
+
+
+def test_status_shows_each_task_commit_in_the_brief_and_the_json(tmp_path):
+    objects = DirObjects(tmp_path)
+    _seed(objects, "t0", commit="a" * 40, validation={"passed": True, "digest": "sha256:t0", "commit": "a" * 40})
+    _seed(objects, "t1", commit="b" * 40, validation={"passed": True, "digest": "sha256:t1", "commit": "c" * 40})
+    report = ao.status_gateway(_cfg(), _gw(), objects)
+    assert report["tasks"]["t0"] == {"commit": "a" * 40, "digest": "sha256:t0", "validated_commit": "a" * 40}
+    assert report["tasks"]["t1"]["validated_commit"] == "c" * 40
+    brief = sandbox_cli._brief_gateway("status", report)
+    assert f"commits 2: t0@{'a' * 12} t1@{'b' * 12}" in brief
+    assert "verdict of another commit 1: t1" in brief
+
+
+def _catalog_entries(*ids):
+    return [CatalogEntry(task_id=t, repo=f"https://git.example/{t}.git", commit="a" * 40) for t in ids]
+
+
+def test_validate_checks_only_the_catalog_unless_asked_for_the_whole_manifest(tmp_path):
+    objects = DirObjects(tmp_path)
+    for tid in ("in1", "in2", "old1", "old2"):
+        _seed(objects, tid)
+    ok = lambda *a: (1.0 if a[3] == "oracle" else 0.0, None, False)  # noqa: E731
+    out = ao.validate_gateway(_cfg(), _gw(), objects, trial=ok, lock=FakeLock, catalog=_catalog_entries("in1", "in2"))
+    assert [r["task_id"] for r in out["results"]] == ["in1", "in2"]
+    assert out["scope"] == {"kind": "catalog", "all_manifest": False, "outside_catalog": ["old1", "old2"],
+                            "tasks": 2}
+    brief = sandbox_cli._brief_gateway("validate", out)
+    assert "scope: catalog (2 task(s)); 2 manifest task(s) outside the catalog not checked (--all-manifest" in brief
+    out = ao.validate_gateway(_cfg(), _gw(), objects, trial=ok, lock=FakeLock, catalog=_catalog_entries("in1"),
+                              all_manifest=True)
+    assert [r["task_id"] for r in out["results"]] == ["old1", "old2"]  # in1/in2 are current now
+    assert out["scope"]["kind"] == "manifest" and out["scope"]["tasks"] == 4
+    out = ao.validate_gateway(_cfg(), _gw(), objects, trial=ok, lock=FakeLock, catalog=_catalog_entries("in1"),
+                              only=["old1"], force=True)
+    assert [r["task_id"] for r in out["results"]] == ["old1"] and out["scope"]["kind"] == "task"
+
+
+def test_a_task_past_its_time_limit_is_infra_and_the_others_go_on(tmp_path):
+    import threading as th
+
+    objects = DirObjects(tmp_path)
+    _seed(objects, "stuck")
+    _seed(objects, "fine")
+    gate = th.Event()
+
+    def trial(task_dir, gateway, trials_dir, agent):
+        if task_dir.name == "stuck":
+            gate.wait(10)  # rembg-like: never returns within the limit
+        return (1.0 if agent == "oracle" else 0.0), None, False
+
+    try:
+        began = time.monotonic()
+        out = ao.validate_gateway(_cfg(), _gw(), objects, trial=trial, lock=FakeLock, task_timeout_s=0.3)
+        assert time.monotonic() - began < 5
+    finally:
+        gate.set()
+    got = {r["task_id"]: r for r in out["results"]}
+    assert got["fine"]["passed"] is True
+    assert got["stuck"]["passed"] is None and got["stuck"]["timed_out"] is True
+    assert got["stuck"]["reason"].startswith("infra: task_timeout")
+    assert out["timed_out"] == ["stuck"]
+    assert "timed out (infra, task_timeout): stuck" in sandbox_cli._brief_gateway("validate", out)
+
+
+def test_validate_labels_its_microvms_and_releases_them_on_sigterm(tmp_path):
+    """Every microVM a validate run creates names its owner (run, validate-<gateway>, an
+    id of the run); SIGTERM releases exactly those at once and stops the run."""
+    import os as _os
+    import signal as _signal
+
+    from yeto.rl.harness.harbor.agentenv_labels import owner_metadata
+
+    objects = DirObjects(tmp_path)
+    _seed(objects, "t0")
+    seen, released = [], []
+
+    def trial(task_dir, gateway, trials_dir, agent):
+        seen.append(owner_metadata())  # what a create would carry
+        _os.kill(_os.getpid(), _signal.SIGTERM)
+        time.sleep(5)
+        return 1.0, None, False
+
+    before = _signal.getsignal(_signal.SIGTERM)
+    with pytest.raises(ao.ValidateInterrupted) as stop:
+        ao.validate_gateway(_cfg(), _gw(), objects, trial=trial, lock=FakeLock,
+                            release=lambda *owner: released.append(owner) or (["sb_9"], 1))
+    assert stop.value.signum == _signal.SIGTERM and stop.value.released == (["sb_9"], 1)
+    (meta,) = seen
+    assert meta["yeto_run"] == "r1" and meta["yeto_shard"] == "validate-gw1" and meta["yeto_inc"].startswith("v")
+    assert released == [(meta["yeto_run"], meta["yeto_shard"], meta["yeto_inc"])]
+    assert _signal.getsignal(_signal.SIGTERM) is before  # the handler is restored
+    assert "YETO_SANDBOX_SHARD" not in _os.environ or _os.environ["YETO_SANDBOX_SHARD"] != "validate-gw1"
+
+
+def test_validate_releases_what_a_timed_out_trial_left_when_it_ends(tmp_path):
+    objects = DirObjects(tmp_path)
+    _seed(objects, "t0")
+    released = []
+    out = ao.validate_gateway(_cfg(), _gw(), objects, lock=FakeLock,
+                              trial=lambda *a: ((1.0 if a[3] == "oracle" else 0.0), None, False),
+                              release=lambda *owner: released.append(owner) or ([], 0))
+    assert len(released) == 1 and released[0][1] == "validate-gw1"
+    assert out["released"] == {"deleted": [], "found": 0} and out["owner"]["shard"] == "validate-gw1"

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from typing import Any
 
@@ -45,6 +46,11 @@ def add_parser(sub: Any) -> None:
     va.add_argument("--force", action="store_true", help="check tasks already validated again")
     va.add_argument("--trials-dir", default="/tmp/yeto_sandbox_trials")
     va.add_argument("--out", default=None, help="write the ids of the tasks that passed here (one per line)")
+    va.add_argument("--all-manifest", action="store_true",
+                    help="with --gateway: check every task of the manifest, not only the catalog's")
+    va.add_argument("--task-timeout-s", type=float, default=None, metavar="S",
+                    help="with --gateway: the longest one task's oracle and nop trials may take together; past it "
+                         "the task is recorded as infra (task_timeout) and the others go on (default 1800)")
     gateway(va)
     td = ssub.add_parser("teardown", help="remove this run's labelled sidecars and trial containers (and their networks); nothing else")
     common(td)
@@ -267,8 +273,18 @@ def gateway_main(args: argparse.Namespace, cfg: Any) -> int:
                                                   cache_root=state_root() / "catalog-cache", work_root=base / "work")
             code = 0 if report["ok"] else 1
         elif cmd == "validate":
-            report = agentenv_ops.validate_gateway(cfg, gw, objects, trials_dir=args.trials_dir, only=args.task,
-                                                   force=args.force)
+            timeout = (agentenv_ops.DEFAULT_VALIDATE_TASK_TIMEOUT_S if args.task_timeout_s is None
+                       else float(args.task_timeout_s))
+            try:
+                report = agentenv_ops.validate_gateway(cfg, gw, objects, trials_dir=args.trials_dir, only=args.task,
+                                                       force=args.force, catalog=catalog,
+                                                       all_manifest=args.all_manifest, task_timeout_s=timeout)
+            except agentenv_ops.ValidateInterrupted as stop:
+                print(f"[yeto sandbox] validate interrupted by signal {stop.signum}; released this run's "
+                      f"microVMs: {stop.released}", file=sys.stderr, flush=True)
+                sys.stdout.flush()
+                # trials still running in worker threads would hold the exit until they end
+                os._exit(128 + stop.signum)
             if args.out:
                 Path(args.out).write_text("".join(f"{t}\n" for t in report["passed"]))
             code = 0 if all(r.get("passed") is True for r in report["results"]) else 1
@@ -298,6 +314,15 @@ def _brief_gateway(cmd: str, report: dict[str, Any]) -> str:
         lines += [f"{host}/{c['task_id']}: skipped (verdict current; --force checks again) passed={c['passed']}"
                   + ("" if c["passed"] is True else f" [{c.get('item') or 'other'}] {c.get('reason') or ''}".rstrip())
                   for c in cached]
+        scope = report.get("scope") or {}
+        outside = scope.get("outside_catalog") or []
+        if scope:
+            lines.append(f"scope: {scope.get('kind')} ({scope.get('tasks', 0)} task(s))"
+                         + (f"; {len(outside)} manifest task(s) outside the catalog not checked (--all-manifest "
+                            f"checks them): {' '.join(outside[:20])}" + (" ..." if len(outside) > 20 else "")
+                            if outside else ""))
+        if report.get("timed_out"):
+            lines.append(f"timed out (infra, task_timeout): {' '.join(report['timed_out'])}")
         lines.append(f"passed: {len(report['passed'])}")
         if cached:
             lines.append(f"skipped_cached: {len(cached)}, of them failed {report.get('skipped_cached_failed', 0)}")
@@ -311,6 +336,14 @@ def _brief_gateway(cmd: str, report: dict[str, Any]) -> str:
             ids = report[name]
             if ids:
                 lines.append(f"  {name} {len(ids)}: {' '.join(ids[:20])}" + (" ..." if len(ids) > 20 else ""))
+        commits = {tid: t.get("commit") for tid, t in (report.get("tasks") or {}).items() if t.get("commit")}
+        if commits:
+            shown = [f"{tid}@{str(c)[:12]}" for tid, c in sorted(commits.items())]
+            lines.append(f"  commits {len(shown)}: {' '.join(shown[:20])}" + (" ..." if len(shown) > 20 else ""))
+        stale = sorted(tid for tid, t in (report.get("tasks") or {}).items()
+                       if t.get("validated_commit") is not None and t.get("validated_commit") != t.get("commit"))
+        if stale:
+            lines.append(f"  verdict of another commit {len(stale)}: {' '.join(stale[:20])}")
         for item, ids in report["warnings"].items():
             lines.append(f"  warning [{item}] {len(ids)}: {' '.join(ids[:20])}" + (" ..." if len(ids) > 20 else ""))
     return "\n".join(lines)

@@ -28,12 +28,14 @@ import json
 import logging
 import os
 import re
+import signal
 import socket
 import threading
 import time
 import tomllib
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeout
 from pathlib import Path
 from typing import Any
 
@@ -422,22 +424,114 @@ def agentenv_trial(task_dir: str | Path, gateway: Any, trials_dir: str | Path, a
     return float(verdict.rewards.get("reward", values[0] if values else 0.0)), None, False
 
 
+# validate's bound on one task (its oracle and nop trials together); a trial still running
+# then is left (its microVM deleted by the owner release) and the task recorded as infra
+DEFAULT_VALIDATE_TASK_TIMEOUT_S = 1800.0
+TASK_TIMEOUT_REASON = "task_timeout"
+VALIDATE_SHARD_PREFIX = "validate-"  # the owner shard of validate's microVMs: validate-<gateway>
+
+
+class ValidateInterrupted(BaseException):
+    """SIGTERM / SIGINT reached ``validate``: its microVMs were released, nothing more runs."""
+
+    def __init__(self, signum: int, released: Any = None) -> None:
+        super().__init__(f"validate interrupted by signal {signum}")
+        self.signum, self.released = int(signum), released
+
+
+def validate_owner(cfg: Any, gateway: Any) -> tuple[str, str, str]:
+    """``(run, shard, incarnation)`` the microVMs of one validate run carry
+    (:mod:`yeto.rl.harness.harbor.agentenv_labels`: ``yeto_run`` / ``yeto_shard`` /
+    ``yeto_inc``): the envs run, ``validate-<gateway>``, and an id of this process.
+    No sampler shard is named ``validate-*``, so no sampler sweep takes them."""
+    import uuid  # noqa: PLC0415
+
+    return (str(cfg.run), f"{VALIDATE_SHARD_PREFIX}{gateway.name}", f"v{os.getpid()}-{uuid.uuid4().hex[:8]}")
+
+
+def release_validate_sandboxes(gateway: Any, run: str, shard: str, inc: str) -> Any:
+    """Delete the microVMs of one validate run (by its owner labels, every row checked
+    again: :func:`~yeto.rl.harness.harbor.agentenv_labels.release_incarnations`);
+    ``(deleted ids, found)`` or None when the gateway could not list."""
+    from yeto.rl.harness.harbor.agentenv_client import process_client  # noqa: PLC0415
+    from yeto.rl.harness.harbor.agentenv_labels import release_incarnations  # noqa: PLC0415
+
+    with _env_lock:
+        os.environ.update(gateway_environ(gateway))
+    try:
+        return release_incarnations(process_client(), run, shard, [inc])
+    except Exception as error:  # noqa: BLE001 - their TTL is the backstop
+        logger.warning("sandbox validate: release of %s/%s/%s failed: %r", run, shard, inc, error)
+        return None
+
+
+def _bounded(call: Callable[[], Any], timeout_s: float, agent: str) -> Any:
+    """``call()`` (one trial) in a daemon thread, at most ``timeout_s``; past it the
+    trial is left running (its microVM goes with the owner release) and the result is
+    an infra failure with reason :data:`TASK_TIMEOUT_REASON`."""
+    box: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            box["value"] = call()
+        except BaseException as exc:  # noqa: BLE001 - judged by the caller like a raising trial
+            box["error"] = exc
+
+    worker = threading.Thread(target=run, name=f"validate-{agent}", daemon=True)
+    worker.start()
+    worker.join(max(0.0, timeout_s))
+    if worker.is_alive():
+        return (None, f"{TASK_TIMEOUT_REASON}: the {agent} trial was still running when validate's per-task "
+                      f"limit ran out (--task-timeout-s)", False)
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
+
+
 def validate_gateway(cfg: Any, gateway: Any, objects: Any, *, trials_dir: str | Path = "/tmp/yeto_sandbox_trials",
                      trial: AgentenvTrialFn | None = None, only: Sequence[str] | None = None, force: bool = False,
                      merge: Callable[..., None] | None = None,
-                     lock: Callable[[Any, str, str], Any] | None = None) -> dict[str, Any]:
+                     lock: Callable[[Any, str, str], Any] | None = None,
+                     catalog: str | Path | Sequence[CatalogEntry] | None = None,
+                     load: Callable[[Path], list[CatalogEntry]] | None = None, all_manifest: bool = False,
+                     task_timeout_s: float = DEFAULT_VALIDATE_TASK_TIMEOUT_S,
+                     release: Callable[[str, str, str], Any] | None = None,
+                     handle_signals: bool = True) -> dict[str, Any]:
     """Oracle / nop of every task prepared on ``gateway`` and not validated at its current
     digest and commit (all prepared tasks with ``force``); each verdict is written back as
     it lands. A task skipped because its verdict is current keeps that verdict: it is
     logged with it (passed or failed, and the failure's item code) and listed in
     ``skipped_cached`` (``task_id``, ``passed``, ``reason``, ``item``), so a task still
-    unqualified is never skipped silently."""
+    unqualified is never skipped silently.
+
+    Scope (``scope`` in the report): ``only`` (``--task``) names the tasks; else the
+    tasks of the catalog (``catalog``, else ``agentic.envs.catalog``), the manifest's
+    other tasks counted in ``scope.outside_catalog`` and not checked; ``all_manifest``
+    (``--all-manifest``), or no catalog at all, checks every task of the manifest.
+
+    Each task gets ``task_timeout_s`` for its trials together: past it the task is
+    infra (``passed`` None, reason ``infra: task_timeout: ...``, ``timed_out``) and the
+    rest go on. Every microVM carries this run's owner labels (:func:`validate_owner`);
+    the run releases them when it ends, and on SIGTERM / SIGINT (``handle_signals``, main
+    thread only) releases them at once and raises :class:`ValidateInterrupted`."""
+    from yeto.rl.harness.harbor import agentenv_labels as labels  # noqa: PLC0415
+
     from .ops import judge  # noqa: PLC0415
 
     trial = trial or agentenv_trial
     merge = merge or ready_mod.merge_task
     host_key = gateway_host_key(gateway.name)
     wanted = set(only) if only else None
+    entries = None if wanted is not None or all_manifest else _catalog(cfg, catalog, load)
+    in_catalog = None if entries is None else {e.task_id for e in entries}
+    scope: dict[str, Any] = {"kind": "task" if wanted is not None else
+                             "manifest" if in_catalog is None else "catalog",
+                             "all_manifest": bool(all_manifest), "outside_catalog": []}
+    run, shard, inc = validate_owner(cfg, gateway)
+    if release is None:  # only the real provider creates microVMs (an injected trial creates none)
+        release = ((lambda r, sh, i: release_validate_sandboxes(gateway, r, sh, i)) if trial is agentenv_trial
+                   else (lambda r, sh, i: None))
+    owner_env = {labels.RUN_LABEL_ENV: run, labels.SHARD_ENV: shard, labels.INCARNATION_ENV: inc}
     with _Held(cfg, objects, lock, "validate") as held:
         doc = ready_mod.read_manifest(objects, cfg.ready_key) or ready_mod.empty(cfg.run)
         jobs: list[tuple[str, dict[str, Any]]] = []
@@ -445,6 +539,9 @@ def validate_gateway(cfg: Any, gateway: Any, objects: Any, *, trials_dir: str | 
         for tid in sorted(doc.get("tasks") or {}):
             e = _host_entry(doc, host_key, tid)
             if not e or (wanted is not None and tid not in wanted):
+                continue
+            if in_catalog is not None and tid not in in_catalog:
+                scope["outside_catalog"].append(tid)
                 continue
             if not e.get("prepared") or e.get("error") or e.get("infra_error") or not e.get("staged"):
                 continue
@@ -459,13 +556,33 @@ def validate_gateway(cfg: Any, gateway: Any, objects: Any, *, trials_dir: str | 
                                "" if kept["passed"] else f" [{kept['item'] or 'other'}] {kept['reason'] or ''}")
                 continue
             jobs.append((tid, e))
+        if scope["outside_catalog"]:
+            logger.warning("sandbox validate %s: %d manifest task(s) outside the catalog not checked "
+                           "(--all-manifest checks them): %s", host_key, len(scope["outside_catalog"]),
+                           " ".join(scope["outside_catalog"][:20]))
+        scope["tasks"] = len(jobs) + len(cached)
         write_lock = threading.Lock()
         results: list[dict[str, Any]] = []
 
         def one(job: tuple[str, dict[str, Any]]) -> None:
             tid, e = job
             staged = Path(str(e["staged"]))
-            res = judge(lambda agent: trial(staged, gateway, Path(trials_dir), agent), items=True)
+            deadline = time.monotonic() + float(task_timeout_s)
+            timed_out = []
+
+            def run_agent(agent: str) -> Any:
+                got = _bounded(lambda: trial(staged, gateway, Path(trials_dir), agent),
+                               deadline - time.monotonic(), agent)
+                if isinstance(got, tuple) and len(got) > 1 and str(got[1] or "").startswith(TASK_TIMEOUT_REASON):
+                    timed_out.append(agent)
+                return got
+
+            res = judge(run_agent, items=True)
+            if timed_out:
+                res["timed_out"] = True
+                logger.warning("sandbox validate %s/%s: the %s trial ran past --task-timeout-s %g s; recorded as "
+                               "infra (checked again by the next validate)", host_key, tid, timed_out[0],
+                               float(task_timeout_s))
             res["digest"] = e.get("digest")
             res["commit"] = e.get("commit")  # the task files it judged (ready.validation_current)
             with write_lock:
@@ -473,15 +590,56 @@ def validate_gateway(cfg: Any, gateway: Any, objects: Any, *, trials_dir: str | 
                 merge(objects, cfg.ready_key, cfg.run, host_key, tid, {"validation": res})
                 results.append({"task_id": tid, "host": host_key, **res})
 
-        with ThreadPoolExecutor(max_workers=max(1, int(getattr(gateway, "validate_parallel", 4) or 1))) as pool:
-            list(pool.map(one, jobs))
+        previous_env = {k: os.environ.get(k) for k in owner_env}
+        handlers: dict[int, Any] = {}
+
+        def interrupted(signum: int, _frame: Any) -> None:
+            raise ValidateInterrupted(signum)
+
+        if handle_signals and threading.current_thread() is threading.main_thread():
+            for signum in (signal.SIGTERM, signal.SIGINT):
+                handlers[signum] = signal.signal(signum, interrupted)
+        with _env_lock:  # the provider's sandboxes read their owner from the environment at create
+            os.environ.update(owner_env)
+        pool = ThreadPoolExecutor(max_workers=max(1, int(getattr(gateway, "validate_parallel", 4) or 1)))
+        try:
+            futures = [pool.submit(one, job) for job in jobs]
+            for future in futures:
+                while True:
+                    try:
+                        future.result(timeout=0.5)  # short waits: a signal is handled between them
+                        break
+                    except FuturesTimeout:
+                        continue
+        except ValidateInterrupted as stop:
+            pool.shutdown(wait=False, cancel_futures=True)
+            stop.released = release(run, shard, inc)
+            logger.error("sandbox validate %s: interrupted by signal %d; released this run's microVMs: %s",
+                         host_key, stop.signum, stop.released)
+            raise
+        else:
+            pool.shutdown(wait=True)
+        finally:
+            for signum, handler in handlers.items():
+                signal.signal(signum, handler)
+            with _env_lock:
+                for key, value in previous_env.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
+        released = release(run, shard, inc) if jobs else None  # what a timed-out trial left behind
     results.sort(key=lambda r: r["task_id"])
     doc = ready_mod.read_manifest(objects, cfg.ready_key) or ready_mod.empty(cfg.run)
     passed = sorted(tid for tid in doc.get("tasks") or {}
                     if (_host_entry(doc, host_key, tid).get("validation") or {}).get("passed") is True
                     and ready_mod.validation_current(_host_entry(doc, host_key, tid)))
     return {"gateway": gateway.name, "host": host_key, "checked": len(results), "results": results, "passed": passed,
-            "skipped_cached": cached, "skipped_cached_failed": sum(1 for c in cached if c["passed"] is not True)}
+            "skipped_cached": cached, "skipped_cached_failed": sum(1 for c in cached if c["passed"] is not True),
+            "scope": scope, "owner": {"run": run, "shard": shard, "inc": inc},
+            "timed_out": sorted(r["task_id"] for r in results if r.get("timed_out")),
+            "released": None if released is None else {"deleted": list(released[0]), "found": released[1]}
+            if isinstance(released, tuple) else released}
 
 
 # -------------------------------------------------------------------- status
@@ -492,7 +650,9 @@ def status_gateway(cfg: Any, gateway: Any, objects: Any, *,
                    load: Callable[[Path], list[CatalogEntry]] | None = None,
                    ready: Callable[..., bool] | None = None) -> dict[str, Any]:
     """Ready / unqualified (by item id) / undetermined / unprocessed tasks on ``gateway``.
-    Without a catalog the manifest's tasks are the universe (nothing is unprocessed)."""
+    Without a catalog the manifest's tasks are the universe (nothing is unprocessed).
+    ``tasks`` maps each task to the ``commit`` and ``digest`` prepared on the gateway and
+    the ``validated_commit`` its verdict judged."""
     if ready is None:
         from .gate import ready_rule  # noqa: PLC0415
 
@@ -504,8 +664,13 @@ def status_gateway(cfg: Any, gateway: Any, objects: Any, *,
                  else {t for t in doc.get("tasks") or {} if _host_entry(doc, host_key, t)})
     out: dict[str, Any] = {"gateway": gateway.name, "host": host_key, "total": len(ids), "ready": [],
                            "unqualified": {}, "undetermined": [], "unprocessed": [], "warnings": {}}
+    out["tasks"] = {}
     for tid in ids:
         e = _host_entry(doc, host_key, tid)
+        v = e.get("validation") or {}
+        # the task commit prepared here and the one its verdict judged (a mismatch: checked again)
+        out["tasks"][tid] = {"commit": e.get("commit"), "digest": e.get("digest"),
+                             "validated_commit": v.get("commit") if v else None}
         for item in dict.fromkeys(item_of(w) or "other" for w in e.get("warnings") or []):
             out["warnings"].setdefault(item, []).append(tid)
         v = e.get("validation") or {}
