@@ -455,7 +455,7 @@ preflight: WARNING: one buffer group can reach 41.6 GiB (8 trials x 4 segments x
               "b300-5"
             ]
           },
-          "rank_order": "node IP, then GPU id (Miles placement group)",
+          "rank_order": "head node first, then node IP, then GPU id (Miles placement group, head pin)",
           "tensor_parallel": 8,
           "warnings": [],
           "world": 48

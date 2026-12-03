@@ -40,17 +40,49 @@ def b300_nodes(n, *, mounts=None, address=None) -> list[Node]:
 
 
 # ---------------------------------------------------------------- stages of each node
-def test_k31_six_nodes_pp3_map_two_nodes_per_stage_in_node_ip_order():
+def test_k31_six_nodes_pp3_map_two_nodes_per_stage_head_first_then_ip_order():
     addresses = [f"10.1.0.{i}" for i in (12, 9, 10, 15, 11, 13)]  # inventory order is not IP order
     stages = sw.node_stages(addresses, 8, 3)
     by_ip = dict(zip(addresses, stages))
-    # Miles sorts the trainer's GPUs by node IP as numbers (9 < 10), then GPU id: 16 ranks per stage
-    assert [by_ip[f"10.1.0.{i}"] for i in (9, 10, 11, 12, 13, 15)] == [(0,), (0,), (1,), (1,), (2,), (2,)]
+    # the head (first address, 10.1.0.12) takes trainer positions 0-7 (yeto's head pin over
+    # Miles' sort_key); the others follow by IP as numbers (9 < 10), then GPU id: 16 ranks per stage
+    assert [by_ip[f"10.1.0.{i}"] for i in (12, 9, 10, 11, 13, 15)] == [(0,), (0,), (1,), (1,), (2,), (2,)]
     # a node whose GPUs straddle two stages gets both
     assert sw.node_stages(["10.0.0.1", "10.0.0.2"], 8, 4) == [(0, 1), (2, 3)]
     assert sw.node_stages(["10.0.0.1", "10.0.0.2", "10.0.0.3"], 8, 2) == [(0,), (0, 1), (1,)]
     with pytest.raises(sw.WeightsSyncError, match="do not split"):
         sw.node_stages(["10.0.0.1"], 8, 3)
+
+
+def test_a_head_that_is_not_the_lowest_ip_runs_stage_0():
+    # PP2 over two nodes, the head listed first with the larger IP: the head pin makes it
+    # logical node 0, so it gets the stage 0 files (Miles' plain IP sort would say stage 1)
+    assert sw.node_stages(["10.0.0.20", "10.0.0.3"], 8, 2) == [(0,), (1,)]
+    assert sw.node_stages(["192.168.1.200", "192.168.1.150", "192.168.1.100"], 8, 3) == [(0,), (2,), (1,)]
+    # one node: nothing to order
+    assert sw.node_stages(["10.0.0.20"], 8, 2) == [(0, 1)]
+
+
+def test_node_stages_follow_the_head_first_sort_key_of_the_placement_group():
+    """The launcher's node order and the trainer's (the fork's ``sort_key`` wrapped by
+    ``head_first_sort_key``) are one rule: sort the bundle infos the way the driver does
+    and read the node of each 8-GPU block."""
+    from yeto.rl.engine.multinode import head_first_sort_key
+
+    def fork_sort_key(x):  # miles.ray.placement_group.sort_key (f61eb35d) for IP node ids
+        _index, node, gpu = x
+        return (list(map(int, node.split("."))), gpu)
+
+    for addresses in (["10.1.0.12", "10.1.0.9", "10.1.0.10", "10.1.0.15", "10.1.0.11", "10.1.0.13"],
+                      ["10.0.0.20", "10.0.0.3"], ["10.0.0.3", "10.0.0.20"],
+                      ["172.16.0.9", "172.16.0.10", "172.16.0.100", "172.16.0.2"]):
+        cards = 4
+        infos = [(i, addresses[i // cards], i % cards) for i in range(len(addresses) * cards)]
+        ordered = sorted(reversed(infos), key=head_first_sort_key(addresses[0], fork_sort_key))
+        blocks = [ordered[p * cards][1] for p in range(len(addresses))]
+        pp = len(addresses)
+        stages = sw.node_stages(addresses, cards, pp)
+        assert [stages[addresses.index(node)] for node in blocks] == [(s,) for s in range(pp)], addresses
 
 
 def test_pipeline_split_reads_the_train_extra_argv():
@@ -195,7 +227,8 @@ def test_preflight_copies_each_nodes_stage_files_in_parallel_then_the_store_hits
     assert sorted(ops.started) == ["b300-0", "b300-1", "b300-2"]
     model = tiny_model()
     layer_files = list(LAYER_FILES)
-    for i, expect_stage in enumerate((2, 1, 0)):  # node 0 has the highest IP: the last stage
+    # node 0 (the head) has the highest IP but runs stage 0 (head pin); the others follow by IP
+    for i, expect_stage in enumerate((0, 2, 1)):
         snap = tmp_path / f"n{i}" / "hub" / "models--org--tiny" / "snapshots" / REV
         shards = sorted(p.name for p in snap.glob("*.safetensors"))
         assert shards == sorted([layer_files[expect_stage], SHARED_FILE])
@@ -209,8 +242,8 @@ def test_preflight_copies_each_nodes_stage_files_in_parallel_then_the_store_hits
                              env={k: v for k, v in os.environ.items() if k != "HF_HUB_CACHE"})
         assert f"HUB={tmp_path / f'n{i}'}/hub HIT=1" in hit.stdout
     text = "\n".join(lines)
-    assert "[weights b300-0] [yeto-weights] stages 2 of PP 3" in text
-    assert "b300-2 (10.1.0.28) runs stage(s) 0" in text
+    assert "[weights b300-0] [yeto-weights] stages 0 of PP 3" in text
+    assert "b300-2 (10.1.0.28) runs stage(s) 1" in text
     assert "[launcher] weights on b300-1:" in text and "GB/s" in text
 
 

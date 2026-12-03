@@ -86,7 +86,7 @@
      "b300-1"
     ]
    },
-   "rank_order": "node IP, then GPU id (Miles placement group)",
+   "rank_order": "head node first, then node IP, then GPU id (Miles placement group, head pin)",
    "tensor_parallel": 8,
    "warnings": [],
    "world": 16
@@ -180,7 +180,7 @@
      "b300-1"
     ]
    },
-   "rank_order": "node IP, then GPU id (Miles placement group)",
+   "rank_order": "head node first, then node IP, then GPU id (Miles placement group, head pin)",
    "tensor_parallel": 8,
    "warnings": [],
    "world": 16
