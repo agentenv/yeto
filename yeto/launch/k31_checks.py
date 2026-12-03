@@ -405,7 +405,7 @@ def memory_estimate(args, *, num_trainable: int, moe_layers: int, gpu: str | Non
     }
 
 
-# --- host memory of the full form (trainer-1m "主机内存", measured) ------------------------------
+# --- host memory of the full form (trainer-1m host memory section, measured) ---------------------
 # Host peak of a trainer node ~ HOST_FIT[0] + HOST_FIT[1] x O GiB, O the node's host optimizer state
 # (12 B x trainable parameters x --rl-optimizer-offload-fraction): fitted on c1, a3 and d1 (one node,
 # DP 1, so EDP 1), within 4.1 %. Beyond HOST_FIT_MAX_O_GIB of O the fit is extrapolated.
@@ -420,7 +420,7 @@ DEFAULT_INFLIGHT_GIB = 64.0
 # Ray head, the trainer processes and the launcher's containers: image_smoke.HOST_BASE_GIB (not imported:
 # image_smoke reaches this module back through modal_islands; a test keeps the two equal)
 NODE0_BASE_GIB = 8.0
-# the node scratch floor (D8): what an inventory without scratch_min_free_gib gets, at least the
+# the node scratch floor: what an inventory without scratch_min_free_gib gets, at least the
 # preflight's old fixed floor; a cut stage is the node's optimizer state, a release is staged twice
 SCRATCH_FLOOR_GIB = 2000.0
 SCRATCH_RELEASE_COPIES = 2
@@ -524,7 +524,7 @@ def host_estimate(args, *, num_trainable: int, moe_layers: int, num_nodes: int,
 
 
 def scratch_need(host: dict[str, Any], *, num_trainable: int, moe_layers: int) -> dict[str, Any]:
-    """The node scratch floor of an inventory without ``scratch_min_free_gib`` (D8): one cut
+    """The node scratch floor of an inventory without ``scratch_min_free_gib``: one cut
     stage (the node's whole optimizer state, ``host["optimizer_state_gib_per_node"]``) and
     SCRATCH_RELEASE_COPIES staged releases (:func:`release_bytes`) with SCRATCH_SLACK, at least
     SCRATCH_FLOOR_GIB."""
