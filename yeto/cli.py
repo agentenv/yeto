@@ -1458,7 +1458,12 @@ def cmd_launch(args) -> int:
 
         prepare_launch_args(args)
     except (ImportError, OSError, PermissionError, ValueError) as exc:
-        print(f"[yeto] provenance validation failed: {exc}", file=sys.stderr)
+        from .launch_preflight import PreflightError
+
+        # a preflight refusal raised while the arguments are prepared (the Kimi-K3.1 GPU estimate)
+        # is named as one, not as a provenance problem
+        what = "launch preflight refused" if isinstance(exc, PreflightError) else "provenance validation failed"
+        print(f"[yeto] {what}: {exc}", file=sys.stderr)
         return 1
     if getattr(args, "rl_single_island_no_sync", False) and (
         getattr(args, "controller", "local") == "head"

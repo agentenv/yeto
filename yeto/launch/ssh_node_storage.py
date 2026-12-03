@@ -191,9 +191,24 @@ def preflight_script(node: Node, run_id: str) -> str | None:
             f"df -Pk {q} | awk 'NR == 2 {{ print $4 }}'")
 
 
-def check_preflight(node: Node, returncode: int, stdout: str, stderr: str = "") -> float:
+def scratch_floor(node: Node, plan_floor: tuple[float, str] | None = None) -> tuple[float | None, str]:
+    """``(GiB, where)`` of the free space a node's scratch must have: the inventory's
+    ``scratch_min_free_gib``, else ``plan_floor`` (``(GiB, basis)`` of the launch plan: a
+    Kimi-K3.1 full form's ``k31_checks.scratch_need``, as the cluster preflight's
+    ``disk_scratch`` check uses it), else none."""
+    if node.scratch_min_free_gib is not None:
+        return float(node.scratch_min_free_gib), "the inventory asks for"
+    if plan_floor is not None:
+        return float(plan_floor[0]), f"the launch plan asks for ({plan_floor[1]})" if plan_floor[1] else \
+            "the launch plan asks for"
+    return None, ""
+
+
+def check_preflight(node: Node, returncode: int, stdout: str, stderr: str = "", *,
+                    plan_floor: tuple[float, str] | None = None) -> float:
     """The free GiB :func:`preflight_script` reported; raises :class:`ScratchError` when
-    the directory is not writable or has less than ``scratch_min_free_gib``."""
+    the directory is not writable or has less than :func:`scratch_floor` (the inventory's
+    ``scratch_min_free_gib``, else the launch plan's ``plan_floor``)."""
     if returncode != 0:
         raise ScratchError(f"node {node.name}: scratch {node.scratch} is not a writable directory "
                            f"(rc {returncode}): {(stderr or stdout).strip()[-300:]}")
@@ -203,11 +218,11 @@ def check_preflight(node: Node, returncode: int, stdout: str, stderr: str = "") 
     except (IndexError, ValueError):
         raise ScratchError(f"node {node.name}: df of scratch {node.scratch} gave no free size: "
                            f"{str(stdout).strip()[-200:]!r}") from None
-    if node.scratch_min_free_gib is not None and free_gib < node.scratch_min_free_gib:
-        raise ScratchError(f"node {node.name}: scratch {node.scratch} has {free_gib:.0f} GiB free, the "
-                           f"inventory asks for {node.scratch_min_free_gib:.0f} GiB (a Kimi-K3.1 node 0 "
-                           "holds a 207 GB release in staging and a cut shard; free older runs' "
-                           "<scratch>/<run id> directories)")
+    want, where = scratch_floor(node, plan_floor)
+    if want is not None and free_gib < want:
+        raise ScratchError(f"node {node.name}: scratch {node.scratch} has {free_gib:.0f} GiB free, "
+                           f"{where} {want:.0f} GiB (a Kimi-K3.1 node holds the staged releases and a cut "
+                           "shard; free older runs' <scratch>/<run id> directories)")
     return free_gib
 
 
