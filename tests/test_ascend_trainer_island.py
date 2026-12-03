@@ -364,3 +364,77 @@ def test_no_secret_value_reaches_a_command_line(tmp_path):
     assert holders == [f"export YETO_STORE_SECRET_KEY={secret}", f"export YETO_STORE_TOKEN={secret}t"]
     job = script[script.index("( setsid bash -c "):]
     assert secret not in job and "YETO_STORE_SECRET_KEY" in job  # kept by name across the activation
+
+
+# -- a Modal trainer's registry image is pullable with the launch's login (task 11.15) ------------------
+
+def _modal_pull_args(**extra):
+    from types import SimpleNamespace
+
+    from yeto.rl import default_rl_image
+
+    return SimpleNamespace(training_mode="rl", rl_backend="miles", rl_image=default_rl_image(),
+                           gpu="modal:1xh200", **extra)
+
+
+def _registry(monkeypatch, *, private=True):
+    """A registry whose package answers 403 to an anonymous HEAD and 200 to a login."""
+    from yeto.launch import image_manifest as im
+
+    asked = []
+
+    def manifest_status(ref, login=None, **_kw):
+        asked.append((ref, None if login is None else login.get("SKYPILOT_DOCKER_SERVER")))
+        if private and login is None:
+            return im.DENIED, f"{ref}: HTTP 403 (anonymous)"
+        return im.PRESENT, f"{ref}: present"
+
+    monkeypatch.setenv(im.CHECK_ENV, "on")
+    monkeypatch.setattr(im, "manifest_status", manifest_status)
+    for name in ("SKYPILOT_DOCKER_USERNAME", "SKYPILOT_DOCKER_PASSWORD", "SKYPILOT_DOCKER_SERVER"):
+        monkeypatch.delenv(name, raising=False)
+    return asked
+
+
+def test_a_modal_trainer_on_the_private_default_image_without_a_login_is_refused(monkeypatch):
+    from yeto.rl import default_rl_image
+
+    asked = _registry(monkeypatch)
+    args = _modal_pull_args()
+    with pytest.raises(ValueError, match="cannot be pulled") as refused:
+        check_trainer_images(args, parse_gpu_spec(args.gpu))
+    assert default_rl_image() in str(refused.value) and "no registry login" in str(refused.value)
+    assert "SKYPILOT_DOCKER_USERNAME" in str(refused.value)
+    assert asked == [(default_rl_image(), None)]  # asked anonymously, as Modal would pull
+
+
+def test_a_modal_trainer_on_the_default_image_with_a_login_passes(monkeypatch):
+    from yeto.rl import default_rl_image
+
+    asked = _registry(monkeypatch)
+    monkeypatch.setenv("SKYPILOT_DOCKER_USERNAME", "u")
+    monkeypatch.setenv("SKYPILOT_DOCKER_PASSWORD", "p")
+    monkeypatch.setenv("SKYPILOT_DOCKER_SERVER", "ghcr.io")
+    args = _modal_pull_args()
+    assert check_trainer_images(args, parse_gpu_spec(args.gpu)) == []
+    assert asked == [(default_rl_image(), "ghcr.io")]  # with the login the island pulls with
+
+
+def test_a_public_image_unreachable_registry_and_check_off(monkeypatch):
+    from yeto.launch import image_manifest as im
+
+    _registry(monkeypatch, private=False)
+    args = _modal_pull_args()
+    assert check_trainer_images(args, parse_gpu_spec(args.gpu)) == []  # a public package: anonymous is fine
+    monkeypatch.setattr(im, "manifest_status", lambda ref, login=None, **_kw: (im.UNKNOWN, "timed out"))
+    (warning,) = check_trainer_images(args, parse_gpu_spec(args.gpu))
+    assert "not checked: timed out" in warning  # the registry not reached: a warning, not a refusal
+    monkeypatch.setattr(im, "manifest_status", lambda *a, **k: pytest.fail("asked with the check off"))
+    monkeypatch.setenv(im.CHECK_ENV, "off")
+    assert check_trainer_images(args, parse_gpu_spec(args.gpu)) == []
+    # an ssh: or sky island is not Modal's pull (its nodes pull with their own docker login)
+    monkeypatch.setenv(im.CHECK_ENV, "on")
+    monkeypatch.setattr(im, "manifest_status", lambda *a, **k: pytest.fail("a non-Modal island was asked"))
+    aws = _modal_pull_args()
+    aws.gpu = "aws:1x8xh100"
+    check_trainer_images(aws, parse_gpu_spec(aws.gpu))

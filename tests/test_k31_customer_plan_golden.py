@@ -92,6 +92,8 @@ def _hermetic_env(tmp_path: Path, monkeypatch) -> None:
         if key.startswith(FORWARDED_PREFIXES):
             monkeypatch.delenv(key)
     monkeypatch.setenv("HOME", str(home))
+    # offline, as conftest sets it (the prefix sweep above removed it): the registry is not asked
+    monkeypatch.setenv("YETO_IMAGE_MANIFEST_CHECK", "off")
     import yeto.runs as runs
 
     monkeypatch.setattr(runs, "RUNS_DIR", home / ".yeto" / "runs")  # resolved from HOME at import
