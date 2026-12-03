@@ -42,10 +42,16 @@ dir, as the launcher pulls a Modal island's tape Volume at teardown: the files
 of the tape suffixes up to :data:`TAPE_MAX_FILE_BYTES` each. A failed copy is a
 warning; the files stay on the node.
 
-Nothing here deletes ``<scratch>/<run id>``: the writers free what they wrote
-(evicted cut shards and releases, the release staging at each start), and the
-preflight checks the free space (``scratch_min_free_gib``). Files a docker
-trainer wrote there belong to the container's user (root).
+Nothing here deletes the running launch's ``<scratch>/<run id>``: the writers free what
+they wrote (evicted cut shards and releases, the release staging at each start), and the
+preflight checks the free space (``scratch_min_free_gib``). Files a docker trainer wrote
+there belong to the container's user (root). One exception: a fleet island launch (``yeto
+run up``, ``--rl-fleet-role island``) runs under ``<prefix>-m<n>`` after its n-th move or
+restart after ``yeto run down``, and never under an earlier name again, so its start removes
+the directories of the earlier names of the same island (:func:`earlier_island_run_ids`:
+``<prefix>`` and ``<prefix>-m1`` .. ``<prefix>-m<n-1>``, their staging and Ray spill: 3-11
+GiB each in rehearsal 6.7, which filled the disk the image store shares). Only those exact
+names under the node's scratch: never another run's directory, never this launch's own.
 """
 
 from __future__ import annotations
@@ -147,11 +153,45 @@ def nodes_hold_store_credentials(nodes: list[Node]) -> bool:
     return bool(nodes) and bool(holding)
 
 
-def host_prepare(node: Node, run_id: str) -> str:
-    """Start-script line that creates ``<scratch>/<run id>`` on the node before the job
-    ("" without scratch): docker would create a missing bind source as root."""
+_MOVED = re.compile(r"^(?P<base>.+)-m(?P<n>[1-9][0-9]*)$")
+
+
+def earlier_island_run_ids(run_id: str) -> tuple[str, ...]:
+    """The run ids a fleet island launch ``run_id`` had before (``island_launches.island_prefix``:
+    ``<prefix>`` for its first machines, ``<prefix>-m<n>`` after its n-th move): ``<prefix>``
+    and ``<prefix>-m1`` .. ``<prefix>-m<n-1>``; () for a first incarnation."""
+    match = _MOVED.match(str(run_id))
+    if match is None:
+        return ()
+    base, n = match["base"], int(match["n"])
+    return (base, *(f"{base}-m{k}" for k in range(1, n)))
+
+
+def stale_cleanup(node: Node, run_id: str, stale: tuple[str, ...] | list[str]) -> str:
+    """Start-script lines that remove ``<scratch>/<id>`` for each ``stale`` run id (never
+    ``run_id``'s own) on the node: as the SSH user, else ``sudo -n`` (a docker trainer's
+    files are root's); one that stays is a warning, never a failed start. "" without scratch."""
+    if node.scratch is None:
+        return ""
+    own = run_dir_name(run_id)
+    lines = []
+    for other in dict.fromkeys(run_dir_name(r) for r in stale):
+        if other == own:
+            continue
+        q = shlex.quote(f"{node.scratch}/{other}")
+        lines.append(
+            f"if [ -d {q} ]; then echo \"[yeto] removing the scratch of earlier island launch {other}: \"$(du -sh {q} "
+            f"2>/dev/null | cut -f1)\"\"; rm -rf -- {q} 2>/dev/null || sudo -n rm -rf -- {q} 2>/dev/null || "
+            f"echo \"[yeto] WARN: {q} not removed (files of another user; remove it by hand)\" >&2; fi")
+    return "".join(line + "\n" for line in lines)
+
+
+def host_prepare(node: Node, run_id: str, *, stale: tuple[str, ...] | list[str] = ()) -> str:
+    """Start-script lines that remove the scratch of a fleet island's earlier launches
+    (``stale``, :func:`stale_cleanup`) and create ``<scratch>/<run id>`` on the node before the
+    job ("" without scratch): docker would create a missing bind source as root."""
     host = host_scratch(node, run_id)
-    return "" if host is None else f"mkdir -p {shlex.quote(host)}\n"
+    return "" if host is None else stale_cleanup(node, run_id, stale) + f"mkdir -p {shlex.quote(host)}\n"
 
 
 def job_prelude(node: Node, run_id: str, state_dir: str | None) -> str:
