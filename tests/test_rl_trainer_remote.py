@@ -625,3 +625,19 @@ def test_a_launch_line_says_what_an_incarnation_resumes_from_and_the_release_ver
     events.feed(event_echo.format_record(record))  # a replayed log line prints nothing again
     out = capsys.readouterr().out
     assert out.count("[launcher] trainer resumes from policy release v6 (r7-v6, --rl-init-from-release)") == 1
+
+
+def test_the_launch_line_rule_is_rl_island_task_s(monkeypatch):
+    """trainer_island._init_release restates rl_island_task.init_release_if_released (no import:
+    a cycle); both say the same for the cases that decide it."""
+    from yeto.launch.rl_island_task import init_release_if_released
+    from yeto.launch.trainer_island import _init_release
+    from yeto.rl.engine import cut_interval
+
+    for off in (True, False):
+        monkeypatch.setattr(cut_interval, "round_cuts_off", lambda args, off=off: off)
+        for tuning in ("full", "lora", "frozen"):
+            for role in (None, "both", "trainer", "sampler"):
+                for selector in (None, "latest"):
+                    args = SimpleNamespace(tuning=tuning, rl_sample_role=role, rl_init_from_release=selector)
+                    assert _init_release(args) == bool(init_release_if_released(args)), (off, tuning, role, selector)

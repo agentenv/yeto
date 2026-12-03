@@ -568,10 +568,14 @@ class SkyTrainerIslands:
 # ---------------------------------------------------------------------------
 # Binding
 def _init_release(args: Any) -> bool:
-    from .rl_island_task import init_release_if_released
+    """``rl_island_task.init_release_if_released`` (the same rule, written here: this module
+    may not import rl_island_task, ``tests/test_launch_layout.py`` import cycle)."""
+    from ..rl.engine.cut_interval import round_cuts_off
 
     try:
-        return bool(init_release_if_released(args))
+        return bool(round_cuts_off(args) and not getattr(args, "rl_init_from_release", None)
+                    and str(getattr(args, "tuning", None) or "") in ("full", "lora")
+                    and str(getattr(args, "rl_sample_role", None) or "both") in ("both", "trainer"))
     except Exception:  # noqa: BLE001 - only the launch line's wording depends on it
         return False
 
