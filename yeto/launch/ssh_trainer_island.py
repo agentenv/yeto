@@ -233,6 +233,9 @@ class SshTrainerSpec:
     # (GiB, basis) of the launch plan's scratch floor for nodes without scratch_min_free_gib (a
     # Kimi-K3.1 full form: k31_checks.scratch_need, the cluster preflight's floor); None: none
     scratch_floor: tuple[float, str] | None = field(default=None, compare=False, repr=False)
+    # run ids whose <scratch>/<run id> the start removes on each node: a fleet island's earlier
+    # moves (ssh_node_storage.earlier_island_run_ids); empty for any other launch
+    stale_run_ids: tuple[str, ...] = field(default=(), compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if not self.nodes:
@@ -635,7 +638,7 @@ def start_script(spec: SshTrainerSpec, rank: int, env: Mapping[str, str], paths:
         + _exports(full_env)
         # owner-only: the logs and the tape of the job live there
         + f"(umask 077 && mkdir -p \"{paths['dir']}\")\n"
-        + ssh_node_storage.host_prepare(node, spec.run_id)
+        + ssh_node_storage.host_prepare(node, spec.run_id, stale=spec.stale_run_ids)
         + _write_files(files, paths)
         + place
         + enter
@@ -1869,7 +1872,9 @@ def island_spec_from_inventory(args: Any, island: Any, task: Any, *, name: str |
                           # sky runs setup and run as two scripts; a failed setup ends the job
                           run_script=f"bash -c {shlex.quote(setup)} || exit $?\n{run}" if setup.strip() else run,
                           env=env, files=files, weights=weights, leases=leases,
-                          scratch_floor=launch_scratch_floor(args, island))
+                          scratch_floor=launch_scratch_floor(args, island),
+                          stale_run_ids=(ssh_node_storage.earlier_island_run_ids(str(args.cluster_prefix))
+                                         if getattr(args, "rl_fleet_role", None) == "island" else ()))
 
 
 def launch_scratch_floor(args: Any, island: Any) -> tuple[float, str] | None:
