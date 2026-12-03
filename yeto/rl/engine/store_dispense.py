@@ -59,8 +59,10 @@ Rules:
 * an attempt ends ``infra`` (the group could not be written whole because its
   trials failed on infrastructure), ``expired`` (its holder stopped renewing:
   the sampler died) or ``release`` (fenced, restarted, closing, unwritten: not
-  the task's fault). ``infra`` and ``expired`` count toward ``max_redo``; past it
-  the slot is settled ``exhausted``. A group the policy got wrong (reward 0) is a
+  the task's fault; a group lost only to an unreachable sandbox gateway is a
+  ``release`` too, reason ``gateway_unreachable``, and that sampler claims the slot
+  again only after a backoff). ``infra`` and ``expired`` count toward ``max_redo``;
+  past it the slot is settled ``exhausted``. A group the policy got wrong (reward 0) is a
   written group: ``trained``, never dispensed again;
 * the next attempt is an exclusive create of ``claims/<i>/<a+1>``; the old holder
   sees it (:meth:`StoreDispensedPrompts.still_holds`) and neither renews nor
@@ -151,6 +153,7 @@ import os
 import sys
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -279,6 +282,17 @@ SUPERSEDED_CHECK_EVERY = 3  # lease renewals per superseded check of a held slot
 LEASE_KEY = "dispense_lease_s"  # row metadata: this task's lease
 ATTEMPT_KEY = "dispense_attempt"  # item metadata: the attempt this sampler holds
 COUNTED = ("infra", "expired")  # attempt endings that count toward max_redo
+# the release reason of a group lost only to an unreachable sandbox gateway
+# (agentic_round.GATEWAY_UNREACHABLE): not counted, held from this sampler's claims a while
+UNREACHABLE_REASON = "gateway_unreachable"
+UNREACHABLE_BACKOFF_S = 30.0  # doubled per release of the same slot in a row, at most the max
+UNREACHABLE_BACKOFF_MAX_S = 300.0
+
+
+def unreachable_backoff(streak: int) -> float:
+    """Seconds this sampler holds a slot after its ``streak``-th release in a row for an
+    unreachable gateway: 30, 60, 120, 240, then 300 s."""
+    return min(UNREACHABLE_BACKOFF_MAX_S, UNREACHABLE_BACKOFF_S * 2 ** max(0, int(streak) - 1))
 FAIL_KINDS = ("infra", "expired", "release")
 DONE_KINDS = ("trained", "exhausted", "dropped")
 
@@ -292,6 +306,11 @@ RELEASE_EVENT = "rl_dispense_release"
 RECOVER_EVENT = "rl_dispense_recover"
 SCAN_FAILED_EVENT = "rl_dispense_scan_failed"  # a scan the store did not answer (and the scan after: recovered)
 DRAIN_EVENT = "rl_dispense_drain"
+# the sandbox gate passes no task: why, by reason (sandbox.gate.GatewayView.pending_reason);
+# once when it starts or its reasons change, again every NO_READY_REPEAT_S, and "cleared"
+NO_READY_EVENT = "rl_dispense_no_ready_tasks"
+NO_READY_REPEAT_S = 600.0
+NO_READY_EXAMPLES = 3
 LEASE_EVENT = "rl_dispense_lease"  # at start: this sampler's lease (and the plan's when it differs)
 DRAIN_DIR, DRAINED_DIR = "drain", "drained"
 
@@ -682,10 +701,14 @@ def scan_slots(objects: Any, namespace: str, settled: SettledSlots, *,
 
 
 def row_task_id(row: Mapping[str, Any], task_key: str | None = "metadata") -> str | None:
+    """The task id of a data row: ``task_id``, else ``instance_id`` (Miles' name), of the
+    row's task mapping, then its ``metadata``, then the row itself -- the precedence of
+    :meth:`yeto.rl.agentic.AgentTask.from_mapping`, so the readiness gate and the trial
+    name the same task when a row carries both."""
     task = row.get(task_key) if task_key else None
     for source in (task, row.get("metadata"), row):
         if isinstance(source, Mapping):
-            for name in ("instance_id", "task_id"):
+            for name in ("task_id", "instance_id"):
                 if source.get(name):
                     return str(source[name])
     return None
@@ -1085,6 +1108,9 @@ class StoreDispensedPrompts:
         # infra streak, breaker sampler.infra_streak with action pause)
         self.paused: Callable[[], bool] | None = None
         self._gate_dropped: set[int] = set()
+        # slot -> (releases in a row for an unreachable gateway, claim again after): _cool_down
+        self._unreachable: dict[int, tuple[int, float]] = {}
+        self._no_ready: tuple[Any, float] | None = None  # (reasons alerted, when): _check_ready
         self._task_slots: dict[str, list[int]] | None = None
         self._waiting_capacity = False
         self._drain_seen: str | None = None  # the drain request already reported / answered
@@ -1328,6 +1354,47 @@ class StoreDispensedPrompts:
                     self._emit(SETTLE_EVENT, slot=p, state="dropped", task_id=tid, reason=reason)
                 states.setdefault(p, TaskState(p)).done = "dropped"  # type: ignore[union-attr]
 
+    def _check_ready(self, view: Any) -> None:
+        """The sandbox gate passes none of the plan's tasks: a ``rl_dispense_no_ready_tasks``
+        event (and a warning) with the reasons (``GatewayView.pending_reason``: no
+        ``.yeto-warmup.json`` marker on the staged copy, a marker or manifest of another
+        gateway name, another digest, not validated, ...), the counts, a few task ids and
+        the hosts the manifest knows. Without it the sampler only waited, claiming nothing
+        (``stats["not_ready"]``), until run up's first-group timeout. Again when the reasons
+        change or every :data:`NO_READY_REPEAT_S`; ``state`` ``cleared`` once a task is ready."""
+        tasks = list(self._slots_of_tasks())
+        if not tasks:
+            return
+        if any(view.classify(tid)[0] == "ready" for tid in tasks):
+            if self._no_ready is not None:
+                self._no_ready = None
+                self._emit(NO_READY_EVENT, state="cleared", host=getattr(view, "host", None))
+            return
+        reasons: Counter[str] = Counter()
+        examples: dict[str, list[str]] = {}
+        explain = getattr(view, "pending_reason", None)
+        for tid in tasks:
+            state, why, _own = view.classify(tid)
+            code = ("validate_failed" if state == "failed" else
+                    (explain(tid) if callable(explain) else "not_ready"))
+            code = str(code).split(":", 1)[0]
+            reasons[code] += 1
+            if len(examples.setdefault(code, [])) < NO_READY_EXAMPLES:
+                examples[code].append(tid)
+        key = tuple(sorted(reasons.items()))
+        now = self._clock()
+        if self._no_ready is not None and self._no_ready[0] == key and now - self._no_ready[1] < NO_READY_REPEAT_S:
+            return
+        self._no_ready = (key, now)
+        known = getattr(view, "manifest_hosts", None)
+        fields = {"state": "none_ready", "host": getattr(view, "host", None), "tasks": len(tasks),
+                  "reasons": dict(sorted(reasons.items())), "examples": examples,
+                  "manifest_hosts": known() if callable(known) else None}
+        logger.warning("store dispenser: 0 of %d task(s) ready for dispatch on %s: %s (examples %s; hosts "
+                       "in the manifest: %s)", len(tasks), fields["host"], fields["reasons"], examples,
+                       fields["manifest_hosts"])
+        self._emit(NO_READY_EVENT, **fields)
+
     def _scan_failed(self, error: BaseException) -> None:
         """A scan the store did not answer: nothing claimed, nothing judged, the
         claims in flight stay; the next scan (``take``'s backoff) reads again.
@@ -1377,11 +1444,17 @@ class StoreDispensedPrompts:
         if self.paused is not None and self.paused():  # like a drain, for this process only
             return [], False
         accept = self.accept
+        if self._unreachable:  # slots released for an unreachable gateway wait out their backoff here
+            first = self.accept
+
+            def accept(slot: int) -> bool:
+                return not self._cooling(slot) and (first is None or first(slot))
         view = None
         if self.gate is not None:
             view = self.gate.view()
             self._drop_failed(view, states)
-            base = self.accept
+            self._check_ready(view)
+            base = accept
 
             def accept(slot: int) -> bool:
                 if base is not None and not base(slot):
@@ -1763,19 +1836,41 @@ class StoreDispensedPrompts:
 
     def written(self, rollout_id: int, positions: Iterable[int], *, unwritten: str = "release",
                 keep: Iterable[int] = (), requeue: Iterable[int] = (),
-                outcome: Mapping[int, Mapping[str, Any]] | None = None, **_: Any) -> dict[str, Any]:
+                outcome: Mapping[int, Mapping[str, Any]] | None = None, dropped: Iterable[int] = (),
+                unreachable: Iterable[int] = (), **_: Any) -> dict[str, Any]:
         """The groups of ``positions`` (slots) are in the buffer (settled
-        ``trained``, whatever their reward); ``requeue``: groups not written
-        because their trials failed on infrastructure (attempt ends ``infra``,
-        counted toward ``max_redo``); every other held slot not in ``keep`` is
-        released (``unwritten``)."""
+        ``trained``, whatever their reward); ``dropped``: groups not written whose
+        task is settled ``dropped`` (a task definition the sandbox cannot run, one
+        reward on every trial; the reason is the outcome's); ``unreachable``: groups
+        lost only to an unreachable sandbox gateway (attempt ends ``release``, reason
+        ``gateway_unreachable``: not counted toward ``max_redo``, and this sampler
+        waits :func:`unreachable_backoff` before it claims the slot again);
+        ``requeue``: groups not written because their trials failed on
+        infrastructure (attempt ends ``infra``, counted toward ``max_redo``); every
+        other held slot not in ``keep`` is released (``unwritten``)."""
         outcome = outcome or {}
         done = {int(p) for p in positions}
-        again = {int(p) for p in requeue} - done
+        settle = {int(p) for p in dropped} - done
+        no_gateway = {int(p) for p in unreachable} - done - settle
+        again = {int(p) for p in requeue} - done - settle - no_gateway
         tasks = []
+        for p in sorted(done | settle):
+            with self._lock:
+                self._unreachable.pop(p, None)
         for p in sorted(done):
             if (r := self._end(p, done="trained", **dict(outcome.get(p, {})))) is not None:
                 tasks.append(r)
+        for p in sorted(settle):
+            detail = {"reason": "dropped", **dict(outcome.get(p, {}))}
+            if (r := self._end(p, done="dropped", **detail)) is not None:
+                tasks.append(r)
+        for p in sorted(no_gateway):
+            group = dict(outcome.get(p, {}))
+            detail = {**group, "reason": UNREACHABLE_REASON, "group_reason": group.get("reason")}
+            if (r := self._end(p, fail="release", **detail)) is not None:
+                tasks.append(r)
+                self.stats["released"] += 1
+                self._cool_down(p)
         for p in sorted(again):
             if (r := self._end(p, fail="infra", **dict(outcome.get(p, {})))) is not None:
                 tasks.append(r)
@@ -1783,16 +1878,35 @@ class StoreDispensedPrompts:
         released = 0
         if unwritten == "release":
             with self._lock:
-                rest = set(self._held) - done - again - {int(p) for p in keep}
+                rest = set(self._held) - done - again - settle - no_gateway - {int(p) for p in keep}
             for p in sorted(rest):
                 detail = {"reason": "unwritten", **dict(outcome.get(p, {}))}
                 if (r := self._end(p, fail="release", **detail)) is not None:
                     tasks.append(r)
                     released += 1
             self.stats["released"] += released
-        return {"rollout_id": int(rollout_id), "trained": sum(1 for t in tasks if t.get("state") == "trained"),
-                "requeued": sum(1 for t in tasks if t.get("state") == "infra"), "released": released,
-                "acked": True, "backend": BACKEND, "tasks": tasks}
+        out = {"rollout_id": int(rollout_id), "trained": sum(1 for t in tasks if t.get("state") == "trained"),
+               "requeued": sum(1 for t in tasks if t.get("state") == "infra"), "released": released,
+               "acked": True, "backend": BACKEND, "tasks": tasks}
+        if settle:
+            out["dropped"] = sum(1 for t in tasks if t.get("state") == "dropped")
+        if no_gateway:
+            out["unreachable"] = sum(1 for t in tasks if t.get("reason") == UNREACHABLE_REASON
+                                     and t.get("state") == "release")
+        return out
+
+    def _cool_down(self, slot: int) -> None:
+        """Hold ``slot`` from this sampler's claims for :func:`unreachable_backoff` (its
+        attempt was released because the gateway did not answer)."""
+        with self._lock:
+            streak = self._unreachable.get(slot, (0, 0.0))[0] + 1
+            self._unreachable[slot] = (streak, self._clock() + unreachable_backoff(streak))
+
+    def _cooling(self, slot: int) -> bool:
+        """``slot`` waits out an unreachable gateway here (:meth:`_cool_down`)."""
+        with self._lock:
+            entry = self._unreachable.get(slot)
+            return entry is not None and self._clock() < entry[1]
 
     # -- lease renewal ------------------------------------------------------
     def renew(self) -> int:

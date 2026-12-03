@@ -537,7 +537,8 @@ def test_prepare_marks_the_staged_copy_with_its_digest(tmp_path):
     objects, calls = DirObjects(tmp_path / "store"), Calls(tmp_path, bad={"t1"})
     _prepare(tmp_path, objects, calls, ("t0", "t1"))
     marker = json.loads((tmp_path / "stage" / "t0" / STAGED_MARKER).read_text())
-    assert marker == {"task_id": "t0", "host": HK, "digest": _host(objects, "t0")["digest"]}
+    assert marker == {"task_id": "t0", "host": HK, "digest": _host(objects, "t0")["digest"],
+                      "commit": _host(objects, "t0")["commit"]}
     assert not (tmp_path / "stage" / "t1" / STAGED_MARKER).exists()  # unqualified: no marker
 
 
@@ -551,3 +552,118 @@ def test_a_rerun_marks_a_copy_staged_before_markers(tmp_path):
     marker.unlink()
     out = _prepare(tmp_path, objects, calls, ("t0",))
     assert out["skipped"] == ["t0"] and marker.read_text() == before
+
+
+# ------------------------------------------------- task commit changes at the same image digest
+
+
+def _validate_ok(objects, outcome):
+    """validate_gateway with oracle / nop per task id from ``outcome`` (True: passes)."""
+    def trial(task_dir, gateway, trials_dir, agent):
+        good = outcome[task_dir.name]
+        return (1.0 if good else 0.0) if agent == "oracle" else 0.0, None, False
+
+    return ao.validate_gateway(_cfg(), _gw(), objects, trial=trial, lock=FakeLock)
+
+
+def _prepare_at(tmp_path, objects, calls, commit):
+    entries = [CatalogEntry(task_id="t0", repo="https://git.example/t0.git", commit=commit)]
+    return ao.prepare_gateway(_cfg(), _gw(), objects, stage_root=tmp_path / "stage", catalog=entries, **calls.kw())
+
+
+@pytest.mark.parametrize("before,after", [(True, False), (False, True)], ids=["good-to-bad", "bad-to-good"])
+def test_a_new_task_commit_on_the_same_images_voids_the_verdict_and_is_checked_again(tmp_path, before, after):
+    """The task files change at a new commit while every image stays (same digest): the
+    verdict of the old commit no longer holds, in either direction. prepare voids it,
+    validate checks the task again, and only the new verdict decides readiness."""
+    from yeto.sandbox.gate import GatewayView
+
+    objects, calls = DirObjects(tmp_path / "store"), Calls(tmp_path)
+    old, new = "a" * 40, "b" * 40
+    _prepare_at(tmp_path, objects, calls, old)
+    _validate_ok(objects, {"t0": before})
+    digest = _host(objects, "t0")["digest"]
+    assert _host(objects, "t0")["validation"]["commit"] == old
+    doc = ready_mod.read_manifest(objects, KEY)
+    assert ready_mod.ready_for_dispatch(doc, HK, "t0") is before
+    out = _prepare_at(tmp_path, objects, calls, new)
+    entry = _host(objects, "t0")
+    assert out["prepared"] == ["t0"] and entry["digest"] == digest and entry["commit"] == new
+    assert entry["validation"] is None  # the old commit's verdict is gone
+    view = GatewayView(ready_mod.read_manifest(objects, KEY), HK, tasks_dir=tmp_path / "stage")
+    assert view.classify("t0")[0] == "pending" and view.pending_reason("t0") == "not_validated"
+    checked = _validate_ok(objects, {"t0": after})
+    assert [r["task_id"] for r in checked["results"]] == ["t0"]  # not skipped as already judged
+    doc = ready_mod.read_manifest(objects, KEY)
+    assert doc["tasks"]["t0"]["hosts"][HK]["validation"]["commit"] == new
+    assert ready_mod.ready_for_dispatch(doc, HK, "t0") is after
+    view = GatewayView(doc, HK, tasks_dir=tmp_path / "stage")
+    assert view.classify("t0")[0] == ("ready" if after else "failed")
+
+
+@pytest.mark.parametrize("before", [True, False], ids=["passed", "failed"])
+def test_a_verdict_of_another_commit_left_in_the_manifest_does_not_decide(tmp_path, before):
+    """A manifest written by older code kept the verdict of the previous commit: the gate
+    neither dispenses a task that passed there nor drops one that failed there."""
+    from yeto.sandbox.gate import GatewayView
+
+    objects = DirObjects(tmp_path)
+    _seed(objects, "t0", commit="b" * 40,
+          validation={"passed": before, "digest": "sha256:t0", "commit": "a" * 40, "reason": "[C2] oracle_reward=0.0"})
+    _seed(objects, "t1", commit="b" * 40, validation={"passed": True, "digest": "sha256:t1"})  # no commit kept
+    doc = ready_mod.read_manifest(objects, KEY)
+    view = GatewayView(doc, HK)
+    for tid in ("t0", "t1"):
+        assert not ready_mod.ready_for_dispatch(doc, HK, tid)
+        assert view.classify(tid)[0] == "pending" and view.pending_reason(tid) == "validation_stale"
+    assert ao.status_gateway(_cfg(), _gw(), objects)["counts"] == {
+        "ready": 0, "unqualified": 0, "undetermined": 2, "unprocessed": 0}
+    out = ao.validate_gateway(_cfg(), _gw(), objects, trial=lambda *a: (1.0 if a[3] == "oracle" else 0.0, None, False),
+                              lock=FakeLock)
+    assert [r["task_id"] for r in out["results"]] == ["t0", "t1"] and out["skipped_cached"] == []
+
+
+def test_the_staged_copy_of_another_commit_is_not_dispensed(tmp_path):
+    """The sampler's staged copy carries the commit prepare staged; a copy of another
+    commit than the manifest's is held back (commit_mismatch), a legacy marker without a
+    commit is judged on its digest as before."""
+    from yeto.sandbox.agentenv_types import STAGED_MARKER
+    from yeto.sandbox.gate import GatewayView
+
+    objects = DirObjects(tmp_path / "store")
+    _seed(objects, "t0", commit="b" * 40, validation={"passed": True, "digest": "sha256:t0", "commit": "b" * 40})
+    doc = ready_mod.read_manifest(objects, KEY)
+    copy = tmp_path / "tasks" / "t0"
+    copy.mkdir(parents=True)
+    marker = copy / STAGED_MARKER
+    marker.write_text(json.dumps({"task_id": "t0", "host": HK, "digest": "sha256:t0", "commit": "a" * 40}))
+    view = GatewayView(doc, HK, tasks_dir=tmp_path / "tasks")
+    assert view.classify("t0")[0] == "pending" and view.pending_reason("t0") == "commit_mismatch"
+    marker.write_text(json.dumps({"task_id": "t0", "host": HK, "digest": "sha256:t0", "commit": "b" * 40}))
+    assert GatewayView(doc, HK, tasks_dir=tmp_path / "tasks").classify("t0")[0] == "ready"
+    marker.write_text(json.dumps({"task_id": "t0", "host": HK, "digest": "sha256:t0"}))  # before commits were kept
+    assert GatewayView(doc, HK, tasks_dir=tmp_path / "tasks").classify("t0")[0] == "ready"
+
+
+def test_validate_names_every_task_it_skips_with_the_verdict_it_keeps(tmp_path, caplog, capsys, monkeypatch):
+    """Without --force a task whose verdict is current is skipped: each one is logged with
+    that verdict (and the failure's item code) and counted, so a task still unqualified is
+    never skipped silently (validate printed only "passed: 10" before)."""
+    objects = DirObjects(tmp_path)
+    _seed(objects, "ok", validation={"passed": True, "digest": "sha256:ok"})
+    _seed(objects, "bad", validation={"passed": False, "digest": "sha256:bad", "reason": "[C1] web is unhealthy"})
+    _seed(objects, "new")
+    with caplog.at_level("WARNING", logger=ao.logger.name):
+        out = ao.validate_gateway(_cfg(), _gw(), objects, trial=lambda *a: (1.0 if a[3] == "oracle" else 0.0, None, False),
+                                  lock=FakeLock)
+    assert [r["task_id"] for r in out["results"]] == ["new"]
+    assert out["skipped_cached"] == [
+        {"task_id": "bad", "passed": False, "reason": "[C1] web is unhealthy", "item": "C1"},
+        {"task_id": "ok", "passed": True, "reason": None, "item": None}]
+    assert out["skipped_cached_failed"] == 1
+    logged = "\n".join(r.getMessage() for r in caplog.records)
+    assert f"{HK}/bad: skipped" in logged and "passed=False [C1] [C1] web is unhealthy" in logged
+    assert f"{HK}/ok: skipped" in logged and "passed=True" in logged
+    brief = sandbox_cli._brief_gateway("validate", out)
+    assert f"{HK}/bad: skipped (verdict current; --force checks again) passed=False [C1]" in brief
+    assert brief.splitlines()[-1] == "skipped_cached: 2, of them failed 1"

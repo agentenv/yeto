@@ -165,16 +165,17 @@ def warmup_entry(w: Any) -> dict[str, Any]:
 def merge_task(objects: Any, key: str, run: str, host_key: str, task_id: str,
                fields: Mapping[str, Any]) -> dict[str, Any]:
     """Merge one task's entry on one host and write the manifest at once (field-wise,
-    as :func:`merge_write`). A ``digest`` that differs from the recorded one voids
-    the recorded ``validation`` (unless ``fields`` brings its own): the task now
-    runs other images. Callers serialize writers (``store_lock.StoreLock``)."""
+    as :func:`merge_write`). A ``digest`` or a ``commit`` that differs from the recorded
+    one voids the recorded ``validation`` (unless ``fields`` brings its own): the task
+    now runs other images, or other task files on the same images. Callers serialize
+    writers (``store_lock.StoreLock``)."""
     doc = read_manifest(objects, key) or empty(run)
     doc["run"] = run
     cur = doc["tasks"].setdefault(task_id, {"hosts": {}})
     entry = cur.setdefault("hosts", {}).setdefault(host_key, {})
     update = dict(fields)
-    if ("digest" in update and "validation" not in update and entry.get("validation") is not None
-            and entry.get("digest") != update["digest"]):
+    if "validation" not in update and entry.get("validation") is not None and any(
+            name in update and entry.get(name) != update[name] for name in ("digest", "commit")):
         update["validation"] = None
     entry.update(update)
     doc["updated"] = time.time()
@@ -182,14 +183,30 @@ def merge_task(objects: Any, key: str, run: str, host_key: str, task_id: str,
     return doc
 
 
+def validation_current(entry: Mapping[str, Any]) -> bool:
+    """Whether a host entry's ``validation`` judged what the entry now holds: the same
+    images (``digest``; a verdict without one is taken as current, as before) and the
+    same task commit (``commit``; a verdict recorded before commits were kept has none
+    and is current only for an entry without a commit). A task whose files changed at
+    the same image digest is checked again before it is dispensed."""
+    v = entry.get("validation") or {}
+    if v.get("digest") is not None and v.get("digest") != entry.get("digest"):
+        return False
+    return v.get("commit") == entry.get("commit")
+
+
 def ready_for_dispatch(manifest: Mapping[str, Any] | None, host_key: str, task_id: str,
-                       staged_digest: str | None = None) -> bool:
+                       staged_digest: str | None = None, staged_commit: str | None = None) -> bool:
     """Whether ``task_id`` may be dispensed on ``host_key``: prepared without error,
-    validated (``passed`` true) and, given ``staged_digest``, on the same images."""
+    validated (``passed`` true) for its current images and commit
+    (:func:`validation_current`) and, given ``staged_digest`` / ``staged_commit`` (the
+    sampler's staged copy), on the same images and commit."""
     task = ((manifest or {}).get("tasks") or {}).get(task_id) or {}
     entry = (task.get("hosts") or {}).get(host_key) or {}
     if not entry.get("prepared") or entry.get("error") or entry.get("infra_error"):
         return False
-    if (entry.get("validation") or {}).get("passed") is not True:
+    if (entry.get("validation") or {}).get("passed") is not True or not validation_current(entry):
+        return False
+    if staged_commit is not None and entry.get("commit") != staged_commit:
         return False
     return staged_digest is None or entry.get("digest") == staged_digest

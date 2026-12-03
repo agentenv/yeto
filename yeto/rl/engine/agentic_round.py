@@ -163,6 +163,30 @@ LOOP_CLOSE_WAIT_S = 2.0  # LoopThread.close(): the longest wait for the loop's o
 RETRY_EVENT = "rl_agentic_trial_retry"
 LOST_EVENT = "rl_agentic_trial_lost"  # one token_alignment loss: error, call, token window, trial_dir
 DEFAULT_INFRA_RETRIES = 2  # per trial slot (spec agentic.infra_retries)
+# A slot run again after an infrastructure failure waits backoff_s * 2**(attempt - 1) first,
+# at most INFRA_RETRY_BACKOFF_MAX_S, less the time the failed trial already ran: a gateway
+# that refuses connections fails a trial in milliseconds, and the retries ran back to back.
+# AgenticRound's own default is no wait; round_factory reads spec agentic.infra_retry_backoff_s.
+DEFAULT_INFRA_RETRY_BACKOFF_S = 5.0
+INFRA_RETRY_BACKOFF_MAX_S = 60.0
+# group endings (rl_agentic_group dropped_reason) that are not the infrastructure's either way
+GROUP_DEFINITION_ERROR = "definition_error"  # every trial lost to the task's own definition
+# a group lost only to an unreachable sandbox gateway: given out again without counting
+# toward the dispenser's redo limit (StoreDispensedPrompts.written ``unreachable``)
+GATEWAY_UNREACHABLE = "gateway_unreachable"
+# Trial exceptions of a task definition the sandbox cannot run (a compose service unhealthy
+# or exited): another sandbox fails the same way.
+DEFINITION_EXCEPTIONS = frozenset({"ComposeDefinitionError"})
+# A transport failure that never reached the gateway (DNS, refused or reset connection, a
+# connect or read timeout), by the exception's class name as the clients report it
+# (``agentenv_client._error_text``: "agentenv create failed: ConnectError: ..."), or a proxy
+# in front of it answering that the gateway is down (502 / 503 / 504). A 500 is the gateway
+# answering: an infrastructure failure that counts.
+_UNREACHABLE_RE = re.compile(
+    r"\b(?:ConnectError|ConnectTimeout|ReadTimeout|WriteTimeout|PoolTimeout|ConnectionError|"
+    r"ConnectionRefusedError|ConnectionResetError|ConnectionAbortedError|RemoteProtocolError|"
+    r"NetworkError|URLError|gaierror)\b|Connection refused|Connection reset|No route to host|"
+    r"Name or service not known|Temporary failure in name resolution|\bHTTP (?:502|503|504)\b")
 # ABORTED reasons that are never an infrastructure failure before the policy ran: the outer
 # wall-clock cap (a timeout; retrying it would favour short solutions), a closing gate, and the
 # token checks of finish_sample
@@ -388,6 +412,50 @@ def infra_failure(result: Any) -> str | None:
     return name
 
 
+def _abort_text(result: Any) -> tuple[str | None, str]:
+    """``(exception type, "<reason> <message>")`` of an ABORTED trial (empty text otherwise)."""
+    from yeto.rl.agentic import Outcome
+
+    trajectory = getattr(result, "trajectory", None)
+    if trajectory is None or trajectory.outcome is not Outcome.ABORTED:
+        return None, ""
+    verdict = trajectory.verdict
+    exc = None if verdict is None else verdict.exception_type
+    message = "" if verdict is None else str(getattr(verdict, "exception_message", "") or "")
+    detail = str(getattr(trajectory, "error_detail", "") or "")
+    return exc, " ".join(x for x in (str(trajectory.reason or ""), message, detail) if x)
+
+
+def definition_error(result: Any) -> bool:
+    """``result`` (a finished trial) is ABORTED on the task's own definition
+    (:data:`DEFINITION_EXCEPTIONS`: a compose service unhealthy or exited, a project
+    the sandbox cannot run): no other sandbox runs it either."""
+    exc, text = _abort_text(result)
+    name = text.split(":", 1)[0].strip()
+    return exc in DEFINITION_EXCEPTIONS or name in DEFINITION_EXCEPTIONS
+
+
+def gateway_unreachable(result: Any) -> bool:
+    """``result`` (a finished trial) failed on infrastructure before the policy ran
+    (:func:`infra_failure`) because the sandbox gateway did not answer
+    (:data:`_UNREACHABLE_RE`: a transport error, or 502 / 503 / 504 from a proxy in
+    front of it). Such a failure says nothing about the task."""
+    if infra_failure(result) is None:
+        return False
+    exc, text = _abort_text(result)
+    return bool(_UNREACHABLE_RE.search(f"{exc or ''} {text}"))
+
+
+def retry_backoff(base_s: float, attempt: int, ran_s: float | None = None) -> float:
+    """Seconds slot attempt ``attempt`` (1 = the first retry) waits before it starts:
+    ``base_s * 2**(attempt - 1)``, at most :data:`INFRA_RETRY_BACKOFF_MAX_S`, less what the
+    failed trial ran (``ran_s``); 0 with ``base_s`` 0."""
+    if base_s <= 0 or attempt < 1:
+        return 0.0
+    wait = min(INFRA_RETRY_BACKOFF_MAX_S, float(base_s) * 2 ** (int(attempt) - 1))
+    return round(max(0.0, wait - float(ran_s or 0.0)), 3)
+
+
 def missing_dependency(result: Any) -> str | None:
     """The import error of ``result`` (a finished trial) when it is ABORTED before any
     model call on an ``ImportError`` / ``ModuleNotFoundError`` that names a module the
@@ -462,6 +530,7 @@ class _Group:
     retry_slots: deque = dataclasses.field(default_factory=deque)  # slots to run again
     retries: list[int] = dataclasses.field(default_factory=list)  # infra retries per slot
     retry_reasons: list[str] = dataclasses.field(default_factory=list)
+    backoff: dict[int, float] = dataclasses.field(default_factory=dict)  # slot -> wait before its retry
     abandoned: bool = False  # a drain timed out on it: no slot of it runs again
     # failed engine loads counted when its first trial started (AgenticRound.weights_state);
     # None: a trial of it started while a failed load awaited its restart
@@ -507,6 +576,7 @@ class _Tally:
     rewards: list[float] = dataclasses.field(default_factory=list)
     lengths: list[int] = dataclasses.field(default_factory=list)
     retried: Counter[str] = dataclasses.field(default_factory=Counter)  # infra retries
+    zero_variance: int = 0  # groups not written for one reward on every kept trial
     refilled: int = 0  # groups written whole only thanks to a retry
     no_room: int = 0  # kept trials that ended with no room for a compaction summary
     rebuild_cuts: Counter[str] = dataclasses.field(default_factory=Counter)  # COMPACTION_REBUILD_FLAGS set
@@ -534,6 +604,14 @@ class AgenticRound(EngineRound):
     with a new session, at most this many times per slot, so its group is still
     written whole instead of short (dropped by a trainer that trains whole
     groups). No trial gets a wall-clock cap beyond its own budget.
+    ``infra_retry_backoff_s``: such a retry first waits :func:`retry_backoff`
+    (holding its in-flight slot; a drain or close cancels the wait like a trial).
+
+    A group not written because every trial was lost to the task's own definition
+    (:func:`definition_error`) ends ``definition_error``: the store dispenser settles
+    its task ``dropped``. A group lost only to an unreachable gateway
+    (:func:`gateway_unreachable`) is given out again without counting toward the
+    redo limit (``unreachable``).
 
     ``infra_streak``: groups in a row lost to infrastructure
     (:class:`~.infra_streak.InfraStreak`, breaker ``sampler.infra_streak``; None:
@@ -549,6 +627,7 @@ class AgenticRound(EngineRound):
                  drain_timeout_s: float | None = None, release_poll_s: float = 5.0, wait_s: float = 0.5,
                  abandon_grace_s: float = ABANDON_GRACE_S,
                  infra_retries: int = DEFAULT_INFRA_RETRIES, infra_streak: Any = None,
+                 infra_retry_backoff_s: float = 0.0, drop_zero_variance: bool = False,
                  clock: Callable[[], float] = time.monotonic,
                  warmup_max_in_flight: int | None = None, **kwargs: Any) -> None:
         kwargs.setdefault("reward", lambda item, completion: 0.0)  # the verifier's reward is used
@@ -602,6 +681,13 @@ class AgenticRound(EngineRound):
         if int(infra_retries) < 0:
             raise ValueError(f"infra_retries must be >= 0, got {infra_retries}")
         self.infra_retries = int(infra_retries)
+        if not 0 <= float(infra_retry_backoff_s) < float("inf"):
+            raise ValueError(f"infra_retry_backoff_s must be a number >= 0, got {infra_retry_backoff_s}")
+        self.infra_retry_backoff_s = float(infra_retry_backoff_s)
+        # spec drop_zero_variance_groups (build_engine_sampler sets it): a group whose kept
+        # trials all scored the same reward is not written; its task is settled dropped
+        self.drop_zero_variance = bool(drop_zero_variance)
+        self.zero_variance_total = 0
         self.retries_total: Counter[str] = Counter()  # over the island's life (loop thread)
         self.retries_exhausted = 0
         self._exhausted_reported = 0  # retries_exhausted at the last round's rl_breaker
@@ -824,6 +910,10 @@ class AgenticRound(EngineRound):
         task.add_done_callback(self._trial_done)
 
     async def _timed(self, group: _Group, j: int, started: float) -> Any:
+        wait = group.backoff.pop(j, 0.0)
+        if wait > 0:  # a retry after an infrastructure failure (retry_backoff)
+            await asyncio.sleep(wait)
+            started = self.clock()
         try:
             return await self._trial(group.item, group.sessions[j], self._gate)
         finally:
@@ -907,6 +997,9 @@ class AgenticRound(EngineRound):
         group.retry_reasons.append(name)
         self.retries_total[name] += 1
         group.sessions[j] = session_id(group.base_sessions[j], f"a{group.retries[j]}")
+        backoff = retry_backoff(self.infra_retry_backoff_s, group.retries[j], group.trial_s[j])
+        if backoff > 0:
+            group.backoff[j] = backoff
         group.retry_slots.append(j)
         if group not in self._queue:
             self._queue.appendleft(group)  # a started group's trials go first
@@ -914,7 +1007,7 @@ class AgenticRound(EngineRound):
         self._retry_events.append(dict(rollout_id=group.rollout_id, prompt_id=group.item.prompt_id, slot=j,
                   attempt=group.retries[j], reason=name, trial_s=group.trial_s[j],
                   retries_total=sum(self.retries_total.values()),
-                  error_type=error_type, detail=detail))  # emitted by the calling thread
+                  error_type=error_type, detail=detail, backoff_s=backoff))  # emitted by the calling thread
         return True
 
     def _ended(self, group: _Group, trials: int) -> None:
@@ -1201,6 +1294,7 @@ class AgenticRound(EngineRound):
         lost: Counter[str] = Counter()
         kept: list[tuple[Any, int, int, int | None]] = []  # (finished, behavior, newest, start version)
         alignment_reports = rebased = 0  # rl_agentic_trial_lost events / kept trials whose stream restarted
+        aborted = definition = unreachable = 0  # trials ABORTED / on the task's definition / no gateway
         for j, finished in enumerate(group.results):
             drained = self._drained_segments.pop(group.sessions[j], None)  # metrics: segments when a drain cut it
             if isinstance(finished, _Lost):
@@ -1208,6 +1302,9 @@ class AgenticRound(EngineRound):
                 tally.compaction.lose(finished, finished.reason, drained)
                 continue
             if finished.segments is None or finished.trajectory.outcome is Outcome.ABORTED:
+                aborted += 1
+                definition += int(definition_error(finished))
+                unreachable += int(gateway_unreachable(finished))
                 lost[str(finished.trajectory.reason).split(":", 1)[0] or "aborted"] += 1
                 tally.compaction.lose(finished, str(finished.trajectory.reason).split(":", 1)[0] or "aborted")
                 if getattr(finished, "loss", None) is not None:  # token_alignment: what broke, for the tape
@@ -1241,9 +1338,15 @@ class AgenticRound(EngineRound):
         tally.lost.update(lost)
         tally.retried.update(group.retry_reasons)
         reason = None
-        if len(kept) < self.min_samples:
+        if not kept and definition == n:  # the task cannot run: dropped once, never given out again
+            reason = GROUP_DEFINITION_ERROR
+        elif len(kept) < self.min_samples:
             reason = "below_min_samples"
             tally.small += 1
+        elif self.drop_zero_variance and len({float(f.trajectory.reward) for f, *_ in kept}) <= 1:
+            reason = "zero_variance"  # no GRPO advantage (spec drop_zero_variance_groups)
+            tally.zero_variance += 1
+            self.zero_variance_total += 1
         elif (self.live and self.unchecked_in_flight()) or self._ran_on_unchecked(group):
             reason = "unchecked_weights_in_flight"  # tokens of weights that failed a load or check
         else:  # reclaimed / fenced / dispense_lost; waits while the store cannot say (EngineRound)
@@ -1289,17 +1392,24 @@ class AgenticRound(EngineRound):
             tally.compaction.drop([entry[0] for entry in kept], reason)
         written = reason is None and group.spot is not None
         # below_min_samples: the trials were lost to infrastructure (ABORTED, version, drain), not
-        # scored wrong (a 0 reward is kept): the task goes out again, counted toward the redo limit
-        requeue = [group.spot] if reason == "below_min_samples" and group.spot is not None else []
-        outcome = {} if group.spot is None else {group.spot: {
+        # scored wrong (a 0 reward is kept): the task goes out again, counted toward the redo limit;
+        # when every ABORTED trial found no gateway (``unreachable``), not counted (the store
+        # dispenser; another dispenser counts it as before). definition_error / zero_variance: the
+        # store dispenser settles the task ``dropped`` (``dropped``; another one requeues it / releases it)
+        spot = group.spot
+        requeue = [spot] if reason in ("below_min_samples", GROUP_DEFINITION_ERROR) and spot is not None else []
+        no_gateway = [spot] if (reason == "below_min_samples" and spot is not None and unreachable
+                                and unreachable == aborted) else []
+        dropped = [spot] if reason in (GROUP_DEFINITION_ERROR, "zero_variance") and spot is not None else []
+        outcome = {} if spot is None else {spot: {
             "reason": reason, "kept": len(kept), "trials": n, "lost": dict(sorted(lost.items())),
             "retry_reasons": list(group.retry_reasons),
             "token_alignment_reports": alignment_reports, "stream_rebased": rebased}}
-        self._written(rid, [group.spot] if written else [],
+        self._written(rid, [spot] if written else [],
                       keep=[g.spot for g in self._unsettled if g.spot is not None],
-                      requeue=requeue, outcome=outcome)
-        if self.infra_streak is not None:
-            self.infra_streak.group(reason, lost)
+                      requeue=requeue, outcome=outcome, dropped=dropped, unreachable=no_gateway)
+        if self.infra_streak is not None:  # a zero-variance group ran its trials: it ends the streak
+            self.infra_streak.group(None if reason == "zero_variance" else reason, lost)
         served = self.engine.served_version()
         self.emit(GROUP_EVENT, rollout_id=rid, prompt_id=group.item.prompt_id, written=reason is None,
                   dropped_reason=reason, trials=n, kept=len(kept), lost=dict(sorted(lost.items())),
@@ -1309,7 +1419,9 @@ class AgenticRound(EngineRound):
                   trial_s=list(group.trial_s), in_flight_utilization=group.utilization,
                   drain_wait_s=group.drain_s, weight_switch=self.weight_switch,
                   infra_retries=list(group.retries), retry_reasons=list(group.retry_reasons),
-                  retried_trials=len(group.retry_reasons), lost_trials=sum(lost.values()))
+                  retried_trials=len(group.retry_reasons), lost_trials=sum(lost.values()),
+                  **({"definition_error_trials": definition} if definition else {}),
+                  **({"gateway_unreachable_trials": unreachable} if unreachable else {}))
         # the trials' arrays (R3 up to a whole segment per compaction segment) are in the buffer
         # now or never will be: a group object kept alive elsewhere does not keep them
         group.results = [r if isinstance(r, _Lost) else None for r in group.results]
@@ -1347,6 +1459,9 @@ class AgenticRound(EngineRound):
                    "infra_retries_total": dict(sorted(self.retries_total.items())),
                    "infra_retries_exhausted_total": self.retries_exhausted,
                    "session_collisions_total": self.session_collisions}
+        if self.drop_zero_variance:  # only with spec drop_zero_variance_groups (absent otherwise)
+            agentic["zero_variance_groups"] = tally.zero_variance
+            agentic["zero_variance_groups_total"] = self.zero_variance_total
         if tally.no_room:  # CompactionRL only (absent without compaction)
             agentic[COMPACTION_NO_ROOM] = tally.no_room
         for key, count in sorted(tally.rebuild_cuts.items()):  # likewise, only when a rebuild cut text
@@ -1660,6 +1775,8 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
       ``YETO_RECORDS_PROXY_SECRET_FILE`` (the Modal tunnel, written in the container);
     * ``infra_retries``: runs again of a trial that failed on infrastructure before
       the policy ran, per slot (default 2; 0 = off);
+    * ``infra_retry_backoff_s``: the first such retry's wait, doubled per retry of
+      the slot, at most 60 s, less what the failed trial ran (default 5; 0 = none);
     * ``infra_streak`` (optional): ``{"enabled", "max_n", "cooldown_s", "action"}``
       of breaker ``sampler.infra_streak`` (:mod:`.infra_streak`; default on, 5
       groups, ``warn``; ``pause`` holds the store dispenser's claims for up to 300 s);
@@ -1770,6 +1887,9 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
         raise HarnessConfigError(f"spec agentic section: {exc}") from exc
     drain_timeout_s, abandon_grace_s = drain_settings(spec, drain=switch == "drain", resolved=limits)  # checked first
     infra_retries = limits.get("sampler.infra_retries.max_n")
+    backoff = section.get("infra_retry_backoff_s", DEFAULT_INFRA_RETRY_BACKOFF_S)
+    if isinstance(backoff, bool) or not isinstance(backoff, (int, float)) or not 0 <= backoff < float("inf"):
+        raise HarnessConfigError(f"spec agentic.infra_retry_backoff_s must be a number >= 0, got {backoff!r}")
     min_samples = limits.get("sampler.min_samples.min_n")
     print(startup_line(InfraStreak.of(limits)), flush=True)
     if switch == "drain":
@@ -1788,6 +1908,6 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
                             weight_switch=switch, drain_timeout_s=drain_timeout_s, loop=loop,
                             abandon_grace_s=abandon_grace_s,
                             infra_retries=infra_retries, infra_streak=InfraStreak.of(limits),
-                            warmup_max_in_flight=warmup, **kwargs)
+                            infra_retry_backoff_s=float(backoff), warmup_max_in_flight=warmup, **kwargs)
 
     return make

@@ -964,7 +964,8 @@ def _start_check(tmp_path: Path, which=lambda name: None):
 
     row = {"metadata": {"instance_id": "t1", "provider": "agentenv"}}
     return TaskDirCheck(tmp_path / "tasks").compose_without_planner([(0, json.loads(json.dumps(row)))],
-                                                                    "metadata", which=which)
+                                                                    "metadata", which=which,
+                                                                    version=lambda planner: None)
 
 
 def test_start_check_and_trial_agree_on_what_a_compose_task_is(tmp_path):
@@ -1172,3 +1173,21 @@ def test_a_config_without_a_task_toml_keeps_the_host(tmp_path, fresh_policy_warn
     config = build_trial_config(_task(tmp_path, "docker"), "http://relay/v1",
                                 HarborSettings(tasks_dir=tmp_path / "tasks"))
     assert config.agent.extra_allowed_hosts == ["relay"]
+
+
+def test_the_compose_budget_counts_from_start_and_ends_before_harbors_bound():
+    """Harbor bounds start() by build_timeout_sec and calls a timeout there infrastructure:
+    the compose budget counts from start() (planning included) and ends a margin before
+    it, so a service stuck in health: starting is reported as the task's definition error."""
+    import time
+    from types import SimpleNamespace
+
+    from yeto.rl.harness.harbor import agentenv_env as ae
+
+    env = SimpleNamespace(task_env_config=SimpleNamespace(build_timeout_sec=600))
+    budget = ae.AgentenvEnvironment._startup_timeout_s
+    assert budget(env) == 600 - ae.COMPOSE_START_MARGIN_S
+    assert budget(env, time.monotonic() - 100) == pytest.approx(600 - 100 - ae.COMPOSE_START_MARGIN_S, abs=1)
+    assert budget(env, time.monotonic() - 10_000) == ae.COMPOSE_MIN_STARTUP_S
+    short = SimpleNamespace(task_env_config=SimpleNamespace(build_timeout_sec=100))
+    assert budget(short) == 100 - 0.4 * 100

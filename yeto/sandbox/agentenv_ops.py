@@ -205,10 +205,20 @@ def _raise_blocking(findings: Iterable[Finding]) -> None:
         raise TaskDefinitionError(bad.item, bad.message + (f" (fix: {bad.fix})" if bad.fix else ""))
 
 
-def _mark(staged: Path, task_id: str, host_key: str, digest: Any) -> None:
-    """The staged copy's marker: the images it runs (:data:`.agentenv_types.STAGED_MARKER`)."""
-    (staged / STAGED_MARKER).write_text(json.dumps({"task_id": task_id, "host": host_key, "digest": digest},
-                                                   sort_keys=True))
+def _mark(staged: Path, task_id: str, host_key: str, digest: Any, commit: Any = None) -> None:
+    """The staged copy's marker: the images it runs and the task commit it holds
+    (:data:`.agentenv_types.STAGED_MARKER`; the sampler's gate compares both)."""
+    (staged / STAGED_MARKER).write_text(json.dumps({"task_id": task_id, "host": host_key, "digest": digest,
+                                                    "commit": commit}, sort_keys=True))
+
+
+def _marker_commit_missing(staged: Path) -> bool:
+    """The staged copy's marker is absent or was written before markers kept the commit."""
+    try:
+        marker = json.loads((staged / STAGED_MARKER).read_text())
+    except (OSError, ValueError):
+        return True
+    return not isinstance(marker, dict) or "commit" not in marker
 
 
 def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | Path,
@@ -261,8 +271,8 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
             if (old.get("prepared") and not old.get("error") and not old.get("infra_error")
                     and old.get("commit") == e.commit):
                 staged = Path(str(old.get("staged") or stage / e.task_id))
-                if staged.is_dir() and not (staged / STAGED_MARKER).is_file():
-                    _mark(staged, e.task_id, host_key, old.get("digest"))  # a copy staged before markers
+                if staged.is_dir() and _marker_commit_missing(staged):  # staged before markers (or commits)
+                    _mark(staged, e.task_id, host_key, old.get("digest"), e.commit)
                 with write_lock:
                     out["skipped"].append(e.task_id)
                 return
@@ -291,12 +301,12 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
             fields.setdefault("prepared", w.ok)
             fields["commit"] = e.commit
             fields["staged"] = str(w.staged) if w.staged is not None else None
-            if old.get("digest") != fields.get("digest"):
-                fields["validation"] = None  # new images need a new check
+            if old.get("digest") != fields.get("digest") or old.get("commit") != e.commit:
+                fields["validation"] = None  # new images, or new task files on the same images: check again
             if w.error or w.infra_error:
                 logger.warning("sandbox prepare %s/%s: %s", host_key, e.task_id, w.error or w.infra_error)
             if w.ok and w.staged is not None:
-                _mark(w.staged, e.task_id, host_key, fields.get("digest"))
+                _mark(w.staged, e.task_id, host_key, fields.get("digest"), e.commit)
             with write_lock:
                 merge(objects, cfg.ready_key, cfg.run, host_key, e.task_id, fields)
                 if w.error:
@@ -376,7 +386,11 @@ def validate_gateway(cfg: Any, gateway: Any, objects: Any, *, trials_dir: str | 
                      merge: Callable[..., None] | None = None,
                      lock: Callable[[Any, str, str], Any] | None = None) -> dict[str, Any]:
     """Oracle / nop of every task prepared on ``gateway`` and not validated at its current
-    digest (all prepared tasks with ``force``); each verdict is written back as it lands."""
+    digest and commit (all prepared tasks with ``force``); each verdict is written back as
+    it lands. A task skipped because its verdict is current keeps that verdict: it is
+    logged with it (passed or failed, and the failure's item code) and listed in
+    ``skipped_cached`` (``task_id``, ``passed``, ``reason``, ``item``), so a task still
+    unqualified is never skipped silently."""
     from .ops import judge  # noqa: PLC0415
 
     trial = trial or agentenv_trial
@@ -386,6 +400,7 @@ def validate_gateway(cfg: Any, gateway: Any, objects: Any, *, trials_dir: str | 
     with _Held(cfg, objects, lock, "validate"):
         doc = ready_mod.read_manifest(objects, cfg.ready_key) or ready_mod.empty(cfg.run)
         jobs: list[tuple[str, dict[str, Any]]] = []
+        cached: list[dict[str, Any]] = []
         for tid in sorted(doc.get("tasks") or {}):
             e = _host_entry(doc, host_key, tid)
             if not e or (wanted is not None and tid not in wanted):
@@ -393,7 +408,14 @@ def validate_gateway(cfg: Any, gateway: Any, objects: Any, *, trials_dir: str | 
             if not e.get("prepared") or e.get("error") or e.get("infra_error") or not e.get("staged"):
                 continue
             v = e.get("validation") or {}
-            if not force and v.get("passed") in (True, False) and v.get("digest") == e.get("digest"):
+            if (not force and v.get("passed") in (True, False) and v.get("digest") == e.get("digest")
+                    and v.get("commit") == e.get("commit")):  # judged these images and this commit
+                kept = {"task_id": tid, "passed": v.get("passed"), "reason": v.get("reason"),
+                        "item": item_of(v.get("reason"))}
+                cached.append(kept)
+                logger.warning("sandbox validate %s/%s: skipped, verdict current for this digest and commit "
+                               "(--force checks again): passed=%s%s", host_key, tid, kept["passed"],
+                               "" if kept["passed"] else f" [{kept['item'] or 'other'}] {kept['reason'] or ''}")
                 continue
             jobs.append((tid, e))
         write_lock = threading.Lock()
@@ -404,6 +426,7 @@ def validate_gateway(cfg: Any, gateway: Any, objects: Any, *, trials_dir: str | 
             staged = Path(str(e["staged"]))
             res = judge(lambda agent: trial(staged, gateway, Path(trials_dir), agent), items=True)
             res["digest"] = e.get("digest")
+            res["commit"] = e.get("commit")  # the task files it judged (ready.validation_current)
             with write_lock:
                 merge(objects, cfg.ready_key, cfg.run, host_key, tid, {"validation": res})
                 results.append({"task_id": tid, "host": host_key, **res})
@@ -413,8 +436,10 @@ def validate_gateway(cfg: Any, gateway: Any, objects: Any, *, trials_dir: str | 
     results.sort(key=lambda r: r["task_id"])
     doc = ready_mod.read_manifest(objects, cfg.ready_key) or ready_mod.empty(cfg.run)
     passed = sorted(tid for tid in doc.get("tasks") or {}
-                    if (_host_entry(doc, host_key, tid).get("validation") or {}).get("passed") is True)
-    return {"gateway": gateway.name, "host": host_key, "checked": len(results), "results": results, "passed": passed}
+                    if (_host_entry(doc, host_key, tid).get("validation") or {}).get("passed") is True
+                    and ready_mod.validation_current(_host_entry(doc, host_key, tid)))
+    return {"gateway": gateway.name, "host": host_key, "checked": len(results), "results": results, "passed": passed,
+            "skipped_cached": cached, "skipped_cached_failed": sum(1 for c in cached if c["passed"] is not True)}
 
 
 # -------------------------------------------------------------------- status
@@ -446,7 +471,7 @@ def status_gateway(cfg: Any, gateway: Any, objects: Any, *,
             out["unprocessed"].append(tid)
         elif e.get("error"):
             out["unqualified"].setdefault(item_of(e["error"]) or "other", []).append(tid)
-        elif v.get("passed") is False:
+        elif v.get("passed") is False and ready_mod.validation_current(e):
             out["unqualified"].setdefault(item_of(v.get("reason")) or "other", []).append(tid)
         elif ready(doc, host_key, tid):
             out["ready"].append(tid)

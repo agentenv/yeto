@@ -377,8 +377,60 @@ def test_agentenv_compose_tasks_without_the_planner_refuse_the_sampler_start(tmp
     spec_plain = _agentic_spec(single, ["plain"])
     spec_plain["agentic"]["task_defaults"]["provider"] = "agentenv"
     assert len(build_prompts(spec_plain, env).rows) == 1
+    from yeto.rl.harness.harbor import agentenv_compose
+
     monkeypatch.setattr(shutil, "which", lambda name, *a, **k: f"/usr/local/bin/{name}")
+    monkeypatch.setattr(agentenv_compose, "planner_version_problem", lambda planner: None)
     assert len(build_prompts(spec, env).rows) == 2
+
+
+def _fake_planner(directory, help_text: str, *, aenv: str | None = None) -> str:
+    """An ``aenv-compose-plan`` that prints ``help_text`` for ``-h`` (and an ``aenv`` beside it)."""
+    import os
+
+    directory.mkdir(parents=True, exist_ok=True)
+    planner = directory / "aenv-compose-plan"
+    planner.write_text(f"#!/bin/sh\ncat >&2 <<'EOT'\n{help_text}\nEOT\nexit 2\n")
+    os.chmod(planner, 0o755)
+    if aenv is not None:
+        cli = directory / "aenv"
+        cli.write_text(f"#!/bin/sh\necho '{aenv}'\n")
+        os.chmod(cli, 0o755)
+    return str(planner)
+
+
+def test_a_compose_planner_older_than_0_2_6_refuses_the_sampler_start(tmp_path, monkeypatch):
+    """0.2.5's planner reads a JSON request on stdin, so every compose trial fails as
+    infrastructure: the start is refused, as for a missing planner. The planner has no
+    --version; its -h (the 0.2.6 flags) or the aenv CLI beside it decides."""
+    import shutil
+
+    from yeto.rl.engine.engine_sampler_entry import SamplerSpecError, build_prompts
+    from yeto.rl.harness.harbor.agentenv_compose import planner_version_problem
+
+    env = _staged(tmp_path, ["web"])
+    (tmp_path / "tasks" / "web" / "environment").mkdir()
+    (tmp_path / "tasks" / "web" / "environment" / "docker-compose.yaml").write_text("services: {}\n")
+    spec = _agentic_spec(tmp_path, ["web"])
+    spec["agentic"]["task_defaults"]["provider"] = "agentenv"
+    new = _fake_planner(tmp_path / "new", "Usage of aenv-compose-plan:\n  -f value\n  -p string\n"
+                                          "  -project-directory string")
+    old = _fake_planner(tmp_path / "old", "decode planner request: EOF")
+    vague = _fake_planner(tmp_path / "vague", "usage: ?")
+    vague_new = _fake_planner(tmp_path / "vague-new", "usage: ?", aenv="aenv 0.2.7")
+    vague_old = _fake_planner(tmp_path / "vague-old", "usage: ?", aenv="aenv 0.2.5")
+    assert planner_version_problem(new) is None and planner_version_problem(vague_new) is None
+    assert ">= 0.2.6" in planner_version_problem(old) and "0.2.5 or older" in planner_version_problem(old)
+    assert "cannot confirm" in planner_version_problem(vague)
+    assert "says 0.2.5" in planner_version_problem(vague_old)
+    assert "did not run" in planner_version_problem(str(tmp_path / "missing" / "aenv-compose-plan"))
+    for planner, refused in ((new, False), (old, True), (vague, True), (vague_new, False)):
+        monkeypatch.setattr(shutil, "which", lambda name, *a, _p=planner, **k: _p)
+        if refused:
+            with pytest.raises(SamplerSpecError, match=r"1 AgentENV compose task\(s\) \(web\).*>= 0.2.6"):
+                build_prompts(spec, env)
+        else:
+            assert len(build_prompts(spec, env).rows) == 1
 
 
 def test_a_task_id_that_names_a_path_still_stops_the_start(tmp_path):

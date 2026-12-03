@@ -391,7 +391,8 @@ class TaskDirCheck:
         return out
 
     def compose_without_planner(self, rows: Sequence[tuple[int, Any]], task_key: str,
-                                which: Callable[[str], str | None] | None = None) -> str | None:
+                                which: Callable[[str], str | None] | None = None,
+                                version: Callable[[str], str | None] | None = None) -> str | None:
         """Why the AgentENV compose tasks of ``rows`` cannot start on this host, or None.
 
         A compose task is what the trial treats as one
@@ -402,7 +403,9 @@ class TaskDirCheck:
         the sampler's host by ``aenv-compose-plan``
         (:mod:`yeto.rl.harness.harbor.agentenv_compose`); without it every trial of
         such a task fails as infrastructure within seconds and the dispenser settles
-        the task exhausted for every sampler, although nothing is wrong with the task."""
+        the task exhausted for every sampler, although nothing is wrong with the task.
+        A planner older than AgentENV 0.2.6 fails every trial the same way
+        (``version``: :func:`~yeto.rl.harness.harbor.agentenv_compose.planner_version_problem`)."""
         import shutil  # noqa: PLC0415
 
         from yeto.rl.agentic import AgentTask  # noqa: PLC0415
@@ -434,10 +437,18 @@ class TaskDirCheck:
             shown = "; ".join(shapes[i] for i in bad[:MISSING_TASKS_SHOWN]) + (
                 " ..." if len(bad) > MISSING_TASKS_SHOWN else "")
             return f"{len(bad)} AgentENV task definition error(s): {shown}"
-        if not ids or (which or shutil.which)(PLANNER_NAME):
+        if not ids:
             return None
         ids = sorted(set(ids))
         shown = ", ".join(ids[:MISSING_TASKS_SHOWN]) + (" ..." if len(ids) > MISSING_TASKS_SHOWN else "")
+        planner = (which or shutil.which)(PLANNER_NAME)
+        if planner:
+            if version is None:
+                from yeto.rl.harness.harbor import agentenv_compose  # noqa: PLC0415
+
+                version = agentenv_compose.planner_version_problem
+            old = version(str(planner))
+            return None if old is None else f"{len(ids)} AgentENV compose task(s) ({shown}): {old}"
         return (f"{len(ids)} AgentENV compose task(s) ({shown}) need the compose planner {PLANNER_NAME} on "
                 "this sampler's PATH (installed beside aenv by the aenv installer); none is found, so "
                 "every trial of them would fail as infrastructure and use up their dispense attempts")
@@ -469,6 +480,30 @@ class TaskDirCheck:
             raise SamplerSpecError(f"{what}; prompts.missing_tasks skip leaves no row to draw")
         self.log(f"[sampler] prompts.missing_tasks skip: {what}; drawing the other {len(kept)} row(s)")
         return kept
+
+
+def check_gateway_dispenser(spec: Mapping[str, Any]) -> None:
+    """A sampler whose ``agentic.envs`` names AgentENV gateways
+    (``agentenv_gateways``) dispenses only the tasks ready on its gateway, and only
+    the store dispenser (``prompts.dispense.backend`` ``store``) reads the readiness
+    manifest: any other prompt source would give out every task, ready or not, so
+    the start is refused."""
+    agentic = spec.get("agentic") if isinstance(spec.get("agentic"), Mapping) else {}
+    envs = agentic.get("envs") if isinstance(agentic.get("envs"), Mapping) else {}
+    gateways = envs.get("agentenv_gateways") or []
+    if not gateways:
+        return
+    dispense = (spec.get("prompts") or {}).get("dispense")
+    backend = str((dispense or {}).get("backend") or "tcp") if isinstance(dispense, Mapping) else None
+    if backend == "store":
+        return
+    names = ", ".join(str(g.get("name", "?")) if isinstance(g, Mapping) else str(g) for g in gateways)
+    what = "no prompts.dispense" if backend is None else f"prompts.dispense backend {backend!r}"
+    raise SamplerSpecError(
+        f"agentic.envs names AgentENV gateway(s) {names} but the sampler has {what}: only the store "
+        "dispenser (prompts.dispense.backend \"store\") holds back the tasks not ready on the gateway; "
+        "any other prompt source would give out every task. Use the store dispenser, or drop "
+        "agentic.envs.agentenv_gateways")
 
 
 def check_task_dirs(spec: Mapping[str, Any], environ: Any = None) -> TaskDirCheck | None:
@@ -587,6 +622,7 @@ def store_dispensed_prompts(spec: Mapping[str, Any], *, render: Callable[[Any], 
             try:
                 gate = gate_from_spec(spec, ledger_objects(sandbox_store(spec, own, environ)), environ=env)
                 if gate is not None:
+                    gate.check_room()  # a cap below the group size: no group ever starts
                     gate.check_docker()  # an unreachable daemon fails the start, not a silent capacity wait
             except (EnvsError, DockerError) as error:
                 raise SamplerSpecError(str(error)) from error
@@ -685,6 +721,7 @@ def build_prompts(spec: Mapping[str, Any], environ: Any = None) -> JsonlPrompts:
     if (fmt == "agentic") != bool(spec.get("agentic")):
         raise SamplerSpecError("prompts.format agentic and the spec's agentic section go together")
     task_key = str(prompts.get("task_key", "metadata")) if fmt == "agentic" else None
+    check_gateway_dispenser(spec)
     task_check = check_task_dirs(spec, environ)
     if prompts.get("dispense"):  # Rows from the task dispenser, not a slot
         if prompts.get("data_slot"):
