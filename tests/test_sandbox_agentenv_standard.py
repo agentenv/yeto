@@ -293,6 +293,27 @@ def test_a6_incomplete_archive(tmp_path: Path, broken: dict, words: str) -> None
     assert findings and any(words in f.message for f in findings)
 
 
+def test_a6_split_image_tar_checked_by_a_bank_wide_list(tmp_path: Path) -> None:
+    # Papers banks: <image dir>/image.tar.part-NN, a field-table manifest.md, and one
+    # environment/image-archives.sha256 naming "<image dir>/image.tar" for every image.
+    task = make_task(tmp_path)
+    env = task / st.REPO_ENVIRONMENT
+    image = env / "target_1"
+    image.mkdir(parents=True)
+    blob = b"tar-bytes" * 100
+    (image / "image.tar.part-00").write_bytes(blob[:500])
+    (image / "image.tar.part-01").write_bytes(blob[500:])
+    (image / "manifest.md").write_text(
+        "| field | value |\n| --- | --- |\n| name:tag | `registry.example.com/team/target:1` |\n"
+        f"| digest | `sha256:{'7' * 64}` |\n| registry | `none (private image, shipped here)` |\n"
+        "\n```sh\ndocker load --input image.tar\n```\n")
+    listed = f"{hashlib.sha256(blob).hexdigest()}  target_1/image.tar\n"
+    (env / "image-archives.sha256").write_text(listed)
+    assert st.check_task(task) == []
+    (env / "image-archives.sha256").write_text(listed.replace("target_1/", "other/"))
+    assert any("sha256 of the whole archive" in f.message for f in st.check_task(task) if f.item == "A6")
+
+
 def test_a6_missing_part_and_lfs_pointer(tmp_path: Path) -> None:
     task = make_task(tmp_path)
     env = task / "environment"
