@@ -71,12 +71,17 @@ class ReachableNodes:
         return subprocess.CompletedProcess([], 0, "\n".join(out) + "\n", "")
 
 
-def _fill(tmp: Path) -> Path:
+def _fill(tmp: Path, *, run: str = RUN, sources: tuple[Path, ...] = (K31,), num_trainable: int = 128,
+          ep_size: int = 16, extra: dict[str, str] | None = None) -> Path:
+    """The kit's files with their placeholders filled, in ``tmp``: the customer's run config
+    (default), or ``run`` of the last of ``sources`` (directories copied in order) with a
+    synthetic selection of ``num_trainable`` experts at ``ep_size``; ``extra``: more
+    placeholders (relative values are file names in ``tmp``)."""
     from yeto.rl.adapters.miles.models.partial_experts.selection import ExpertSelection
 
-    sel = tmp / "expert_selection.ep16.json"
-    ExpertSelection.synthetic("uniform", model="kimi_k31", num_experts=896, num_trainable=128, ep_size=16,
-                              layers=range(1, 93)).write(sel)
+    sel = tmp / f"expert_selection.ep{ep_size}.json"
+    ExpertSelection.synthetic("uniform", model="kimi_k31", num_experts=896, num_trainable=num_trainable,
+                              ep_size=ep_size, layers=range(1, 93)).write(sel)
     (tmp / "envs.json").write_text("{}")
     (tmp / "store.env").write_text("R2_BUCKET=bmbucket\nAWS_ENDPOINT_URL=https://store.example\n")
     (tmp / "store.env").chmod(0o600)
@@ -107,8 +112,9 @@ def _fill(tmp: Path) -> Path:
         "<sandbox dial key>": str(tmp / "dial.key"), "<sandbox tunnel key>": str(tmp / "tunnel.key"),
         "<sandbox known_hosts>": str(tmp / "known_hosts"), "<staged task directory>": str(tmp / "tasks"),
         "<low | high | max>": "high", "<sha256 of expert_selection.json>": ExpertSelection.load_file(sel).sha256,
+        **{key: str(tmp / value) for key, value in (extra or {}).items()},
     }
-    for src in K31.iterdir():
+    for src in (path for source in sources for path in sorted(source.iterdir())):
         if src.suffix not in (".json", ".yaml"):
             continue
         text = src.read_text()
@@ -121,7 +127,7 @@ def _fill(tmp: Path) -> Path:
             doc["accounts"] = [int(a) for a in doc.get("accounts", [])]
             text = json.dumps(doc, indent=1)
         (tmp / src.name).write_text(text)
-    return tmp / RUN
+    return tmp / run
 
 
 def _normalize(text: str, tmp: Path) -> list[str]:
@@ -141,7 +147,8 @@ def _normalize(text: str, tmp: Path) -> list[str]:
 
 
 def _run_up(tmp_path, monkeypatch, capsys, *, dry_run: bool = True, check_nodes: bool = False,
-            rc_expected: int = 0, no_store: tuple[str, ...] = ()) -> list[str]:
+            rc_expected: int = 0, no_store: tuple[str, ...] = (), fill=None) -> list[str]:
+    """``yeto run up`` of the run config ``fill(tmp_path)`` writes (default: the customer's)."""
     import yeto.cli as cli
     import yeto.modal_runner as modal_runner
     from yeto.cloud import s3_store
@@ -178,7 +185,7 @@ def _run_up(tmp_path, monkeypatch, capsys, *, dry_run: bool = True, check_nodes:
             return int(stop.code or 0)
 
     monkeypatch.setattr(up.Run, "_cmd", run_cmd)
-    config = _fill(tmp_path)
+    config = (fill or _fill)(tmp_path)
     cwd = os.getcwd()
     os.chdir(ROOT)
     try:

@@ -1529,16 +1529,25 @@ RELEASE_LAG_SOURCES = {
 }
 
 
+def release_bytes(num_trainable: int, moe_layers: int, expert_params: int) -> float:
+    """Bytes of one policy release that holds the trained experts only, in MXFP4
+    (:data:`RELEASE_BYTES_PER_EXPERT_PARAM`; the release carries no other trainable
+    tensor). Kimi-K3.1, 128 experts x 92 MoE layers: 206.6 GB (measured 207). The one
+    release-size formula: the release lag here and the launch's scratch floor
+    (``yeto.launch.k31_checks.release_bytes``) both use it."""
+    return float(int(num_trainable) * int(moe_layers) * int(expert_params)) * RELEASE_BYTES_PER_EXPERT_PARAM
+
+
 def release_lag(*, num_trainable: int, moe_layers: int, expert_params: int, upload_nodes: int,
                 upload_mbps: float, download_mbps: float, step_s: float, release_every: int) -> dict[str, Any]:
     """A sample's policy-age lag behind a full-parameter trainer whose releases hold
     the trained experts only (``_check_release_cadence`` docstring): the release
-    takes ``ceil(upload_s / step_s)`` versions to reach the store, the samplers
-    ``ceil(download_s / step_s)`` more to load it, and a release every N versions
-    adds N - 1. ``upload_nodes`` push their shares at once (release_nodes)."""
+    (:func:`release_bytes`) takes ``ceil(upload_s / step_s)`` versions to reach the store,
+    the samplers ``ceil(download_s / step_s)`` more to load it, and a release every N
+    versions adds N - 1. ``upload_nodes`` push their shares at once (release_nodes)."""
     import math
 
-    size = int(num_trainable) * int(moe_layers) * int(expert_params) * RELEASE_BYTES_PER_EXPERT_PARAM
+    size = release_bytes(num_trainable, moe_layers, expert_params)
     upload_s = size / (float(upload_mbps) * 1e6 * max(1, int(upload_nodes)))
     download_s = size / (float(download_mbps) * 1e6)
     lag = math.ceil(upload_s / float(step_s)) + math.ceil(download_s / float(step_s)) + (int(release_every) - 1)

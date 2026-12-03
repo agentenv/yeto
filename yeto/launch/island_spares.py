@@ -4,8 +4,11 @@ An inventory may hold more machines than the trainer island needs: a node with t
 ``trainer-spare`` (:data:`SPARE_ROLE`) is no island node (``island_nodes(..., "trainer")``
 does not match it), so the island's node count and its dry run are what they were. It is a
 machine the island may take when one of its own nodes is lost. An inventory without spare
-nodes (e.g. the 6 x 8 B300 K3.1 layout, whose 48 cards take every node) runs exactly as
-before: a lost node fails the island and the fleet relaunches it on the same nodes.
+nodes (e.g. the K3.1 bare-metal layouts, whose N x 8 cards take every one of the N nodes:
+6 x 8 B300, 48 cards, PP3; 16 x 8 B300, 128 cards, PP4) runs exactly as before: a lost
+node fails the island and the fleet relaunches it on the same nodes. Which pipeline stage
+a lost node held follows from its ranks: ``stage = rank // (world / PP)`` (6 nodes: 16
+ranks, two nodes per stage; 16 nodes: 32 ranks, four nodes per stage).
 
 With spare nodes, :class:`~.ssh_resident.SshIslandOps` replaces a lost node:
 

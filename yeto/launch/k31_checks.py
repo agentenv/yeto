@@ -429,8 +429,11 @@ SCRATCH_SLACK = 1.1
 
 def release_bytes(num_trainable: int, moe_layers: int, expert_params: int = 33_030_144) -> float:
     """Bytes of one K3.1 policy release: the trainable experts in MXFP4 (4.25 bits a value; the
-    release carries no other trainable tensor). 128 experts x 92 layers: 206.6 GB (measured 207)."""
-    return float(num_trainable) * moe_layers * expert_params * MXFP4_BYTES
+    release carries no other trainable tensor). 128 experts x 92 layers: 206.6 GB (measured 207).
+    The formula is the release lag estimate's (``yeto.rl.engine.sample_roles.release_bytes``)."""
+    from ..rl.engine.sample_roles import release_bytes as release_size
+
+    return release_size(num_trainable, moe_layers, expert_params)
 
 
 def _inflight_gib(env: dict[str, str]) -> tuple[float, bool]:

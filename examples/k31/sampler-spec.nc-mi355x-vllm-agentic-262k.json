@@ -21,11 +21,11 @@
     "setup.tasks.ids are examples: your training task ids, or ids_file (a local file of task ids), not both.",
     "Rows: agentic.max_response_len 262144 = max_model_len = the trainer's --seq-len and",
     "--rollout-max-response-len (a row is at most the engine context), so the same values hold with",
-    "context compaction on. Compaction is off here; to turn it on add to agentic (the values validated",
-    "on this node; context_budget is at most 259298 for this summary turn, 245760 leaves the summary",
-    "turn 13538 tokens of headroom):",
-    "  \"compaction\": {\"context_budget\": 245760, \"t_comp\": 10240, \"keep_recent_steps\": 2, \"max_compactions\": 3}",
-    "and see docs/KIMI_K31_ASYNC_RL_GUIDE.md section 3.6 (drain cut, wall clock, buffer size)."
+    "context compaction on. Compaction is on (the fixed configuration, the values validated on this",
+    "node): agentic.compaction context_budget 245760 (at most 259298 for this summary turn; 245760",
+    "leaves the summary turn 13538 tokens of headroom), t_comp 10240, keep_recent_steps 2,",
+    "max_compactions 3 (at most 4 segments per trial). See docs/KIMI_K31_ASYNC_RL_GUIDE.md section 3.6",
+    "(drain cut, wall clock, buffer size)."
   ],
   "sampler_id": "<nc-node-id>",
   "platform": "rocm",
@@ -116,6 +116,12 @@
     "turn_max_tokens": 8192,
     "max_prompt_len": 16384,
     "max_response_len": 262144,
+    "compaction": {
+      "context_budget": 245760,
+      "t_comp": 10240,
+      "keep_recent_steps": 2,
+      "max_compactions": 3
+    },
     "weight_switch": "drain",
     "drain_timeout_s": 1800,
     "abandon_grace_s": 120,

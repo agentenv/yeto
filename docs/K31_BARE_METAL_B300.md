@@ -388,7 +388,7 @@ For a first smoke test before any rollout exists, a uniform selection works:
 |---|---|
 | Parallelism | PP3 x TP8 x CP2 x EP16, DP 1, sequence parallel. `--rl-allow-cross-node-tp` is required: the TP x CP group (16 GPUs) spans two nodes. |
 | Pipeline split | **31/31/31.** 93 decoder layers divide evenly over PP3, so no split flag is passed. |
-| Rank placement | Megatron's rank order is tp-cp-ep-dp-pp: stage 0 is ranks 0-15 (nodes 0 and 1), stage 1 ranks 16-31 (nodes 2 and 3), stage 2 ranks 32-47 (nodes 4 and 5). Each TP group stays inside one node; CP pairs and EP16 cross between the two nodes of a stage. |
+| Rank placement | Megatron's rank order is tp-cp-ep-dp-pp, so the pipeline stage of a global rank is `stage = rank // (world / PP)` (world = nodes x 8 GPUs), and each stage holds `nodes / PP` consecutive nodes. This layout (6 nodes, world 48, PP3): 16 ranks per stage, stage 0 is ranks 0-15 (nodes 0 and 1), stage 1 ranks 16-31 (nodes 2 and 3), stage 2 ranks 32-47 (nodes 4 and 5); each TP group stays inside one node, CP pairs and EP16 cross between the two nodes of a stage. The 16-node example (`examples/own-cluster/run.own-b300-16x8-k31-262k.json`, world 128, PP4): 32 ranks per stage, stage 0 is ranks 0-31 (nodes 0-3), ..., stage 3 ranks 96-127 (nodes 12-15); CP4 and EP32 span the four nodes of a stage. |
 | Context | `--seq-len 262144`, `--rl-max-tokens-per-gpu 131072` (= seq-len / CP). |
 | Microbatches | 8 prompts x 8 samples = 64 samples per step, one per microbatch at full length (m = 64). The log line `num_microbatches=[m]` shows the actual value. |
 | Distributed timeout | `--rl-distributed-timeout-minutes 60`. The first step's JIT and autotune took 662 s at 524k. |
@@ -482,26 +482,32 @@ Between two nodes that will hold one pipeline stage (`b300-0` and `b300-1`):
    For each node pair it runs `ib_write_bw` on all rails at once (HCA i to
    HCA i, eight in parallel), inside the trainer image with the inventory's
    Docker flags. On RoCE the GID index is `NCCL_IB_GID_INDEX`, else the
-   node's RoCE v2 IPv4 GID. Six nodes are 15 pairs in 5 rounds. Each pair
+   node's RoCE v2 IPv4 GID. N nodes are N(N-1)/2 pairs in N-1 rounds of
+   disjoint pairs (N rounds when N is odd): 6 nodes are 5 rounds of 3 pairs
+   (15 in all), 16 nodes 15 rounds of 8 pairs (120 in all). Each pair
    reports GB/s per rail and its slowest rail as a share of the link rate:
    80% or more PASS, 50-80% WARN, below 50% or no connection FAIL. Add
    `--ib-pairs ring` to test only neighbouring pairs.
 2. The NCCL check: `yeto preflight` with no `--no-*` flag runs everything:
    TCP reachability of the Ray and torch ports, `ib_write_bw` on every node
    pair, `all_reduce` / `all_to_all` / `sendrecv` on disjoint node pairs
-   (0+1, 2+3, 4+5), then the same collectives over all six nodes. It fails
-   when any rank reports `NET/Socket` instead of `NET/IB`, and warns on a
-   bus bandwidth below the rail count's expectation. This is the check that
-   catches a silent TCP fallback before a 48-GPU launch.
+   (0+1, 2+3, ..., N-2+N-1: N/2 pairs in one round; an odd last node pairs
+   with node 0 in a second round), then the same collectives over all N
+   nodes. 6 nodes: 0+1, 2+3, 4+5, then all six; 16 nodes: 0+1, ..., 14+15,
+   then all sixteen. It fails when any rank reports `NET/Socket` instead of
+   `NET/IB`, and warns on a bus bandwidth below the rail count's
+   expectation. This is the check that catches a silent TCP fallback before
+   a launch over every GPU (48 on 6 nodes, 128 on 16).
 
-### 9.3 Six nodes, dry run
+### 9.3 All nodes, dry run
 
-1. All six nodes pass 9.1; every node pair passes the `ib_write_bw` check
+1. All N nodes pass 9.1; every node pair passes the `ib_write_bw` check
    of 9.2 (this covers the pairs across stages; the node-pair NCCL groups
-   are 0+1, 2+3, 4+5, and the six-node round covers the stage boundaries).
+   are the disjoint pairs of 9.2, and the all-node round covers the stage
+   boundaries).
 2. The image is pulled on every node, and the weights are copied and verified
    (section 6) on every node.
-3. The full `yeto preflight` of 9.2 step 2 (it ends with the six-node
+3. The full `yeto preflight` of 9.2 step 2 (it ends with the all-node
    collectives) passes with no FAIL.
 4. Fill the run config and run the preflight (nothing is ordered, no trainer
    starts):
@@ -624,8 +630,8 @@ the release files of the pipeline stages its GPUs run, plus the shared files
 (config, index). The stages are split the same way as the weights copy
 (section 6). The run script passes `--layers node` to
 `yeto.rl.engine.init_from_release`, and the node log shows a line such as
-`layers 0:31 (stage 0): ... release files`. With PP 3 on 6 nodes, each node
-downloads about one third of a release.
+`layers 0:31 (stage 0): ... release files`. With PP 3 on 6 nodes each node
+downloads about one third of a release; with PP 4 on 16 nodes, about one quarter.
 
 **Release lag.** The dry-run plan carries `k31_release_lag`: the release size
 (trainable experts x MoE layers x expert parameters, in MXFP4), the upload
@@ -633,7 +639,9 @@ time from `upload_nodes` nodes, the samplers' download time, and the lag in
 versions that results:
 `ceil(upload / step) + ceil(download / step) + (--rl-release-every - 1)`.
 With 128 experts on 6 nodes this is 207 GB, about 128 s to upload, about 145 s
-to download, and 7 versions at `--rl-release-every 6`. The estimate assumes
+to download, and 7 versions at `--rl-release-every 6`; with 256 experts on 16
+nodes (the own-cluster example) 413 GB, about 96 s to upload, about 289 s to
+download, and 8 versions. The estimate assumes
 270 MB/s of upload per node, 1430 MB/s of download per sampler and 200 s per
 step. Set your measured values with `--rl-release-upload-mbps`,
 `--rl-release-download-mbps` and `--rl-expected-step-s`. The launch is refused
@@ -669,7 +677,7 @@ First step (rehearsal and formal run):
 
 | Symptom | Likely cause | What to do |
 |---|---|---|
-| `torch.OutOfMemoryError: CUDA out of memory` on some GPUs | A pipeline stage is over its memory | Find the stage from the global rank (stage = rank // 16, section 8). Apply section 8 in order: expandable segments, chunk sizes, log-prob chunk, split 31/30/32. Relaunch. |
+| `torch.OutOfMemoryError: CUDA out of memory` on some GPUs | A pipeline stage is over its memory | Find the stage from the global rank: `stage = rank // (world / PP)` (section 8; 6 nodes PP3: 48 / 3 = 16 ranks per stage, so rank 20 is stage 1; 16 nodes PP4: 128 / 4 = 32 ranks per stage, so rank 70 is stage 2). Apply section 8 in order: expandable segments, chunk sizes, log-prob chunk, split 31/30/32. Relaunch. |
 | Container exits 137, `Killed`, or `oom-kill` in `dmesg` | Host memory exhausted (optimizer offload, buffer read-ahead) | Check `host_memory_gib` against `free -g`; lower `YETO_SAMPLE_BUFFER_MAX_INFLIGHT_BYTES`; make sure nothing else runs on the node. |
 | One rank exits and the whole trainer stops | Any rank's failure ends the incarnation | Read every node's `trainer.log` and find the earliest traceback by timestamp: the first failure is the cause, the others follow. Check `dmesg` for GPU Xid errors and `nvidia-smi -q` for retired pages. Relaunch continues from the newest release. |
 | NCCL watchdog timeout after 60 min | A rank stopped (see above) or the fabric hangs | Find the rank that did not enter the collective. On a long first step only, raise `--rl-distributed-timeout-minutes` to 120. |
@@ -713,7 +721,7 @@ What to do:
    every hardware Xid of the current boot, so a GPU reset alone does not clear it; for a
    port down, replace the cable or optic). Check it with `yeto preflight` of section 9.1 on that
    node. Nothing else is needed: the next check (within 15 min) finds the node healthy and
-   relaunches the island on the same six nodes, continuing from the newest release.
+   relaunches the island on the same nodes, continuing from the newest release.
 2. **Or add a spare node.** Add a seventh node with `roles: [trainer-spare]` to the
    inventory (same card, `cards_per_node`, fabric group and image as the others) and restart
    the run (`yeto run down`, then `yeto run up`): spare nodes are read when the island

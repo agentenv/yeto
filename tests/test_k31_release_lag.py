@@ -99,3 +99,17 @@ def test_the_flags_are_launch_flags_with_help():
     flags = {flag.option: flag for flag in flags_for(CLI)}
     for option in ("--rl-release-upload-mbps", "--rl-release-download-mbps", "--rl-expected-step-s"):
         assert option in flags and "release lag" in flags[option].kwargs["help"]
+
+
+@pytest.mark.parametrize("trainable", [64, 128, 256, 512])
+def test_one_release_size_formula_for_the_lag_and_the_scratch_floor(trainable):
+    """The launch's scratch floor (k31_checks.release_bytes) and the lag estimate use the one
+    formula in sample_roles; the values are the ones before they were merged."""
+    from yeto.launch import k31_checks
+
+    expected = trainable * 92 * 33_030_144 * 4.25 / 8
+    assert sr.release_bytes(trainable, 92, 33_030_144) == pytest.approx(expected, rel=1e-12)
+    assert k31_checks.release_bytes(trainable, 92) == pytest.approx(expected, rel=1e-12)
+    record = sr.release_lag(num_trainable=trainable, moe_layers=92, expert_params=33_030_144, upload_nodes=1,
+                            upload_mbps=270.0, download_mbps=1430.0, step_s=200.0, release_every=1)
+    assert record["release_gb"] == round(expected / 1e9, 1)

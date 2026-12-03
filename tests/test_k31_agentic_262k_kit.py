@@ -124,7 +124,12 @@ def test_the_sampler_spec_builds_its_engine(kit):
 def test_up_consistency_and_the_drain_check_are_clean(kit):
     assert up_consistency.trainer_args(kit.argv) is not None  # the trainer / spec pair is compared
     assert up_consistency.problems(kit.run["store"], kit.argv, kit.pool) == []
-    assert agentic_round.drain_timeout_warning(kit.spec) is None
+    # compaction is on with the drain switch (vLLM ROCm has no live update): only the
+    # compaction advisory, never the drain_timeout_s > reload_max_defer_s warning
+    warning = agentic_round.drain_timeout_warning(kit.spec)
+    assert warning.startswith("agentic.compaction with the drain weight switch: every release cuts the trials "
+                              "still running 1800 s after its drain began"), warning
+    assert "above reload_max_defer_s" not in warning
 
 
 # ------------------------------------------------------------------ trainer / pool / spec agree
@@ -141,23 +146,18 @@ def test_context_budget_matches_trainer_and_engine(kit):
     assert kit.agentic["max_prompt_len"] < kit.server["max_model_len"]
 
 
-def test_the_documented_compaction_block_passes_the_run_up_checks(kit, tmp_path):
-    """The compaction block the spec's comment documents (off by default) turns on with
-    these rows and trainer: no up_consistency problem, the summary turn fits."""
+def test_the_fixed_compaction_block_is_on_and_passes_the_run_up_checks(kit):
+    """Compaction is on with the fixed configuration's values, and with these rows and
+    trainer: no up_consistency problem, the summary turn fits."""
     from yeto.rl import compaction
 
-    assert "compaction" not in kit.agentic  # off by default
-    raw = json.loads((K31 / "sampler-spec.nc-mi355x-vllm-agentic-262k.json").read_text())
-    line = next(c for c in raw["_comment"] if '"compaction"' in c)
-    block = json.loads("{" + line.strip() + "}")["compaction"]
+    block = kit.agentic["compaction"]
     assert block == {"context_budget": 245760, "t_comp": 10240, "keep_recent_steps": 2, "max_compactions": 3}
-    spec = {**kit.spec, "agentic": {**kit.agentic, "compaction": block}}
-    cfg = compaction.config_from_spec(spec)
+    cfg = compaction.config_from_spec(kit.spec)
+    assert cfg is not None
     headroom = cfg.check_summary_headroom(kit.server["max_model_len"], kit.agentic["turn_max_tokens"])
     assert headroom == 13538 and cfg.context_budget + headroom == 259298
-    (tmp_path / "compacting.json").write_text(json.dumps(spec))
-    pool = {**kit.pool, "spec": str(tmp_path / "compacting.json")}
-    assert up_consistency.problems(kit.run["store"], kit.argv, pool) == []
+    assert up_consistency.problems(kit.run["store"], kit.argv, kit.pool) == []
     # CP2 with --rl-max-tokens-per-gpu = seq-len / CP: no micro batch wider than one row
     assert up_consistency.micro_batch_warning(up_consistency.trainer_args(kit.argv)) is None
 

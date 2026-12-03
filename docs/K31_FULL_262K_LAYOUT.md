@@ -164,7 +164,7 @@ yeto launch --training-mode rl \
   --rl-checkpoint-store s3://<bucket>/runs/<run-name> \
   --rl-object-store-endpoint <store-endpoint> \
   --modal-store-secret <modal-secret> \
-  --inner-lr 1e-4 --rl-lr-schedule constant \
+  --inner-lr 1e-6 --rl-lr-schedule constant \
   --rl-max-policy-age 12 --rl-algorithm-spec <algorithm-spec.json> \
   --rl-release-every 2 --rl-release-skip-busy \
   --rl-loss score_centering --rl-score-centering-is tis --rl-score-centering-tis-clip 2.0 \
@@ -252,9 +252,10 @@ in GiB per stage.
 - Keep `--rl-max-tokens-per-gpu` at `seq-len / CP`, and keep m >= PP.
 - Set `--rl-distributed-timeout-minutes` (60 at 262k, 120 at 524k).
 - Keep the stage-0 gradient hook in `YETO_MILES_TRAIN_EXTRA_ARGV`.
-- Use learning rates around 1e-4 for the full-parameter form. The MXFP4
-  release rounds to nearest, so very small updates (around 1e-6) can leave the
-  released weights unchanged.
+- Use `--inner-lr 1e-6` (the fixed configuration). The MXFP4 release rounds
+  to nearest, so one small update can leave some released expert weights
+  unchanged; the fp32 master weights keep accumulating the updates and a later
+  release carries them.
 - Do not enable debug probes (per-layer NaN probes allocate extra memory).
 - Request `--modal-cpu 64`; higher values are refused by Modal.
 
