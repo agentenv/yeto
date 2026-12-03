@@ -793,19 +793,27 @@ def test_validate_labels_its_microvms_and_releases_them_on_sigterm(tmp_path):
     objects = DirObjects(tmp_path)
     _seed(objects, "t0")
     seen, released = [], []
+    released_now = threading.Event()
 
     def trial(task_dir, gateway, trials_dir, agent):
-        seen.append(owner_metadata())  # what a create would carry
+        seen.append((agent, owner_metadata()))  # what a create would carry
         _os.kill(_os.getpid(), _signal.SIGTERM)
-        time.sleep(5)
+        released_now.wait(10)  # the oracle trial is still running when the run is interrupted
         return 1.0, None, False
+
+    def release(*owner):
+        released.append(owner)
+        released_now.set()
+        return ["sb_9"], 1
 
     before = _signal.getsignal(_signal.SIGTERM)
     with pytest.raises(ao.ValidateInterrupted) as stop:
         ao.validate_gateway(_cfg(), _gw(), objects, trial=trial, lock=FakeLock,
-                            release=lambda *owner: released.append(owner) or (["sb_9"], 1))
+                            release=release)
     assert stop.value.signum == _signal.SIGTERM and stop.value.released == (["sb_9"], 1)
-    (meta,) = seen
+    time.sleep(0.3)  # the running oracle trial returns; its nop trial must never start
+    ((agent, meta),) = seen
+    assert agent == "oracle"
     assert meta["yeto_run"] == "r1" and meta["yeto_shard"] == "validate-gw1" and meta["yeto_inc"].startswith("v")
     assert released == [(meta["yeto_run"], meta["yeto_shard"], meta["yeto_inc"])]
     assert _signal.getsignal(_signal.SIGTERM) is before  # the handler is restored

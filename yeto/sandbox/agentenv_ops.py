@@ -431,6 +431,11 @@ TASK_TIMEOUT_REASON = "task_timeout"
 VALIDATE_SHARD_PREFIX = "validate-"  # the owner shard of validate's microVMs: validate-<gateway>
 
 
+class _Stopped(BaseException):
+    """A validate trial not started: the run was interrupted (internal; a BaseException so
+    ``ops.judge`` does not record it as an infra verdict)."""
+
+
 class ValidateInterrupted(BaseException):
     """SIGTERM / SIGINT reached ``validate``: its microVMs were released, nothing more runs."""
 
@@ -564,6 +569,8 @@ def validate_gateway(cfg: Any, gateway: Any, objects: Any, *, trials_dir: str | 
         write_lock = threading.Lock()
         results: list[dict[str, Any]] = []
 
+        stopped = threading.Event()  # set on SIGTERM / SIGINT: no trial starts after it
+
         def one(job: tuple[str, dict[str, Any]]) -> None:
             tid, e = job
             staged = Path(str(e["staged"]))
@@ -571,13 +578,18 @@ def validate_gateway(cfg: Any, gateway: Any, objects: Any, *, trials_dir: str | 
             timed_out = []
 
             def run_agent(agent: str) -> Any:
+                if stopped.is_set():  # interrupted between this task's trials: no new microVM
+                    raise _Stopped(tid)
                 got = _bounded(lambda: trial(staged, gateway, Path(trials_dir), agent),
                                deadline - time.monotonic(), agent)
                 if isinstance(got, tuple) and len(got) > 1 and str(got[1] or "").startswith(TASK_TIMEOUT_REASON):
                     timed_out.append(agent)
                 return got
 
-            res = judge(run_agent, items=True)
+            try:
+                res = judge(run_agent, items=True)
+            except _Stopped:
+                return
             if timed_out:
                 res["timed_out"] = True
                 logger.warning("sandbox validate %s/%s: the %s trial ran past --task-timeout-s %g s; recorded as "
@@ -612,6 +624,7 @@ def validate_gateway(cfg: Any, gateway: Any, objects: Any, *, trials_dir: str | 
                     except FuturesTimeout:
                         continue
         except ValidateInterrupted as stop:
+            stopped.set()
             pool.shutdown(wait=False, cancel_futures=True)
             stop.released = release(run, shard, inc)
             logger.error("sandbox validate %s: interrupted by signal %d; released this run's microVMs: %s",
