@@ -1048,6 +1048,10 @@ class QueuedLog:
         return True
 
 
+class CallRefused(RuntimeError):
+    """A :class:`CallChannel` call its ``admit`` refused: it never started."""
+
+
 class CallChannel:
     """Store calls one at a time, each waited for at most ``call_s`` (a thread per call): past
     that a ``TimeoutError``, and the thread ends on its client's own timeouts. A call made while
@@ -1062,9 +1066,12 @@ class CallChannel:
         pending = self.pending
         return pending is not None and pending.is_alive()
 
-    def call(self, what: str, call: Callable[[], Any], *, wait_s: float = 0.0) -> Any:
+    def call(self, what: str, call: Callable[[], Any], *, wait_s: float = 0.0,
+             admit: Callable[[], bool] | None = None) -> Any:
         """``call()`` through the channel. ``wait_s``: how long a call still in flight is waited
-        for first (0: it fails this one at once)."""
+        for first (0: it fails this one at once). ``admit``: asked under the channel's lock right
+        before the call starts; False refuses it (:class:`CallRefused`), so nothing that changes
+        ``admit`` and then makes its own call through the channel is followed by this one."""
         out: dict[str, Any] = {}
 
         def run() -> None:
@@ -1076,6 +1083,8 @@ class CallChannel:
         deadline = time.monotonic() + float(wait_s)
         while True:
             with self._lock:
+                if admit is not None and not admit():
+                    raise CallRefused(f"the {what} call is no longer admitted")
                 pending = self.pending
                 if not self.busy():
                     thread = threading.Thread(target=run, name=what, daemon=True)
@@ -1271,13 +1280,18 @@ class Heartbeat:
                              reason=reason, generation=self.generation, node=self.node, since=self.since,
                              billed_s=self.billed_s)
 
-    def beat(self, state: str | None = None, reason: str | None = None, *, wait: bool = False) -> None:
+    def beat(self, state: str | None = None, reason: str | None = None, *, wait: bool = False,
+             admit: Callable[[], bool] | None = None) -> None:
         """One heartbeat through the channel. ``wait``: a call in flight (the beat thread's) is
-        waited for first, up to :attr:`call_s` (a state change is never dropped for it)."""
+        waited for first, up to :attr:`call_s` (a state change is never dropped for it).
+        ``admit``: :meth:`CallChannel.call`'s (a refused heartbeat is not written, quietly)."""
         if self.lost is not None:
             return
         try:
-            self.channel.call("heartbeat", lambda: self._write(state, reason), wait_s=self.call_s if wait else 0.0)
+            self.channel.call("heartbeat", lambda: self._write(state, reason), wait_s=self.call_s if wait else 0.0,
+                              admit=admit)
+        except CallRefused:
+            return
         except Exception as error:  # noqa: BLE001 - tried again at the next beat
             self._say(f"[syncer service] WARNING: heartbeat not written ({type(error).__name__}: {error})")
 
@@ -1358,6 +1372,11 @@ class Heartbeat:
     def stop(self) -> None:
         self._stop.set()
 
+    def _beating(self) -> bool:
+        """The beat thread's heartbeats are admitted until :meth:`stop`: one that passed the
+        loop's check before it never lands after the final heartbeat (which comes after it)."""
+        return not self._stop.is_set()
+
     def finish(self, final: str | None, reason: str | None, *, release: bool) -> None:
         """The end of the service (after :meth:`stop`): the beat thread and the call in flight
         are waited for, each up to :attr:`call_s`. With none left, the final heartbeat (if any)
@@ -1404,7 +1423,7 @@ class Heartbeat:
                 self.renew()
                 if self._stop.is_set():
                     return
-                self.beat()
+                self.beat(admit=self._beating)
         except BaseException as error:  # noqa: BLE001 - the beat thread never ends without fencing
             self.fence_here(f"the heartbeat thread failed ({type(error).__name__}: {error})")
 

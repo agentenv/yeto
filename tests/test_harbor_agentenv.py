@@ -182,6 +182,10 @@ def test_failed_workdir_prepare_deletes_the_microvm():
     assert fake.deleted == ["sb_1"]
 
 
+def _sleep_pid(fake: FakeAgentenv) -> int:
+    return next(i for i, command in enumerate(fake.commands, 1) if "sleep 999" in command)
+
+
 def test_exec_timeout_stops_the_command():
     fake = FakeAgentenv(hang_on="sleep 999")
     sandbox = _sandbox(fake)
@@ -191,11 +195,47 @@ def test_exec_timeout_stops_the_command():
         try:
             with pytest.raises(RuntimeError, match="timed out"):
                 await sandbox.exec("sleep 999", timeout_s=0)
+            # stopped before the timed-out exec raised (timeout_s 0: usually before its start
+            # returned), not by a callback that may run after the close below
+            assert fake.stopped == [_sleep_pid(fake)]
         finally:
             await sandbox.close()
 
     asyncio.run(go())
-    assert fake.stopped == [len(fake.commands)] and fake.deleted == ["sb_1"]
+    assert fake.stopped == [_sleep_pid(fake)] and fake.deleted == ["sb_1"]
+
+
+def test_exec_timeout_while_the_command_starts_still_stops_it():
+    """The start call still runs when the exec times out (a slow gateway, a loaded host: the
+    race the test above used to lose): the exec waits for the start and stops its command
+    before it raises. The start is held at an event until the exec's 0 s timeout fired."""
+    fake = FakeAgentenv(hang_on="sleep 999")
+    sandbox = _sandbox(fake)
+    started, release = threading.Event(), threading.Event()
+    real_start = fake.start_command
+
+    def slow_start(sandbox_id, command, *, cwd, env, user, shell=None):
+        if "sleep 999" in command:
+            started.set()
+            release.wait(5)
+        return real_start(sandbox_id, command, cwd=cwd, env=env, user=user, shell=shell)
+
+    fake.start_command = slow_start
+
+    async def go():
+        await sandbox.start(SPEC)
+        task = asyncio.create_task(sandbox.exec("sleep 999", timeout_s=0))
+        await asyncio.to_thread(started.wait, 5)
+        for _ in range(20):  # loop turns, not time: a 0 s timeout fires within a few of them
+            await asyncio.sleep(0)
+        release.set()  # the start returns only now, after the exec's timeout
+        with pytest.raises(RuntimeError, match="timed out"):
+            await task
+        assert fake.stopped == [_sleep_pid(fake)]  # before the exec raised, so before the close
+        await sandbox.close()
+
+    asyncio.run(go())
+    assert fake.stopped == [_sleep_pid(fake)] and fake.deleted == ["sb_1"]
 
 
 def test_cancelled_exec_stops_the_command_and_close_still_deletes():
