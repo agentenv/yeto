@@ -15,10 +15,11 @@ the full SHA (no branch, tag or short SHA), so a catalog always names the same
 content. ``path`` is relative and POSIX (no ``..``, no leading ``/``); missing or
 ``""`` means the repository root.
 
-Task banks keep shared image archives and their checksum lists in the repository
-root's ``environment/`` while ``path`` points at ``tasks/<id>``: when ``path`` is not
-the root and the commit has a top-level ``environment/`` directory, that directory
-(only it, not the rest of the repository) is also exported, to
+Task banks keep shared image archives, manifests and their checksum lists in the
+bank root's ``environment/`` while ``path`` points at ``tasks/<id>``: when ``path``
+is not the root, the nearest ``environment/`` directory above the task (``<bank>/
+environment`` in a repository of several banks, else the repository root's) is also
+exported, only it and not the rest of the repository, to
 ``<stage_root>/<task_id>/.repo-environment/``.
 
 :func:`load_catalog` reports every problem of the file at once, before anything is
@@ -223,12 +224,22 @@ def _ensure_commit(entry: CatalogEntry, mirror: Path, git: GitFn) -> None:
         raise TaskDefinitionError("B1", f"commit {entry.commit} of task {entry.task_id} is not in {entry.repo}")
 
 
-def _repo_path(entry: CatalogEntry, rel: str) -> str:
+def _repo_path(entry: CatalogEntry, rel: str, bank_env: str | None) -> str:
     """The repository path of ``rel``, a path inside the staged task."""
     head, _, rest = rel.partition("/")
-    if entry.path and head == REPO_ENVIRONMENT:
-        return f"environment/{rest}"
+    if bank_env and head == REPO_ENVIRONMENT:
+        return f"{bank_env}/{rest}"
     return f"{entry.path}/{rel}" if entry.path else rel
+
+
+def _bank_environment(git: GitFn, mirror: Path, entry: CatalogEntry) -> str | None:
+    """The nearest ``environment/`` above the task directory at the commit, if any."""
+    parts = entry.path.split("/") if entry.path else []
+    for depth in range(len(parts) - 1, -1, -1):
+        candidate = "/".join(parts[:depth] + ["environment"])
+        if _is_tree(git, mirror, f"{entry.commit}:{candidate}"):
+            return candidate
+    return None
 
 
 def _is_tree(git: GitFn, mirror: Path, tree: str) -> bool:
@@ -260,13 +271,14 @@ def _uses_lfs(git: GitFn, mirror: Path, entry: CatalogEntry, exported: Path) -> 
     return any(re.search(r"(^|\s)filter=lfs(\s|$)", t, re.MULTILINE) for t in texts)
 
 
-def _lfs_materialize(git: GitFn, mirror: Path, entry: CatalogEntry, exported: Path) -> None:
+def _lfs_materialize(git: GitFn, mirror: Path, entry: CatalogEntry, exported: Path,
+                     bank_env: str | None) -> None:
     """Replace the LFS pointer files of the export by their content."""
     r = _run(git, ["git", "lfs", "version"], "git lfs version")
     if r.returncode != 0:
         raise WarmupInfraError(f"task {entry.task_id} uses Git LFS but git-lfs is not available on this machine "
                                "(install git-lfs and run `git lfs install`)")
-    include = ["--include", f"{entry.path}/**,environment/**"] if entry.path else []
+    include = ["--include", f"{entry.path}/**,{bank_env or 'environment'}/**"] if entry.path else []
     r = _run(git, ["git", "-C", str(mirror), "lfs", "fetch", "origin", entry.commit, *include], "git lfs fetch")
     if r.returncode != 0:
         raise _fail(r, f"git lfs fetch {entry.repo}")
@@ -279,7 +291,7 @@ def _lfs_materialize(git: GitFn, mirror: Path, entry: CatalogEntry, exported: Pa
         out = f.with_name(f".{f.name}.lfs-{uuid.uuid4().hex[:8]}")
         with f.open("rb") as src, out.open("wb") as dst:
             r = _run(git, ["git", "-C", str(mirror), "lfs", "smudge", "--",
-                           _repo_path(entry, f.relative_to(exported).as_posix())],
+                           _repo_path(entry, f.relative_to(exported).as_posix(), bank_env)],
                      "git lfs smudge", capture_output=False, stdin=src, stdout=dst, stderr=subprocess.PIPE)
         if r.returncode != 0:
             out.unlink(missing_ok=True)
@@ -293,7 +305,7 @@ def fetch_task(entry: CatalogEntry, stage_root: Path, *, cache_root: Path, git: 
     The repository's bare mirror under ``cache_root`` is cloned once, fetched only when
     the commit is missing from it, and the export replaces an older copy atomically
     (a temporary directory renamed into place). When ``path`` is not the root, the
-    repository root's ``environment/`` (shared image archives and checksum lists) is
+    bank's ``environment/`` (shared image archives, manifests and checksum lists) is
     exported too, to ``<stage_root>/<task_id>/.repo-environment/`` (module doc). LFS
     files of both are fetched when a ``.gitattributes`` routes files to LFS. ``git`` is called like
     :func:`subprocess.run`. Raises :class:`WarmupInfraError` when git, the network or
@@ -314,14 +326,15 @@ def fetch_task(entry: CatalogEntry, stage_root: Path, *, cache_root: Path, git: 
         tar = stage_root / f".{entry.task_id}.tmp-{tag}.tar"
         try:
             _export(git, mirror, tree, tmp, tar, entry.commit)
-            if entry.path and _is_tree(git, mirror, f"{entry.commit}:environment"):
+            bank_env = _bank_environment(git, mirror, entry)
+            if bank_env:
                 if (tmp / REPO_ENVIRONMENT).exists():
                     raise TaskDefinitionError("B1", f"task {entry.task_id}: {entry.path}/{REPO_ENVIRONMENT} is "
-                                                    "reserved for the repository root's environment/")
-                _export(git, mirror, f"{entry.commit}:environment", tmp / REPO_ENVIRONMENT, tar,
-                        f"{entry.commit}:environment")
+                                                    "reserved for the bank's environment/")
+                _export(git, mirror, f"{entry.commit}:{bank_env}", tmp / REPO_ENVIRONMENT, tar,
+                        f"{entry.commit}:{bank_env}")
             if _uses_lfs(git, mirror, entry, tmp):
-                _lfs_materialize(git, mirror, entry, tmp)
+                _lfs_materialize(git, mirror, entry, tmp, bank_env)
         except BaseException:
             shutil.rmtree(tmp, ignore_errors=True)
             tar.unlink(missing_ok=True)

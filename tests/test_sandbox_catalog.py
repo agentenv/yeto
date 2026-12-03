@@ -254,6 +254,26 @@ def test_repository_root_environment_is_exported_beside_the_task(tmp_path, repo)
     assert (whole / "environment" / "manifest.md").is_file() and not (whole / REPO_ENVIRONMENT).exists()
 
 
+def test_the_nearest_bank_environment_is_exported(tmp_path, repo):
+    # A repository of several banks: <bank>/environment serves <bank>/tasks/<id>.
+    _add_root_environment(repo)
+    r = repo["dir"]
+    (r / "bank-a" / "tasks" / "t2").mkdir(parents=True)
+    (r / "bank-a" / "tasks" / "t2" / "task.toml").write_text("v = 1\n")
+    (r / "bank-a" / "environment").mkdir()
+    (r / "bank-a" / "environment" / "image-archives.sha256").write_text("bank a\n")
+    _sh(r, "add", "-A")
+    _sh(r, "commit", "-qm", "bank a")
+    sha = _sh(r, "rev-parse", "HEAD")
+    out = fetch_task(CatalogEntry("t2", str(r), sha, "bank-a/tasks/t2"), tmp_path / "stage",
+                     cache_root=tmp_path / "cache")
+    assert sorted(p.name for p in (out / REPO_ENVIRONMENT).iterdir()) == ["image-archives.sha256"]
+    # a task outside any bank still gets the repository root's
+    out = fetch_task(CatalogEntry("t1", str(r), sha, "tasks/t1"), tmp_path / "stage",
+                     cache_root=tmp_path / "cache")
+    assert (out / REPO_ENVIRONMENT / "manifest.md").is_file()
+
+
 def test_no_root_environment_no_extra_directory(tmp_path, repo):
     out = fetch_task(CatalogEntry("t1", str(repo["dir"]), repo["second"], "tasks/t1"), tmp_path / "stage",
                      cache_root=tmp_path / "cache")
