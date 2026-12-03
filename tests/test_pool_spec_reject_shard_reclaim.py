@@ -289,3 +289,32 @@ def test_the_finished_banner_says_what_the_pool_states_bill(members, said):
     run.pools = [SimpleNamespace(name="l4", kind=lambda: "modal")]
     run.pool_members = lambda: members
     assert said in run.finished_billing_phrase()
+
+
+@pytest.mark.parametrize("end", ["succeeded", "failed", "breaker", "killed"])
+def test_every_trainer_end_keeps_the_sampler_pool_app(tmp_path, monkeypatch, capsys, end):
+    """Each way a trainer run ends reaches the same ledger cleanup: the launcher's backstop
+    after SUCCEEDED or FAILED (``cli._backstop_cleanup``), a cost-guard breaker's force stop
+    (``launch.idle`` / ``launch.budget``: ``CostGuard._default_force_stop``) and the reaper of
+    a killed worker (``reaper.reap``). None of them stops the app of a kept pool call."""
+    from yeto import cli as yeto_cli
+    from yeto import runs
+    from yeto.cost import guard, reaper
+
+    led = ResourceLedger(tmp_path / "resources.jsonl")
+    led.created("modal_app", "ap-pool", "e2etb-l4", role="rollout", run="r")  # written before the pool mark
+    led.created("modal_call", "fc-1", "rollout_sampler", ticket="e2etbl4-1", run="r", pool=True)
+    led.created("modal_app", "ap-trainer", "yeto-r-l0")
+    ops = CleanupOps()
+    monkeypatch.setattr(ResourceLedger, "for_run", classmethod(lambda cls, run, **kw: led))
+    monkeypatch.setattr(cl, "ProductionCleanupOps", lambda: ops)
+    if end in ("succeeded", "failed"):
+        yeto_cli._backstop_cleanup("r", SimpleNamespace(keep=False))
+    elif end == "breaker":
+        guard.CostGuard._default_force_stop(SimpleNamespace(run="r", log=print), "launch.idle")
+    else:
+        monkeypatch.setattr(runs, "run_dir", lambda run: tmp_path / "run")
+        assert reaper.reap("r", 4242, alive=lambda pid: False, sleep=lambda s: None, log=print) == 0
+    out = capsys.readouterr().out
+    assert ops.stopped == ["ap-trainer"] and ops.cancelled == []
+    assert "keep modal_app:ap-pool" in out and "stopped app ap-pool" not in out
