@@ -1536,6 +1536,19 @@ before anything is ordered. None of these checks apply to a buffer trainer
   need about 5.7 TiB of syncer state; the plan carries the estimate as
   `kimi_k31_full.syncer_memory`.
 
+A synced island of a generic model gets the same two estimates. Its `ssh:` hosts
+count the anchors, the in-flight broadcasts and node 0's forwarded chunks on top
+of the trainer state, per node; a node over the line is refused. Its syncer is
+estimated from the model's parameter count (8 B x parameters plus the in-flight
+rounds) and only warned about, with the `--syncer-memory` it needs:
+`--syncer-memory` sizes a syncer VM, and a generic fleet's syncer often runs on
+the head, on Modal or in an on-site service. Its `--fragments` is checked against
+the dense Qwen3 layout at any PP: the stage split is the one yeto gives Megatron
+(even, or the larger half of the remainder on the first stage). Only a split set
+in `YETO_MILES_TRAIN_EXTRA_ARGV` (`--decoder-first/last-pipeline-num-layers`,
+virtual pipeline stages) leaves the count an estimate, which is printed as a
+warning naming the flag.
+
 Every memory refusal follows `--preflight-memory {error,warn,off}`: `error`
 (default) stops the launch, `warn` prints and continues, `off` skips the check.
 Wrong `--fragments` and the offload rule always stop the launch: the islands

@@ -18,7 +18,11 @@ ordered, so a layout or memory problem is not found only after the islands load:
 * the syncer's host memory (:func:`syncer_memory`): 8 B x trainable parameters
   (params + momentum) split over ``--syncer-shards`` processes that share one
   syncer host (``--syncer-memory``), plus each shard's in-flight rounds; refused
-  under ``--preflight-memory error`` when above the host's line.
+  under ``--preflight-memory error`` when above the host's line. A generic model
+  (its parameter count from ``memory_estimate``) gets the same estimate as a
+  warning only: ``--syncer-memory`` sizes a syncer VM, and a generic fleet's syncer
+  often runs on the head, on Modal or in an on-site service whose memory the
+  launch does not know (rehearsal 6.7 F6: it was not checked at all).
 
 The islands' host memory (anchors, in-flight broadcasts, optimizer offload, per
 node) is part of ``k31_checks.host_estimate`` and the ``ssh:`` host-memory
@@ -185,10 +189,13 @@ def check_offload_masters(args, per_island, specs) -> None:
 # --- 9.5: the syncer's host memory -------------------------------------------------------------------------
 
 def syncer_memory(args, specs, *, num_learners: int, out=None) -> dict[str, Any] | None:
-    """Host memory of the syncer of a synced Kimi-K3.1 launch (module doc), refused under
+    """Host memory of the syncer of a synced launch (module doc), refused under
     ``--preflight-memory error`` (``warn``: a warning, ``off``: not checked) when above the
-    syncer host's line; None for another launch (its trainable count is not known offline),
-    a fleet island (the fleet's syncer runs elsewhere) or a launch without a syncer."""
+    syncer host's line. The trainable count: a Kimi-K3.1 launch's selection, else the
+    generic model's (:func:`_generic_trainable`: all its parameters, or a partial-experts
+    selection's; rehearsal 6.7 F6), whose verdict is a warning only (module doc). None for
+    a model whose size is not known offline, a
+    fleet island (the fleet's syncer runs elsewhere) or a launch without a syncer."""
     from ..launch_preflight import PreflightError, memory_config
     from ..rl.engine.sample_roles import FLEET_ROLE_ISLAND, fleet_role
     from .image_smoke import HOST_REFUSE_FRACTION, HOST_RESERVE_GIB, host_memory_verdict
@@ -198,20 +205,28 @@ def syncer_memory(args, specs, *, num_learners: int, out=None) -> dict[str, Any]
     if not synced(args) or fleet_role(args) == FLEET_ROLE_ISLAND:
         return None
     summary = _k31_selection(args)
-    if summary is None:
-        return None
-    from ..rl.engine import backends
-
-    k31 = backends.module("kimi_k31_model", "miles")
     gib = 1024 ** 3
+    max_fragment = int(getattr(args, "rl_sync_fragment_max_bytes", None) or 2 << 30)
+    if summary is not None:
+        from ..rl.engine import backends
+
+        k31 = backends.module("kimi_k31_model", "miles")
+        ffn, latent = _expert_shapes(args)  # a cut-down checkpoint's own expert size, else K3.1-Pro's
+        expert_params = 3 * ffn * latent if (ffn, latent) != (k31.MOE_FFN_HIDDEN_SIZE, k31.MOE_LATENT_SIZE) \
+            else int(k31.EXPERT_PARAMETERS)
+        params = int(summary["num_trainable"]) * int(summary["moe_layers"]) * expert_params
+        label = "Kimi-K3.1 synced islands"
+        fragment = max_fragment / gib
+    else:
+        params = _generic_trainable(args, specs)
+        if params is None:
+            return None
+        label = f"synced islands of {getattr(args, 'model', None)}"
+        # a fragment is at most --rl-sync-fragment-max-bytes and at most the anchors over --fragments
+        fragment = min(max_fragment, params * 4 / max(1, int(getattr(args, "fragments", None) or 1))) / gib
     shards = syncer_shard_count(args)
-    ffn, latent = _expert_shapes(args)  # a cut-down checkpoint's own expert size, else K3.1-Pro's
-    expert_params = 3 * ffn * latent if (ffn, latent) != (k31.MOE_FFN_HIDDEN_SIZE, k31.MOE_LATENT_SIZE) \
-        else int(k31.EXPERT_PARAMETERS)
-    params = int(summary["num_trainable"]) * int(summary["moe_layers"]) * expert_params
     resident = SYNCER_STATE_BYTES * params / gib
     pipeline = max(1, int(getattr(args, "rl_sync_fragment_pipeline", None) or 2))
-    fragment = int(getattr(args, "rl_sync_fragment_max_bytes", None) or 2 << 30) / gib
     rounds = pipeline * (max(1, int(num_learners)) + 1) * fragment  # one shard's buffered rounds
     per_shard = resident / shards + rounds
     need = shards * per_shard
@@ -227,11 +242,11 @@ def syncer_memory(args, specs, *, num_learners: int, out=None) -> dict[str, Any]
               "min_syncer_memory_gb": min_memory,
               "basis": (f"{SYNCER_STATE_BYTES} B x {params:,} trainable parameters (params + momentum) over "
                         f"{shards} shard(s) on one syncer host, + {pipeline} in-flight round(s) x "
-                        f"({num_learners} learner pushes + 1) x {fragment:g} GiB per shard")}
+                        f"({num_learners} learner pushes + 1) x {fragment:.3g} GiB per shard")}
     mode, _margin = memory_config(args)
     if mode == "off" or verdict is None:
         return record
-    what = (f"syncer host memory (Kimi-K3.1 synced islands): ~{need:,.0f} GiB = {shards} shard(s) x "
+    what = (f"syncer host memory ({label}): ~{need:,.0f} GiB = {shards} shard(s) x "
             f"({resident / shards:,.0f} GiB params + momentum, {SYNCER_STATE_BYTES} B x {params:,} trainable "
             f"parameters / {shards}, + {rounds:g} GiB in-flight rounds) on the syncer host's --syncer-memory "
             f"{have:g} GB ({usable:,.1f} usable)")
@@ -239,10 +254,17 @@ def syncer_memory(args, specs, *, num_learners: int, out=None) -> dict[str, Any]
         print(f"[preflight] WARNING: {what}: little headroom", file=out, flush=True)
         return record
     fix = (f"the shards share that host, so raise --syncer-memory to at least {min_memory} (or "
-           "--syncer-instance-type with as much memory), or train fewer experts")
+           "--syncer-instance-type with as much memory), or train fewer "
+           + ("experts" if summary is not None else "parameters"))
     if resident / shards > room and min_shards is not None:
         fix += (f"; one shard alone ({resident / shards:,.0f} GiB) is over a {have:g} GB host: shards on hosts of "
                 f"this size would need --syncer-shards >= {min_shards}")
+    if summary is None:  # a generic model: advisory (module doc), never a stop
+        print(f"[preflight] WARNING: {what}, over the {HOST_REFUSE_FRACTION:.0%} line {line:,.1f} GiB: the syncer "
+              f"may run out of memory; {fix} (a generic model's syncer check is advisory: --syncer-memory is "
+              "the syncer VM's size, not that of a syncer on the head, on Modal or in an on-site service)",
+              file=out, flush=True)
+        return record
     text = (f"[preflight] STOP: {what}, over the {HOST_REFUSE_FRACTION:.0%} line {line:,.1f} GiB: the syncer "
             f"would run out of memory; {fix}")
     if mode == "error":
@@ -250,6 +272,30 @@ def syncer_memory(args, specs, *, num_learners: int, out=None) -> dict[str, Any]
                              "--preflight-memory {error,warn,off}")
     print(text + "\n[preflight]   --preflight-memory warn: continuing anyway", file=out, flush=True)
     return record
+
+
+def _generic_trainable(args, specs) -> int | None:
+    """The trainable parameters of a generic synced launch, from the model's structure as the
+    GPU memory estimate reads it (``memory_estimate._resolve``: the model registry or a local
+    config.json): every parameter, or the partial-experts selection's. None when the model is
+    not known offline."""
+    from .. import memory_estimate as me
+
+    try:
+        arch, _, _, cfg = me._resolve(str(getattr(args, "model", "") or ""))  # noqa: SLF001
+    except Exception:  # noqa: BLE001 - not known offline: not checked
+        return None
+    if arch is None:
+        return None
+    spec = next((s for s in specs or () if getattr(s, "gpu", None)), None)
+    if spec is not None and me.gpu_capacity_gib(spec.gpu) is not None:
+        try:
+            req = me.request_from_args(args, spec, arch, cfg)
+            if req.trainable_params is not None:
+                return int(req.trainable_params)
+        except Exception:  # noqa: BLE001 - the whole model then
+            pass
+    return int(arch.params)
 
 
 __all__ = [

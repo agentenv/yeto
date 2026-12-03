@@ -15,10 +15,16 @@ Checked against a measured island layout (tests): Qwen3-4B-Instruct-2507 at
 TP2, ``--rl-sync-matrix-merge rda``, 2 GiB fragments gives 290 specs and
 2,011,332,096 scalars per rank, 10 fragments and the island's layout hash.
 
-Exact at PP=1, CP=1, DP=1 (every rank holds its own TP slice; replicated norms
-appear on every TP rank; the vocabulary is not padded). At PP>1 the even layer
-split and the last stage's output layer are an estimate (:attr:`exact` False):
-Megatron may place layers unevenly.
+Exact at CP=1, DP=1 (every rank holds its own TP slice; replicated norms
+appear on every TP rank; the vocabulary is not padded). At PP>1 the stages hold
+the layers of the split yeto's Miles config gives Megatron (:func:`stage_layers`:
+even when PP divides the layers, else ``--decoder-first/last-pipeline-num-layers``
+of ``run_config``'s uneven split), the first stage the embedding and the last the
+final norm and its own output layer (a tied embedding too: Megatron keeps a copy
+on the last stage at PP>1; rehearsal 6.7 measured Qwen3-0.6B at PP2: 4 fragments,
+INIT 3,006,556,429 B). A launch that overrides the split in its Miles argv is not
+modelled: the launcher says the count is an estimate then
+(``yeto.launch.fragment_preflight``).
 """
 
 from __future__ import annotations
@@ -106,6 +112,28 @@ def _layer_specs(g: DenseGeometry, layer: int, tp: int) -> list[tuple[str, tuple
     return specs
 
 
+# Miles flags that set the pipeline stage split themselves: with one of them in the trainer's
+# Miles argv (YETO_MILES_TRAIN_EXTRA_ARGV) the island's split is not :func:`stage_layers`'
+SPLIT_OVERRIDE_FLAGS = ("--decoder-first-pipeline-num-layers", "--decoder-last-pipeline-num-layers",
+                        "--num-layers-per-virtual-pipeline-stage", "--num-virtual-stages-per-pipeline-rank",
+                        "--pipeline-model-parallel-layout", "--account-for-embedding-in-pipeline-split",
+                        "--account-for-loss-in-pipeline-split")
+
+
+def stage_layers(num_layers: int, pp: int) -> tuple[int, ...]:
+    """The decoder layers of each pipeline stage as yeto's Miles config splits them
+    (``yeto.rl.engine.run_config``: even when ``pp`` divides ``num_layers``, else the middle
+    stages ``num_layers // pp`` each and the remainder over the first and the last stage,
+    the first taking the larger half: ``--decoder-first/last-pipeline-num-layers``)."""
+    if pp < 1 or num_layers < pp:
+        raise DenseLayoutError(f"{num_layers} layers cannot be split over {pp} pipeline stages")
+    middle, remainder = divmod(num_layers, pp)
+    if pp == 1 or remainder == 0:
+        return (middle,) * pp
+    first, last = middle + (remainder + 1) // 2, middle + remainder // 2
+    return (first, *((middle,) * (pp - 2)), last)
+
+
 def rank_specs(geometry: DenseGeometry, *, tp: int, pp: int = 1, role: str = "actor"):
     """Every training rank's FP32 master specs (CP=1, DP=1), as
     :class:`~yeto.rl.local_learner.ParameterSpec` in (pp, tp) rank order."""
@@ -114,7 +142,8 @@ def rank_specs(geometry: DenseGeometry, *, tp: int, pp: int = 1, role: str = "ac
     if tp < 1 or pp < 1:
         raise DenseLayoutError("parallel sizes must be positive")
     g = geometry
-    per_stage = _divide(g.num_layers, pp, "layers")
+    split = stage_layers(g.num_layers, pp)
+    starts = [sum(split[:s]) for s in range(pp)]
     vocab = _divide(g.vocab_size, tp, "vocabulary")
     out = []
     for pp_rank in range(pp):
@@ -122,7 +151,7 @@ def rank_specs(geometry: DenseGeometry, *, tp: int, pp: int = 1, role: str = "ac
             named: list[tuple[str, tuple[int, ...]]] = []
             if pp_rank == 0:
                 named.append((_PREFIX + "embedding.word_embeddings.weight", (vocab, g.hidden_size)))
-            for layer in range(pp_rank * per_stage, (pp_rank + 1) * per_stage):
+            for layer in range(starts[pp_rank], starts[pp_rank] + split[pp_rank]):
                 named += _layer_specs(g, layer, tp)
             if pp_rank == pp - 1:
                 named.append((_PREFIX + "decoder.final_layernorm.weight", (g.hidden_size,)))
@@ -148,7 +177,9 @@ def offline_layout(config: Mapping, *, tp: int, pp: int = 1, minimum_fragments: 
                    max_fragment_bytes: int = 2 << 30, matrix_merge: str = "avg",
                    model_revision: str = "", config_sha256: str = "") -> OfflineLayout:
     """The layout a Miles dense Qwen3 island builds for ``--fragments
-    minimum_fragments`` (shape-bound, GRPO actor). ``exact`` is False at PP>1.
+    minimum_fragments`` (shape-bound, GRPO actor), with the stage split of
+    :func:`stage_layers` at PP>1 (``exact``: always; a launch that overrides the split is
+    the caller's to call an estimate).
     The fragments do not depend on the component identity; the layout hash does,
     so it is only given with a commit ``model_revision`` and ``config_sha256``."""
     from yeto.rl.local_learner import ComponentIdentity, fit_owner_affine_layout
@@ -169,5 +200,5 @@ def offline_layout(config: Mapping, *, tp: int, pp: int = 1, minimum_fragments: 
         layout_hash=layout.layout_hash if identified else None,
         fragment_bytes=tuple(f.numel * 4 for f in layout.fragments.fragments),
         ranks=tp * pp,
-        exact=pp == 1,
+        exact=True,
     )

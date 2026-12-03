@@ -331,9 +331,25 @@ def _pinned_under_other_merge(args: Any, pinned: str, *, tp: int, pp: int, merge
     return None
 
 
+def split_override(args: Any) -> str | None:
+    """Why the pipeline stage split of the trainer is not the one the offline layout plans
+    (None: it is): a stage-split flag in ``YETO_MILES_TRAIN_EXTRA_ARGV`` of the trainer's
+    environment (``k31_checks._env_settings``: the inventory env and --island-env of an
+    ``ssh:`` trainer, else this process's env and --island-env / --modal-env)."""
+    from .k31_checks import _env_settings
+    from .rl_backend import _rl_backend_module
+
+    # the backend's flags that set the stage split themselves (Miles: dense_gpt_layout.SPLIT_OVERRIDE_FLAGS)
+    flags = getattr(_rl_backend_module(args, "launch_flags"), "PIPELINE_SPLIT_OVERRIDE_FLAGS", ())
+    raw = _env_settings(args).get("YETO_MILES_TRAIN_EXTRA_ARGV", "") or ""
+    found = [flag for flag in flags if re.search(rf"(^|[\s,]){re.escape(flag)}($|[\s=,])", raw)]
+    return (f"YETO_MILES_TRAIN_EXTRA_ARGV sets {', '.join(found)}" if found else None)
+
+
 def check_fragment_layout(args: Any, per_island: list, specs: list) -> None:
     """Refuse (ValueError) a ``--fragments`` the islands' full-parameter layout
-    cannot have; warn on stderr when the count is an estimate (PP>1). Silent when
+    cannot have, at PP>1 too (the Miles stage split is planned offline); warn on stderr
+    when the count is an estimate (a stage split set in the trainer's Miles argv). Silent when
     the count matches or the check is out of scope (module doc); a card-free (verl)
     layout that cannot be planned warns, or refuses (:func:`refuse_unverified_layout`)."""
     from .rl_backend import _rl_backend_module
@@ -386,9 +402,12 @@ def check_fragment_layout(args: Any, per_island: list, specs: list) -> None:
               f"(config.json from {layout.config_source}), FP32 fragments of at most "
               f"{max_bytes} bytes (--rl-sync-fragment-max-bytes) and matrix merge {merge} "
               f"has {layout.fragments} fragments over {layout.ranks} trainer rank(s)")
-    if not layout.exact:
+    estimate = None if layout.exact else "the planner's layout is an estimate at this shape"
+    if estimate is None and pp > 1:
+        estimate = split_override(args)
+    if estimate is not None:
         print(f"[launcher] WARNING: --fragments {args.fragments} may not match: by estimate "
-              f"{detail} (PP>1: Megatron's stage split is estimated); an island refuses a "
+              f"{detail} (PP>1: {estimate}, so the stage split is not known offline); an island refuses a "
               f"mismatched layout after it has built the model", file=sys.stderr, flush=True)
         return
     raise ValueError(

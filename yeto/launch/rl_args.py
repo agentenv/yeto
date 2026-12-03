@@ -1615,6 +1615,8 @@ def _prepare_rl_args(
             args._kimi_k31_full["fragments"] = fragments
         if syncer is not None:
             args._kimi_k31_full["syncer_memory"] = syncer
+    else:  # synced islands of a generic model: the syncer host from the model's parameter count
+        syncer_memory(args, specs, num_learners=learners)
     check_peer_recovery(args, clouds={spec.cloud for spec in specs})
     if args.spot:
         _rl_checkpoint_mount(args.rl_completed_groups_path)

@@ -29,6 +29,17 @@ ISLAND_ENTRY_MODULE = "yeto.rl.adapters.miles.island_entry"
 NEEDS_MILES_SOURCE = True
 
 
+def _split_override_flags() -> tuple[str, ...]:
+    from .models.dense_gpt_layout import SPLIT_OVERRIDE_FLAGS
+
+    return SPLIT_OVERRIDE_FLAGS
+
+
+# Miles flags in the trainer's extra argv that set the stage split themselves: the offline
+# layout's PP split is then an estimate (yeto.launch.fragment_preflight.split_override)
+PIPELINE_SPLIT_OVERRIDE_FLAGS = _split_override_flags()
+
+
 def offline_full_parameter_layout(config: Mapping, **layout_args):
     """The full-parameter layout a Miles island builds, computed by the launcher from
     the model's ``config.json`` (:func:`.models.dense_gpt_layout.offline_layout`:
