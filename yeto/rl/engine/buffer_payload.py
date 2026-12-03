@@ -864,7 +864,7 @@ def complete_prompt_tokens(sample: Mapping[str, Any],
 # refuse a single PutObject over 5 GiB (R2: the same order). A compacted trial
 # carries R3 and top-K per segment, so its group grows with every compaction.
 SINGLE_PUT_LIMIT_BYTES = 5 * 2**30
-PAYLOAD_WARN_BYTES = 4 * 2**30  # GroupWriter warns from here (a group near the limit)
+PAYLOAD_WARN_BYTES = 4 * 2**30  # GroupWriter warns from here (a group this large: trainer memory and read time)
 # Payload bytes per stream token of a Kimi K3.1 trial (R3 uint16[92, 16] per token,
 # top-128 ids + log-probs per response token, the token lists), upper bounds: v1
 # base64, v2 raw, v2 zstd (ratios measured on K3.1 payloads; tool tokens compress
@@ -908,7 +908,8 @@ def group_payload_bytes(trials: int, context_budget: int, *, r3_bytes_per_token:
 
 class GroupWriter:
     """Writes finished groups to the buffer: payload first, then the index entry.
-    A payload of :data:`PAYLOAD_WARN_BYTES` or more is logged (one PUT carries it)."""
+    A payload of :data:`PAYLOAD_WARN_BYTES` or more is logged (an object store write of it
+    goes up in parts, but the trainer reads and decodes the whole group)."""
 
     def __init__(self, buffer: Any, sampler_id: str) -> None:
         if not sampler_id:
@@ -926,10 +927,14 @@ class GroupWriter:
         sample_id = f"{self.sampler_id}-{group_key}"
         data = encode_group(samples)
         if len(data) >= PAYLOAD_WARN_BYTES:
+            codec = payload_codec()
             print(f"[sample-buffer] payload {sample_id}: {len(data) / 2**30:.2f} GiB in one object "
-                  f"({len(samples)} samples, codec {payload_codec()}); an S3 / R2 / OSS store refuses a "
-                  f"single PUT over {SINGLE_PUT_LIMIT_BYTES / 2**30:.0f} GiB: set {PAYLOAD_CODEC_ENV}=zstd "
-                  "or lower agentic.compaction (context_budget, max_compactions)", flush=True)
+                  f"({len(samples)} samples, codec {codec}); an object store write this large goes up in "
+                  "parts (yeto.cloud.s3_store: multipart above YETO_RL_STORE_MULTIPART_MB, 1 GiB by default), "
+                  "but the trainer holds and decodes the whole group"
+                  + (f": {PAYLOAD_CODEC_ENV}=zstd makes it about {K31_PAYLOAD_BYTES_PER_TOKEN['zstd'] / K31_PAYLOAD_BYTES_PER_TOKEN[codec]:.0%} "
+                     "of this size" if codec != "zstd" else "")
+                  + "; lower agentic.compaction (context_budget, max_compactions) for smaller groups", flush=True)
         ref = self.buffer.write_payload(sample_id, data)
         entry = SampleIndexEntry(sample_id=sample_id, behavior_version=behavior_version,
                                  payload_ref=ref, tokens=tokens,

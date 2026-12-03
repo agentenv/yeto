@@ -232,12 +232,14 @@ def test_the_k31_bound_matches_the_measured_bytes_per_token():
         assert len(encode_group([seg], codec=codec)) <= per_token * len(seg["tokens"]) * 1.05, codec
 
 
-def test_the_group_writer_logs_a_payload_near_the_put_limit(monkeypatch, capsys):
+def test_the_group_writer_logs_a_large_payload(monkeypatch, capsys):
     monkeypatch.delenv(PAYLOAD_CODEC_ENV, raising=False)
     monkeypatch.setattr(bp, "PAYLOAD_WARN_BYTES", 1000)
     buffer = _Buffer()
     entry = GroupWriter(buffer, "s1").write(_golden_group(), group_key="g0")
-    assert "single PUT over 5 GiB" in capsys.readouterr().out
+    out = capsys.readouterr().out  # a large write goes up in parts: no stale single-PUT refusal
+    assert "goes up in parts" in out and "single PUT" not in out
+    assert f"{PAYLOAD_CODEC_ENV}=zstd makes it about 44% of this size" in out
     assert buffer.payloads[entry.payload_ref] == encode_group(_golden_group(), codec="json")
     monkeypatch.setattr(bp, "PAYLOAD_WARN_BYTES", 10**9)
     GroupWriter(buffer, "s1").write(_golden_group(), group_key="g1")
