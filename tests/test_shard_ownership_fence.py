@@ -1199,3 +1199,36 @@ def test_a_shard_record_with_an_infinite_integer_field_is_passed_over_not_raised
     assert trainer.merge_counters()["bad_shard_records"] == 1
     pending, _ = UnmergedShards(objects).pending({})
     assert [e.sample_id for e in pending] == [f"{SHARD}-g0", f"{SHARD}-g2"]
+
+
+# ----------------------------------------------------------------- run.starvation's progress (task 11.11)
+
+def test_starvation_counts_group_records_only_not_restarts_ends_or_fenced_writes(tmp_path):
+    """A sampler that crashes and restarts over and over writes one ownership record per
+    restart and no group: run up's listing must not see progress in that (it used to count
+    every new key of the shard, so run.starvation never fired)."""
+    from yeto.rl import up
+
+    objects = _objects(tmp_path)
+    writer = _writer(objects)
+    writer.claim_owner("inc-0")
+    _bypass(objects, "inc-0", 0)
+    owners: dict = {}
+    found, last = up.new_buffer_groups(lambda: objects, None, 0, 6, owners=owners)
+    assert found is None and set(last) == {SHARD}  # the baseline
+    for n in range(1, 4):  # three crash-restarts: an ownership record each, no group
+        _writer(objects).claim_owner(f"inc-{n}")
+        found, last = up.new_buffer_groups(lambda: objects, last, n, 6, owners=owners)
+        assert found == 0
+    _bypass(objects, "inc-1", 9)  # a zombie of an earlier incarnation, fenced by inc-3's claim
+    found, last = up.new_buffer_groups(lambda: objects, last, 4, 6, owners=owners)
+    assert found == 0
+    _bypass(objects, "inc-3", 1)  # the owner's group: progress
+    found, last = up.new_buffer_groups(lambda: objects, last, 5, 6, owners=owners)
+    assert found == 1
+    # a new shard found on a later scan: its claim does not count, its group does
+    other = _writer(objects, "s-1")
+    other.claim_owner("inc-a")
+    _bypass(objects, "inc-a", 0, shard="s-1")
+    found, last = up.new_buffer_groups(lambda: objects, last, 6, 6, owners=owners)
+    assert found == 1 and set(last) == {SHARD, "s-1"}
