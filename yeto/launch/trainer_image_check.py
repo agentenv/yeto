@@ -247,6 +247,63 @@ def check_vm_pulls(args: Any, specs: Any, *, out: Any = None) -> None:
         print(f"[launcher] --gpu island {m} ({spec}): {pull[0]}", file=out or sys.stderr, flush=True)
 
 
+def check_modal_pulls(args: Any, specs: Any, *, out: Any = None) -> list[str]:
+    """Every trainer island on Modal that pulls a registry image (``docker:...``, the run's
+    ``--rl-image`` or its default, or the island's own): the image's manifest is asked for
+    before anything is ordered, with the login the island would pull with
+    (``credentials.registry_login_for``; none: anonymous, as Modal's ``from_registry``
+    then pulls). Denied or missing: refused (ValueError) -- a private package (the default
+    ``ghcr.io/agentenv`` images) pulled without a login answers 403 only when Modal builds
+    the image, after the samplers started billing. Registry not reached: a warning.
+    ``YETO_IMAGE_MANIFEST_CHECK=off`` skips it. Returns the warnings it printed."""
+    import copy
+
+    from ..rl.engine import island_engine, sample_roles
+    from . import image_manifest as im
+    from .credentials import registry_login_for
+
+    if not im.enabled():
+        return []
+    samplers = set(sample_roles.sampler_islands(args, len(specs)))
+    found: dict[str, tuple[str, str, bool]] = {}
+    warnings = []
+    for m, spec in enumerate(specs):
+        if m in samplers or str(getattr(spec, "cloud", "") or "") != "modal":
+            continue
+        try:
+            image = getattr(island_engine.island_args(args, m, len(specs)), "rl_image", None)
+        except (ValueError, AttributeError, TypeError):  # island_engine.check names a bad island spec
+            image = getattr(args, "rl_image", None)
+        image = str(image or "")
+        if not image.startswith("docker:"):
+            continue  # an engine-built image (``<backend>-build:<commit>``): Modal builds it, no pull
+        if image not in found:
+            iargs = copy.copy(args)
+            iargs.rl_image = image
+            login = registry_login_for(iargs)
+            try:
+                status, detail = (im.manifest_status(image, login) if "@sha256:" in image
+                                  else im.pin_digest(image, login))
+            except ValueError as error:
+                status, detail = im.UNKNOWN, str(error)
+            found[image] = (status, detail, login is not None)
+        status, detail, logged_in = found[image]
+        if status in (im.MISSING, im.DENIED):
+            how = ("the registry login the launch has for it was refused" if logged_in else
+                   "the launch has no registry login for it, and Modal pulls a private package "
+                   "anonymously (403)")
+            raise ValueError(
+                f"--gpu island {m} ({spec}): trainer image {image} cannot be pulled: {detail}; {how}. Give "
+                "the launch a login for the image's registry (SKYPILOT_DOCKER_USERNAME / SKYPILOT_DOCKER_PASSWORD "
+                "/ SKYPILOT_DOCKER_SERVER, or --rl-image-private with a ~/.docker/config.json entry), ask for read "
+                f"access to the package, or point --rl-image at an image you can pull ({im.CHECK_ENV}=off skips "
+                "this check)")
+        if status == im.UNKNOWN:
+            warnings.append(f"--gpu island {m} ({spec}): trainer image {image} not checked: {detail}")
+            print(f"[launcher] WARNING: {warnings[-1]}", file=out or sys.stderr, flush=True)
+    return warnings
+
+
 def check_trainer_images(args: Any, specs: Any, *, out: Any = None) -> list[str]:
     """Refuse (ValueError) a trainer island whose image cannot run on its cards; returns
     the warnings it printed. Only the Miles backend's trainer islands are checked against
@@ -258,13 +315,14 @@ def check_trainer_images(args: Any, specs: Any, *, out: Any = None) -> list[str]
     if pins:
         raise ValueError("; ".join(pins))
     check_vm_pulls(args, specs, out=out)
+    pulls = check_modal_pulls(args, specs, out=out)
     if (getattr(args, "rl_backend", None) or "miles") == "verl":
-        return check_verl_trainer_cards(args, specs, out=out)
+        return pulls + check_verl_trainer_cards(args, specs, out=out)
     if (getattr(args, "rl_backend", None) or "miles") != "miles":
-        return []
+        return pulls
     image = str(getattr(args, "rl_image", None) or "")
     if not image:
-        return []
+        return pulls
     from ..rl.engine import sample_roles
 
     samplers = set(sample_roles.sampler_islands(args, len(specs)))
@@ -286,7 +344,7 @@ def check_trainer_images(args: Any, specs: Any, *, out: Any = None) -> list[str]
             raise ValueError(f"--gpu island {m} ({spec}): {message}")
         warnings.append(f"--gpu island {m} ({spec}): {message}")
         print(f"[launcher] WARNING: {warnings[-1]}", file=out or sys.stderr, flush=True)
-    return warnings
+    return pulls + warnings
 
 
 # --- verl FSDP2 trainer cards (fleet-verl-trainer-islands 5.2) ------------------
