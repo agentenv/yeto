@@ -92,7 +92,7 @@ def check_island_env(*, placement: str, env_pairs, tuning: str = "lora", sample_
 
 def check_train_extra_env(*, recipe: str | None, env_pairs) -> None:
     """``YETO_MILES_TRAIN_EXTRA_ARGV`` among the island's ``KEY=VALUE`` environment options
-    (``--modal-env``) goes through the allow-list the island applies
+    (``--island-env`` / ``--modal-env``) goes through the allow-list the island applies
     (:func:`yeto.rl.adapters.miles.config.train_extra_argv`, the same function), here,
     before any GPU starts (also under ``--dry-run``). k31-mfu16-x3 started a two-node
     B300 island for a flag the island then refused (``MilesConfigError: flags not

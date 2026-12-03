@@ -398,11 +398,11 @@ def test_module_is_runnable_as_main(tmp_path):
     sel.validate_document(json.loads(out.read_text()))
 
 
-def test_cli_refuses_wrong_layer_set_for_registered_model(tmp_path):
+def test_cli_refuses_wrong_layer_set_for_registered_model(tmp_path, capsys):
     out = tmp_path / "k.json"
-    with pytest.raises(sel.SelectionError, match="model MoE layers"):
-        sel.main(["--model", "kimi_k31", "--mode", "uniform", "--num-moe-layers", "3",
-                  "--num-experts", "896", "--num-trainable", "128", "--ep-size", "8", "--output", str(out)])
+    assert sel.main(["--model", "kimi_k31", "--mode", "uniform", "--num-moe-layers", "3",
+                     "--num-experts", "896", "--num-trainable", "128", "--ep-size", "8", "--output", str(out)]) == 1
+    assert "model MoE layers" in capsys.readouterr().err and not out.exists()
     assert sel.main(["--model", "kimi_k31", "--mode", "uniform", "--num-moe-layers", "3", "--skip-layer-check",
                      "--num-experts", "896", "--num-trainable", "128", "--ep-size", "8", "--output", str(out)]) == 0
     assert sel.main(["--model", "kimi_k31", "--mode", "random", "--seed", "1",

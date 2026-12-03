@@ -327,6 +327,8 @@ _NON_RL_LITERALS = frozenset({
     "--value", "--no-pager",
     # the partial-expert selection tool named in k31_checks.py's hint
     "--ep-size", "--input", "--num-trainable", "--validate",
+    # yeto preflight --plan (the K3.1 host floor of the launch plan), named in k31_checks.py
+    "--plan",
     # remote samplers (daytona_sampler.py, nc/ssh_sampler.py, nc/tasks.py, nc/modal_provider.py):
     # curl and the engine_sampler entry's own CLI (their git rev-parse --short is yeto.node.code.code_sha's)
     "--cacert", "--retry-connrefused", "--spec",

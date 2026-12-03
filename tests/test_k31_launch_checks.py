@@ -163,3 +163,142 @@ def test_full_form_record_reports_the_load_grace_and_warns_when_short(tmp_path, 
     assert rec["cost_guard"] == {"load_grace_minutes": 90.0, "warnings": []}
     rec = k31_checks.check_full_form(_args(sel, load_grace_minutes=45.0), spec)
     assert rec["cost_guard"]["warnings"] and "--load-grace-minutes 45" in capsys.readouterr().err
+
+
+# --- k31-scale-chain-fixes PR-A: environment sources, GPU verdicts, host memory, scratch -------------
+SPLIT_30_33 = "YETO_MILES_TRAIN_EXTRA_ARGV=--decoder-first-pipeline-num-layers 30 --decoder-last-pipeline-num-layers 33"
+
+
+def test_island_env_view_merges_this_process_then_island_env_then_modal_env():
+    from yeto.launch import island_env_view
+
+    args = SimpleNamespace(island_env=["A=island", "B=island", "broken"], modal_env=["B=modal"])
+    assert island_env_view(args, environ={"A": "local", "C": "local"}) == {"A": "island", "B": "modal", "C": "local"}
+    assert island_env_view(args, ("B",), environ={}) == {"B": "modal"}
+    assert island_env_view(SimpleNamespace(), environ={"A": "x"}) == {"A": "x"}
+    # an ssh: trainer's inventory env (section 8 of the bare-metal runbook sets expandable segments
+    # there): below --island-env, and only a key every trainer node sets alike
+    nodes = [SimpleNamespace(roles=(), env={"ES": "on", "HCA": "a", "D": "x"}),
+             SimpleNamespace(roles=("trainer",), env={"ES": "on", "HCA": "b"}),
+             SimpleNamespace(roles=("sampler",), env={"ES": "off"})]
+    inv = SimpleNamespace(rl_node_inventory_nodes=nodes, island_env=["D=island"])
+    assert island_env_view(inv, environ={}) == {"ES": "on", "D": "island"}
+
+
+def test_the_estimate_reads_island_env_alone_and_modal_env_wins_a_key_set_twice(monkeypatch):
+    for key in k31_checks.ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    bare_metal = _formal(modal_env=[], island_env=["PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True", SPLIT_30_33])
+    est = k31_checks.memory_estimate(bare_metal, num_trainable=128, moe_layers=92, gpu="B300")
+    assert est["pipeline_split"] == [30, 30, 33] and est["expandable_segments"]
+    assert est["verdict"] == k31_checks.VERDICT_OK  # against the expandable-segments budget (213 GiB)
+    both = _formal(island_env=["PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True", SPLIT_30_33],
+                   modal_env=["PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False",
+                              "YETO_MILES_TRAIN_EXTRA_ARGV=--decoder-first-pipeline-num-layers 32 "
+                              "--decoder-last-pipeline-num-layers 32"])
+    est = k31_checks.memory_estimate(both, num_trainable=128, moe_layers=92, gpu="B300")
+    assert est["pipeline_split"] == [32, 29, 32] and not est["expandable_segments"]
+
+
+# (verdict, trainable, PP) on TP8 CP2 EP16 at 262k (131072 tokens per CP rank), no expandable segments
+VERDICT_CASES = [(k31_checks.VERDICT_OK, 128, 4), (k31_checks.VERDICT_THIN, 128, 3),
+                 (k31_checks.VERDICT_OVER_NO_ES, 128, 2), (k31_checks.VERDICT_OVER_ES, 256, 2)]
+
+
+@pytest.mark.parametrize("mode", ["error", "warn", "off"])
+@pytest.mark.parametrize("verdict, trainable, pp", VERDICT_CASES, ids=[c[0] for c in VERDICT_CASES])
+def test_check_full_form_follows_preflight_memory(tmp_path, capsys, monkeypatch, mode, verdict, trainable, pp):
+    from yeto.launch_preflight import PreflightError
+
+    for key in k31_checks.ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    sel = _selection(tmp_path, trainable=trainable, ep=16)
+    args = _args(sel, expert_parallel=16, pipeline_parallel=pp, context_parallel=2, seq_len=262144,
+                 rollout_max_response_len=262144, rl_max_tokens_per_gpu=131072, rl_optimizer_offload_fraction=1.0,
+                 preflight_memory=mode, load_grace_minutes=None, modal_env=[], island_env=[])
+    spec = [SimpleNamespace(gpu="B300", num_nodes=pp * 2, gpus_per_node=8)]
+    refused = verdict in k31_checks.VERDICTS_REFUSED
+    if refused and mode == "error":
+        with pytest.raises(PreflightError, match="STOP: Kimi-K3.1 full form: stage .* GiB allocated per GPU"):
+            k31_checks.check_full_form(args, spec)
+        return
+    rec = k31_checks.check_full_form(args, spec)
+    err = capsys.readouterr().err
+    assert rec["memory"]["verdict"] == verdict
+    if refused and mode == "warn":
+        assert "--preflight-memory warn: continuing anyway" in err
+    elif verdict == k31_checks.VERDICT_THIN and mode != "off":
+        assert "watch nvidia-smi" in err
+    else:
+        assert "allocated per GPU" not in err
+    assert rec["memory"]["host_need_gib_per_node"] == rec["memory"]["host"]["need_gib_per_node"]
+
+
+def test_the_16x8_512_expert_layout_is_over_even_with_expandable_segments():
+    est = k31_checks.memory_estimate(_formal(pipeline_parallel=4, modal_env=[], rl_max_tokens_per_gpu=131072),
+                                     num_trainable=512, moe_layers=92, gpu="B300")
+    assert est["verdict"] == k31_checks.VERDICT_OVER_ES and 220 < est["per_gpu_gib"] < 240  # spec: ~231 > ~213
+
+
+# trainer-1m fit points as host_estimate layouts: name -> (layers, trainable, TP, CP, EP)
+HOST_LAYOUTS = {"c1-l4-tp4cp2-ep8": (4, 32, 4, 2, 8), "a3-l4-tp8cp1-ep8": (4, 64, 8, 1, 8),
+                "d1-l16-tp8cp1-ep8": (16, 64, 8, 1, 8)}
+
+
+@pytest.mark.parametrize("point", k31_checks.HOST_FIT_POINTS, ids=lambda p: p[0])
+def test_host_estimate_backtests_the_measured_host_peaks(point, monkeypatch):
+    name, o_gib, measured = point
+    layers, trainable, tp, cp, ep = HOST_LAYOUTS[name]
+    monkeypatch.delenv(k31_checks.INFLIGHT_ENV, raising=False)
+    host = k31_checks.host_estimate(_formal(tensor_parallel=tp, context_parallel=cp, expert_parallel=ep,
+                                            pipeline_parallel=1, modal_env=[]),
+                                    num_trainable=trainable, moe_layers=layers - 1, num_nodes=1, cards_per_node=8)
+    assert host["host_optimizer_gib_per_node"] == [pytest.approx(o_gib, abs=0.1)] and host["edp"] == 1
+    assert abs(host["fit_gib"][0] - measured) / measured <= 0.05
+    assert not host["derived"] and host["extrapolated"] == (o_gib > k31_checks.HOST_FIT_MAX_O_GIB)
+
+
+def test_host_estimate_of_the_customer_6x8_layout_and_the_derived_edp_sharding(monkeypatch):
+    monkeypatch.delenv(k31_checks.INFLIGHT_ENV, raising=False)
+    host = k31_checks.host_estimate(_formal(modal_env=[]), num_trainable=128, moe_layers=92, num_nodes=6,
+                                    cards_per_node=8)
+    assert 1300 <= host["need_gib_per_node"] <= 1700 and host["busiest_node"] == 0
+    from yeto.launch.image_smoke import HOST_BASE_GIB
+
+    assert k31_checks.NODE0_BASE_GIB == HOST_BASE_GIB
+    assert host["node0_extra_gib"] == {"sample_buffer_inflight": 64.0, "base": 8.0}
+    assert host["extrapolated"] and not host["derived"] and host["warnings"] == []
+    assert any("taken as 64 GiB" in note for note in host["notes"])
+    # 16 x 8, PP4 x TP8 x CP2 x EP16: DP2, so EDP 2 halves each card's share of the state
+    big = k31_checks.host_estimate(_formal(pipeline_parallel=4, modal_env=[]), num_trainable=512, moe_layers=92,
+                                   num_nodes=16, cards_per_node=8)
+    assert (big["data_parallel"], big["edp"], big["derived"]) == (2, 2, True)
+    assert big["need_gib_per_node"] > 0.9 * 2046 and "not measured" in big["warnings"][0]
+    capped = k31_checks.host_estimate(_formal(modal_env=[], island_env=[f"{k31_checks.INFLIGHT_ENV}=16GiB"]),
+                                      num_trainable=128, moe_layers=92, num_nodes=6, cards_per_node=8)
+    assert capped["nodes_gib"][0] == pytest.approx(host["nodes_gib"][0] - 48, abs=0.1)
+    assert capped["busiest_node"] == 2  # node 0 no longer the busiest: stage 0 has the dense layer
+
+
+def test_scratch_floor_follows_the_release_size():
+    host = k31_checks.host_estimate(_formal(modal_env=[]), num_trainable=128, moe_layers=92, num_nodes=6,
+                                    cards_per_node=8)
+    assert abs(k31_checks.release_bytes(128, 92) / 207e9 - 1) < 0.05
+    assert k31_checks.scratch_need(host, num_trainable=128, moe_layers=92)["need_gib"] == 2000.0
+    big = k31_checks.host_estimate(_formal(pipeline_parallel=4, modal_env=[]), num_trainable=512, moe_layers=92,
+                                   num_nodes=16, cards_per_node=8)
+    scratch = k31_checks.scratch_need(big, num_trainable=512, moe_layers=92)
+    assert scratch["need_gib"] > 2000 and "one cut stage" in scratch["basis"] and "2 releases" in scratch["basis"]
+
+
+def test_the_selection_tool_lists_the_legal_trainable_counts(tmp_path, capsys):
+    from yeto.rl.adapters.miles.models.partial_experts import selection as sel
+
+    argv = ["--model", "kimi_k31", "--mode", "uniform", "--num-experts", "896", "--num-trainable", "448",
+            "--output", str(tmp_path / "s.json")]
+    assert selection_main([*argv, "--ep-size", "8"]) == 1
+    err = capsys.readouterr().err
+    assert "power of two" in err and all(str(k) in err for k in (64, 128, 256, 512))
+    assert sel.legal_trainable_counts(896, 32) == [32, 64, 128, 256, 512]
+    assert selection_main([*argv, "--ep-size", "32"]) == 1
+    assert "legal values: 32, 64, 128, 256, 512" in capsys.readouterr().err

@@ -1188,9 +1188,10 @@ def _prepare_rl_args(
                       offload_train=bool(getattr(iargs, "rl_offload_train", False)))
     # The trainer's extra Megatron flags: the island's own allow-list, applied here first
     extra_env_check = getattr(_rl_backend_module(args, "run_config_rules"), "check_train_extra_env", None)
-    if callable(extra_env_check):
+    if callable(extra_env_check):  # --island-env (bare metal) and --modal-env both reach the trainer
         extra_env_check(recipe=getattr(args, "rl_model_recipe", None),
-                        env_pairs=getattr(args, "modal_env", None) or ())
+                        env_pairs=[*(getattr(args, "island_env", None) or ()),
+                                   *(getattr(args, "modal_env", None) or ())])
     # A backend without the model recipes (verl: generic models only) refuses them
     # instead of its island silently training the generic recipe.
     recipe_check = getattr(_rl_backend_module(args, "run_config_rules"), "check_model_recipe", None)

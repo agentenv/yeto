@@ -737,15 +737,33 @@ def estimate_for_launch(args, spec, *, margin: float) -> dict[str, Any]:
     return rec
 
 
-def host_estimate_for_launch(args, spec) -> tuple[float, str] | None:
-    """:func:`host_state_gib_per_card` of a trainer island of the launch, or None when its
-    GPU memory or model structure is unknown (the GPU record says why)."""
-    if getattr(args, "training_mode", "sft") != "rl" or gpu_capacity_gib(spec.gpu) is None:
+def host_estimate_for_launch(args, spec) -> dict[str, Any] | None:
+    """The host memory one node of a trainer island of the launch needs, or None when its GPU
+    memory or model structure is unknown (the GPU record says why):
+
+    * a Kimi-K3.1 full-form trainer (``--rl-model-recipe kimi_k31`` with its ``slot_order``
+      selection): ``yeto.launch.k31_checks.host_estimate``, from the model's constants (no
+      ``config.json``): ``{"k31": <that record>, "need_gib": its busiest node}``;
+    * any other: :func:`host_state_gib_per_card` x the island's cards per node plus
+      ``image_smoke.HOST_BASE_GIB``: ``{"per_card_gib", "basis", "cards", "need_gib"}``."""
+    if getattr(args, "training_mode", "sft") != "rl":
+        return None
+    from .launch.k31_checks import host_estimate_for_launch as k31_host_estimate
+
+    k31 = k31_host_estimate(args, spec)
+    if k31 is not None:
+        return {"k31": k31, "need_gib": k31["need_gib_per_node"]}
+    if gpu_capacity_gib(spec.gpu) is None:
         return None
     arch, _, _, cfg = _resolve(str(getattr(args, "model", "")))
     if arch is None:
         return None
-    return host_state_gib_per_card(request_from_args(args, spec, arch, cfg))
+    from .launch.image_smoke import HOST_BASE_GIB
+
+    per_card, basis = host_state_gib_per_card(request_from_args(args, spec, arch, cfg))
+    cards = int(spec.gpus_per_node)
+    return {"per_card_gib": per_card, "basis": basis, "cards": cards,
+            "need_gib": round(per_card * cards + HOST_BASE_GIB, 1)}
 
 
 SAMPLER = "sampler"

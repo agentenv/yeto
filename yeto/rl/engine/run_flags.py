@@ -1264,6 +1264,15 @@ _RUN_CONTROL = (
         ),
     ),
     cli_flag(
+        "--dry-run-plan-file",
+        default=None,
+        metavar="PATH",
+        help=(
+            "with --dry-run: also write the plan JSON to PATH (yeto run up writes it and "
+            "passes it to the trainer's cluster preflight: yeto preflight --plan PATH)"
+        ),
+    ),
+    cli_flag(
         "--rl-stall-timeout",
         type=float,
         default=None,

@@ -1406,6 +1406,9 @@ class Run:
             _log("preflight: an earlier trainer launch of this run exists: a start from the base would hit "
                  "the rounds its ledger recorded on the island volume (LedgerError); the trainer starts "
                  "with --rl-ledger-set-aside-before, which sets that ledger aside (ledger.before-<ts>)")
+        # the trainer launch dry run's plan (the K3.1 host / scratch floors) is the trainer's
+        # cluster preflight's --plan; none from an earlier preflight is kept
+        self.trainer_plan_path.unlink(missing_ok=True)
         adopted = self.adoptable_trainer_launch()
         if adopted is not None:
             # this run up holds up.lock, so the earlier run up of this run on this host is gone
@@ -1415,7 +1418,8 @@ class Run:
                  f"workers {', '.join(map(str, self._launch_workers()))}): adopted, its launch dry run skipped")
             self.mark("trainer_launch_adopted", pid=adopted)
         else:
-            ok &= self._cmd(self.yeto("launch", *self.trainer_argv(), "--dry-run"), log="preflight.log") == 0
+            ok &= self._cmd(self.yeto("launch", *self.trainer_argv(), "--dry-run", "--dry-run-plan-file",
+                                      str(self.trainer_plan_path)), log="preflight.log") == 0
         for argv in (self.cfg.get("preflight") or {}).get("commands") or ():
             ok &= self._cmd([os.path.expanduser(a) for a in argv], log="preflight.log") == 0
         self.write_breakers_resolved()
@@ -1483,6 +1487,12 @@ class Run:
     # ordered; once it passed (or --skip-preflight skipped it) the trainer's own launch skips it.
     cluster_preflight_passed = False
 
+    @property
+    def trainer_plan_path(self) -> Path:
+        """The plan of the preflight's trainer launch dry run (``--dry-run-plan-file``): its
+        cluster preflight's ``yeto preflight --plan`` (host memory and scratch floors)."""
+        return self.dir / "trainer-plan.json"
+
     def cluster_preflight(self, *, dry_run: bool = False, check_nodes: bool = False, egress: bool = True) -> bool:
         """``yeto preflight --no-bench`` of the trainer's ``ssh:`` islands (node checks and
         TCP ports), then the egress check of the run's own nodes (:meth:`own_nodes_reach`;
@@ -1507,6 +1517,8 @@ class Run:
         # the image the trainer's launch resolves, under the environment it starts with
         argv = [str(a) for a in self.cfg["trainer"]["argv"]]
         commands = commands_for_launch_argv(argv, self.env)
+        if commands and self.trainer_plan_path.is_file():  # the floors of the launch it checks for
+            commands = [[*c, "--plan", str(self.trainer_plan_path)] for c in commands]
         shown = "; ".join("yeto " + shlex.join(c) for c in commands)  # quoted: runs as pasted
         pooled = pooled_nodes(argv_value(argv, "--gpu"), argv_value(argv, "--rl-node-inventory")) if commands else None
         if pooled:  # which node an island gets is decided at its launch: every candidate is checked now

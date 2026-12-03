@@ -32,6 +32,9 @@ preflight: WARNING: one buffer group can reach 10.4 GiB (8 trials x 262144 token
       "memory_estimate": {
         "estimated": false,
         "gpu": "B300",
+        "host_memory_gib": 2048.0,
+        "host_need_gib": 1490.0,
+        "host_verdict": "ok",
         "learner_id": 0,
         "margin": 0.9,
         "model": "moonshotai/Kimi-K3.1-Pro",
@@ -491,6 +494,62 @@ preflight: WARNING: one buffer group can reach 10.4 GiB (8 trials x 262144 token
       "capacity_gib": 267.7,
       "estimated": true,
       "expandable_segments": false,
+      "host": {
+        "basis": "58.6 + 1.918 x O GiB (O = 12 B x trainable params on the node x offload 1 / EDP 1); node 0 + 64 GiB sample-buffer read-ahead + 8 GiB",
+        "busiest_node": 0,
+        "data_parallel": 1,
+        "derived": false,
+        "edp": 1,
+        "extrapolated": true,
+        "fit_gib": [
+          1418.0,
+          1418.0,
+          1463.3,
+          1463.3,
+          1463.3,
+          1463.3
+        ],
+        "host_optimizer_gib_per_node": [
+          708.8,
+          708.8,
+          732.4,
+          732.4,
+          732.4,
+          732.4
+        ],
+        "need_gib_per_node": 1490.0,
+        "node0_extra_gib": {
+          "base": 8.0,
+          "sample_buffer_inflight": 64.0
+        },
+        "nodes_gib": [
+          1490.0,
+          1418.0,
+          1463.3,
+          1463.3,
+          1463.3,
+          1463.3
+        ],
+        "notes": [
+          "extrapolated: 732 GiB of host optimizer state per node is beyond the largest measured point (354.4 GiB)"
+        ],
+        "offload_fraction": 1.0,
+        "optimizer_state_gib_per_node": [
+          708.8,
+          708.8,
+          732.4,
+          732.4,
+          732.4,
+          732.4
+        ],
+        "pipeline_split": [
+          31,
+          31,
+          31
+        ],
+        "warnings": []
+      },
+      "host_need_gib_per_node": 1490.0,
       "host_optimizer_gib_per_gpu": 91.5,
       "parts_gib": {
         "checkpoints": 23.2,
@@ -505,6 +564,13 @@ preflight: WARNING: one buffer group can reach 10.4 GiB (8 trials x 262144 token
         31
       ],
       "rough": false,
+      "scratch": {
+        "basis": "max(2000, one cut stage 732 GiB + 2 releases x 192 GiB x 1.1 = 1156) GiB (128 trainable experts x 92 MoE layers)",
+        "cut_stage_gib": 732.4,
+        "need_gib": 2000.0,
+        "release_gib": 192.4
+      },
+      "scratch_need_gib": 2000.0,
       "stages_gib": [
         {
           "checkpoints": 24.3,
@@ -535,6 +601,7 @@ preflight: WARNING: one buffer group can reach 10.4 GiB (8 trials x 262144 token
         }
       ],
       "tokens_per_gpu": 16384,
+      "verdict": "thin",
       "warnings": [
         "Kimi-K3.1 full form (128 trainable experts/layer, 16384 tokens per GPU, TP8 PP3 (31/31/31) EP16 CP2): stage 1 peaks at about 158 GiB allocated per GPU, +8 GiB from the 166 GiB budget (without expandable segments; the model is within about 6 %); watch nvidia-smi on that stage and stop before it runs out"
       ]
@@ -554,7 +621,7 @@ preflight: WARNING: one buffer group can reach 10.4 GiB (8 trials x 262144 token
     "losses:score_centering"
   ]
 }
-dry run: before ordering, run up would run the trainer's cluster preflight: yeto preflight --gpu ssh:6x8xb300 --rl-node-inventory <TMP>/inventory.b300-6x8-baremetal.yaml --image docker:ghcr.io/agentenv/yeto-miles-k31@sha256:<SHA256> --no-bench --cluster-prefix bmkit
+dry run: before ordering, run up would run the trainer's cluster preflight: yeto preflight --gpu ssh:6x8xb300 --rl-node-inventory <TMP>/inventory.b300-6x8-baremetal.yaml --image docker:ghcr.io/agentenv/yeto-miles-k31@sha256:<SHA256> --no-bench --cluster-prefix bmkit --plan <TMP>/rl-up/bmkit/trainer-plan.json
 dry run: preflight ok, nothing ordered
 [launcher] data split (roles): sampler islands read disjoint row slots (sampler k of S: rows i with i % S == k); buffer trainers read buffer lanes, not --data
 [launcher] WARNING: --rl-allow-cross-node-tp: the trainer TP*CP group (16) spans nodes: every TP group (tp=8) stays inside a node; only the CP groups (cp=2) span nodes (Megatron rank order tp-cp-ep-dp-pp); journaled as topology.layout.cross_node_tp=1

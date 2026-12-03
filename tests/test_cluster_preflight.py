@@ -482,7 +482,7 @@ def test_report_table_lists_fixes_for_findings():
     (Behavior(host={"devib": (2, "ls: cannot access '/dev/infiniband': No such file or directory")}),
      "dev_infiniband", cp.FAIL, "RDMA stack"),
     (Behavior(host={"meminfo": (0, f"MemTotal: {1024 * KB_PER_GIB} kB\nMemAvailable: {1000 * KB_PER_GIB} kB")}),
-     "host_memory", cp.FAIL, "1.6 TB"),
+     "host_memory", cp.FAIL, ">= 1554 GiB of host memory"),
     (Behavior(host={"meminfo": (0, f"MemTotal: {2048 * KB_PER_GIB} kB\nMemAvailable: {900 * KB_PER_GIB} kB")}),
      "host_memory", cp.WARN, "leftover"),
     (Behavior(host={"disk": (0, "\n".join([disk_line("/", 50, 200, dev="/dev/sda2", mount="/"),
@@ -853,6 +853,56 @@ def test_scratch_on_its_own_small_disk_fails_although_the_mounts_are_fine():
     rows[-1] = "/data/scratch\t-\tmissing"
     (c,) = find(_disk_report(node, rows), "disk_scratch", node.name)
     assert c.status == cp.FAIL and "mkdir -p /data/scratch" in c.fix
+
+
+def test_a_launch_plan_sets_the_floors_unless_an_explicit_value_or_the_environment_does(tmp_path, monkeypatch):
+    """yeto preflight --plan: host memory and scratch floors from a K3.1 launch plan; an explicit
+    floor or its environment variable wins, no plan keeps the defaults; the inventory's
+    scratch_min_free_gib wins over the plan's scratch floor."""
+    for var in cp.REQ_ENV.values():
+        monkeypatch.delenv(var, raising=False)
+    plan = {"kimi_k31_full": {"memory": {"host_need_gib_per_node": 2215.0, "scratch_need_gib": 2780.3,
+                                         "scratch": {"basis": "max(2000, one cut stage ...)"}}}}
+    req, sources = cp.requirements_for(plan, environ={})
+    assert (req.min_host_memory_gib, req.min_scratch_free_gib, sources["min_host_memory_gib"], sources["scratch"]) \
+        == (2215.0, 2780.3, "plan", "plan")
+    assert req.rec_host_memory_gib > req.min_host_memory_gib and req.min_disk_free_gib == 2000.0
+    assert "2215 GiB per node (the launch plan p.json)" in cp.floor_line(req, sources, "the launch plan p.json")
+    req, sources = cp.requirements_for(plan, environ={cp.REQ_ENV["min_host_memory_gib"]: "1400"})
+    assert (req.min_host_memory_gib, sources["min_host_memory_gib"]) == (1400.0, "env")
+    req, sources = cp.requirements_for(plan, environ={}, min_host_memory_gib=1000.0, min_disk_free_gib=900.0)
+    assert (req.min_host_memory_gib, req.min_scratch_free_gib, sources["scratch"]) == (1000.0, None, "explicit")
+    req, sources = cp.requirements_for(None, environ={})
+    assert req == cp.Requirements() and set(sources.values()) == {"default"}
+    assert cp.requirements_for({"islands": 1}, environ={})[0] == cp.Requirements()  # a plan without K3.1
+    path = tmp_path / "plan.txt"
+    path.write_text("[launcher] warning: ...\n" + json.dumps(plan) + "\n")  # the dry run's output as printed
+    assert cp.load_plan(path) == plan
+    with pytest.raises(ValueError, match="--plan"):
+        cp.load_plan(tmp_path / "missing.json")
+    # the scratch check: the plan's floor and its basis where the inventory sets none
+    req, _ = cp.requirements_for(plan, environ={})
+    node = b300(0, scratch="/data/scratch")
+    rows = [disk_line("/", 80, 200, dev="/dev/sda2", mount="/"),
+            disk_line("/var/lib/containerd", 3000, mount="/mnt/nvme"),
+            disk_line("/mnt/nvme/docker", 3000, mount="/mnt/nvme"),
+            *[disk_line(p, 7000, mount="/mnt/nvme") for p in sorted(node.mounts)],
+            disk_line("/data/scratch", 2500, 4000, dev="/dev/nvme1n1", mount="/data")]
+    report = run_pf([node], FakeCluster([node], **{node.name: Behavior(host={"disk": (0, "\n".join(rows))})}), req=req)
+    (c,) = find(report, "disk_scratch", node.name)
+    assert c.status == cp.FAIL and "< 2780.3 GiB needed; floor from the launch plan: max(2000, one cut stage" in c.detail
+    explicit = b300(0, scratch="/data/scratch", scratch_min_free_gib=2000)
+    report = run_pf([explicit], FakeCluster([explicit], **{node.name: Behavior(host={"disk": (0, "\n".join(rows))})}),
+                    req=req)
+    assert status(report, "disk_scratch", node.name) == {cp.PASS}
+
+
+def test_yeto_preflight_help_lists_plan():
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="yeto")
+    help_text = cp.add_parser(parser.add_subparsers()).format_help()
+    assert "--plan JSON" in help_text and "host_need_gib_per_node" in help_text
 
 
 def test_docker_data_root_on_another_disk_than_containerd_is_checked_too():

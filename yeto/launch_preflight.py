@@ -385,9 +385,10 @@ HOST_NOTE_BELOW_GIB = 256.0
 
 def host_memory_preflight(args, specs, islands: list[dict], *, mode: str, out) -> None:
     """Host memory of every trainer island whose nodes declare it (the ``ssh:`` islands:
-    the inventory's ``host_memory_gib``): the cards' host share
-    (``memory_estimate.host_state_gib_per_card``) x the island's cards per node plus the
-    rest of the island (``image_smoke.HOST_BASE_GIB``), on the smallest trainer node of
+    the inventory's ``host_memory_gib``): ``memory_estimate.host_estimate_for_launch`` — the
+    cards' host share (``memory_estimate.host_state_gib_per_card``) x the island's cards per
+    node plus the rest of the island (``image_smoke.HOST_BASE_GIB``); for the Kimi-K3.1 full
+    form its own model of the busiest node (``k31_checks.host_estimate``) — on the smallest trainer node of
     the inventory (the islands take their nodes at launch time); an island whose model or
     GPU the GPU estimate does not know is not estimated (a note on a small node). The image smoke's line
     (``image_smoke.host_memory_verdict``): above 0.9 of the usable memory the launch is
@@ -416,21 +417,32 @@ def host_memory_preflight(args, specs, islands: list[dict], *, mode: str, out) -
                       f"on {have:g} GiB node {node.name}: {rec.get('reason') or 'no host estimate'}",
                       file=out, flush=True)
             continue
-        cards = int(spec.gpus_per_node)
-        per_card, basis = host
-        share = per_card * cards
-        need = round(share + HOST_BASE_GIB, 1)
+        need = host["need_gib"]
         usable, verdict = host_memory_verdict(need, have)
         rec.update(host_need_gib=need, host_memory_gib=have, host_verdict=verdict or "ok")
-        what = (f"island {rec['learner_id']} host memory: ~{share:.1f} GiB ({cards} card(s) x "
-                f"{per_card:.2f} GiB, {basis}) + ~{HOST_BASE_GIB:g} GiB for "
-                f"Ray, the trainer processes and the launcher's containers = ~{need} GiB of node {node.name}'s "
-                f"{have:g} GiB ({usable:.1f} GiB usable)")
+        k31 = host.get("k31")
+        if k31 is not None:  # the K3.1 full form: k31_checks.host_estimate, per node
+            busiest = k31["busiest_node"]
+            what = (f"island {rec['learner_id']} host memory (Kimi-K3.1 full form): ~{need:g} GiB on node "
+                    f"{busiest} of the island ({k31['host_optimizer_gib_per_node'][busiest]:g} GiB of host "
+                    f"optimizer state; {k31['basis']}) of node {node.name}'s {have:g} GiB ({usable:.1f} GiB "
+                    "usable)" + "".join(f"; {note}" for note in k31["notes"]))
+            fix = ("train fewer experts (a selection with a smaller --num-trainable), lower "
+                   "--rl-optimizer-offload-fraction (that share of the state then sits on the GPUs), use "
+                   "nodes with more host memory, or pass --preflight-memory warn")
+        else:
+            cards, per_card, basis = host["cards"], host["per_card_gib"], host["basis"]
+            share = per_card * cards
+            what = (f"island {rec['learner_id']} host memory: ~{share:.1f} GiB ({cards} card(s) x "
+                    f"{per_card:.2f} GiB, {basis}) + ~{HOST_BASE_GIB:g} GiB for "
+                    f"Ray, the trainer processes and the launcher's containers = ~{need} GiB of node "
+                    f"{node.name}'s {have:g} GiB ({usable:.1f} GiB usable)")
+            fix = ("use nodes with more host memory, LoRA (--tuning lora), or add swap and pass "
+                   "--preflight-memory warn")
         if verdict == "refuse":
             refused.append(f"[preflight] STOP: {what}, over the {HOST_REFUSE_FRACTION:.0%} line "
                            f"{HOST_REFUSE_FRACTION * usable:.1f} GiB: the kernel would OOM-kill the trainer; "
-                           "use nodes with more host memory, LoRA (--tuning lora), or add swap and pass "
-                           "--preflight-memory warn")
+                           + fix)
         elif verdict == "warn":
             print(f"[preflight] WARNING: {what}: little headroom", file=out, flush=True)
     if refused:
@@ -482,8 +494,10 @@ def add_cli_args(p) -> None:
                    metavar="S", help=f"wait limit of --preflight-threads wait (default "
                    f"{DEFAULT_THREAD_WAIT_S:.0f})")
     g.add_argument("--preflight-memory", choices=MEMORY_MODES, default=DEFAULT_MEMORY_MODE,
-                   help="per-GPU memory peak estimate of each RL island: error (default) stops "
-                   "when above the margin, warn prints and continues, off skips it (recorded)")
+                   help="per-GPU memory peak estimate of each RL island (a Kimi-K3.1 full-form trainer: "
+                   "its busiest pipeline stage against the B300 budget with / without expandable "
+                   "segments) and the host memory of each ssh: trainer node: error (default) stops "
+                   "when above the limit, warn prints and continues, off skips it (recorded)")
     g.add_argument("--preflight-memory-margin", type=float, default=DEFAULT_MEMORY_MARGIN,
                    metavar="F", help="allowed peak as a fraction of GPU memory (default 0.9)")
     g.add_argument("--preflight-model", choices=("check", "warn", "off"), default=None,

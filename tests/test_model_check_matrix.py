@@ -286,7 +286,10 @@ def test_three_onboarding_examples():
     assert any("--layout in_place" in t for t in moe.templates)
 
     k31 = check_model(_config("kimi_k31"), CheckRequest(form="partial-moe", preset="full-parameter"))
-    assert k31.recipe == "kimi_k31" and k31.launcher_accepts and k31.request.expert_parallel == 8
+    assert k31.recipe == "kimi_k31" and k31.request.expert_parallel == 8
+    # TP1 x PP1 holds every layer's experts on each GPU: the launcher's K3.1 GPU estimate refuses it
+    assert not k31.launcher_accepts
+    assert [i.name for i in k31.items if i.status == FAIL and i.source == "launcher"] == ["gpu-memory"]
     k31_decoupled = check_model(_config("kimi_k31"), CheckRequest(form="lora", preset="decoupled"))
     assert not k31_decoupled.launcher_accepts and k31_decoupled.pending == ["decoupled/kimi_k31-lora"]
 
@@ -301,7 +304,9 @@ def test_the_gpu_suggestion_splits_islands_into_whole_nodes(launcher):
     k31 = suggest("kimi_k31", form="partial-moe", preset="decoupled", card="B300", gpus_per_island=48)
     assert k31.recommended["gpu"] == "modal:6x8xb300,modal:6x8xb300"
     batch = ("--rollout-batch-size", "48")  # the fixture's 8x2 batch does not split over 48-GPU islands
-    assert launcher((*k31.launch_argv, *batch), gpu_spec(k31.request, k31.recipe)) is None
+    # the cell's TP1 x PP1 is over the K3.1 GPU budget: both the check and the launcher refuse it
+    refusal = launcher((*k31.launch_argv, *batch), gpu_spec(k31.request, k31.recipe))
+    assert "STOP: Kimi-K3.1 full form" in refusal and not k31.launcher_accepts
     assert not any(i.name == "hardware" for i in k31.items)
     single = suggest("kimi_k31", form="partial-moe", preset="single-island", card="b300", gpus_per_island=48)
     assert single.recommended["gpu"] == "modal:6x8xb300"
