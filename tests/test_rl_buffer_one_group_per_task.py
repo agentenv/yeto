@@ -622,3 +622,38 @@ def test_driver_tapes_the_duplicate_tasks_a_round_passed_over(tmp_path):
     skipped = [e for e in events if e["event"] == "rl_buffer_duplicate_task_skipped"]
     assert [(e["rollout_id"], e["duplicate_groups"], e["unverified_groups"], e["tasks"]) for e in skipped] == [
         (1, 1, 1, [record])]
+
+
+def test_a_wait_on_duplicate_task_groups_says_so_in_its_heartbeat_and_warns(tmp_path, capsys):
+    """10.4 (11.25): a trainer whose new groups were all duplicates of tasks it had trained
+    showed only ``rl_sample_wait groups=0``. The wait heartbeat now carries what the take
+    passed over (``duplicate_task_groups`` and the other reasons), a WARNING names the
+    duplicates while they grow with 0 trainable groups, and the sample-wait stop says so."""
+    from yeto.rl.engine.batch_reader import BatchReader, SampleBufferRolloutError, WAIT_EVENT
+
+    s3 = FaultS3()
+    _write(s3, "s0", "first", 0)
+    buffer = trainer(s3, ("s0",))
+    now = [0.0]
+    written = []
+
+    def sleep(dt):
+        now[0] += dt
+        if now[0] in (100.0, 500.0):  # a sampler writes the trained task again, twice
+            written.append(_write(s3, "s0", f"again-{len(written)}", 0, attempt=len(written) + 1))
+
+    events = []
+    batch_reader = BatchReader(buffer, max_policy_age=8, wait_s=1000.0, poll_s=50.0, prefetch=False,
+                               heartbeat_s=200.0, clock=lambda: now[0], sleep=sleep, group_size=2)
+    batch_reader.emit = lambda event, **fields: events.append((event, fields))
+    taken, _report = batch_reader.take(0, 1, current_version=1)
+    assert len(taken) == 1
+    with pytest.raises(SampleBufferRolloutError, match="2 of this take duplicates of tasks already trained"):
+        batch_reader.take(1, 1, current_version=1)
+    beats = [fields for event, fields in events if event == WAIT_EVENT]
+    assert beats and all(b["groups"] == 0 for b in beats)
+    assert beats[-1]["duplicate_task_groups"] == 2 and beats[-1]["passed_over"] == 2
+    assert "stale_groups" not in beats[-1]  # a count that is 0 stays out (a plain wait keeps its fields)
+    warnings = [line for line in capsys.readouterr().out.splitlines() if "duplicates of tasks already trained" in line]
+    assert len(warnings) == 2  # once per growth of the count, not at every beat
+    assert "0/1 trainable groups while 2 group(s)" in warnings[-1]
