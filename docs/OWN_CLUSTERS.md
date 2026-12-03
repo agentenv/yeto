@@ -1359,12 +1359,26 @@ The unit runs on its host what you give it:
 |---|---|
 | `--remote-config` | `--config`, as an absolute path: the run config must be at the same path on the host, with the files it names |
 | `--python` | this Python: give the host's Python that has yeto's dependencies |
-| `--yeto-dir` | this yeto checkout (the unit's `PYTHONPATH`) |
+| `--yeto-dir` | this yeto checkout (the unit's `PYTHONPATH`); it must be a git work tree with a commit on the host (see below) |
 | `--user` | this user |
 | `--workdir` | `/var/tmp/yeto/<run>-<role>`: the working directory, `yeto run up`'s state (`YETO_STATE_DIR`, `<workdir>/rl-up`) and the launch registry (`YETO_RUNS_DIR`, `<workdir>/runs`) |
 
 Paths must be absolute and hold only letters, digits and `._/+-`; the run name only letters,
 digits and `_.-`. A value that a unit line cannot hold as is is refused, never escaped.
+
+**`--yeto-dir` must be a git work tree, on both hosts and for both roles.** `yeto run up` ships
+its code to the nodes as a git archive of a commit, so `--print` and `--install` check that
+`git -C <yeto-dir> rev-parse HEAD` names a commit, here when the directory is on this machine,
+and `--install` again on the host itself. They refuse anything else: a tree unpacked from `git
+archive`, a release tarball or a copied directory (`--install`'s script exits 5 on the host, and
+nothing is written). Use a `git clone` of yeto at the commit you run.
+When the host can only receive a copied tree, make it a repository there before installing:
+
+```bash
+cd <yeto-dir> && git init -q && git add -A && git -c user.name=yeto -c user.email=yeto@localhost commit -qm "yeto <commit>"
+```
+
+The commit of such a tree is not the upstream one: the code the nodes run is the tree as copied.
 
 ### When the control unit drains the pools
 

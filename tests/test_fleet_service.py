@@ -3945,3 +3945,13 @@ def test_the_service_refuses_a_disk_too_small_for_its_checkpoints(tmp_path, monk
                          log=logs.append) == fs.CONFIG_EXIT
     assert "refused: syncer disk:" in logs[-1] and "has 60.0 GiB free" in logs[-1] and "~64.0 GiB more" in logs[-1]
     assert fleet_syncer.read_service_status(objects) is None  # before the lock and its heartbeat
+
+
+def test_the_own_clusters_doc_says_the_yeto_dir_must_be_a_git_work_tree():
+    """6.7 F9: the syncer host's --yeto-dir must be a git work tree (the install refuses a
+    copied or archived tree, exit GIT_EXIT); the doc says so and how to make a copied tree one."""
+    doc = (pathlib.Path(__file__).resolve().parents[1] / "docs" / "OWN_CLUSTERS.md").read_text()
+    assert "`--yeto-dir` must be a git work tree" in doc
+    assert f"script exits {fs.GIT_EXIT} on the host" in doc
+    assert "git init -q && git add -A" in doc
+    assert "a git clone of yeto" in fs._yeto_dir_check(spec("syncer"))[0]
