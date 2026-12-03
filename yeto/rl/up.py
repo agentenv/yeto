@@ -2386,7 +2386,7 @@ class Run:
         members = island_launches.trainer_members(self.cfg, plan)
         for m in members:  # each trainer follows its own pools' member tables (store control plane)
             m["argv"] = [*m["argv"], *island_launches.member_table_flags(m["learner_id"])]
-        trainer_worker.seed_trainers(store, members, seed=from_run_config(self.cfg))
+        trainer_worker.seed_trainers(store, members, seed=from_run_config(self.cfg), log=_log)
         self.island_hmac_env()
         fleet_stop = runs.stop_flag_path(self.trainer_launch_name())
 
