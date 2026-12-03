@@ -513,7 +513,7 @@ The full trainer command, with comments for every flag, is in
 | `--rl-release-every N` | Release every N-th policy version to the samplers (default 1). Needs `--rl-max-policy-age >= N`. |
 | `--rl-release-skip-busy` | Skip a release while the previous upload is still in flight (latest wins; the trainer never waits for an upload). Needs staged full-weight releases (`--tuning full`, no `--rl-release-inline`) and `--rl-max-policy-age >= 3`. See section 3.5. |
 | `--rl-stall-timeout` | Trainer hang detection in seconds. `yeto run up` refuses `0`. |
-| `--rl-sample-wait-s` | How long the trainer waits for enough groups before it gives up (default 3600). The K3.1 examples set `10800`: one agentic round can take 7800 s plus 1800 s of drain. While it waits, the trainer writes an `rl_sample_wait` heartbeat every max(60 s, stall / 4). So a wait longer than `--rl-stall-timeout` is fine; the examples keep stall at `7200`. A real hang still trips the stall clock at the configured time. |
+| `--rl-sample-wait-s` | How long the trainer waits for enough groups before it gives up (default 3600). The K3.1 examples set `10800`: one agentic round can take 7800 s plus 2400 s of drain. While it waits, the trainer writes an `rl_sample_wait` heartbeat every max(60 s, stall / 4). So a wait longer than `--rl-stall-timeout` is fine; the examples keep stall at `7200`. A real hang still trips the stall clock at the configured time. |
 | `--rl-stop-after-rounds N` | Stop after N rounds with a final cut. |
 
 ### 3.3 `pool.json`
@@ -1129,7 +1129,7 @@ DCP 8 without R3 (the AMD recipe) decodes at 43 tok/s per stream.
 | `agentic.compaction` | `{"context_budget": 245760, "t_comp": 10240, "keep_recent_steps": 2, "max_compactions": 3}` | On (the fixed configuration; the values validated on this node). `context_budget` is at most 259298 here (`turn_max_tokens` 8192, default summary turn); 245760 leaves the summary turn 13538 tokens of headroom. Section 3.6 covers the drain cut, the trial wall clock and the buffer group size. |
 | `task_defaults.agent_timeout_s` / `wall_clock_s` | 7200 / 7800 s | With 3600 / 4200 s most trials of a C=16 run were cut by the 1 h timeout (2026-11-17). At 42 tok/s a 2 h trial can still generate about 100k tokens with two thirds of its time in tools. |
 | `agentic.weight_switch` | `drain` | vLLM ROCm has no live update. |
-| `agentic.drain_timeout_s` / `reload_max_defer_s` | 1800 / 1800 s | See below. The cut is the smaller of the two, so they move together. |
+| `agentic.drain_timeout_s` / `reload_max_defer_s` | 2400 / 2400 s | See below. The cut is the smaller of the two, so they move together. 2400 s is the floor the launch suggests with context compaction on (an uncompacted trial p90 of about 980 s plus 3 compactions); measure the compacted trials' wall time and adjust. |
 | `agentic.abandon_grace_s` | 120 s | Default. |
 | `in_place_reload` + `options.expert_reload` | true + true | 11.2 s engine write for 128 experts instead of a cold restart. |
 | Pool `target` / `elastic.max_nodes` / `shard_limit` | 2 / 4 / 16 | `shard_limit` 16 matches the trainer's 16 `--rl-buffer-shards`; replacements take new shards. |
