@@ -678,6 +678,8 @@ class FullParameterRoleStream:
         # Summed push time split (_note_push_timing), read by the
         # session's round event.
         self.push_timing_totals: dict[str, float] = {}
+        # owner_s of the last timed push per (fragment, step): its rl_fragment_push record takes it
+        self._owner_s: dict[tuple[int, int], float] = {}
         # Verify-ahead: replaced fragments an apply named as checked
         # off the trainer ("applied") or whose check was still running, so the
         # trainer checked them itself ("pending").
@@ -2254,8 +2256,10 @@ class FullParameterRoleStream:
         record = {key: value for key, value in asdict(submission).items() if key != "role"}
         # payload_bytes: the fragment's f32 size; wire_bytes: what the PUSH put on
         # the wire (int4: about an eighth), known when its bytes were encoded ahead
+        owner_s = getattr(self, "_owner_s", {}).pop((submission.fragment_id, submission.global_step), None)
         self._fragment_records.append({"event": "rl_fragment_push", **record, "realized_h": submission.c_steps,
-                                       **({} if wire_bytes is None else {"wire_bytes": int(wire_bytes)})})
+                                       **({} if wire_bytes is None else {"wire_bytes": int(wire_bytes)}),
+                                       **({} if owner_s is None else {"owner_s": round(owner_s, 3)})})
         return submission
 
     def _note_push_timing(self, candidate: RoleSubmissionCandidate, timings: dict[str, float],
@@ -2268,7 +2272,11 @@ class FullParameterRoleStream:
         when the send queue is full; the upload itself is asynchronous);
         ``total_s``: time on the pushing thread.  A prepared push
         (``prepared=1``) computed delta and encoding ahead on a worker
-        thread (``prepare_s``), so its ``total_s`` is the enqueue only."""
+        thread (``prepare_s``), so its ``total_s`` is the enqueue only.
+        ``owner_s``: with the owner-node path (``owner_nodes.OwnerNodes``), the
+        round trip of the delta and encoding on the fragment's owner node (part
+        of ``delta_s`` / ``prepare_s``, Ray scheduling included); absent
+        otherwise. It also goes into that push's ``rl_fragment_push`` record."""
 
         delta = timings.get("delta_s", 0.0)
         feedback = max(0.0, timings.get("feedback_incl_s", delta) - delta)
@@ -2279,7 +2287,11 @@ class FullParameterRoleStream:
         else:
             enqueue = None if produced is None else max(0.0, timings.get("push_s", total) - produced)
         split = {"delta_s": delta, "feedback_s": feedback, "encode_s": encode, "enqueue_s": enqueue,
-                 "prepare_s": timings.get("prepare_s") if prepared else None, "total_s": total}
+                 "prepare_s": timings.get("prepare_s") if prepared else None, "total_s": total,
+                 "owner_s": timings.get("owner_s")}
+        if split["owner_s"] is not None:
+            self.__dict__.setdefault("_owner_s", {})[(candidate.permit.fragment_id,
+                                                    candidate.permit.global_step)] = float(split["owner_s"])
         totals = self.push_timing_totals
         totals["count"] = totals.get("count", 0) + 1
         for name, value in split.items():

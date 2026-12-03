@@ -229,3 +229,31 @@ def test_a_failed_prepare_fail_stops_and_leaves_no_worker_running(monkeypatch):
     assert pairing.failure is not None and role.closed
     assert [step for step, _ in role.pushed] == [1]
     assert role.active == 0
+
+
+def test_owner_s_reaches_the_push_log_line_the_round_totals_and_the_push_record(capsys):
+    """6.7 F3: the owner-node path's ``owner_s`` (the delta and encoding round trip on the
+    fragment's owner node) is printed with the push split, summed into the round event's
+    ``sync/push_owner_s`` and written into that push's ``rl_fragment_push`` record."""
+    stream = _stream()
+    cut, anchor = SimpleNamespace(shift=0.5), object()
+    candidate = _candidate(stream, 1, cut, anchor)
+    stream._note_push_timing(candidate, {"delta_s": 1.25, "owner_s": 1.5, "produce_s": 1.75, "push_s": 2.0}, 2.0)
+    stream._pushed(candidate)
+    err = capsys.readouterr().err
+    assert "push role=actor fragment=0 step=1" in err and "owner_s=1.500" in err
+    assert stream.push_timing_totals["owner_s"] == 1.5
+    (record,) = [r for r in stream._fragment_records if r["event"] == "rl_fragment_push"]
+    assert record["owner_s"] == 1.5 and record["global_step"] == 1
+    sync = sync_module.FullParameterSync(SimpleNamespace(streams={"actor": stream}), groups={"actor": None},
+                                         run=None, trajectories=None)
+    assert sync._push_timing_fields()["sync/push_owner_s"] == 1.5
+
+
+def test_a_push_without_the_owner_path_has_no_owner_s(capsys):
+    stream = _stream()
+    candidate = _candidate(stream, 1, SimpleNamespace(shift=0.5), object())
+    stream._note_push_timing(candidate, {"delta_s": 1.0, "produce_s": 1.5, "push_s": 2.0}, 2.0)
+    stream._pushed(candidate)
+    assert "owner_s" not in capsys.readouterr().err and "owner_s" not in stream.push_timing_totals
+    assert all("owner_s" not in r for r in stream._fragment_records)
