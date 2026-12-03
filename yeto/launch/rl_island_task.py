@@ -119,11 +119,31 @@ def init_release_if_released(args) -> bool:
             and str(getattr(args, "rl_sample_role", None) or "both") in ("both", "trainer"))
 
 
-def init_release_block(args, model: str) -> str:
+def init_release_layers_flags(args, spec=None) -> str:
+    """``init_from_release --layers node`` of a Kimi-K3.1 trainer on several nodes with
+    PP > 1 and the trainer on every GPU: each node downloads only the release files of
+    the pipeline stages its GPUs run (the split of ``ssh_weights.node_stages``, which
+    the base weights' stage copy uses), derived on the node from its rank. "" otherwise:
+    every node downloads the whole release (one node, PP 1, a generic recipe whose
+    release is a whole checkpoint, a trainer that shares its nodes with engines)."""
+    if spec is None or int(getattr(spec, "num_nodes", 1) or 1) < 2:
+        return ""
+    pp = int(getattr(args, "pipeline_parallel", 1) or 1)
+    if pp < 2 or getattr(args, "rl_model_recipe", None) != "kimi_k31":
+        return ""
+    nodes, gpus = rl_trainer_shape(args, spec)
+    if (int(nodes), int(gpus)) != (int(spec.num_nodes), int(spec.gpus_per_node)):
+        return ""
+    return f" --layers node --pipeline-parallel {pp} --cards-per-node {int(gpus)}"
+
+
+def init_release_block(args, model: str, spec=None) -> str:
     """Run-script lines of --rl-init-from-release ("" without it): every node downloads
     the release and lays it over the base before its Ray starts
     (yeto.rl.engine.init_from_release); a failure ends the node. With
-    :func:`init_release_if_released` the node does so only when the store holds one."""
+    :func:`init_release_if_released` the node does so only when the store holds one.
+    ``spec``: the island; a multi-node K3.1 trainer downloads by pipeline stage
+    (:func:`init_release_layers_flags`)."""
     selector = getattr(args, "rl_init_from_release", None)
     conditional = init_release_if_released(args)
     if not selector and not conditional:
@@ -143,6 +163,7 @@ def init_release_block(args, model: str) -> str:
         # the K3.1 release overlay reads the slot-order selection (a generic partial-experts
         # release is a whole checkpoint)
         command += f" --expert-selection {RL_EXPERT_SELECTION_PATH}"
+    command += init_release_layers_flags(args, spec)
     from ..rl.engine.init_from_release import FAILURE_FILE
 
     # the node's reason (init_from_release.cli leaves its last error line there)
@@ -712,7 +733,7 @@ def make_miles_island_task(
             "set -e\n"
             "cd ~/sky_workdir\n"
             f"{island_pre_run_block(getattr(args, 'rl_island_pre_run_script', None))}"
-            f"{init_release_block(args, model)}"
+            f"{init_release_block(args, model, spec)}"
             f"{multinode_env_prelude(spec.cloud, spec.num_nodes, fabric=island_fabric(args, spec))}"
             'MASTER_ADDR=$(echo "$SKYPILOT_NODE_IPS" | head -n1)\n'
             # The island's Ray lives in its own temp dir so that cleanup can

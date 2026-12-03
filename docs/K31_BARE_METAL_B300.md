@@ -605,6 +605,42 @@ A relaunch continues from the newest release in the store with a fresh
 optimizer (`--rl-round-cuts off`); budget about 20 minutes of initialization
 for every start.
 
+**Releases from every node.** On a trainer of several nodes each node's first
+rank writes its share of a release's files into the release staging under its
+own scratch, and each node uploads that share to the store. The trainer then
+checks every object's size in the store before it writes the release record
+and `LATEST.json`, so the upload time drops roughly with the number of nodes.
+If one node's upload fails, the trainer stops and names the node and the file;
+`LATEST.json` stays on the previous release and the relaunch continues from
+it. The release content is the same as with one writer (same files, index and
+tensor bytes). To go back to one writer (rank 0 writes every file and node 0
+uploads them), add `--island-env YETO_RL_RELEASE_EXPORT=miles`. Releases with
+`--rl-release-delta-full-every` always use one writer: node 0 encodes the delta
+against the previous release on its own disk.
+
+**Relaunch by pipeline stage.** On a relaunch from a release
+(`--rl-round-cuts off`, or `--rl-init-from-release`) every node downloads only
+the release files of the pipeline stages its GPUs run, plus the shared files
+(config, index). The stages are split the same way as the weights copy
+(section 6). The run script passes `--layers node` to
+`yeto.rl.engine.init_from_release`, and the node log shows a line such as
+`layers 0:31 (stage 0): ... release files`. With PP 3 on 6 nodes, each node
+downloads about one third of a release.
+
+**Release lag.** The dry-run plan carries `k31_release_lag`: the release size
+(trainable experts x MoE layers x expert parameters, in MXFP4), the upload
+time from `upload_nodes` nodes, the samplers' download time, and the lag in
+versions that results:
+`ceil(upload / step) + ceil(download / step) + (--rl-release-every - 1)`.
+With 128 experts on 6 nodes this is 207 GB, about 128 s to upload, about 145 s
+to download, and 7 versions at `--rl-release-every 6`. The estimate assumes
+270 MB/s of upload per node, 1430 MB/s of download per sampler and 200 s per
+step. Set your measured values with `--rl-release-upload-mbps`,
+`--rl-release-download-mbps` and `--rl-expected-step-s`. The launch is refused
+when the lag is above `--rl-max-policy-age` (or above 16, the buffer trainer's
+limit). `--preflight-memory warn` launches anyway; `--preflight-memory off`
+only records the estimate.
+
 ## 11. Monitoring
 
 | Where | What to watch |

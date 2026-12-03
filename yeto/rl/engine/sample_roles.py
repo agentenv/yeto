@@ -1477,10 +1477,11 @@ def _check_release_cadence(args: Any, role: str) -> None:
     fixed bound (an upload may span several steps). A sample's lag is about
     ceil(upload_s / step_s) + ceil(download_s / step_s) + backlog_groups / groups_per_step
     versions (Kimi-K3.1, 207 GB releases: a 12-20 min upload over ~200 s steps alone
-    is 4-6), so pick the age from that sum and watch rl_buffer_stale_skipped; the
-    launch only refuses an age below the floor of 3 (one release in flight, one
-    being downloaded, one served). Samples older than the age are dropped as
-    stale and counted."""
+    is 4-6), so pick the age from that sum and watch rl_buffer_stale_skipped; this
+    check refuses an age below the floor of 3 (one release in flight, one being
+    downloaded, one served), and a Kimi-K3.1 full-parameter launch also estimates
+    the sum from the release size (:func:`k31_release_lag`). Samples older than the
+    age are dropped as stale and counted."""
     every, busy = _release_every(args), bool(getattr(args, "rl_release_skip_busy", False))
     if every == 1 and not busy:
         return
@@ -1508,6 +1509,131 @@ def _check_release_cadence(args: Any, role: str) -> None:
                             f"--rl-release-skip-busy (got {age})")
     if problems:
         raise ValueError("--rl-release-every / --rl-release-skip-busy need " + "; ".join(problems))
+
+
+# ---------------------------------------------------------------- release lag (Kimi-K3.1)
+# Defaults of the estimate (each one a launch flag): per uploading node, the
+# 128-expert K3.1 release (207 GB) node 0 pushed at about 270 MB/s with 4 upload
+# processes (ssh_node_storage.UPLOAD_PROCESSES); a MI355X sampler downloaded it at
+# 1.43 GB/s; a 262k K3.1 step takes about 200 s.
+RELEASE_UPLOAD_MBPS = 270.0
+RELEASE_DOWNLOAD_MBPS = 1430.0
+RELEASE_STEP_S = 200.0
+# a trained expert goes into the release as MXFP4: 4 bits per weight and one
+# 8-bit scale per 32 weights
+RELEASE_BYTES_PER_EXPERT_PARAM = 4.25 / 8
+RELEASE_LAG_SOURCES = {
+    "upload_mbps": "per uploading node: the 128-expert release (207 GB) from one B300 node, 4 upload processes",
+    "download_mbps": "a MI355X sampler's download of the 128-expert release",
+    "step_s": "a 262k Kimi-K3.1 step on 6 x 8 B300",
+}
+
+
+def release_lag(*, num_trainable: int, moe_layers: int, expert_params: int, upload_nodes: int,
+                upload_mbps: float, download_mbps: float, step_s: float, release_every: int) -> dict[str, Any]:
+    """A sample's policy-age lag behind a full-parameter trainer whose releases hold
+    the trained experts only (``_check_release_cadence`` docstring): the release
+    takes ``ceil(upload_s / step_s)`` versions to reach the store, the samplers
+    ``ceil(download_s / step_s)`` more to load it, and a release every N versions
+    adds N - 1. ``upload_nodes`` push their shares at once (release_nodes)."""
+    import math
+
+    size = int(num_trainable) * int(moe_layers) * int(expert_params) * RELEASE_BYTES_PER_EXPERT_PARAM
+    upload_s = size / (float(upload_mbps) * 1e6 * max(1, int(upload_nodes)))
+    download_s = size / (float(download_mbps) * 1e6)
+    lag = math.ceil(upload_s / float(step_s)) + math.ceil(download_s / float(step_s)) + (int(release_every) - 1)
+    return {"release_gb": round(size / 1e9, 1), "upload_s": round(upload_s, 1),
+            "download_s": round(download_s, 1), "lag_versions": int(lag)}
+
+
+def _launch_env(args: Any) -> dict[str, str]:
+    """The trainer's environment as the launch sets it: this process's, then
+    ``--island-env``, then ``--modal-env`` (each later one wins)."""
+    from yeto.launch.modal_islands import parse_island_env, parse_modal_env
+
+    return {**os.environ, **parse_island_env(args), **parse_modal_env(getattr(args, "modal_env", None) or [])}
+
+
+def k31_release_lag(args: Any, k31_full: Mapping[str, Any] | None, specs: Any) -> dict[str, Any] | None:
+    """The release lag estimate of a Kimi-K3.1 ``--tuning full`` buffer trainer
+    (``--rl-sample-role trainer --rl-single-island-no-sync``; :func:`release_lag`; the
+    dry-run plan's ``k31_release_lag``), None for any other launch (a synced trainer
+    releases merged versions and counts a sample's age in them). A lag above ``--rl-max-policy-age`` or the buffer trainer's age limit is
+    refused (``--preflight-memory error``), warned about (``warn``) or only recorded
+    (``off``). Uploading nodes: every trainer node when its releases go out by node
+    (release_nodes: several nodes, an object store, no delta chain,
+    ``YETO_RL_RELEASE_EXPORT`` not ``miles``), else one."""
+    import sys
+
+    if (getattr(args, "rl_model_recipe", None) != "kimi_k31" or getattr(args, "tuning", None) != "full"
+            or sample_role(args) != TRAINER or not getattr(args, "rl_single_island_no_sync", False)
+            or not k31_full or not k31_full.get("expert_selection")):
+        return None  # synced trainers count a sample's age in merged versions, not in steps
+    from yeto.launch.storage import is_object_store_uri
+    from yeto.launch.topology import rl_trainer_shape
+    from yeto.launch_preflight import PreflightError, memory_config
+
+    from . import backends
+
+    selection = k31_full["expert_selection"]
+    k31 = backends.module("kimi_k31_model", "miles")
+    SUPPORT = backends.module("policy_age", "miles").SUPPORT  # noqa: N806 - the backend's constant
+    specs = list(specs or ())
+    nodes = int(rl_trainer_shape(args, specs[0])[0]) if specs else 1
+    delta = int(getattr(args, "rl_release_delta_full_every", 0) or 0) > 0
+    store = str(getattr(args, "rl_checkpoint_store", None) or "")
+    reason = None
+    if nodes < 2:
+        reason = "one trainer node"
+    elif _launch_env(args).get("YETO_RL_RELEASE_EXPORT", "") == "miles":
+        reason = "YETO_RL_RELEASE_EXPORT=miles"
+    elif delta:
+        reason = "delta releases (--rl-release-delta-full-every) are written and uploaded by node 0"
+    elif not (is_object_store_uri(store) or store.startswith("oss://")):
+        reason = "the store has no object API: node 0 uploads"
+    upload_nodes = nodes if reason is None else 1
+    given = {"upload_mbps": getattr(args, "rl_release_upload_mbps", None),
+             "download_mbps": getattr(args, "rl_release_download_mbps", None),
+             "step_s": getattr(args, "rl_expected_step_s", None)}
+    used = {"upload_mbps": float(given["upload_mbps"] or RELEASE_UPLOAD_MBPS),
+            "download_mbps": float(given["download_mbps"] or RELEASE_DOWNLOAD_MBPS),
+            "step_s": float(given["step_s"] or RELEASE_STEP_S)}
+    if min(used.values()) <= 0:
+        raise ValueError("--rl-release-upload-mbps, --rl-release-download-mbps and --rl-expected-step-s "
+                         "must be > 0")
+    every = _release_every(args)
+    estimate = release_lag(num_trainable=int(selection["num_trainable"]),
+                           moe_layers=int(selection["moe_layers"]), expert_params=int(k31.EXPERT_PARAMETERS),
+                           upload_nodes=upload_nodes, release_every=every, **used)
+    age = int(getattr(args, "rl_max_policy_age", 0) or 0)
+    cap = int(SUPPORT.buffer_trainer_max_policy_age)
+    limit = min(age, cap) if age else cap
+    mode = memory_config(args)[0]
+    record = {**estimate, "num_trainable": int(selection["num_trainable"]),
+              "moe_layers": int(selection["moe_layers"]), "trainer_nodes": nodes, "upload_nodes": upload_nodes,
+              "delta": delta, "by_node": reason is None, "by_node_reason": reason, "release_every": every,
+              "max_policy_age": age, "age_limit": limit, "over": estimate["lag_versions"] > limit,
+              "mode": mode,
+              "assumptions": {name: {"value": used[name],
+                                     "source": "launch flag" if given[name] else RELEASE_LAG_SOURCES[name]}
+                              for name in used}}
+    if record["over"] and mode != "off":
+        message = (f"Kimi-K3.1 release lag: {estimate['release_gb']} GB per release "
+                   f"({selection['num_trainable']} trainable experts x {selection['moe_layers']} MoE layers, MXFP4) "
+                   f"uploads in {estimate['upload_s']:.0f} s from {upload_nodes} node(s) at "
+                   f"{used['upload_mbps']:g} MB/s each"
+                   + ("" if reason is None else f" ({reason})")
+                   + f" and downloads in {estimate['download_s']:.0f} s at {used['download_mbps']:g} MB/s; with "
+                   f"{used['step_s']:g} s steps and --rl-release-every {every} a sample trails the trainer by "
+                   f"about {estimate['lag_versions']} versions, above the limit {limit} "
+                   f"(--rl-max-policy-age {age}, buffer trainer limit {cap}): most samples would be dropped as "
+                   "stale. Lower the trainable experts, raise --rl-max-policy-age (<= "
+                   f"{cap}), lower --rl-release-every, or set the measured --rl-release-upload-mbps / "
+                   "--rl-release-download-mbps / --rl-expected-step-s; --preflight-memory warn launches anyway")
+        if mode == "error":
+            raise PreflightError(message)
+        print(f"[launcher] warning: {message}", file=sys.stderr)
+    return record
 
 
 def _check_release_delta(args: Any, role: str) -> None:

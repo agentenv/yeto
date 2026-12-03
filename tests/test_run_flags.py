@@ -270,6 +270,8 @@ _NON_RL_LITERALS = frozenset({
     "--smoke-store", "--smoke-layers", "--smoke-arg", "--sampler-spec", "--layers", "--flag",
     "--keep-smoke-artifacts", "--cache-dir", "--missing-ok", "--no-trust-remote-code",
     "--container-sudo", "--pool-config",
+    # yeto.rl.engine.init_from_release --layers node (the run script's restart by pipeline stage)
+    "--cards-per-node",
     # podman / docker CLI flags of the own-SSH-node sampler pool (yeto.launch.ssh_sampler_pool)
     "--security-opt", "--signal", "--tail", "--type",
     # the AgentENV-side regctl setting the task image check names (yeto.launch.agentic_setup)

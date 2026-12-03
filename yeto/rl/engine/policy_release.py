@@ -83,7 +83,10 @@ LATEST in one more (``put_files``). A reader still sees a release only once LATE
 it and its files are complete. The upload runs
 on a :class:`BackgroundReleaser` thread, so the trainer trains its next step
 while the samplers' release is written; releases stay in version order (the next
-one waits for the upload of the previous one).
+one waits for the upload of the previous one). A trainer on several nodes may
+leave the files on each node's disk instead; each node then uploads its own
+share and the record is written only once every object is checked
+(``release_staged(uploader=...)``, :mod:`.release_nodes`).
 
 The exporter's completion marker (``.complete``, :data:`.hf_export.COMPLETE_MARKER`:
 Miles' ``write_checkpoint_dir`` leaves it once every rank finished writing) is
@@ -391,6 +394,18 @@ def _incomplete(release: PolicyRelease, sizes: dict[str, int | None]) -> Release
                              f"{len(release.files or {})} files missing or of another size (first: {bad[0]})")
 
 
+def part_of(release: PolicyRelease, names: Iterable[str]) -> PolicyRelease:
+    """``release`` as a record of just the files ``names`` (its ``files`` and
+    ``file_sha256`` cut to them), for the checks of a partial download."""
+    from dataclasses import replace
+
+    keep = set(names)
+    files = None if release.files is None else {n: s for n, s in release.files.items() if n in keep}
+    digests = None if release.file_sha256 is None else {
+        n: d for n, d in release.file_sha256.items() if n in keep}
+    return replace(release, files=files, file_sha256=digests)
+
+
 def check_complete(release: PolicyRelease, directory: Path) -> None:
     """Raise :class:`ReleaseIncomplete` unless every recorded file is in ``directory``
     with its recorded size (no check for a record without ``files``)."""
@@ -575,18 +590,22 @@ class PolicyReleaseStore:
         if self.release_dir != RELEASE_DIR:  # its own cache: the prune below drops other directories
             self.cache_dir /= self.release_dir
 
-    def resolve(self, release: PolicyRelease, *, from_store: bool = False) -> Path:
+    def resolve(self, release: PolicyRelease, *, from_store: bool = False,
+                only: Iterable[str] | None = None) -> Path:
         """The release's weight directory on this island: in the store mount, or
         downloaded from the store's object API; a delta release is rebuilt in the
         mirror (``release_delta.DeltaMirror``). Raises :class:`ReleaseIncomplete`
         when a recorded file (or a base record) is missing or of another size, and
         ``ReleaseDeltaError`` when a rebuilt file is not the released one.
         ``from_store``: download again (not from an earlier download), and rebuild a
-        delta release from the full release in the store (not from a rebuilt copy)."""
+        delta release from the full release in the store (not from a rebuilt copy).
+        ``only``: download just these files of a full release (a trainer node's
+        pipeline stage, ``init_from_release``), into a directory of their own; a
+        mount (all files are there) and a delta release (rebuilt whole) ignore it."""
         if from_store and self.store.objects is not None:
             self._prune_cache(keep=())
         if release.delta is None:
-            return self._stored(release)
+            return self._stored(release, only=only)
         if self.mirror is None:
             raise PolicyReleaseError(f"release r{release.seq}-v{release.version} is a delta "
                                      "release: this reader has no mirror to rebuild it in")
@@ -596,14 +615,24 @@ class PolicyReleaseStore:
             self._prune_cache(keep=())
         return directory
 
-    def _stored(self, release: PolicyRelease, *, prune_cache: bool = True) -> Path:
+    def _stored(self, release: PolicyRelease, *, prune_cache: bool = True,
+                only: Iterable[str] | None = None) -> Path:
         """The release directory as stored (for a delta release: the deltas)."""
         objects = self.store.objects
         if objects is None:
             directory = self.root / release.path
             check_complete(release, directory)
             return directory
-        return self._download(objects, release, prune_cache=prune_cache)
+        return self._download(objects, release, prune_cache=prune_cache, only=only)
+
+    def read_release_file(self, release: PolicyRelease, name: str) -> bytes | None:
+        """One file of ``release`` from the store (None when it has none), e.g. its index
+        before a download of part of it (``resolve(only=...)``)."""
+        objects = self.store.objects
+        if objects is not None:
+            return objects.read(f"{self.release_dir}/{release.path}/{name}")
+        path = self.root / release.path / name
+        return path.read_bytes() if path.is_file() else None
 
     def delta_depth(self, release: PolicyRelease, *, limit: int) -> int:
         """The deltas from the last full release up to and including ``release``
@@ -631,15 +660,25 @@ class PolicyReleaseStore:
         return PolicyRelease.from_record(json.loads(raw))
 
     def _download(self, objects: ObjectStore, release: PolicyRelease, *,
-                  prune_cache: bool = True) -> Path:
+                  prune_cache: bool = True, only: Iterable[str] | None = None) -> Path:
         """Download every object of the release into ``cache_dir/<path>`` (once:
         a complete download is renamed into place) after dropping older downloads
         (unless ``prune_cache`` is false: a delta chain needs its bases).
-        The recorded files are checked against the object sizes first."""
-        target = self.cache_dir / release.path
+        The recorded files are checked against the object sizes first.
+        ``only``: just these files, into ``cache_dir/<path>.part-<digest of the names>``
+        (a complete copy is never mistaken for a part, nor a part for another)."""
+        if only is not None:
+            wanted = sorted(set(only))
+            release = part_of(release, wanted)
+            tag = hashlib.sha256("\n".join(wanted).encode("utf-8")).hexdigest()[:12]
+            target = self.cache_dir / f"{release.path}.part-{tag}"
+        else:
+            target = self.cache_dir / release.path
         if not target.is_dir():
             prefix = f"{self.release_dir}/{release.path}/"
             keys = objects.list(prefix)
+            if only is not None:
+                keys = [key for key in keys if key[len(prefix):] in set(wanted)]
             if not keys:
                 raise ReleaseIncomplete(f"release r{release.seq}-v{release.version}: no objects under {prefix}")
             if release.files is not None:
@@ -648,7 +687,7 @@ class PolicyReleaseStore:
                          for name in release.files}
                 if (error := _incomplete(release, sizes)) is not None:
                     raise error
-            staging = self.cache_dir / f".{release.path}.partial"
+            staging = self.cache_dir / f".{target.name}.partial"
             if prune_cache:  # free older downloads first (two 207 GB Kimi-K3.1 releases fill a
                 self._prune_cache(keep=(staging.name,))  # sampler's disk); never the served one
             # a download that failed part way is resumed: a file at its final name was
@@ -699,7 +738,7 @@ class PolicyReleaseStore:
             check_complete(release, staging)
             staging.replace(target)
         if prune_cache:
-            self._prune_cache(keep=(release.path,))
+            self._prune_cache(keep=(target.name,))
         return target
 
     def _still_needed(self, release: PolicyRelease, prefix: str, keys: list[str], staging: Path) -> list[str]:
@@ -843,7 +882,8 @@ class PolicyReleaseStore:
                        origin: dict[str, Any] | None = None,
                        delta_base: DeltaBase | None = None,
                        digest_full: bool = False,
-                       manifest: dict[str, Any] | None = None) -> PolicyRelease | None:
+                       manifest: dict[str, Any] | None = None,
+                       uploader: Callable[[str], dict[str, int]] | None = None) -> PolicyRelease | None:
         """Publish the weights already written into the local directory ``staged``
         (module doc, staged releases): the weight files go into the store first;
         then the record, in the release directory and as LATEST, in one put.
@@ -863,12 +903,20 @@ class PolicyReleaseStore:
         ``digest_full``: a full release records the sha256 of each weight file
         (``file_sha256``), which the follower checks before it loads the release.
 
+        ``uploader(prefix)``: the weight files are on several nodes
+        (:mod:`.release_nodes`); it puts every node's share under the store key
+        ``prefix`` (the release directory), checks the objects and returns
+        ``{name: size}`` for the record, instead of one put of ``staged``. It
+        raises when a node's share did not arrive whole: nothing more is written.
+
         Returns None (puts nothing) when the latest release is this version and hash."""
         version = int(version)
         if not policy_hash:
             raise ValueError("policy_hash must be non-empty")
         if weights not in WEIGHT_FORMATS:
             raise ValueError(f"weights must be one of {WEIGHT_FORMATS}, not {weights!r}")
+        if uploader is not None and (delta_base is not None or digest_full or weights != FULL):
+            raise ValueError("a release uploaded by node is a full release without delta or digests")
         staged = Path(staged)
         timer = PhaseTimer(self.timer)
         with timer.phase("read_latest_s"):
@@ -905,13 +953,18 @@ class PolicyReleaseStore:
             with timer.phase("delta_s"):
                 upload, delta = self._stage_delta(staged, delta_base)
         try:
-            with timer.phase("digest_s"):
-                sha256 = directory_digest(staged) if weights == LORA else None
-                files = file_sizes(upload)
-                digests = file_digests(staged, files) if digest_full and weights == FULL and delta is None else None
-            with timer.phase("upload_s"):
-                self.store.put_directory(upload, f"{self.release_dir}/{name}")
-                self.store.evict_local(f"{self.release_dir}/{name}")
+            if uploader is not None:
+                sha256 = digests = None
+                with timer.phase("upload_s"):
+                    files = dict(uploader(f"{self.release_dir}/{name}"))
+            else:
+                with timer.phase("digest_s"):
+                    sha256 = directory_digest(staged) if weights == LORA else None
+                    files = file_sizes(upload)
+                    digests = file_digests(staged, files) if digest_full and weights == FULL and delta is None else None
+                with timer.phase("upload_s"):
+                    self.store.put_directory(upload, f"{self.release_dir}/{name}")
+                    self.store.evict_local(f"{self.release_dir}/{name}")
         finally:
             if upload != staged:
                 shutil.rmtree(upload, ignore_errors=True)

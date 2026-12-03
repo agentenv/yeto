@@ -17,7 +17,12 @@
   ``--rl-release-inline``): the trainer exports into a local staging directory
   (every rank writes a share of the files, ``release_plugin.write_full_checkpoint``)
   and goes on training while a background thread uploads it to the store
-  (``PolicyReleaseStore.release_staged``). The next release waits for that
+  (``PolicyReleaseStore.release_staged``). On several nodes each node's first rank
+  writes a share on its own disk and each node uploads it (a Ray task pinned to the
+  node); the record follows once the driver checked every object
+  (:mod:`yeto.rl.engine.release_nodes`, :func:`staged_export_by_all_ranks`;
+  ``YETO_RL_RELEASE_EXPORT=miles``: rank 0 writes and node 0 uploads, as before).
+  The next release waits for that
   upload, so releases stay in order and at most one is in flight; the driver
   waits for the last one before the run ends (``drain_releases``). The release
   records the trainer's buffer read position after the weights are uploaded, so
@@ -782,6 +787,7 @@ class ReleasingPublisher:
                  read_trained: Callable[[int], int | None] | None = None,
                  read_positions: Callable[[], tuple[int, dict[str, int] | None] | None] | None = None,
                  base_fingerprint: str | None = None,
+                 uploader: Callable[[Path], Callable[[str], dict[str, int]] | None] | None = None,
                  ) -> None:
         """``read_positions()``: ``(read position, per shard)`` in one read, callable
         from any thread without the rollout executor (module doc, staged full releases;
@@ -809,7 +815,10 @@ class ReleasingPublisher:
         release, when it is v0, says so in ``origin`` (``base_checkpoint`` True and
         the fingerprint), and a sampler that started from a checkpoint of the same
         fingerprint adopts it without a load (``PolicyFollower.same_weights``). A
-        single trainer releases nothing for v0 (``skip_base``)."""
+        single trainer releases nothing for v0 (``skip_base``).
+        ``uploader(staged)``: called on the caller's thread after each staged export;
+        a callable it returns uploads that release by node
+        (``PolicyReleaseStore.release_staged(uploader=...)``), None: one put."""
         if (staging is None) != (releaser is None):
             raise ValueError("staging and releaser go together")
         if int(release_every) < 1:
@@ -846,6 +855,7 @@ class ReleasingPublisher:
         self.resumed_base = None if resumed_base is None else int(resumed_base)
         self.timer = timer
         self.manifest = None if manifest is None else dict(manifest)
+        self.uploader = uploader
 
     def _engine_checksum(self) -> str | None:
         checksums = getattr(self.inner, "last_engine_checksums", None)
@@ -929,6 +939,7 @@ class ReleasingPublisher:
         export_started = self.timer()
         try:
             self.export(version, staged)
+            by_node = None if self.uploader is None else self.uploader(staged)
         except BaseException:
             shutil.rmtree(staged, ignore_errors=True)
             raise
@@ -945,7 +956,9 @@ class ReleasingPublisher:
                 # The full releases of a delta chain carry each file's sha256
                 release = self.releases.release_staged(version, policy_hash, staged,
                                                        position=positions, delta_base=base,
-                                                       digest_full=self.delta is not None, **fields)
+                                                       digest_full=self.delta is not None,
+                                                       **({"uploader": by_node} if by_node is not None else {}),
+                                                       **fields)
                 kept = self.delta is not None and self.delta.advance(release, staged)
             finally:
                 if not kept:
@@ -1185,17 +1198,37 @@ def wire_policy_releases(driver: Any, *, miles_args: Any, actor_model: Any, runn
     lora = lora_mode(miles_args)
     # module doc: a trainer island stages its full releases unless --rl-release-inline
     staged = config.role == TRAINER and not lora and not config.release_inline
-    all_ranks_write = staged_export_by_all_ranks(miles_args, env, staged=staged)
+    delta_every = int(getattr(config, "release_delta_full_every", 0) or 0)
+    publisher_releases = release_store(config, environ)
+    nodes = int(getattr(miles_args, "actor_num_nodes", 1) or 1)
+    blocker = release_by_node_blocker(miles_args, env, publisher_releases.store, delta_every=delta_every) \
+        if staged and nodes > 1 else None
+    all_ranks_write = staged_export_by_all_ranks(miles_args, env, staged=staged,
+                                                 node_uploads=staged and nodes > 1 and blocker is None)
+    by_node = all_ranks_write and nodes > 1
+    if staged and nodes > 1:
+        driver.emit("rl_policy_release_writers", nodes=nodes, by_node=by_node, reason=blocker)
 
-    # local disk: every rank writes a share of the files (one node), else rank 0 all of them
+    # local disk: every rank writes a share of the files (one node), each node's first
+    # rank a share on its own disk (several nodes, release_nodes), else rank 0 all of them
     write_full = full_checkpoint_writer(actor_model, runner, all_ranks=all_ranks_write,
-                                        base_dir=_local_dir(getattr(miles_args, "hf_checkpoint", None)))
+                                        base_dir=_local_dir(getattr(miles_args, "hf_checkpoint", None)),
+                                        by_node=by_node)
+    exported: dict[str, Any] = {}  # the last by-node export's shares, for its upload
 
     def export(version: int, directory: Path) -> None:
         if lora:
             runner.run(actor_model.run_plugin(WRITE_LORA_ADAPTER, {"path": str(directory)}))
-        else:
-            write_full(version, directory)
+            return
+        results = write_full(version, directory)
+        if by_node:
+            from yeto.rl.engine.release_nodes import node_shares
+
+            exported["shares"] = node_shares(results or ())
+
+    def node_uploader(staged_dir: Path) -> Callable[[str], dict[str, int]]:
+        return node_share_uploader(exported.pop("shares"), staged_dir, publisher_releases.store,
+                                   str(config.store))
 
     staging = None
     if staged:
@@ -1206,8 +1239,7 @@ def wire_policy_releases(driver: Any, *, miles_args: Any, actor_model: Any, runn
     # module doc (staged full releases): the reader's position as of its last finished
     # round, kept by the driver; no release reads it from the rollout executor
     cached_positions = getattr(driver.rollout, "buffer_read_positions", None)
-    delta_every = int(getattr(config, "release_delta_full_every", 0) or 0)
-    publisher = ReleasingPublisher(driver.publisher, release_store(config, environ), export,
+    publisher = ReleasingPublisher(driver.publisher, publisher_releases, export,
                                    read_position=lambda: in_executor(executor_read_cursor),
                                    read_shards=lambda: in_executor(executor_read_shards),
                                    read_trained=lambda version: in_executor(executor_trained_before, int(version)),
@@ -1225,6 +1257,7 @@ def wire_policy_releases(driver: Any, *, miles_args: Any, actor_model: Any, runn
                                    # a synced lane releases v0 (module doc): mark it as the
                                    # base checkpoint when this process loaded that checkpoint
                                    base_fingerprint=base_checkpoint_fingerprint(miles_args, lora=lora, lane=lane),
+                                   uploader=node_uploader if by_node else None,
                                    **synced)
     driver.publisher = publisher
     if _quant_tier(miles_args) == TIER_TRAINER_FP8:
@@ -1232,15 +1265,81 @@ def wire_policy_releases(driver: Any, *, miles_args: Any, actor_model: Any, runn
     return publisher
 
 
-def staged_export_by_all_ranks(miles_args: Any, env: Mapping[str, str], *, staged: bool) -> bool:
-    """Whether every rank writes a share of a staged release
-    (``release_plugin.write_full_checkpoint``) instead of rank 0 all of it. The
-    staging directory is on each node's local disk, and the driver uploads only
-    its own node's: a trainer on several nodes (an SSH or Modal island of 6 x 8
-    cards) would release only node 0's share of the files, so there rank 0
-    writes them (``export_hf``), as ``hf_exports_for`` does for round exports."""
+def staged_export_by_all_ranks(miles_args: Any, env: Mapping[str, str], *, staged: bool,
+                               node_uploads: bool = False) -> bool:
+    """Whether the ranks share the writes of a staged release
+    (``release_plugin.write_full_checkpoint``) instead of rank 0 writing all of it.
+    One node: every rank writes a share. Several nodes (an SSH or Modal island of
+    6 x 8 cards): the staging directory is on each node's local disk, so each node's
+    first rank writes a share there and each node uploads its own share
+    (``release_nodes``), when ``node_uploads`` (:func:`release_by_node_blocker` found
+    nothing against it); else rank 0 writes them all on its node (``export_hf``), as
+    ``hf_exports_for`` does for round exports. :data:`STAGED_EXPORT_ENV` ``miles``:
+    rank 0 writes, on any number of nodes (the fallback)."""
+    if not staged or env.get(STAGED_EXPORT_ENV, "") == "miles":
+        return False
     one_node = int(getattr(miles_args, "actor_num_nodes", 1) or 1) == 1
-    return staged and one_node and env.get(STAGED_EXPORT_ENV, "") != "miles"
+    return one_node or bool(node_uploads)
+
+
+def release_by_node_blocker(miles_args: Any, env: Mapping[str, str], store: Any, *,
+                            delta_every: int) -> str | None:
+    """Why a trainer on several nodes cannot write and upload its staged releases by
+    node (None: it can): :data:`STAGED_EXPORT_ENV` ``miles``, a model the bridge
+    exports (``--megatron-to-hf-mode`` other than raw), a delta chain (its encoder
+    reads the whole release on the driver's disk), or a store without an object API
+    (each node uploads by object key)."""
+    if env.get(STAGED_EXPORT_ENV, "") == "miles":
+        return f"{STAGED_EXPORT_ENV}=miles"
+    if getattr(miles_args, "megatron_to_hf_mode", None) != "raw":
+        return "--megatron-to-hf-mode is not raw"
+    if int(delta_every or 0):
+        return "delta releases (--rl-release-delta-full-every) encode the whole release on the driver"
+    if getattr(store, "objects", None) is None:
+        return "the store has no object API (each node uploads by object key)"
+    return None
+
+
+def node_share_uploader(shares: Any, staged: Path, store: Any, store_path: str,
+                        run_on_node: Callable[..., list[Any]] | None = None) -> Callable[[str], dict[str, int]]:
+    """``PolicyReleaseStore.release_staged(uploader=...)`` of a by-node export: every
+    node uploads its share of ``staged`` (a Ray task pinned to it,
+    :func:`ray_upload_shares`), then the driver checks the objects
+    (``release_nodes.publish_node_shares``)."""
+    from yeto.rl.engine.release_nodes import publish_node_shares
+
+    run = run_on_node or ray_upload_shares
+
+    def upload(prefix: str) -> dict[str, int]:
+        return publish_node_shares(shares, prefix, store.objects,
+                                   lambda items: run(items, str(staged), prefix, store_path))
+
+    return upload
+
+
+def ray_upload_shares(shares: Any, staged: str, prefix: str, store_path: str) -> list[Any]:
+    """Each share's ``release_nodes.upload_node_share`` on its own node (a Ray task
+    pinned there, ``NodeAffinitySchedulingStrategy``); the node opens the island's
+    store itself (``store_for``). A failed task's exception takes its place."""
+    import ray
+    from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+
+    @ray.remote(num_cpus=0, num_gpus=0)
+    def _upload(directory: str, files: dict[str, int], key_prefix: str, path: str) -> dict[str, Any]:
+        from yeto.rl.engine.release_nodes import upload_node_share
+        from yeto.rl.engine.resume import store_for
+
+        return upload_node_share(directory, files, key_prefix, store_for(path).objects)
+
+    refs = [_upload.options(scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=share.node, soft=False))
+            .remote(staged, dict(share.files), prefix, store_path) for share in shares]
+    out: list[Any] = []
+    for ref in refs:
+        try:
+            out.append(ray.get(ref))
+        except Exception as error:  # noqa: BLE001 - publish_node_shares names the node
+            out.append(error)
+    return out
 
 
 def base_checkpoint_fingerprint(miles_args: Any, *, lora: bool, lane: Any) -> str | None:

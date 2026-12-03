@@ -39,10 +39,14 @@ from yeto.rl.engine.policy_age import STAGE_NAMES, PolicyAgeError, PolicyAgeSupp
 # 4 bounds the rollout compute a dropped group can waste. Sub-agent decision,
 # 2026-10-14; limits above 1 are not yet run on GPU.
 # A buffer trainer (--rl-sample-role trainer): the sample buffer's reader drops
-# groups over the age; no group is carried over in the island. 16 covers a Kimi-K3.1
-# trainer whose 207 GB releases take ~5 steps to upload and ~5 to download; the
-# score-centering TIS/MIS weight corrects the gap (the algorithm spec still has to
-# declare execution.max_policy_staleness >= the limit).
+# groups over the age; no group is carried over in the island. A sample trails the
+# trainer by about ceil(upload_s / step_s) + ceil(download_s / step_s) +
+# (release_every - 1) versions, where a Kimi-K3.1 release holds trained experts x MoE
+# layers x expert parameters at 4.25 bits (MXFP4) and every trainer node uploads its
+# share (sample_roles.k31_release_lag estimates it at launch and refuses a lag above
+# the age or this limit); 16 leaves room for a single-node upload of a 128-expert
+# release. The score-centering TIS/MIS weight corrects the gap (the algorithm spec
+# still has to declare execution.max_policy_staleness >= the limit).
 SUPPORT = PolicyAgeSupport(backend="miles", stage=3, max_policy_age=4,
                            buffer_trainer_max_policy_age=16)
 # --rl-rollout-ahead: whole batches the island generates ahead of its trainer
