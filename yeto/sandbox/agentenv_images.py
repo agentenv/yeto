@@ -8,8 +8,8 @@ published:
   Dockerfiles, and the image manifests a task repository ships -- and says, per
   ``(scope, service)``, which of the four source kinds the image has.  A service
   whose image cannot be traced to a source is a finding (standard item A5).
-* :func:`restore_archive` rejoins an archive's parts, checks them against their
-  manifest and ``docker load``\\ s them (item A6).
+* :func:`unpack_archive` rejoins an archive's parts, checks them against their
+  manifest (item A6) and unpacks the OCI image layout inside (item B3).
 * :func:`publish_name` is the ``aenv/...`` reference an image is published under.
 
 Image manifests
@@ -50,8 +50,11 @@ which maps the task's local name to ``<registry>@<registry digest>``.  When
 ``<dir>/image.tar`` is present and listed in the parent's
 ``image-archives.sha256``, that file is the image's (one-part) archive instead.
 
-An archive is restored by joining its parts in order and ``docker load``-ing
-the result.  Parts with no manifest naming their images are a finding (A6).
+An archive is restored by joining its parts in order and unpacking the result
+(gzip or plain tar), which must be an OCI image layout -- what ``docker save``
+writes since Docker 25: ``oci-layout``, ``index.json`` naming each image in an
+``io.containerd.image.name`` annotation, and ``blobs/``.  No docker daemon is
+involved.  Parts with no manifest naming their images are a finding (A6).
 """
 
 from __future__ import annotations
@@ -59,9 +62,11 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import subprocess
+import shutil
+import tarfile
 import tomllib
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -80,7 +85,6 @@ from yeto.sandbox.agentenv_types import (
     Finding,
     ImageNeed,
     TaskDefinitionError,
-    WarmupInfraError,
 )
 
 ENVIRONMENT, TESTS = "environment", "tests"
@@ -109,12 +113,13 @@ _LEGACY_IMAGE_RE = re.compile(r"^\s+(\S+:\S+)\s+digest\s+sha256:[0-9a-f]{64}\b")
 _LEGACY_SHA_RE = re.compile(r"^\s*stream sha256:\s*([0-9a-fA-F]{64})\s*$", re.MULTILINE)
 _LEGACY_PARTS_RE = re.compile(r"^\s*parts:\s*(\d+)\s*$", re.MULTILINE)
 _TABLE_ROW_RE = re.compile(r"^\|\s*([^|]+?)\s*\|\s*`([^`]+)`")
-_LOADED_RE = re.compile(r"^Loaded image:\s*(\S+)\s*$", re.MULTILINE)
+# ``index.json`` annotations naming an image: the full reference, then (older
+# writers) a ref name that is a whole ``name:tag`` rather than a bare tag.
+_IMAGE_NAME_KEYS = ("io.containerd.image.name", "org.opencontainers.image.ref.name")
 # ``${VAR:-default}`` / ``${VAR-default}``: the default is the image the task
 # runs whenever nobody exports VAR, which a warm-up never does.
 _DEFAULTED_RE = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*:?-([^}]*)\}$")
 
-Runner = Callable[..., subprocess.CompletedProcess]
 
 
 # -- naming --------------------------------------------------------------------
@@ -301,12 +306,21 @@ def read_archive_manifest(directory: Path) -> ArchiveSpec | None:
     return read_image_manifest(directory)[0]
 
 
-def restore_archive(spec: ArchiveSpec, workdir: Path, *, docker: Runner = subprocess.run) -> list[str]:
-    """Join ``spec``'s parts, check their sha256 and ``docker load`` them; the loaded ``name:tag``\\ s.
+@dataclass(frozen=True)
+class OciArchive:
+    """An unpacked image archive: its OCI layout and the index digest of every image in it."""
 
-    A missing part or manifest field, a checksum mismatch, or a load that does
-    not yield exactly the declared images is the task's fault (A6); a docker
-    that cannot run or fails is infrastructure.  The joined file is removed.
+    layout: Path
+    digests: Mapping[str, str]  # canonical name:tag -> "sha256:<hex>"
+
+
+def unpack_archive(spec: ArchiveSpec, workdir: Path) -> OciArchive:
+    """Join ``spec``'s parts, check their sha256 and unpack the OCI image layout inside.
+
+    A missing part or manifest field, a checksum mismatch, an unreadable tar, or
+    an archive that lacks a declared image is the task's fault (A6); an archive
+    that is not an OCI layout (``docker save`` before Docker 25) is B3.  The
+    joined file is removed; the caller removes ``layout`` when done.
     """
     if not spec.parts or not _SHA256_RE.match(_bare_sha(spec.sha256)) or not spec.images:
         raise TaskDefinitionError("A6", "image archive manifest is missing its parts, sha256 or images")
@@ -314,7 +328,10 @@ def restore_archive(spec: ArchiveSpec, workdir: Path, *, docker: Runner = subpro
     if missing:
         raise TaskDefinitionError("A6", f"image archive parts are missing: {missing}")
     workdir.mkdir(parents=True, exist_ok=True)
-    joined = workdir / f"{Path(spec.parts[0]).name.split(PART_MARK, 1)[0]}.joined"
+    stem = Path(spec.parts[0]).name.split(PART_MARK, 1)[0]
+    joined = workdir / f"{stem}.joined"
+    layout = workdir / f"{stem}.oci"
+    shutil.rmtree(layout, ignore_errors=True)
     try:
         digest = hashlib.sha256()
         with open(joined, "wb") as out:
@@ -327,19 +344,72 @@ def restore_archive(spec: ArchiveSpec, workdir: Path, *, docker: Runner = subpro
         if actual != _bare_sha(spec.sha256):
             raise TaskDefinitionError(
                 "A6", f"image archive sha256 mismatch: manifest {_bare_sha(spec.sha256)}, parts join to {actual}")
+        layout.mkdir()
         try:
-            done = docker(["docker", "load", "-i", str(joined)], capture_output=True, text=True)
-        except OSError as exc:
-            raise WarmupInfraError(f"docker load: {exc}") from None
-        if done.returncode != 0:
-            raise WarmupInfraError(f"docker load failed ({done.returncode}): {(done.stderr or '').strip()[-500:]}")
-        loaded = list(dict.fromkeys(_LOADED_RE.findall(done.stdout or "")))
-        if {_canonical(ref) for ref in loaded} != {_canonical(ref) for ref in spec.images}:
+            with tarfile.open(joined, "r:*") as archive:
+                archive.extractall(layout, filter="data")
+        except (tarfile.TarError, EOFError, OSError) as exc:
+            raise TaskDefinitionError("A6", f"image archive {stem} does not unpack: {exc}") from None
+        digests = _layout_images(layout, stem)
+        absent = sorted(ref for ref in spec.images if _canonical(ref) not in digests)
+        if absent:
             raise TaskDefinitionError(
-                "A6", f"the archive loads {sorted(loaded)}, its manifest declares {sorted(spec.images)}")
-        return loaded
+                "A6", f"the archive holds {sorted(digests)}, its manifest declares {sorted(spec.images)}")
+        return OciArchive(layout=layout, digests=digests)
+    except BaseException:
+        shutil.rmtree(layout, ignore_errors=True)
+        raise
     finally:
         joined.unlink(missing_ok=True)
+
+
+def _layout_images(layout: Path, stem: str) -> dict[str, str]:
+    """``{canonical name:tag: index digest}`` of an OCI layout's ``index.json``."""
+    try:
+        if not (layout / "oci-layout").is_file():
+            raise ValueError("no oci-layout file")
+        index = json.loads((layout / "index.json").read_text(encoding="utf-8"))
+        entries = index["manifests"]
+    except (OSError, ValueError, KeyError, TypeError):
+        raise TaskDefinitionError(
+            "B3", f"image archive {stem} is not an OCI image layout (no oci-layout/index.json): "
+                  "save it again with Docker >= 25 (`docker save` writes an OCI layout)") from None
+    digests: dict[str, str] = {}
+    for entry in entries if isinstance(entries, list) else ():
+        notes = (entry.get("annotations") or {}) if isinstance(entry, dict) else {}
+        digest = entry.get("digest") if isinstance(entry, dict) else None
+        for key in _IMAGE_NAME_KEYS:
+            name = str(notes.get(key) or "")
+            if digest and ("/" in name or ":" in name):
+                digests.setdefault(_canonical(name), str(digest))
+                break
+    return digests
+
+
+def layout_digests(layout: Path, digest: str) -> set[str]:
+    """``digest`` and every manifest and config digest below it in ``layout``.
+
+    A task's ``image_digest`` may be the index digest (containerd image store),
+    a platform manifest or the config digest (the classic store's image ID).
+    """
+    found: set[str] = set()
+    pending = [digest]
+    while pending:
+        current = pending.pop()
+        if current in found:
+            continue
+        found.add(current)
+        try:
+            body = json.loads((layout / "blobs" / "sha256" / current.removeprefix("sha256:")).read_bytes())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(body, dict):
+            continue
+        children = list(body.get("manifests") or ())
+        if isinstance(body.get("config"), dict):
+            children.append(body["config"])
+        pending += [c["digest"] for c in children if isinstance(c, dict) and isinstance(c.get("digest"), str)]
+    return found
 
 
 # -- discovery -----------------------------------------------------------------

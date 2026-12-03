@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from yeto.sandbox import agentenv_publish as pub
+from yeto.sandbox.agentenv_images import OciArchive, _canonical
 from yeto.sandbox.agentenv_types import (
     ARCHIVE,
     BUILD,
@@ -30,7 +31,7 @@ IMG_ID = "sha256:" + "a" * 64
 
 def gateway(**kw):
     base = {"name": "g1", "api_url": "https://gw.example", "api_key_env": "AGENTENV_API_KEY",
-            "import_parallel": 4, "build_parallel": 2, "staging_registry": "stage.example:5000"}
+            "import_parallel": 4, "build_parallel": 2, "staging_registry": None}
     base.update(kw)
     return types.SimpleNamespace(**base)
 
@@ -70,18 +71,21 @@ class Runner:
                 self.active -= 1
 
 
-def docker_runner(**kw):
-    return Runner([(lambda a: a[:3] == ["docker", "image", "inspect"],
-                    (0, f'"{IMG_ID}" []\n', ""))], **kw)
+def fake_unpack(spec, workdir):
+    """Every declared image at IMG_ID, in a layout directory under ``workdir``."""
+    layout = Path(workdir) / "layout.oci"
+    layout.mkdir(parents=True, exist_ok=True)
+    return OciArchive(layout=layout, digests={_canonical(ref): IMG_ID for ref in spec.images})
 
 
-def make(gw=None, *, aenv=None, docker=None, digest=None, exists=None, restore=None, build=None, **kw):
+def make(gw=None, *, aenv=None, digest=None, exists=None, restore=None, build=None, **kw):
+    kw.setdefault("buildctl", "/opt/aenv/aenv-buildctl")
+    kw.setdefault("layout_digests", lambda layout, d: {d})
     return pub.Publisher(
-        gw or gateway(), aenv=aenv or Runner(), docker=docker or docker_runner(),
+        gw or gateway(), aenv=aenv or Runner(),
         registry_digest=digest or (lambda ref: D1), exists=exists or (lambda ref: False),
         build_services=build or (lambda *a, **k: {}), name=fake_name,
-        restore=restore or (lambda spec, workdir, docker: list(spec.images)),
-        planner="aenv-compose-plan", env={}, **kw)
+        restore=restore or fake_unpack, planner="aenv-compose-plan", env={}, **kw)
 
 
 # -- registry digest ------------------------------------------------------------------
@@ -225,77 +229,107 @@ def test_aenv_reference_only_checked(tmp_path):
     assert info.value.item == "B2"
 
 
-def test_archive_restores_once_and_goes_through_staging(tmp_path):
-    aenv, docker = Runner(), docker_runner()
-    restores = []
+def test_archive_unpacks_once_and_imports_from_the_local_layout(tmp_path):
+    aenv, restores, wrappers = Runner(), [], []
 
-    def restore(spec, workdir, docker):
+    def restore(spec, workdir):
         restores.append(spec)
-        return list(spec.images)
+        return fake_unpack(spec, workdir)
+
+    def record(argv, **kw):  # the wrapper exists while its import runs, and is removed after
+        wrappers.append(Path(argv[argv.index("--buildctl") + 1]).read_text())
+        return aenv(argv, **kw)
 
     spec = ArchiveSpec(parts=(tmp_path / "images.tar.gz.part-aa",), sha256="0" * 64,
                        images=("target:1", "agent:1", "verifier:1"))
     needs = [ImageNeed(scope="environment", service="target", kind=ARCHIVE, ref="target:1", archive=spec),
              ImageNeed(scope="environment", service="main", kind=ARCHIVE, ref="agent:1", archive=spec),
              ImageNeed(scope="tests", service="main", kind=ARCHIVE, ref="verifier:1", archive=spec)]
-    p = make(aenv=aenv, docker=docker, restore=restore)
-    out = p.publish("t785", tmp_path, needs, tmp_path / "w")
+    out = make(aenv=record, restore=restore).publish("t785", tmp_path, needs, tmp_path / "w")
     assert len(restores) == 1
     assert set(out) == {"environment/target", "environment/main", "tests/main"}
     assert all(item.source_digest == IMG_ID and item.kind == ARCHIVE for item in out.values())
     target = fake_name("t785", "environment", "target", IMG_ID)
-    staged = "stage.example:5000/" + target.removeprefix("aenv/")
-    first = [c for c in docker.calls if "target:1" in c or staged in c]
-    assert first == [
-        ["docker", "image", "inspect", "--format", "{{json .Id}} {{json .RepoDigests}}", "target:1"],
-        ["docker", "tag", "target:1", staged],
-        ["docker", "push", staged],
-        ["docker", "rmi", staged],
-        ["docker", "rmi", "target:1"],
-    ]
-    # Loaded images removed at the end, once each.
-    assert [c[2] for c in docker.calls if c[:2] == ["docker", "rmi"] and ":5000/" not in c[2]] == \
-        ["target:1", "agent:1", "verifier:1"]
     imported = next(c for c in aenv.calls if c[4] == target.removeprefix("aenv/"))
-    assert Path(imported[-1]).joinpath("Dockerfile").read_text() == f"FROM {staged}\nRUN [\"true\"]\n"
+    assert imported[:5] == ["aenv", "build", "--image", "--name", target.removeprefix("aenv/")]
+    assert Path(imported[-1]).joinpath("Dockerfile").read_text() == 'FROM yeto-archive\nRUN ["true"]\n'
+    layout = tmp_path / "w" / "layout.oci"
+    assert wrappers[0] == pub.buildctl_wrapper("/opt/aenv/aenv-buildctl", layout, IMG_ID)
     assert len(aenv.calls) == 3
+    assert not layout.exists()  # the unpacked layout is removed with the task
+    assert not list((tmp_path / "w").glob("buildctl-*.sh"))
 
 
-def test_archive_without_staging_is_b3_and_runs_nothing(tmp_path):
-    aenv, docker = Runner(), Runner()
+def test_archive_needs_no_staging_registry_and_no_docker(tmp_path):
     spec = ArchiveSpec(parts=(), sha256="0" * 64, images=("x:1",))
     need = ImageNeed(scope="environment", service="main", kind=ARCHIVE, ref="x:1", archive=spec)
-    p = make(gateway(staging_registry=None), aenv=aenv, docker=docker,
-             restore=lambda *a, **k: pytest.fail("restored without staging"))
+    aenv = Runner()
+    out = make(gateway(staging_registry=None), aenv=aenv).publish("t", tmp_path, [need], tmp_path / "w")
+    assert out["environment/main"].kind == ARCHIVE
+    assert [c[:2] for c in aenv.calls] == [["aenv", "build"]]
+    assert not hasattr(pub, "DOCKER_TIMEOUT_S")
+
+
+def test_archive_without_the_image_is_b3(tmp_path):
+    spec = ArchiveSpec(parts=(), sha256="0" * 64, images=("x:1",))
+    need = ImageNeed(scope="environment", service="main", kind=ARCHIVE, ref="y:1", archive=spec)
     with pytest.raises(TaskDefinitionError) as info:
-        p.publish("t", tmp_path, [need], tmp_path / "w")
-    assert info.value.item == "B3"
-    assert "staging" in str(info.value)
-    assert aenv.calls == [] and docker.calls == []
+        make().publish("t", tmp_path, [need], tmp_path / "w")
+    assert info.value.item == "B3" and "docker.io/library/x:1" in str(info.value)
 
 
 def test_archive_digest_pin_mismatch_is_b3(tmp_path):
     spec = ArchiveSpec(parts=(), sha256="0" * 64, images=("x:1",))
     need = ImageNeed(scope="environment", service="main", kind=ARCHIVE, ref="x:1", archive=spec)
     aenv = Runner()
-    p = make(aenv=aenv)
+    p = make(aenv=aenv, layout_digests=lambda layout, d: {d, D1})  # D1: its config digest
     with pytest.raises(TaskDefinitionError) as info:
         p.publish("t", tmp_path, [need], tmp_path / "w", expected_digests={"environment/main": D2})
     assert info.value.item == "B3"
     assert aenv.calls == []
-    # The image ID as the pin passes.
-    out = p.publish("t", tmp_path, [need], tmp_path / "w", expected_digests={"environment/main": IMG_ID})
-    assert out["environment/main"].source_digest == IMG_ID
+    # The index digest or any digest below it (the classic store's image ID) as the pin passes.
+    for pin in (IMG_ID, D1):
+        out = p.publish("t", tmp_path, [need], tmp_path / "w", expected_digests={"environment/main": pin})
+        assert out["environment/main"].source_digest == IMG_ID
 
 
-def test_archive_push_failure_is_infra(tmp_path):
-    docker = Runner([(lambda a: a[:3] == ["docker", "image", "inspect"], (0, f'"{IMG_ID}" []', "")),
-                     (lambda a: a[:2] == ["docker", "push"], (1, "", "unknown blob"))])
+def test_archive_import_failure_is_classified_and_cleaned_up(tmp_path):
+    aenv = Runner([(lambda a: a[1] == "build", (1, "", "Error: error sending request: connection reset"))])
     spec = ArchiveSpec(parts=(), sha256="0" * 64, images=("x:1",))
     need = ImageNeed(scope="environment", service="main", kind=ARCHIVE, ref="x:1", archive=spec)
     with pytest.raises(WarmupInfraError):
-        make(docker=docker).publish("t", tmp_path, [need], tmp_path / "w")
-    assert ["docker", "rmi", "x:1"] in docker.calls  # cleaned up despite the failure
+        make(aenv=aenv).publish("t", tmp_path, [need], tmp_path / "w")
+    assert not (tmp_path / "w" / "layout.oci").exists()
+    assert not list((tmp_path / "w").glob("buildctl-*.sh"))
+
+
+def test_buildctl_is_found_beside_aenv(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name in ("aenv", "aenv-buildctl"):
+        (bin_dir / name).write_text("#!/bin/sh\n")
+        (bin_dir / name).chmod(0o755)
+    p = pub.Publisher(gateway(), aenv=Runner(), name=fake_name, env={"PATH": str(bin_dir)})
+    assert p._buildctl_path() == str((bin_dir / "aenv-buildctl").resolve())
+    (bin_dir / "aenv-buildctl").unlink()
+    with pytest.raises(WarmupInfraError, match="aenv-buildctl"):
+        p._buildctl_path()
+
+
+def test_the_wrapper_adds_the_layout_only_to_the_build(tmp_path):
+    # Runs the real wrapper text against a fake buildctl that prints its argv.
+    fake = tmp_path / "buildctl"
+    fake.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    fake.chmod(0o755)
+    script = tmp_path / "wrap.sh"
+    script.write_text(pub.buildctl_wrapper(str(fake), Path("/l a"), "sha256:ab"))
+    script.chmod(0o755)
+    build = subprocess.run([str(script), "--addr", "unix:///s", "build", "--local", "context=/c"],
+                           capture_output=True, text=True, check=True).stdout.splitlines()
+    assert build == ["--addr", "unix:///s", "build", "--local", "context=/c", "--oci-layout", "yeto=/l a",
+                     "--opt", "context:yeto-archive=oci-layout://yeto@sha256:ab"]
+    assert subprocess.run([str(script), "--version"], capture_output=True, text=True,
+                          check=True).stdout.splitlines() == ["--version"]
 
 
 def test_dockerfile_builds_on_gateway(tmp_path):
@@ -368,11 +402,10 @@ def test_already_published_skips_every_command(tmp_path):
     needs = [ImageNeed(scope="environment", service="main", kind=REGISTRY, ref="python:3.12"),
              ImageNeed(scope="environment", service="side", kind=DOCKERFILE, context=env_dir),
              ImageNeed(scope="tests", service="main", kind=ARCHIVE, ref="x:1", archive=spec)]
-    aenv, docker = Runner(), docker_runner()
-    out = make(aenv=aenv, docker=docker, exists=lambda ref: True).publish("t", tmp_path, needs, tmp_path / "w")
+    aenv = Runner()
+    out = make(aenv=aenv, exists=lambda ref: True).publish("t", tmp_path, needs, tmp_path / "w")
     assert len(out) == 3
     assert aenv.calls == []
-    assert not any(c[:2] in (["docker", "push"], ["docker", "tag"]) for c in docker.calls)
 
 
 @pytest.mark.parametrize("stderr,error,item", [
@@ -462,14 +495,14 @@ def test_archive_local_work_limited(tmp_path):
     lock = threading.Lock()
     state = {"active": 0, "peak": 0}
 
-    def restore(spec, workdir, docker):
+    def restore(spec, workdir):
         with lock:
             state["active"] += 1
             state["peak"] = max(state["peak"], state["active"])
         time.sleep(0.05)
         with lock:
             state["active"] -= 1
-        return list(spec.images)
+        return fake_unpack(spec, workdir)
 
     p = make(restore=restore, archive_parallel=2)
     threads = []
@@ -508,7 +541,7 @@ def test_one_task_failing_leaves_the_others(tmp_path):
 def test_without_a_lookup_an_aenv_reference_is_taken_as_published(tmp_path):
     # The gateway has no image lookup; the first validation trial catches a missing one.
     aenv = Runner()
-    p = pub.Publisher(gateway(), aenv=aenv, docker=docker_runner(), registry_digest=lambda ref: D1,
+    p = pub.Publisher(gateway(), aenv=aenv, registry_digest=lambda ref: D1,
                       name=fake_name, env={})
     need = ImageNeed(scope="environment", service="main", kind=REGISTRY, ref="aenv/arvo:vul")
     out = p.publish("t", tmp_path, [need], tmp_path / "w")

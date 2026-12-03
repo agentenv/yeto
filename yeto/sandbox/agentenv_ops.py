@@ -248,6 +248,9 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
             from .agentenv_publish import Publisher  # noqa: PLC0415
 
             publisher = Publisher(gateway)
+        if gateway.staging_registry:
+            logger.warning("gateway %s: staging_registry is no longer used; image archives are imported "
+                           "from this machine", gateway.name)
         previous = ready_mod.read_manifest(objects, cfg.ready_key)
         write_lock = threading.Lock()  # merge is read-modify-write: one task at a time
         out: dict[str, Any] = {"gateway": gateway.name, "host": host_key, "total": len(entries), "prepared": [],

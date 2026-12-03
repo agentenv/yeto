@@ -6,9 +6,11 @@ public verifier image, one Harbor sidecar) and arvo (one pre-published image).""
 
 from __future__ import annotations
 
+import gzip
 import hashlib
+import io
 import json
-import subprocess
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -22,7 +24,6 @@ from yeto.sandbox.agentenv_types import (
     REGISTRY,
     ArchiveSpec,
     TaskDefinitionError,
-    WarmupInfraError,
 )
 
 DIGEST = "sha256:" + "ab12cd34ef56" + "0" * 52
@@ -39,9 +40,43 @@ def _write(path: Path, text: str | bytes) -> Path:
     return path
 
 
-def _parts(directory: Path, payload: bytes = b"layer-bytes" * 100) -> str:
-    _write(directory / "images.tar.gz.part-00", payload[:500])
-    _write(directory / "images.tar.gz.part-01", payload[500:])
+def _blob(blobs: dict[str, bytes], body: dict) -> dict:
+    data = json.dumps(body).encode()
+    digest = "sha256:" + hashlib.sha256(data).hexdigest()
+    blobs[digest] = data
+    return {"digest": digest, "size": len(data)}
+
+
+def oci_archive(images=None, *, layout: bool = True) -> bytes:
+    """A gzipped ``docker save`` (Docker >= 25) of ``images``: an OCI layout whose
+    ``index.json`` names each image; ``layout=False`` is the pre-25 form (no index)."""
+    blobs: dict[str, bytes] = {}
+    entries = []
+    for ref in IMAGES_785 if images is None else images:
+        config = _blob(blobs, {"architecture": "amd64", "os": "linux", "config": {"Labels": {"ref": ref}}})
+        manifest = _blob(blobs, {"schemaVersion": 2, "config": config, "layers": []})
+        index = _blob(blobs, {"schemaVersion": 2, "manifests": [manifest]})
+        entries.append({**index, "annotations": {"io.containerd.image.name": ai._canonical(ref),
+                                                 "org.opencontainers.image.ref.name": ref.rsplit(":", 1)[-1]}})
+    files = {f"blobs/sha256/{d.removeprefix('sha256:')}": b for d, b in blobs.items()}
+    if layout:
+        files["oci-layout"] = b'{"imageLayoutVersion": "1.0.0"}'
+        files["index.json"] = json.dumps({"schemaVersion": 2, "manifests": entries}).encode()
+    files["manifest.json"] = b"[]"
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w:gz") as tar:
+        for name, data in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    return out.getvalue()
+
+
+def _parts(directory: Path, payload: bytes | None = None) -> str:
+    payload = oci_archive() if payload is None else payload
+    half = len(payload) // 2
+    _write(directory / "images.tar.gz.part-00", payload[:half])
+    _write(directory / "images.tar.gz.part-01", payload[half:])
     return hashlib.sha256(payload).hexdigest()
 
 
@@ -383,24 +418,6 @@ def test_publish_name_rejects(args):
 # -- archive restore -----------------------------------------------------------
 
 
-class FakeDocker:
-    def __init__(self, stdout: str = "", returncode: int = 0, exc: Exception | None = None) -> None:
-        self.stdout, self.returncode, self.exc = stdout, returncode, exc
-        self.calls: list[list[str]] = []
-        self.loaded: bytes | None = None
-
-    def __call__(self, argv, **_kwargs):
-        self.calls.append(list(argv))
-        if self.exc:
-            raise self.exc
-        self.loaded = Path(argv[-1]).read_bytes()
-        return subprocess.CompletedProcess(argv, self.returncode, self.stdout, "boom")
-
-
-def _loaded(*images: str) -> str:
-    return "".join(f"Loaded image: {image}\n" for image in images)
-
-
 def _spec(task: Path) -> ArchiveSpec:
     return ai.read_archive_manifest(task / "environment")
 
@@ -409,48 +426,58 @@ def _env_785(tmp_path: Path) -> Path:
     return tmp_path / "repo" / "environment"
 
 
-def test_restore_ok(tmp_path):
+def test_unpack_ok(tmp_path):
     spec = _spec(task_785(tmp_path, manifest="json"))
-    docker = FakeDocker(_loaded(*IMAGES_785))
     work = tmp_path / "work"
-    assert ai.restore_archive(spec, work, docker=docker) == list(IMAGES_785)
-    assert docker.calls[0][:3] == ["docker", "load", "-i"]
-    assert docker.loaded == b"layer-bytes" * 100
-    assert list(work.iterdir()) == []  # joined archive removed
+    archive = ai.unpack_archive(spec, work)
+    assert set(archive.digests) == {ai._canonical(ref) for ref in IMAGES_785}
+    assert (archive.layout / "index.json").is_file()
+    assert [p.name for p in work.iterdir()] == [archive.layout.name]  # joined archive removed
+    # The pin may be the index digest or anything below it (manifest, config).
+    below = ai.layout_digests(archive.layout, archive.digests[ai._canonical(IMAGES_785[0])])
+    assert len(below) == 3
 
 
-def test_restore_md_manifest_ok(tmp_path):
+def test_unpack_md_manifest_ok(tmp_path):
     task_785(tmp_path)
     spec = ai.read_archive_manifest(_env_785(tmp_path))
-    assert ai.restore_archive(spec, tmp_path / "w", docker=FakeDocker(_loaded(*IMAGES_785))) == list(IMAGES_785)
+    assert len(ai.unpack_archive(spec, tmp_path / "w").digests) == 3
 
 
-def test_restore_checksum_mismatch_is_a6_without_load(tmp_path):
+def test_unpack_plain_tar_ok(tmp_path):
+    payload = gzip.decompress(oci_archive())
+    directory = tmp_path / "env"
+    _write(directory / "image.tar.part-00", payload)
+    spec = ArchiveSpec(parts=(directory / "image.tar.part-00",), sha256=hashlib.sha256(payload).hexdigest(),
+                       images=IMAGES_785)
+    assert len(ai.unpack_archive(spec, tmp_path / "w").digests) == 3
+
+
+def test_unpack_checksum_mismatch_is_a6_without_unpacking(tmp_path):
     task = task_785(tmp_path, manifest="json")
     _write(task / "environment" / "images.tar.gz.part-01", b"tampered")
-    docker = FakeDocker(_loaded(*IMAGES_785))
     with pytest.raises(TaskDefinitionError) as info:
-        ai.restore_archive(_spec(task), tmp_path / "w", docker=docker)
+        ai.unpack_archive(_spec(task), tmp_path / "w")
     assert info.value.item == "A6" and "sha256" in info.value.detail
-    assert docker.calls == [] and list((tmp_path / "w").iterdir()) == []
+    assert list((tmp_path / "w").iterdir()) == []
 
 
-def test_restore_manifest_missing_is_a6(tmp_path):
+def test_unpack_manifest_missing_is_a6(tmp_path):
     task = task_785(tmp_path, manifest="json")
     (task / "environment" / ai.ARCHIVE_MANIFEST).unlink()
     with pytest.raises(TaskDefinitionError) as info:
         ai.read_archive_manifest(task / "environment")
     assert info.value.item == "A6"
     with pytest.raises(TaskDefinitionError) as info:
-        ai.restore_archive(ArchiveSpec(parts=(), sha256="", images=()), tmp_path / "w", docker=FakeDocker())
+        ai.unpack_archive(ArchiveSpec(parts=(), sha256="", images=()), tmp_path / "w")
     assert info.value.item == "A6"
 
 
-def test_restore_missing_part_is_a6(tmp_path):
+def test_unpack_missing_part_is_a6(tmp_path):
     spec = _spec(task_785(tmp_path, manifest="json"))
     spec.parts[1].unlink()
     with pytest.raises(TaskDefinitionError):
-        ai.restore_archive(spec, tmp_path / "w", docker=FakeDocker())
+        ai.unpack_archive(spec, tmp_path / "w")
 
 
 def test_restore_md_part_count_mismatch(tmp_path):
@@ -460,16 +487,30 @@ def test_restore_md_part_count_mismatch(tmp_path):
         ai.read_archive_manifest(_env_785(tmp_path))
 
 
-def test_restore_loaded_images_differ_is_a6(tmp_path):
-    spec = _spec(task_785(tmp_path, manifest="json"))
+def test_unpack_without_a_declared_image_is_a6(tmp_path):
+    task = task_785(tmp_path, manifest="json")
+    sha = _parts(task / "environment", oci_archive(IMAGES_785[:2]))
+    spec = ArchiveSpec(parts=_spec(task).parts, sha256=sha, images=IMAGES_785)
     with pytest.raises(TaskDefinitionError) as info:
-        ai.restore_archive(spec, tmp_path / "w", docker=FakeDocker(_loaded(*IMAGES_785[:2])))
+        ai.unpack_archive(spec, tmp_path / "w")
     assert info.value.item == "A6"
-
-
-@pytest.mark.parametrize("docker", [FakeDocker(returncode=1), FakeDocker(exc=FileNotFoundError("docker"))])
-def test_restore_docker_failure_is_infra(tmp_path, docker):
-    spec = _spec(task_785(tmp_path, manifest="json"))
-    with pytest.raises(WarmupInfraError):
-        ai.restore_archive(spec, tmp_path / "w", docker=docker)
     assert list((tmp_path / "w").iterdir()) == []
+
+
+def test_unpack_pre_oci_docker_save_is_b3(tmp_path):
+    task = task_785(tmp_path, manifest="json")
+    sha = _parts(task / "environment", oci_archive(layout=False))
+    spec = ArchiveSpec(parts=_spec(task).parts, sha256=sha, images=IMAGES_785)
+    with pytest.raises(TaskDefinitionError) as info:
+        ai.unpack_archive(spec, tmp_path / "w")
+    assert info.value.item == "B3" and "Docker >= 25" in info.value.detail
+    assert list((tmp_path / "w").iterdir()) == []
+
+
+def test_unpack_not_a_tar_is_a6(tmp_path):
+    task = task_785(tmp_path, manifest="json")
+    sha = _parts(task / "environment", b"not a tar at all" * 50)
+    spec = ArchiveSpec(parts=_spec(task).parts, sha256=sha, images=IMAGES_785)
+    with pytest.raises(TaskDefinitionError) as info:
+        ai.unpack_archive(spec, tmp_path / "w")
+    assert info.value.item == "A6"
