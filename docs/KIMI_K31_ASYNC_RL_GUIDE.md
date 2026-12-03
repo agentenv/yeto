@@ -3157,6 +3157,27 @@ pin. For a private registry, add `--rl-image-private` with
 `SKYPILOT_DOCKER_USERNAME` / `SKYPILOT_DOCKER_PASSWORD` (see
 [CLOUDS.md](CLOUDS.md)).
 
+**Image pull check.** Before anything is ordered, the dry-run and the launch
+preflight send a manifest `HEAD` for each Modal trainer island's image, with
+the same login the island would pull with. If the launch has no login for
+a private package (the default `ghcr.io/agentenv` images are private), the
+registry answers `403` and the launch is **refused** at dry-run, rather
+than failing later when Modal builds the image while the samplers are
+already billing. To pass the check, do one of the following on the machine
+that runs the launch:
+
+- export `SKYPILOT_DOCKER_USERNAME`, `SKYPILOT_DOCKER_PASSWORD` (for ghcr, a
+  token with `read:packages`) and `SKYPILOT_DOCKER_SERVER=ghcr.io`;
+- or run `docker login ghcr.io` and add `--rl-image-private`, which takes the
+  login from `~/.docker/config.json`;
+- or ask for read access to the package, or point `--rl-image` (or
+  `YETO_IMAGE_REGISTRY`) at an image you can pull.
+
+A registry that cannot be reached (network or proxy) only prints a warning.
+`YETO_IMAGE_MANIFEST_CHECK=off` skips the check; the test suite uses it to
+stay offline. Do not use it to bypass a `403`, because the island pull would
+then fail the same way.
+
 The island checks its Miles checkout against the commit recorded for the
 image digest (`IMAGE_MILES_COMMITS` in `pins.py`).
 
