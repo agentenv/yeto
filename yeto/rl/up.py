@@ -4064,14 +4064,16 @@ class Run:
     SHARD_SCAN_EVERY = 6  # incremental checks between two scans of ``shard-names/`` (new shards)
 
     def buffer_new_groups(self) -> int | None:
-        """Objects written to the buffer shards since the previous call (None: a listing
+        """Group records written to the buffer shards since the previous call (None: a listing
         failed, or this was the first call: the baseline). Incremental: one page after
         the last key seen per known shard; every ``SHARD_SCAN_EVERY`` calls, the shard
         names, and a new shard's keys once."""
         calls = getattr(self, "_shard_calls", 0)
         self._shard_calls = calls + 1
+        if not hasattr(self, "_shard_owners"):
+            self._shard_owners = {}
         found, self._shard_last = new_buffer_groups(self._objects, getattr(self, "_shard_last", None), calls,
-                                                    self.SHARD_SCAN_EVERY)
+                                                    self.SHARD_SCAN_EVERY, owners=self._shard_owners)
         return found
 
     def sampler_health(self, now: float | None = None, pools: Any = None) -> Any:
@@ -5104,17 +5106,48 @@ class Run:
         return head_objects(str(store).replace("r2://", "s3://", 1), environ=self.env)
 
 
+def _shard_groups(objects: Any, keys: list[str], owner: Any) -> tuple[int, Any]:
+    """``(group records among the shard records keys, the owner after them)``: a group
+    record (``SCHEMA``, not ``end``) that the shard's last ownership record before it
+    accepts (``owner_accepts``). Ownership records (a sampler's claim at each restart, a
+    pool's fence), ``end`` records and fenced writes are no progress. An unreadable
+    record counts (the listing saw a write; the reader judges it)."""
+    from yeto.rl.engine.sample_buffer import SCHEMA, _owner_of, is_owner_record, owner_accepts  # noqa: PLC0415
+
+    found = 0
+    for key in sorted(keys):
+        try:
+            raw = objects.read(key)
+            record = json.loads(raw) if raw is not None else None
+        except Exception:  # noqa: BLE001 - not readable now: counted as the listing saw it
+            found += 1
+            continue
+        if not isinstance(record, dict):
+            continue
+        if is_owner_record(record):
+            owner = _owner_of(record)
+        elif record.get("schema") == SCHEMA and not record.get("end") and owner_accepts(owner, record):
+            found += 1
+    return found, owner
+
+
 def new_buffer_groups(objects_of: Any, last: dict[str, str] | None, calls: int,
-                      scan_every: int) -> tuple[int | None, dict[str, str] | None]:
+                      scan_every: int, owners: dict[str, Any] | None = None) -> tuple[int | None, dict[str, str] | None]:
     """:meth:`Run.buffer_new_groups` over one store: ``(found, last)``. ``objects_of()``
     gives the store's object API; ``last`` maps each known shard to the last key seen
     (None: no baseline yet); ``calls`` counts the earlier calls. ``found`` is None on the
     baseline call or a failed listing; ``last`` comes back None when a failed baseline is
-    to be taken again."""
-    from yeto.rl.engine.sample_buffer import BUFFER_DIR, SHARD_NAMES, shard_prefix  # noqa: PLC0415
+    to be taken again. ``found`` counts group records only (:func:`_shard_groups`): a
+    sampler that crashes and restarts over and over writes an ownership record each time
+    and must not look like progress to run.starvation. ``owners``: each shard's newest
+    ownership record, kept by the caller across calls (None: a fresh map per call)."""
+    from yeto.rl.engine.sample_buffer import (  # noqa: PLC0415
+        BUFFER_DIR, SHARD_NAMES, _newest_owner, shard_prefix,
+    )
 
     baseline = last is None
     last = {} if last is None else last
+    owners = {} if owners is None else owners
     found = 0
     try:
         objects = objects_of()
@@ -5123,9 +5156,16 @@ def new_buffer_groups(objects_of: Any, last: dict[str, str] | None, calls: int,
             for key in objects.list(names_prefix):
                 shard = key[len(names_prefix):]
                 if shard and shard not in last:
-                    keys = objects.list(shard_prefix(shard))
+                    keys = sorted(objects.list(shard_prefix(shard)))
                     last[shard] = max(keys) if keys else ""
-                    found += 0 if baseline else len(keys)
+                    if baseline:
+                        try:
+                            owners[shard] = _newest_owner(objects, keys)
+                        except Exception:  # noqa: BLE001 - unknown owner: no write is judged fenced
+                            owners[shard] = None
+                    else:
+                        n, owners[shard] = _shard_groups(objects, keys, None)
+                        found += n
         for shard, after in list(last.items()):
             prefix = shard_prefix(shard)
             if hasattr(objects, "list_page"):
@@ -5134,7 +5174,9 @@ def new_buffer_groups(objects_of: Any, last: dict[str, str] | None, calls: int,
                 keys = objects.list(prefix, start_after=after or "")
             if keys:
                 last[shard] = max(keys)
-                found += 0 if baseline else len(keys)
+                if not baseline:
+                    n, owners[shard] = _shard_groups(objects, list(keys), owners.get(shard))
+                    found += n
     except Exception as error:  # noqa: BLE001
         _log(f"store list failed: {type(error).__name__}: {error}"[:300])
         return None, (None if baseline else last)  # a failed baseline is taken again

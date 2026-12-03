@@ -556,8 +556,9 @@ class FleetRuntime:
         up = _up()
         calls = self._calls.get(k, 0)
         self._calls[k] = calls + 1
+        owners = self.__dict__.setdefault("_shard_owners", {}).setdefault(k, {})
         found, self._last[k] = up.new_buffer_groups(lambda: self.objects(k), self._last.get(k), calls,
-                                                    self.run.SHARD_SCAN_EVERY)
+                                                    self.run.SHARD_SCAN_EVERY, owners=owners)
         return found
 
     def starvation_check(self, now: float) -> None:
