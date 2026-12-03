@@ -451,10 +451,20 @@ def host_memory_preflight(args, specs, islands: list[dict], *, mode: str, out) -
         else:
             cards, per_card, basis = host["cards"], host["per_card_gib"], host["basis"]
             share = per_card * cards
+            synced = host.get("synced")
+            sync_text, at = "", ""
+            if synced is not None:  # a synced full-parameter island: the sync's host share on its busiest node
+                busiest = host["busiest_node"]
+                anchor = synced["anchor_gib_per_node"][busiest]
+                staged = synced["inflight_broadcast_gib_per_node"][busiest]
+                placed = "all on node 0" if synced["anchor_placement"] == "node0" else "on the owner nodes"
+                sync_text = (f" + ~{anchor + staged:.1f} GiB of the full-parameter sync (FP32 anchors {anchor:.1f}, "
+                             f"in-flight broadcasts and forwarded chunks {staged:.1f}; anchors {placed})")
+                at = f" on node {busiest} of the island"
             what = (f"island {rec['learner_id']} host memory: ~{share:.1f} GiB ({cards} card(s) x "
                     f"{per_card:.2f} GiB, {basis}) + ~{HOST_BASE_GIB:g} GiB for "
-                    f"Ray, the trainer processes and the launcher's containers = ~{need} GiB of node "
-                    f"{node.name}'s {have:g} GiB ({usable:.1f} GiB usable)")
+                    f"Ray, the trainer processes and the launcher's containers{sync_text} = ~{need} GiB{at} of "
+                    f"node {node.name}'s {have:g} GiB ({usable:.1f} GiB usable)")
             fix = ("use nodes with more host memory, LoRA (--tuning lora), or add swap and pass "
                    "--preflight-memory warn")
         if verdict == "refuse":

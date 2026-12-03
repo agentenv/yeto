@@ -123,3 +123,55 @@ def test_the_verdict_is_the_image_smokes_line():
     assert image_smoke.host_memory_verdict(12.7, 16) == (14.0, "refuse")
     assert image_smoke.host_memory_verdict(11.0, 16) == (14.0, None)
     assert image_smoke.host_memory_verdict(5.0, 0) == (0.0, None)
+
+
+QWEN3_06 = "Qwen/Qwen3-0.6B"
+
+
+def _synced(host_gib: float, *, mode: str = "error", env: dict | None = None, **extra):
+    """Rehearsal 6.7's island: Qwen3-0.6B full parameters, a synced (decoupled ->
+    full-parameter) PP2 island over two 1 x A10G nodes, --fragments 4."""
+    args = _args(host_gib, mode=mode, model=QWEN3_06, gpu="ssh:2x1xa10g", **extra)
+    args.rl_buffer_shards = None
+    args.rl_sync_preset, args.pipeline_parallel, args.fragments = "full-parameter", 2, 4
+    args.island_env = [f"{k}={v}" for k, v in (env or {}).items()]
+    return args
+
+
+def test_the_rehearsal_synced_island_on_16_gib_nodes_is_refused():
+    """6.7 F5: node 0 of this island was OOM-killed at its first INIT sync on a 16 GiB node
+    while the dry run only warned (~11.7 GiB): the estimate now counts what the
+    full-parameter sync holds on the host (anchors, in-flight broadcasts, node 0's forwarded
+    chunks) and refuses it, as the Kimi-K3.1 host check does."""
+    args = _synced(16)
+    with pytest.raises(lp.PreflightError) as error:
+        lp.dry_run_memory(args, parse_gpu_spec(args.gpu))
+    text = str(error.value)
+    assert "STOP: island 0 host memory" in text and "of the full-parameter sync" in text
+    assert "on node 0 of the island" in text and "anchors on the owner nodes" in text
+    assert "--preflight-memory warn" in text
+
+
+def test_the_refusal_downgrades_to_a_warning_with_preflight_memory_warn():
+    args = _synced(16, mode="warn")
+    out = io.StringIO()
+    rec = lp.memory_preflight(args, parse_gpu_spec(args.gpu), out=out)["islands"][0]
+    assert "--preflight-memory warn: continuing anyway" in out.getvalue()
+    assert rec["host_verdict"] == "refuse" and rec["host_need_gib"] > 12.6
+
+
+def test_the_driver_path_puts_every_anchor_on_node_0():
+    owner = me.host_estimate_for_launch(_synced(16), parse_gpu_spec("ssh:2x1xa10g")[0])
+    driver = me.host_estimate_for_launch(_synced(16, env={"YETO_FULL_PARAMETER_OWNER_NODE_SYNC": "0"}),
+                                         parse_gpu_spec("ssh:2x1xa10g")[0])
+    assert owner["synced"]["anchor_placement"] == "owner" and driver["synced"]["anchor_placement"] == "node0"
+    o, d = owner["synced"]["anchor_gib_per_node"], driver["synced"]["anchor_gib_per_node"]
+    assert o[0] == pytest.approx(o[1]) and d[1] == 0 and d[0] == pytest.approx(o[0] + o[1])
+    assert driver["busiest_node"] == 0 and driver["need_gib"] > owner["need_gib"]
+
+
+def test_the_synced_island_fits_bigger_nodes_and_a_buffer_trainer_has_no_sync_share():
+    rec = lp.dry_run_memory(_synced(32), parse_gpu_spec("ssh:2x1xa10g"))[0]
+    assert rec["host_verdict"] == "ok"
+    plain = me.host_estimate_for_launch(_args(16), parse_gpu_spec("ssh:1x1xa10g")[0])
+    assert "synced" not in plain
