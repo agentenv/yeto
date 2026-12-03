@@ -1295,7 +1295,7 @@ def test_nc_pool_prints_the_sky_offer_images(tmp_path, monkeypatch, capsys):
     path = tmp_path / "pool.json"
     path.write_text(json.dumps(cfg))
     monkeypatch.setattr(nc_cli, "node_image_lines", lambda cfg: [])
-    monkeypatch.setattr(pool_run, "dry_run", lambda cfg, config_path: 0)
+    monkeypatch.setattr(pool_run, "dry_run", lambda cfg, config_path, **kw: 0)
     assert nc_cli.main(["pool", "--config", str(path), "--dry-run"]) == 0
     assert "sky offer A100:1@verda/FIN-01/od: VM image 24.04.cuda12.9.docker (yeto's verda default" \
         in capsys.readouterr().out

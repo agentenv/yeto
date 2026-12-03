@@ -43,7 +43,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -354,6 +354,67 @@ def shard_room_refusal(pool: Any) -> str | None:
             f"(a sampler joined there, or another holder keeps it), so the pool would refuse every order: start "
             f"the run with a new run_prefix (fresh shards), or, once nothing of this run is live, reset the pool's "
             f"state file{where}; or raise shard_limit together with the trainer's buffer shards")
+
+
+@dataclass(frozen=True)
+class RestartCheck:
+    """:func:`restart_refusal`: why ``yeto run up`` refuses to drive the pool again
+    (None: it may), and the pool budget with the orders an earlier run up lost before
+    ready forgiven (a copy; ``forgiven``: their tickets)."""
+
+    refusal: str | None = None
+    budget: Any = None
+    forgiven: tuple[str, ...] = ()
+
+
+def restart_refusal(pool: Any, name: str, *, drive: bool = True) -> RestartCheck:
+    """The one check of a pool restored from its state that ``yeto run up`` refuses on
+    (:meth:`yeto.rl.up.Run._restart_stopped_pool`) and ``nc pool --dry-run`` reports, so
+    a dry run says what the run up would refuse. Read only: nothing in ``pool`` changes.
+
+    A pool that finished its run: nothing. Any other: no shard number left
+    (:func:`shard_room_refusal`). A stopped pool the run up drives again (``drive``; False:
+    a pool it leaves stopped, a fleet island an earlier trip stopped): a member still live
+    (the stop has not finished), and the pool budget over the whole run (``max_orders``,
+    the run spend caps) refusing its first order."""
+    if getattr(pool, "finished", None):
+        return RestartCheck()
+    exhausted = shard_room_refusal(pool) if hasattr(pool, "reclaimable_shards") else None
+    if exhausted:
+        return RestartCheck(f"pool {name}: {exhausted}")
+    if not pool.stopped or not drive:
+        return RestartCheck()
+    released = getattr(pool, "manual_released", None) or {}
+    # a member released by hand (`nc down` / `delete-ticket` with no loop running) is no
+    # unfinished stop: the first tick reads its ticket ended and drops it
+    live = [m.ticket for m in pool.live() if m.ticket not in released]
+    if live:
+        return RestartCheck(
+            f"pool {name} is stopped ({pool.stopped}) but still holds live member(s) {live}: an earlier "
+            "stop has not finished releasing them, and a stopped pool orders nothing, so the trainer would "
+            "wait for samples that never come. Run `yeto run down --config <run.json>` first (it waits "
+            "for the release), then `yeto run up` again")
+    budget = getattr(pool, "budget", None)
+    forgiven: list[str] = []
+    if budget is not None and hasattr(budget, "forgive_failed_orders"):  # on a copy: a refusal changes nothing
+        import copy  # noqa: PLC0415
+
+        budget = copy.deepcopy(budget)
+        forgiven = budget.forgive_failed_orders(pool.members)
+    refused = None if budget is None else budget.refusal(pool.ecfg, billed_nodes=0, target=pool.config.target,
+                                                        hourly_ucr=pool.config.hourly())
+    if refused:
+        refused = (f"pool {name} would refuse every order: {refused}. elastic.max_orders and "
+                   "elastic.max_run_spend_ucr / max_run_spend_usd count over the WHOLE run (every earlier run up "
+                   "included, but for max_orders the orders lost before their sampler was ever ready), so a "
+                   "restarted run starts at the totals it already reached. Raise the limit in the "
+                   "pool config (or start a new run name), then `yeto run up` again")
+    return RestartCheck(refused, budget, tuple(forgiven))
+
+
+def forgiven_note(name: str, forgiven: Sequence[str]) -> str:
+    return (f"pool {name}: {len(forgiven)} order(s) of an earlier run up lost their node before the sampler "
+            f"was ever ready ({', '.join(forgiven)}): not counted against elastic.max_orders any more")
 
 
 START_RETRIES = 3  # transient start failures retried in place before the node is retired

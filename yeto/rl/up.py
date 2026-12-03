@@ -1423,10 +1423,16 @@ class Run:
             self.mark("preflight", ok=False)
             return False
         ok = True
+        # an island an earlier trip stopped (state fleet_island_stops) keeps its pool stopped
+        fleet = self.fleet_plan() is not None and bool(self.state.get("fleet_island_stops"))
         for ref in self.pools:
             if ref.name in degraded:
                 continue
-            rc = self._cmd(self.nc("pool", "--config", ref.config, "--dry-run"), log="preflight.log")
+            # --restart: the pool dry run checks the pool's state as this run up drives it again
+            # (restart_refusal: max_orders / spend / shard_limit used up by earlier run ups)
+            kept = self.fleet_rt().pool_restart_refusal(ref.name) if fleet else None
+            rc = self._cmd(self.nc("pool", "--config", ref.config, "--dry-run", *(() if kept else ("--restart",))),
+                           log="preflight.log")
             if rc != 0 and not ref.required:
                 degraded[ref.name] = f"its pool dry-run failed (rc={rc}; see {self.dir / 'preflight.log'})"
                 continue
@@ -2820,50 +2826,23 @@ class Run:
         trainer waits for samples that never come. A pool with live members is left as
         it is (the stop has not finished), and so is one that finished its run, and (a
         fleet) one whose island an earlier trip of its own stopped."""
+        from yeto.launch.pool.island_pool import forgiven_note, restart_refusal  # noqa: PLC0415
+
         if getattr(pool, "finished", None):
             return
-        from yeto.launch.pool.island_pool import shard_room_refusal  # noqa: PLC0415
-
-        exhausted = shard_room_refusal(pool) if hasattr(pool, "reclaimable_shards") else None
-        if exhausted:
-            raise RunUpRefused(f"pool {name}: {exhausted}")
+        kept = self.fleet_rt().pool_restart_refusal(name) if pool.stopped and self.fleet_plan() is not None else None
+        check = restart_refusal(pool, name, drive=kept is None)  # what `nc pool --dry-run` reports
+        if check.forgiven:
+            _log(forgiven_note(name, check.forgiven))
+        if check.refusal:
+            raise RunUpRefused(check.refusal)
         if not pool.stopped:
             return
-        if self.fleet_plan() is not None:
-            refused = self.fleet_rt().pool_restart_refusal(name)
-            if refused:
-                _log(f"pool {name}: {refused}")
-                return
-        released = getattr(pool, "manual_released", None) or {}
-        # a member released by hand (`nc down` / `delete-ticket` with no loop running) is no
-        # unfinished stop: the first tick reads its ticket ended and drops it
-        live = [m for m in pool.live() if m.ticket not in released]
-        if live:
-            tickets = [m.ticket for m in live]
-            raise RunUpRefused(
-                f"pool {name} is stopped ({pool.stopped}) but still holds live member(s) {tickets}: an earlier "
-                "stop has not finished releasing them, and a stopped pool orders nothing, so the trainer would "
-                "wait for samples that never come. Run `yeto run down --config <run.json>` first (it waits "
-                "for the release), then `yeto run up` again")
-        budget = getattr(pool, "budget", None)
-        forgiven: list[str] = []
-        if budget is not None and hasattr(budget, "forgive_failed_orders"):  # on a copy: a refusal changes nothing
-            budget = copy.deepcopy(budget)
-            forgiven = budget.forgive_failed_orders(pool.members)
-        if forgiven:
-            _log(f"pool {name}: {len(forgiven)} order(s) of an earlier run up lost their node before the sampler "
-                 f"was ever ready ({', '.join(forgiven)}): not counted against elastic.max_orders any more")
-        refused = None if budget is None else budget.refusal(pool.ecfg, billed_nodes=0, target=pool.config.target,
-                                                            hourly_ucr=pool.config.hourly())
-        if refused:
-            raise RunUpRefused(
-                f"pool {name} would refuse every order: {refused}. elastic.max_orders and "
-                "elastic.max_run_spend_ucr / max_run_spend_usd count over the WHOLE run (every earlier run up "
-                "included, but for max_orders the orders lost before their sampler was ever ready), so a "
-                "restarted run starts at the totals it already reached. Raise the limit in the "
-                "pool config (or start a new run name), then `yeto run up` again")
-        if forgiven:
-            pool.budget = budget
+        if kept:
+            _log(f"pool {name}: {kept}")
+            return
+        if check.forgiven:
+            pool.budget = check.budget
         _log(f"pool {name}: its state says stopped ({pool.stopped}) by an earlier stop of this run and no "
              "member is live: this run up drives it again")
         pool.stopped = None

@@ -484,3 +484,19 @@ def test_the_example_fleet_config_loads_compiles_and_passes_the_form_check(tmp_p
     assert run.fleet_problem() is None and len(plan.islands) == 2
     assert [p.engine for p in plan.islands[0].pools] == ["vllm", "sglang"]
     assert {r.load()["run_prefix"] for r in run.pools} == {"r/trainer0", "r/trainer1"}
+
+
+def test_the_pool_dry_runs_check_a_restart_except_for_an_island_its_trip_keeps_stopped(files, no_subprocess):
+    """11.28: run up's pool dry runs carry --restart (the state checked as this run up drives
+    it again), but not a pool whose island an earlier trip stopped: run up leaves it stopped."""
+    run = up.Run(up.load_config(_write(files, _cfg(files))))
+    run.preflight(dry_run=True)
+    pools = {a[a.index("--config") + 1]: "--restart" in a for a in no_subprocess if "--dry-run" in a and "pool" in a}
+    assert pools and all(pools.values())
+    no_subprocess.clear()
+    run.state["fleet_island_stops"] = {"0": {"breaker": "trainer.sample_wait"}}
+    run.preflight(dry_run=True)
+    by_pool = {ref.config: ref.name for ref in run.pools}
+    flags = {by_pool[a[a.index("--config") + 1]]: "--restart" in a for a in no_subprocess
+             if "--dry-run" in a and "pool" in a}
+    assert flags == {"i0-vllm": False, "i0-sglang": False, "i1-sglang": True}
