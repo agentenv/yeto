@@ -209,6 +209,79 @@ class AgentenvQuotaError(AgentenvError):
     """The account limit refused a create / fork (rate limited) after the retries."""
 
 
+class AgentenvUnreachable(AgentenvError):
+    """A control-plane call (create, connect, set_network, set_ttl, fork, delete, list)
+    got no answer from the gateway: a transport failure (refused or reset connection,
+    unreachable network or host, DNS, a timeout) or 502 / 503 / 504 from a proxy in
+    front of it (:func:`unreachable_error`). It says nothing about the task or the
+    trial, and Harbor records its class name, so a sampler tells it apart by name
+    (``agentic_round.gateway_unreachable``) even after the policy ran."""
+
+
+# a proxy in front of the gateway answering that the gateway is down (a 500 is the gateway answering)
+UNREACHABLE_STATUSES = frozenset({502, 503, 504})
+# transport failures by class name (any class in the MRO): httpx, urllib, socket and the
+# builtin OSError family, so a stand-in SDK or a wrapped error is judged the same way
+_TRANSPORT_NAMES = frozenset({
+    "TransportError", "TimeoutException", "ConnectError", "ConnectTimeout", "ReadTimeout", "WriteTimeout",
+    "PoolTimeout", "NetworkError", "ReadError", "WriteError", "CloseError", "ProxyError",
+    "RemoteProtocolError", "URLError", "gaierror", "herror", "ConnectionError", "ConnectionRefusedError",
+    "ConnectionResetError", "ConnectionAbortedError", "BrokenPipeError", "TimeoutError", "timeout"})
+
+
+_SDK_STATUS_RE = re.compile(r"\s*(\d{3})\b")
+
+
+def unreachable_error(exc: BaseException | None) -> bool:
+    """``exc`` (or an error it was raised from) is the gateway not answering: an
+    :class:`AgentenvUnreachable`, a refused REST call with status 502 / 503 / 504, or a
+    transport failure (:data:`_TRANSPORT_NAMES`). An HTTP answer of any other status is
+    the gateway answering, not this."""
+    seen = 0
+    while exc is not None and seen < 8:
+        seen += 1
+        if isinstance(exc, AgentenvUnreachable):
+            return True
+        status = getattr(exc, "status", None)
+        if status is None:
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+        names = {cls.__name__ for cls in type(exc).__mro__}
+        if "HTTPError" in names and isinstance(getattr(exc, "code", None), int):
+            status = exc.code  # urllib's HTTPError is an URLError (an OSError) with an answer
+            names.discard("URLError")
+        if status is None and "SandboxException" in names:  # the e2b SDK: "<status>: <text>"
+            head = _SDK_STATUS_RE.match(str(exc))
+            status = int(head.group(1)) if head else None
+        if isinstance(status, int):
+            if status in UNREACHABLE_STATUSES:
+                return True
+        elif names & _TRANSPORT_NAMES:
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
+def call_error(op: str, exc: BaseException) -> AgentenvError:
+    """The :class:`AgentenvError` for control-plane call ``op`` that raised ``exc``:
+    :class:`AgentenvUnreachable` when the gateway did not answer (:func:`unreachable_error`),
+    :class:`AgentenvQuotaError` for a rate limit, else :class:`AgentenvError`. The
+    message is the same in every case (``agentenv <op> failed: <class>: <detail>``)."""
+    if unreachable_error(exc):
+        cls: type[AgentenvError] = AgentenvUnreachable
+    elif "RateLimit" in type(exc).__name__:
+        cls = AgentenvQuotaError
+    else:
+        cls = AgentenvError
+    return cls(f"agentenv {op} failed: {_error_text(exc)}")
+
+
+def _status_error(status: int) -> type[AgentenvError]:
+    """The error class of a control-plane call refused with HTTP ``status``."""
+    if status in (402, 429):
+        return AgentenvQuotaError
+    return AgentenvUnreachable if status in UNREACHABLE_STATUSES else AgentenvError
+
+
 def is_missing_image(error: BaseException, image: str) -> bool:
     """Whether ``error`` says ``image`` was not found (``aenv/`` prefix optional on
     either side). An :class:`AgentenvError` is judged on the gateway's own text; any
@@ -389,8 +462,10 @@ class SdkAgentenvClient:
             from e2b.exceptions import SandboxException
             try:
                 box = Sandbox.connect(sandbox_id=sandbox_id, **self._opts())  # resumes a paused microVM
-            except SandboxException as exc:
-                raise self._wrap("connect", exc) from None
+            except Exception as exc:
+                if isinstance(exc, SandboxException) or unreachable_error(exc):
+                    raise self._wrap("connect", exc) from None
+                raise
             self._check_secure(sandbox_id, box)
             self._boxes[sandbox_id] = box
         return box
@@ -493,7 +568,7 @@ class SdkAgentenvClient:
             data = resp.json()
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
-            cls = AgentenvQuotaError if status in (402, 429) else AgentenvError
+            cls = _status_error(status)
             # The gateway's own words say what was wrong (e.g. ``image tag '...' was
             # not found``); request env values and the key are masked out of them,
             # in the message and in the text kept for matching alike.
@@ -505,7 +580,7 @@ class SdkAgentenvClient:
             raise cls(f"agentenv {op} failed: HTTP {status}" + (f": {said}" if said else "") + hint,
                       status=status, gateway_text=text) from None
         except (httpx.HTTPError, json.JSONDecodeError) as exc:
-            raise AgentenvError(f"agentenv {op} failed: {_error_text(exc)}") from None
+            raise call_error(op, exc) from None
         sandbox_id = data.get("sandboxID") or data.get("sandbox_id") if isinstance(data, dict) else None
         if not sandbox_id:
             raise AgentenvError(f"agentenv {op} returned no sandbox id")
@@ -538,9 +613,10 @@ class SdkAgentenvClient:
                 resp.raise_for_status()
                 return resp.status_code, resp.json(), str(resp.headers.get(NEXT_TOKEN_HEADER) or "")
             except httpx.HTTPStatusError as exc:
-                raise AgentenvError(f"agentenv list failed: HTTP {exc.response.status_code}") from None
+                status = exc.response.status_code
+                raise _status_error(status)(f"agentenv list failed: HTTP {status}", status=status) from None
             except (httpx.HTTPError, json.JSONDecodeError) as exc:
-                raise AgentenvError(f"agentenv list failed: {_error_text(exc)}") from None
+                raise call_error("list", exc) from None
 
         return list_live(get, metadata)
 
@@ -576,10 +652,11 @@ class SdkAgentenvClient:
             status = exc.response.status_code
             text = mask_secrets(_body_text(exc.response), [self._api_key])
             said = gateway_message(text)
-            raise AgentenvError(f"agentenv set_network failed: HTTP {status}" + (f": {said}" if said else ""),
-                                status=status, gateway_text=text) from None
+            cls = AgentenvUnreachable if status in UNREACHABLE_STATUSES else AgentenvError
+            raise cls(f"agentenv set_network failed: HTTP {status}" + (f": {said}" if said else ""),
+                      status=status, gateway_text=text) from None
         except httpx.HTTPError as exc:
-            raise AgentenvError(f"agentenv set_network failed: {_error_text(exc)}") from None
+            raise call_error("set_network", exc) from None
 
     def _kill_quietly(self, sandbox_id: str) -> None:
         try:
@@ -604,8 +681,12 @@ class SdkAgentenvClient:
         try:
             seed = self._box(sandbox_id)
             results = seed.fork(count=count, timeout=ttl_seconds)
-        except SandboxException as exc:
-            raise self._wrap("fork", exc) from None
+        except AgentenvError:
+            raise
+        except Exception as exc:
+            if isinstance(exc, SandboxException) or unreachable_error(exc):
+                raise self._wrap("fork", exc) from None
+            raise
         ids, last_exc = [], None
         for item in results:
             if isinstance(item, BaseException):
@@ -619,7 +700,12 @@ class SdkAgentenvClient:
 
     def set_ttl(self, sandbox_id: str, ttl_seconds: int) -> None:
         from e2b import Sandbox
-        Sandbox.set_timeout(sandbox_id=sandbox_id, timeout=int(ttl_seconds), **self._opts())
+        try:
+            Sandbox.set_timeout(sandbox_id=sandbox_id, timeout=int(ttl_seconds), **self._opts())
+        except Exception as exc:
+            if unreachable_error(exc):  # any other error is raised as the SDK raised it
+                raise self._wrap("set_ttl", exc) from None
+            raise
 
     def usage_seconds(self, sandbox_id: str) -> float | None:
         """Approximate billable seconds from ``SandboxInfo.started_at`` / ``end_at``.
@@ -651,8 +737,10 @@ class SdkAgentenvClient:
 
         try:
             Sandbox.kill(sandbox_id=sandbox_id, **self._opts())
-        except SandboxException as exc:
-            raise self._wrap("delete", exc) from None
+        except Exception as exc:
+            if isinstance(exc, SandboxException) or unreachable_error(exc):
+                raise self._wrap("delete", exc) from None
+            raise
 
     # -- exec (background + poll, so cancel/timeout can kill the command) -----
 
@@ -753,9 +841,7 @@ class SdkAgentenvClient:
         return bytes(data)  # read returns a bytearray for format="bytes"
 
     def _wrap(self, op: str, exc: Exception) -> AgentenvError:
-        name = type(exc).__name__
-        cls = AgentenvQuotaError if "RateLimit" in name else AgentenvError
-        return cls(f"agentenv {op} failed: {_error_text(exc)}")
+        return call_error(op, exc)
 
 
 class _CommandWaiter:
@@ -1027,9 +1113,9 @@ class RestSweepClient:
                 return _MISSING, ""
             if list_ok and exc.code in LIST_FALLBACK_STATUSES:
                 return _Status(exc.code), ""
-            raise AgentenvError(f"agentenv {method} failed: HTTP {exc.code}") from None
+            raise _status_error(exc.code)(f"agentenv {method} failed: HTTP {exc.code}", status=exc.code) from None
         except (urllib.error.URLError, OSError) as exc:
-            raise AgentenvError(f"agentenv {method} failed: {_error_text(exc)}") from None
+            raise call_error(method, exc) from None
         if not body:
             return None, token
         try:

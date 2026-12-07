@@ -185,8 +185,14 @@ DEFINITION_EXCEPTIONS = frozenset({"ComposeDefinitionError"})
 _UNREACHABLE_RE = re.compile(
     r"\b(?:ConnectError|ConnectTimeout|ReadTimeout|WriteTimeout|PoolTimeout|ConnectionError|"
     r"ConnectionRefusedError|ConnectionResetError|ConnectionAbortedError|RemoteProtocolError|"
-    r"NetworkError|URLError|gaierror)\b|Connection refused|Connection reset|No route to host|"
-    r"Name or service not known|Temporary failure in name resolution|\bHTTP (?:502|503|504)\b")
+    r"NetworkError|ProxyError|URLError|gaierror|AgentenvUnreachable)\b|Connection refused|"
+    r"Connection reset|No route to host|Network is unreachable|Name or service not known|"
+    r"nodename nor servname provided|Temporary failure in name resolution|\bHTTP (?:502|503|504)\b")
+# The AgentENV client's class for a control-plane call the gateway did not answer
+# (``agentenv_client.AgentenvUnreachable``: create, connect, set_network, set_ttl, fork,
+# delete, list). Harbor records the class name, so it is told apart even when the call
+# failed after the policy ran (e.g. the network policy put back after the agent phase).
+UNREACHABLE_EXCEPTIONS = frozenset({"AgentenvUnreachable"})
 # ABORTED reasons that are never an infrastructure failure before the policy ran: the outer
 # wall-clock cap (a timeout; retrying it would favour short solutions), a closing gate, and the
 # token checks of finish_sample
@@ -436,14 +442,26 @@ def definition_error(result: Any) -> bool:
 
 
 def gateway_unreachable(result: Any) -> bool:
-    """``result`` (a finished trial) failed on infrastructure before the policy ran
-    (:func:`infra_failure`) because the sandbox gateway did not answer
-    (:data:`_UNREACHABLE_RE`: a transport error, or 502 / 503 / 504 from a proxy in
-    front of it). Such a failure says nothing about the task."""
-    if infra_failure(result) is None:
-        return False
+    """``result`` (a finished trial) was ABORTED because the sandbox gateway did not
+    answer. Such a failure says nothing about the task. Two shapes:
+
+    * an infrastructure failure before the policy ran (:func:`infra_failure`) whose
+      error is a transport error or 502 / 503 / 504 from a proxy in front of the
+      gateway (:data:`_UNREACHABLE_RE`, any call: control plane or the envd data plane);
+    * at any point, an AgentENV control-plane call the gateway did not answer
+      (:data:`UNREACHABLE_EXCEPTIONS`, raised by the client by structure, not by text).
+      After the policy ran only this one counts: a data-plane error then may be the
+      agent's own doing (it can break envd inside its microVM, never the control plane).
+    """
     exc, text = _abort_text(result)
-    return bool(_UNREACHABLE_RE.search(f"{exc or ''} {text}"))
+    if not text and exc is None:
+        return False
+    name = str(result.trajectory.reason or "").split(":", 1)[0].strip()
+    if infra_failure(result) is not None:
+        return bool(_UNREACHABLE_RE.search(f"{exc or ''} {text}"))
+    if name in _NOT_INFRA:  # e.g. the wall-clock cap: the trial was cut, whatever failed next
+        return False
+    return exc in UNREACHABLE_EXCEPTIONS or name in UNREACHABLE_EXCEPTIONS
 
 
 def retry_backoff(base_s: float, attempt: int, ran_s: float | None = None) -> float:
