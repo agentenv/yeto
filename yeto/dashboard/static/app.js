@@ -477,7 +477,7 @@ function events(){
   $("evs").innerHTML=ec.bar+list.map(function(e){var sp=EV_SPARE[e.type]?evSpare(e):null,l=sp?sp[0]:evLevel(e.type,e.record||{});return '<div><span class="t">'+(fleetOn()&&!fin(e.ts)?'<span title="no time on the record">—</span>':clock(e.ts))+'</span><span class="st '+l[0]+'" title="'+l[1]+'"><i></i>'+l[1]+'</span><span class="x"'+(sp&&sp[2]!==sp[1]?' title="'+esc(sp[2])+'"':"")+'><b>'+esc(e.type.replace(/^rl_/,""))+'</b>'+(e.island!=null?" "+esc(cardOf(e.island)?lbl(e.island):"island "+e.island):"")+' '+esc(sp?sp[1]:evText(e))+'</span></div>'}).join("")||'<div class="note">none</div>';
 }
 function cmds(){
-  var run=O.run||"<run>",cm=O.commands||{};
+  var run=O.run&&!O.run_from_label?O.run:"<run>",cm=O.commands||{};
   var list=[["Local dashboard",cm.serve||"yeto dashboard serve --run "+run+" --port 8787"],["Export offline page",cm.export||"yeto dashboard export --run "+run+" -o "+run+".html"],
     ["Run status","yeto status "+run]];
   if(((O.islands||[])[0]||{}).cloud==="modal")list.push(["Modal logs","modal app logs yeto-"+run],["Stop app","modal app stop --yes yeto-"+run]);
@@ -722,18 +722,20 @@ function blChart(box,leg,b){
   box.innerHTML="";leg.innerHTML="";
   if(!b||!(b.points||[]).length){box.innerHTML='<div class="nodata">no data (no rl_sampler_round with groups)</div>';return}
   var pts=b.points,rep=b.reported||{},rk=Object.keys(rep),all=pts.map(function(p){return p[0]});rk.forEach(function(k){rep[k].forEach(function(p){all.push(p[0])})});
-  var t0=Math.min.apply(null,all),t1=Math.max.apply(null,all),vm=Math.max.apply(null,pts.map(function(p){return fin(p[3])?p[3]:0}).concat([1]));
+  var t0=Math.min.apply(null,all),t1=Math.max.apply(null,all),wr=!b.has_reads,vm=Math.max.apply(null,pts.map(function(p){return wr?p[1]:fin(p[3])?p[3]:0}).concat([2]));
+  // no read position on the tapes (no trainer, or none released yet): the backlog is unknown, the groups written are drawn instead
   rk.forEach(function(k){rep[k].forEach(function(p){vm=Math.max(vm,p[1])})});
   var W=boxW(box,560),H=210,m={l:44,r:16,t:10,b:22},sx=function(t){return m.l+(t-t0)*(W-m.l-m.r)/((t1-t0)||1)},sy=function(v){return m.t+(1-v/vm)*(H-m.t-m.b)};
   var s=el("svg",{viewBox:"0 0 "+W+" "+H,role:"img","aria-label":"Buffer backlog"},box),g=el("g",{"class":"grid"},s);
   [0,.5,1].forEach(function(q){el("line",{x1:m.l,x2:W-m.r,y1:sy(vm*q),y2:sy(vm*q)},g);el("text",{x:m.l-6,y:sy(vm*q)+4,"text-anchor":"end"},s).textContent=Math.round(vm*q)});
   var bp=pts.filter(function(p){return fin(p[3])});
   if(bp.length)el("path",{d:"M"+bp.map(function(p){return sx(p[0])+","+sy(p[3])}).join("L"),fill:"none",stroke:"var(--T)","stroke-width":2},s);
+  else if(wr)el("path",{d:"M"+pts.map(function(p){return sx(p[0])+","+sy(p[1])}).join("L"),fill:"none",stroke:"var(--T)","stroke-width":2,"stroke-dasharray":"5 4"},s);
   // what each sampler reported about its own backlog: full (it stopped writing) or admitted (it resumed)
   var nf=0,na=0;rk.forEach(function(k){rep[k].forEach(function(p){if(p[2])nf++;else na++;
     el("title",{},el("circle",{cx:sx(p[0]),cy:sy(p[1]),r:3.5,fill:p[2]?"var(--bad)":"var(--good)"},s)).textContent=lbl(k)+": "+(p[2]?"backlog_full":"admitted")+" at "+clock(p[0])+" ("+f(p[1],0)+" groups)"})});
   tAxis(s,t0,t1,sx,H);
-  leg.innerHTML='<span><i class="sw" style="background:var(--T)"></i>backlog (written '+f(b.written,0)+' · '+(fleetOn()&&!fin(b.read)?"not read yet":'read position '+f(b.read,0))+')</span>'+(nf?'<span><i class="sw" style="background:var(--bad);border-radius:50%"></i>sampler reported backlog_full ('+nf+')</span>':"")+(na?'<span><i class="sw" style="background:var(--good);border-radius:50%"></i>admitted ('+na+')</span>':"")+
+  leg.innerHTML='<span><i class="sw" style="background:var(--T)"></i>backlog (written '+f(b.written,0)+' · '+(fleetOn()&&!fin(b.read)?"not read yet":'read position '+f(b.read,0))+')</span>'+(wr&&!bp.length?'<span>dashed: groups written so far</span>':"")+(nf?'<span><i class="sw" style="background:var(--bad);border-radius:50%"></i>sampler reported backlog_full ('+nf+')</span>':"")+(na?'<span><i class="sw" style="background:var(--good);border-radius:50%"></i>admitted ('+na+')</span>':"")+
     (b.has_reads&&b.read_source&&b.read_source!=="buffer_selected"?'<span>read position = '+esc(b.read_source)+' (no rl_policy_released.buffer_selected yet)</span>':"")+(b.has_reads?"":'<span>no read position on the tapes (no rl_policy_released.buffer_selected): backlog unknown</span>');
 }
 /* the task dispense ledger (rl_dispense_*): slots by state, claims still held and who holds them. A sampler hands

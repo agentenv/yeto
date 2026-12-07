@@ -419,11 +419,19 @@ def trainer_missing(reducer, th: dict, now: float, cards: list[dict]) -> list[di
     stop = reducer.operator_stop() or {}
     torn = (f"; the launcher tore the run's app down (operator stop: {stop.get('cause')}, {stop.get('marker')})"
             if stop.get("cause") else "")
-    sev = 0 if age > th["trainer_missing_severe_s"] else 1
     names = ", ".join(c["id"] for c in live)
+    if getattr(reducer, "sampler_only", False):
+        # the operator said so (--sampler-only): a rollout-only run writes groups nobody trains by design
+        return [_alert(2, "trainer_missing", "sampler-only run (no trainer by design)",
+                       f"{len(live)} sampler(s) up for {age / 60:.0f} min ({names}), no trainer island on the "
+                       f"tapes: --sampler-only, their groups stay in the buffer untrained{torn}",
+                       island=live[0]["id"])]
+    sev = 0 if age > th["trainer_missing_severe_s"] else 1
+    # the tapes cannot tell a deliberate rollout-only run from a trainer that never came up
     return [_alert(sev, "trainer_missing", "samplers running without a trainer",
                    f"{len(live)} sampler(s) up for {age / 60:.0f} min ({names}) and no trainer island on the "
-                   f"tapes: their groups pile up in the buffer and nothing trains them{torn}",
+                   f"tapes: their groups pile up in the buffer and nothing trains them{torn} (sampler-only on "
+                   "purpose? add --sampler-only)",
                    island=live[0]["id"])]
 
 

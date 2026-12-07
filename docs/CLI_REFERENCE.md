@@ -327,7 +327,8 @@ yeto dashboard mirror --target user@host --remote /path/tape.jsonl --local ./tap
 | `--budget` | — | serve, export | budget cap in $ for the cost bar and alerts |
 | `--thresholds` | — | serve, export | alert threshold overrides JSON |
 | `--compare` | — | serve, export | tapes of a second run to compare with |
-| `--label`, `--compare-label` | — (shown as `A`, `B`) | serve, export | display labels for the comparison |
+| `--label`, `--compare-label` | — (shown as `A`, `B`) | serve, export | display labels for the comparison; `--label` also names the page when `--run`, a `runs/<run>` store path and the tapes name no run |
+| `--sampler-only` | off | serve, export | a rollout-only run with no trainer on purpose: "samplers running without a trainer" shows as info, not critical |
 | `--host` | `127.0.0.1` | serve | loopback address only (`0.0.0.0` is refused) |
 | `--port` | `8787` | serve | HTTP port |
 | `--poll` | `2.0` | serve | tape follow interval (s) |

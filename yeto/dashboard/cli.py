@@ -34,7 +34,12 @@ def add_parser(sub) -> None:
         p.add_argument("--compare", nargs="*", default=[], metavar="PATH",
                        help="tapes of a second run to compare generation-stage utilization with "
                        "(side by side / overlay; loaded once, not followed)")
-        p.add_argument("--label", default=None, help="display label of this run in the comparison (default A)")
+        p.add_argument("--label", default=None,
+                       help="display label of this run in the comparison (default A); also the page's run "
+                       "name when --run, a runs/<run> store path and the tapes name none")
+        p.add_argument("--sampler-only", action="store_true",
+                       help="a rollout-only run with no trainer on purpose: the 'samplers running without a "
+                       "trainer' alert is shown as info instead of critical / warning")
         p.add_argument("--compare-label", default=None, help="display label of the --compare run (default B)")
 
     s = dsub.add_parser("serve", help="loopback-only GET-only HTTP server")
@@ -83,6 +88,8 @@ def page_commands(args) -> dict[str, str]:
             src += [flag, str(getattr(args, key))]
     if getattr(args, "budget", None) is not None:
         src += ["--budget", f"{args.budget:g}"]
+    if getattr(args, "sampler_only", False):
+        src += ["--sampler-only"]
     serve = ["yeto", "dashboard", "serve", *src]
     if getattr(args, "host", "127.0.0.1") != "127.0.0.1":
         serve += ["--host", args.host]
@@ -103,6 +110,8 @@ def _reducer(args):
                       prices=load_prices(args.prices), budget_usd=args.budget,
                       thresholds=thresholds)
     reducer.up_state = getattr(args, "up_state", None)
+    reducer.name_fallback = getattr(args, "label", None)
+    reducer.sampler_only = bool(getattr(args, "sampler_only", False))
     reducer.commands = page_commands(args)
     return reducer
 
@@ -164,6 +173,7 @@ def _attach_compare(reducer, args) -> None:
 
     other = _reducer(args)
     other.run = None
+    other.name_fallback = None  # --label names this run, not the compared one
     load_all(other, list(args.compare))
     reducer.label = args.label or "A"
     other.label = args.compare_label or "B"

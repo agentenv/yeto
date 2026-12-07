@@ -33,6 +33,12 @@ SAMPLER_END_EVENTS = frozenset({"rl_sampler_stopped", "rl_sampler_data_end"})
 SAMPLER_LEAVE_EVENT = "rl_sampler_leave"  # yeto.rl.engine.sampler_resume.LEAVE_EVENT
 # a sampler leave with one of these reasons finished its work; any other reason left the run early
 SAMPLER_DONE_REASONS = frozenset({"FINISHED", "DATA_END"})
+# one record per settled agentic group (yeto.rl.engine.agentic_round.GROUP_EVENT); ``written``
+# when it reached the buffer. An agentic sampler writes its groups asynchronously: the last one
+# can land after its last ``rl_sampler_round`` (the shutdown flush), so its written groups are
+# counted from these records, not from the rounds' ``groups``
+GROUP_EVENT = "rl_agentic_group"
+WRITES_BUCKET_S = 60.0  # the per-sampler group-write series the time charts read: one point per minute
 TRAINER_EVENTS = frozenset({"rl_round_trained", "rl_driver_start", "rl_group_policies",
                             "rl_buffer_stale_skipped", "rl_policy_released", "rl_policy_release_skipped",
                             "rl_buffer_unidentified_policy_skipped"})
@@ -257,6 +263,10 @@ class AsyncState:
         self.releases: list[dict] = []
         self.loads: list[dict] = []
         self.drains: list[dict] = []  # rl_agentic_drain: the weight switch's wait for in-flight trials
+        # island -> its written agentic groups (rl_agentic_group written), keyed by (incarnation,
+        # rollout, prompt, time) so a record read twice counts once; used for sampler islands only
+        # (an in-island agentic rollout on a trainer writes the same event)
+        self.group_writes: dict[str, dict[tuple, dict]] = {}
         # task dispense ledger as the samplers saw it (rl_dispense_*): slot -> attempts / settle;
         # tapes of several samplers arrive out of time order, so state is keyed by attempt
         self.dispense: dict[int, dict] = {}
@@ -332,6 +342,12 @@ class AsyncState:
                     d[b] = d.get(b, 0) + n
         elif ev.startswith("rl_dispense_"):
             self._fold_dispense(r, iid, ts, ev)
+        elif ev == GROUP_EVENT and r.get("written") is True:
+            own = str(r["incarnation"]) if r.get("incarnation") is not None else (inc or None)
+            w = self.group_writes.setdefault(iid, {})
+            w.setdefault((own, r.get("rollout_id"), r.get("prompt_id"), ts),
+                         {"ts": ts, "incarnation": own, "rollout_id": _int(r.get("rollout_id")),
+                          "version": _int(r.get("behavior_version"))})
         elif ev == "rl_resource_sample" and iid in self.sampler:
             self.sampler[iid]["resource"] = {"available": r.get("available"), "reason": r.get("reason"),
                                              "source": r.get("source")}
@@ -693,10 +709,51 @@ class AsyncState:
             t["rounds"] and any("ages" in r or "stale_groups" in r for r in t["rounds"].values())
             for t in self.trainer.values()))
 
+    def agentic_writes(self, iid: str) -> list[dict] | None:
+        """The written agentic groups of sampler ``iid`` (one entry per group, every
+        incarnation); None when it is not a sampler or wrote no ``rl_agentic_group``
+        (its rounds' ``groups`` count its writes then)."""
+        w = self.group_writes.get(iid)
+        if not w or self.roles.get(iid) != "sampler":
+            return None
+        return list(w.values())
+
+    def write_flow(self, iid: str) -> list[tuple[float, float]]:
+        """(time, groups) of every write of sampler ``iid``: one per agentic group written,
+        else one per round with groups. The one source of the groups-written counts."""
+        writes = self.agentic_writes(iid)
+        if writes is not None:
+            return [(w["ts"], 1.0) for w in writes if w["ts"] is not None]
+        return [(r["ts"], _f(r.get("groups"))) for r in (self.sampler.get(iid) or {}).get("rounds", {}).values()
+                if r.get("ts") is not None and _f(r.get("groups"))]
+
+    def groups_written(self, iid: str) -> float | None:
+        """Groups sampler ``iid`` wrote over the whole run (every incarnation): its written
+        agentic groups, else the sum of its rounds' ``groups`` (None when no round names one)."""
+        writes = self.agentic_writes(iid)
+        if writes is not None:
+            return float(len(writes))
+        vals = [_f(r.get("groups")) for r in (self.sampler.get(iid) or {}).get("rounds", {}).values()
+                if _f(r.get("groups")) is not None]
+        return sum(vals) if vals else None
+
+    def writes_series(self, iid: str) -> list[list] | None:
+        """[minute, groups, policy version] of an agentic sampler's writes (the time charts:
+        groups per hour, by policy version); None for a sampler counted from its rounds."""
+        writes = self.agentic_writes(iid)
+        if writes is None:
+            return None
+        b: dict[tuple, int] = {}
+        for w in writes:
+            if w["ts"] is not None:
+                k = (math.floor(w["ts"] / WRITES_BUCKET_S) * WRITES_BUCKET_S + WRITES_BUCKET_S / 2, w["version"])
+                b[k] = b.get(k, 0) + 1
+        return [[t, n, v] for (t, v), n in sorted(b.items(), key=lambda kv: (kv[0][0], kv[0][1] is None,
+                                                                              kv[0][1] or 0))]
+
     def last_write_ts(self, iid: str) -> float | None:
-        """When the sampler last wrote groups (a round with groups > 0)."""
-        ts = [r.get("ts") for r in (self.sampler.get(iid) or {}).get("rounds", {}).values()
-              if r.get("ts") is not None and (_f(r.get("groups")) or 0) > 0]
+        """When the sampler last wrote groups (an agentic group written, else a round with groups > 0)."""
+        ts = [t for t, _n in self.write_flow(iid)]
         return max(ts) if ts else None
 
     def view(self, fleet: dict | None = None) -> dict | None:
@@ -732,7 +789,9 @@ class AsyncState:
                 "lag_hist": dict(sorted(hist.items(), key=lambda kv: int(kv[0]))),
                 "lag_p50": quantile(lags, 0.5), "lag_max": max(lags) if lags else None,
                 "generate_p50_s": quantile(gens, 0.5), "generate_max_s": max(gens) if gens else None,
-                "groups": tot("groups"), "samples": tot("samples"), "truncated": tot("truncated"),
+                "groups": self.groups_written(iid), "samples": tot("samples"), "truncated": tot("truncated"),
+                # where "groups" comes from: rl_agentic_group (written) or rl_sampler_round
+                "groups_source": GROUP_EVENT if self.agentic_writes(iid) is not None else "rl_sampler_round",
                 "zero_variance_dropped": tot("zero_variance_dropped"), "zero_variance_seen": tot("zero_variance_seen"),
                 "dropped_groups": tot("dropped_groups"),
                 "retried_trials": tot("retried_trials"), "lost_trials": tot("lost_trials"),
@@ -753,6 +812,9 @@ class AsyncState:
                 "incarnation": incs[-1]["incarnation"] if incs else s.get("incarnation"), "shard": s.get("shard"),
                 "first_ts": s.get("start"), "last_ts": s.get("last_ts"), "last_type": s.get("last_type"),
             }
+            writes = self.writes_series(iid)
+            if writes is not None:  # absent for a sampler counted from its rounds (old view keys)
+                samplers[iid]["writes"] = writes
             comp = compaction_total(rows)
             if comp is None and s.get("drained"):
                 comp = {"rounds": 0}
@@ -903,15 +965,13 @@ class AsyncState:
 
     def backlog_series(self, samplers: set[str] | None = None, trainers: set[str] | None = None) -> dict | None:
         """Groups in the buffer not yet read by the trainers: groups written by all
-        samplers (``rl_sampler_round.groups``) minus the trainers' read position
+        samplers (:meth:`write_flow`: agentic groups written, else ``rl_sampler_round.groups``) minus the trainers' read position
         (``buffer_selected`` of ``rl_policy_released`` / ``rl_sampler_policy_loaded``,
         the position the samplers' own backlog rule starts from). Points at every
         write and every read-position update; None without sampler rounds.
         ``samplers`` / ``trainers``: only those islands (one store lane of a fleet)."""
-        flow = [(r["ts"], 0, _f(r.get("groups")))
-                for sid, s in self.sampler.items() if samplers is None or sid in samplers
-                for r in s["rounds"].values()
-                if r.get("ts") is not None and _f(r.get("groups"))]
+        flow = [(ts, 0, n) for sid in self.sampler if samplers is None or sid in samplers
+                for ts, n in self.write_flow(sid)]
         if not flow:
             return None
         reads = [(x["ts"], 1, _f(x["buffer_selected"])) for x in self.releases

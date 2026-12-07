@@ -623,7 +623,7 @@ def _samplers(reducer, trainer_ids: list[str], by_id: dict, states: dict) -> dic
     if follow:
         for tid in trainer_ids:
             mine = [s for s, t in follows.items() if t == tid]
-            written = sum(_f(r.get("groups")) or 0 for s in mine for r in (asy.sampler.get(s) or {}).get("rounds", {}).values())
+            written = sum(asy.groups_written(s) or 0 for s in mine)
             rel = [x for x in asy.releases if x.get("trainer") == tid and _int(x.get("policy_version")) is not None]
             read = max((_f(x.get("buffer_selected")) for x in rel if _f(x.get("buffer_selected")) is not None), default=None)
             k = next((k for k, t in learners.items() if t == tid), None)
