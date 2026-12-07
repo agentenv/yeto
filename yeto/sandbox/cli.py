@@ -38,8 +38,10 @@ def add_parser(sub: Any) -> None:
                             "worker node (see `yeto sandbox doctor`)")
 
     pr = ssub.add_parser("prepare", help="pull/build images, bake the agent runtime, start sidecars (idempotent)",
-                         epilog="with --gateway: no task starts once the gateway's free disk is below its "
-                                "min_free_gb (default 50 GiB; tasks running finish); exit 3 then, the unstarted "
+                         epilog="with --gateway: no task is published once the gateway's free disk is below its "
+                                "min_free_gb (default 50 GiB; tasks running finish); the rest are still fetched "
+                                "and statically checked on this machine (its catalog cache, ~0.3 GB a task), so "
+                                "the ones the checks reject are recorded unqualified; exit 3 then, the unstarted "
                                 "tasks listed as DISK_LOW and in `yeto sandbox status`")
     common(pr)
     pr.add_argument("--task", action="append", default=None, help="only this task id (repeatable)")
@@ -66,7 +68,8 @@ def add_parser(sub: Any) -> None:
                     help="with --gateway: check every task of the manifest, not only the catalog's")
     va.add_argument("--task-timeout-s", type=float, default=None, metavar="S",
                     help="with --gateway: the longest one task's oracle and nop trials may take together; past it "
-                         "the task is recorded as infra (task_timeout) and the others go on (default 1800)")
+                         "the task is recorded as infra (task_timeout) and the others go on (default 600, or "
+                         "the task's declared healthcheck time + 300 when longer)")
     gateway(va)
     no_doctor(va)
     pb = ssub.add_parser("problems", help="with --gateway: the tasks not ready because of their own definition "
@@ -380,8 +383,7 @@ def gateway_main(args: argparse.Namespace, cfg: Any) -> int:
 
                 code = DISK_STOP_EXIT  # stopped on the gateway's min_free_gb: not a task failure
         elif cmd == "validate":
-            timeout = (agentenv_ops.DEFAULT_VALIDATE_TASK_TIMEOUT_S if args.task_timeout_s is None
-                       else float(args.task_timeout_s))
+            timeout = None if args.task_timeout_s is None else float(args.task_timeout_s)
             try:
                 report = agentenv_ops.validate_gateway(cfg, gw, objects, trials_dir=args.trials_dir, only=args.task,
                                                        force=args.force, catalog=catalog,

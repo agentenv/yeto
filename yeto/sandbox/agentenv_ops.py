@@ -18,10 +18,15 @@
   nothing of the task is published (``allow_undeclared_artifacts`` takes it as a
   warning, for debugging a task).
   Before each task starts, the gateway's free disk is checked against its
-  ``min_free_gb`` (:mod:`.agentenv_disk`): below it no further task starts (those
-  running finish), the unstarted ones are listed as ``disk_low`` (not written per
-  task: their entries stay as they were) and the gateway's ``disk_stop`` record in
-  the manifest says why, for ``status``.
+  ``min_free_gb`` (:mod:`.agentenv_disk`): below it no further task is published
+  (those running finish). Each further task is still fetched (into a scratch copy
+  under the work root, removed after) and statically checked, which takes no
+  gateway disk -- only this machine's catalog cache (git mirror and LFS archives,
+  about 0.3 GB a task; on the gateway's own machine that is its disk) -- so a task
+  the checks make unqualified is recorded as such; the others are listed as
+  ``disk_low`` (not written per task: their entries and staged copies stay as
+  they were) and the gateway's ``disk_stop`` record in the manifest says why, for
+  ``status``.
 * ``validate`` (:func:`validate_gateway`): oracle (must score 1) and nop (must
   score 0) through the ``agentenv`` provider on the staged copy, no model
   endpoint; the verdict logic is :func:`.ops.judge`, the docker hosts' own.
@@ -39,6 +44,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import signal
 import socket
 import threading
@@ -267,12 +273,16 @@ def _skip_reason(old: Mapping[str, Any], commit: str, *, recheck: bool, allow_un
     not reach a verdict (``passed`` null, e.g. a healthcheck that never passes): such a
     task is checked again and ends unqualified instead of being validated again and
     again. ``unqualified``: its definition error at this commit stands (the task files
-    cannot have changed), unless ``recheck`` or, for an A12 error, ``allow_undeclared``."""
+    cannot have changed), unless ``recheck`` or, for an A12 error, ``allow_undeclared``, or
+    it is a failed build an earlier yeto recorded as ``B2``/``B3`` that is the gateway's
+    failure by today's rules (:func:`.agentenv_publish.build_infra_error`)."""
     if old.get("commit") != commit or recheck:
         return None
     error = old.get("error")
     if error:
         if allow_undeclared and item_of(error) == UNDECLARED_ARTIFACTS_ITEM:
+            return None
+        if _build_infra_error(error):  # a gateway failure an earlier yeto took as the task's
             return None
         return "unqualified"
     if not old.get("prepared") or old.get("infra_error"):
@@ -284,9 +294,23 @@ def _skip_reason(old: Mapping[str, Any], commit: str, *, recheck: bool, allow_un
     return "prepared"
 
 
+def _build_infra_error(error: Any) -> bool:
+    from .agentenv_publish import build_infra_error  # noqa: PLC0415
+
+    return build_infra_error(error)
+
+
 def earlier_a12_warning(text: Any) -> bool:
     """A recorded A12 warning that an earlier yeto wrote (not one ``--allow-undeclared-artifacts`` let pass)."""
     return item_of(text) == UNDECLARED_ARTIFACTS_ITEM and ALLOWED_NOTE not in str(text)
+
+
+#: where ``prepare`` fetches a task to check it while the gateway disk is low (under its work root)
+DISK_PRECHECK_DIR = ".disk-precheck"
+
+
+class _DiskLow(Exception):
+    """Internal: a task checked while the gateway disk is low passed its static checks."""
 
 
 def _blocking(findings: Iterable[Finding]) -> Finding | None:
@@ -409,23 +433,26 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
                     out["skipped"].append(e.task_id)
                     ended(e.task_id)  # counted, not printed: a rerun of a prepared catalog stays quiet
                 return
-            if not guard.allow(e.task_id):  # before fetch: the staged copy and the entry stay as they were
-                with write_lock:
-                    out["disk_low"].append(e.task_id)
-                    k = ended(e.task_id)
-                say(f"sandbox prepare {host_key}/{e.task_id}: not started (gateway disk below min_free_gb) {k}")
-                return
+            # Gateway disk below min_free_gb: the task is still fetched and checked (only this
+            # machine's catalog cache and a scratch copy are used), so one its static checks make
+            # unqualified is recorded as such (and listed by ``problems``); nothing is discovered,
+            # built or published, and a task that passes them is not started: its staged copy and
+            # its entry stay as they were.
+            room = guard.allow(e.task_id, record=False)
             started = time.monotonic()
             with write_lock:
                 running[e.task_id] = started
-            say(f"sandbox prepare {host_key}/{e.task_id}: started")
+            say(f"sandbox prepare {host_key}/{e.task_id}: "
+                + ("started" if room else "checking only (gateway disk below min_free_gb)"))
             w = TaskWarmup(task_id=e.task_id)
             try:
-                w.staged = Path(fetch(e, stage, cache_root=cache))
+                w.staged = Path(fetch(e, stage if room else work / DISK_PRECHECK_DIR, cache_root=cache))
                 w.findings = list(check(w.staged))
                 if allow_undeclared_artifacts:
                     w.findings = _relax_artifacts(w.findings)
                 _raise_blocking(w.findings)  # an unqualified task goes no further: nothing is built or published
+                if not room:
+                    raise _DiskLow(e.task_id)
                 w.needs, found = discover(w.staged)
                 # discovery re-notices what the check already warned about (e.g. a stray compose file)
                 warned = {f.item for f in w.findings if f.level == "warning"}
@@ -436,12 +463,27 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
                 w.published = dict(publisher.publish(e.task_id, w.staged, list(w.needs), workdir,
                                                      expected_digests=image_digests(w.staged)))
                 rewrite(w.staged, w.published)
+            except _DiskLow:
+                pass
             except TaskDefinitionError as exc:
                 w.error = str(exc)[:2000]
             except WarmupInfraError as exc:
                 w.infra_error = f"{exc}"[:2000]
             except Exception as exc:  # noqa: BLE001 - one task's failure is recorded, the rest go on
                 w.infra_error = f"{type(exc).__name__}: {exc}"[:2000]
+            if not room:
+                if w.staged is not None:  # the scratch copy: the staged one was not touched
+                    shutil.rmtree(w.staged, ignore_errors=True)
+                    w.staged = None
+                if not w.error:  # passed its checks (or could not be checked): not started, entry as it was
+                    guard.not_started_task(e.task_id)
+                    with write_lock:
+                        out["disk_low"].append(e.task_id)
+                        k = ended(e.task_id)
+                    say(f"sandbox prepare {host_key}/{e.task_id}: not started (gateway disk below min_free_gb"
+                        + (f"; the check could not run: {w.infra_error}"[:200] if w.infra_error
+                           else "; its static checks passed") + f") {k}")
+                    return
             fields = dict(entry(w))
             fields.setdefault("prepared", w.ok)
             fields["commit"] = e.commit
@@ -553,7 +595,7 @@ def agentenv_trial(task_dir: str | Path, gateway: Any, trials_dir: str | Path, a
     item = AgentTask.from_mapping({"task_id": task_dir.name, "agent": agent, "provider": "agentenv",
                                    "model_name": "none", "wall_clock_s": 3600.0})
     try:
-        verdict = asyncio.run(harness(settings).run(item, endpoint=NO_MODEL_ENDPOINT))
+        verdict = asyncio.run(_cancellable(harness(settings).run(item, endpoint=NO_MODEL_ENDPOINT)))
     except Exception as exc:  # noqa: BLE001 - classified below
         name = type(exc).__name__
         return None, f"{name}: {str(exc)[-500:]}", name in DEFINITION_EXCEPTIONS
@@ -565,8 +607,19 @@ def agentenv_trial(task_dir: str | Path, gateway: Any, trials_dir: str | Path, a
 
 
 # validate's bound on one task (its oracle and nop trials together); a trial still running
-# then is left (its microVM deleted by the owner release) and the task recorded as infra
-DEFAULT_VALIDATE_TASK_TIMEOUT_S = 1800.0
+# then is cancelled (its microVM deleted by the trial, else by the owner release) and the task
+# recorded as infra. 600 s: on the 12-07 gateway run (256 tasks) a sound task's oracle took
+# 49 s at the median, 126 s at p90 and 209 s at most, its nop 34 s at the median, so about
+# three times the longest oracle leaves room for both trials and a slower gateway, while a
+# stuck task (rembg: an oracle of 1816 s) holds a validate slot for 10 minutes, not 30.
+# A task whose own healthcheck may take longer (:func:`healthcheck_budget_s`) gets that much
+# plus :data:`HEALTHCHECK_MARGIN_S`, so a healthcheck that never passes is seen as one
+# (judged at once, :func:`definite_trial_failure`) instead of as a timeout retried forever.
+# An explicit ``task_timeout_s`` (``--task-timeout-s``) is the limit for every task as given.
+DEFAULT_VALIDATE_TASK_TIMEOUT_S = 600.0
+HEALTHCHECK_MARGIN_S = 300.0
+#: after a validate run, how long its timed-out (cancelled) trials may take to unwind
+TIMED_OUT_UNWIND_S = 60.0
 TASK_TIMEOUT_REASON = "task_timeout"
 #: while validate runs, the tasks still running (and for how long) are reported this often
 VALIDATE_PROGRESS_EVERY_S = 300.0
@@ -626,10 +679,113 @@ def deterministic_healthcheck(errors: Mapping[str, str | None]) -> str | None:
     return None
 
 
-def _bounded(call: Callable[[], Any], timeout_s: float, agent: str, limit_s: float = 0.0) -> Any:
+#: Harbor's words for a healthcheck that ran out of retries (``environments/base.py``)
+_HEALTHCHECK_RAN_OUT_RE = re.compile(r"^HealthcheckError: Healthcheck failed after \d+ consecutive retries")
+
+
+def definite_trial_failure(error: str | None) -> str | None:
+    """Why the failure ``error`` of one trial (the oracle's) is the task's for certain, so
+    the nop trial -- a fresh microVM of the same images, set up the same way -- would only
+    fail the same way and is not run; None when it may be the infrastructure's.
+
+    * a healthcheck that ran all its retries and never passed (the services never
+      provide what the task's ``[environment.healthcheck]`` waits for: 907 spent ~11
+      minutes on it in each trial);
+    * a compose build whose failure is the task's by the rules of ``prepare``
+      (:func:`.agentenv_publish.classify`: a Dockerfile step that exited non-zero, a
+      missing FROM image, ...; a gateway or network failure is not).
+    """
+    text = " ".join(str(error or "").split())
+    if _HEALTHCHECK_RAN_OUT_RE.match(text):
+        return (f"the oracle trial's healthcheck never passed (a task problem, not retried; the nop trial "
+                f"was not run): {text}. Hint: the task's [environment.healthcheck] waits for something its "
+                f"services never provide (e.g. a route or file the probe expects); fix the task")
+    if "`aenv compose build` failed" in text:
+        from .agentenv_publish import classify  # noqa: PLC0415
+
+        if isinstance(classify(text, "C1"), TaskDefinitionError):
+            return (f"the oracle trial's compose build failed in the task's own definition (not retried; the "
+                    f"nop trial was not run): {text}")
+    return None
+
+
+def healthcheck_budget_s(task_dir: str | Path) -> float:
+    """How long the healthchecks the staged task declares (``[environment.healthcheck]``,
+    and its separate verifier's) may run before Harbor gives up: start period plus each
+    retry's interval and about a second for the probe, with Harbor's defaults (interval
+    5 s, start period 0, 3 retries); 0 when there is none or task.toml is unreadable."""
+    try:
+        doc = tomllib.loads((Path(task_dir) / "task.toml").read_text())
+    except (OSError, ValueError):
+        return 0.0
+    total = 0.0
+    envs = [doc.get("environment"), (doc.get("verifier") or {}).get("environment")]
+    for env in envs:
+        hc = env.get("healthcheck") if isinstance(env, Mapping) else None
+        if not isinstance(hc, Mapping):
+            continue
+        try:
+            start = float(hc.get("start_period_sec", 0.0) or 0.0)
+            interval = float(hc.get("interval_sec", 5.0) or 0.0)
+            retries = int(hc.get("retries", 3) or 0)
+        except (TypeError, ValueError):
+            continue
+        total += max(0.0, start) + max(0, retries) * (max(0.0, interval) + 1.0)
+    return total
+
+
+def task_limit_s(task_dir: str | Path, task_timeout_s: float | None) -> float:
+    """The limit of one task's trials: ``task_timeout_s`` when given, else the default
+    (:data:`DEFAULT_VALIDATE_TASK_TIMEOUT_S`) or the task's healthcheck budget plus
+    :data:`HEALTHCHECK_MARGIN_S`, whichever is longer."""
+    if task_timeout_s is not None:
+        return float(task_timeout_s)
+    budget = healthcheck_budget_s(task_dir)
+    return max(DEFAULT_VALIDATE_TASK_TIMEOUT_S, budget + HEALTHCHECK_MARGIN_S if budget else 0.0)
+
+
+# The event loop and task of each running ``agentenv_trial`` (by thread), so validate can
+# cancel a trial past its limit while the interpreter still runs: the trial's own teardown
+# deletes its microVM then, instead of in the interpreter's shutdown (where it could only
+# print ``cannot schedule new futures after interpreter shutdown`` and a "delete failed").
+_TRIALS: dict[int, tuple[asyncio.AbstractEventLoop, asyncio.Task[Any]]] = {}
+_TRIALS_LOCK = threading.Lock()
+
+
+async def _cancellable(coro: Any) -> Any:
+    task = asyncio.current_task()
+    ident = threading.get_ident()
+    if task is not None:
+        with _TRIALS_LOCK:
+            _TRIALS[ident] = (asyncio.get_running_loop(), task)
+    try:
+        return await coro
+    finally:
+        with _TRIALS_LOCK:
+            _TRIALS.pop(ident, None)
+
+
+def _cancel_trial(thread: threading.Thread) -> bool:
+    """Cancel the trial running in ``thread`` (False: none registered, or its loop closed)."""
+    with _TRIALS_LOCK:
+        got = _TRIALS.get(thread.ident or -1)
+    if got is None:
+        return False
+    loop, task = got
+    try:
+        loop.call_soon_threadsafe(task.cancel)
+    except RuntimeError:  # the loop closed meanwhile: the trial ended on its own
+        return False
+    return True
+
+
+def _bounded(call: Callable[[], Any], timeout_s: float, agent: str, limit_s: float = 0.0,
+             abandoned: list[threading.Thread] | None = None) -> Any:
     """``call()`` (one trial) in a daemon thread, at most ``timeout_s``; past it the
-    trial is left running (its microVM goes with the owner release) and the result is
-    an infra failure with reason :data:`TASK_TIMEOUT_REASON`."""
+    trial is cancelled (:func:`_cancel_trial`: its teardown deletes its microVM; the
+    owner release is the backstop), its thread (when it could be cancelled) put on
+    ``abandoned`` for the caller to wait for before it returns, and the result is an infra failure with reason
+    :data:`TASK_TIMEOUT_REASON`."""
     box: dict[str, Any] = {}
 
     def run() -> None:
@@ -642,11 +798,21 @@ def _bounded(call: Callable[[], Any], timeout_s: float, agent: str, limit_s: flo
     worker.start()
     worker.join(max(0.0, timeout_s))
     if worker.is_alive():
+        if _cancel_trial(worker) and abandoned is not None:  # one not cancelled would not unwind anyway
+            abandoned.append(worker)
         return (None, f"{TASK_TIMEOUT_REASON}: the {agent} trial was still running when validate's per-task "
                       f"limit ran out (--task-timeout-s {limit_s:g} s)", False)
     if "error" in box:
         raise box["error"]
     return box["value"]
+
+
+def _join_abandoned(threads: Sequence[threading.Thread], within_s: float) -> int:
+    """Wait (``within_s`` in all) for the threads of cancelled trials; the number still alive."""
+    end = time.monotonic() + max(0.0, within_s)
+    for thread in threads:
+        thread.join(max(0.0, end - time.monotonic()))
+    return sum(1 for thread in threads if thread.is_alive())
 
 
 def validate_gateway(cfg: Any, gateway: Any, objects: Any, *, trials_dir: str | Path = "/tmp/yeto_sandbox_trials",
@@ -655,7 +821,7 @@ def validate_gateway(cfg: Any, gateway: Any, objects: Any, *, trials_dir: str | 
                      lock: Callable[[Any, str, str], Any] | None = None,
                      catalog: str | Path | Sequence[CatalogEntry] | None = None,
                      load: Callable[[Path], list[CatalogEntry]] | None = None, all_manifest: bool = False,
-                     task_timeout_s: float = DEFAULT_VALIDATE_TASK_TIMEOUT_S,
+                     task_timeout_s: float | None = None,
                      release: Callable[[str, str, str], Any] | None = None,
                      handle_signals: bool = True, progress: Callable[[str], None] | None = None,
                      progress_every_s: float = VALIDATE_PROGRESS_EVERY_S) -> dict[str, Any]:
@@ -671,11 +837,16 @@ def validate_gateway(cfg: Any, gateway: Any, objects: Any, *, trials_dir: str | 
     other tasks counted in ``scope.outside_catalog`` and not checked; ``all_manifest``
     (``--all-manifest``), or no catalog at all, checks every task of the manifest.
 
-    Each task gets ``task_timeout_s`` for its trials together: past it the task is
-    infra (``passed`` None, reason ``infra: task_timeout: ...``, ``timed_out``) and the
-    rest go on. A task whose oracle and nop trials both fail the same healthcheck
-    (:func:`deterministic_healthcheck`) is unqualified (``[C1]``), not infra: running it
-    again would only fail again. Each result carries ``elapsed_s`` (the task) and
+    Each task gets ``task_timeout_s`` for its trials together (None: :func:`task_limit_s`,
+    600 s or longer for a task whose healthcheck may take longer): past it the trial is
+    cancelled, the task is infra (``passed`` None, reason ``infra: task_timeout: ...``,
+    ``timed_out``) and the rest go on; the run waits up to :data:`TIMED_OUT_UNWIND_S`
+    for the cancelled trials to unwind before it returns. An oracle trial that fails
+    for certain in the task's own definition (:func:`definite_trial_failure`: a
+    healthcheck that ran out of retries, a compose build the task breaks) makes the
+    task unqualified (``[C1]``) at once, without a nop trial; a task whose oracle and
+    nop trials both fail the same healthcheck (:func:`deterministic_healthcheck`) is
+    unqualified too, not infra: running it again would only fail again. Each result carries ``elapsed_s`` (the task) and
     ``trial_s`` (each trial); ``progress`` (default: the log) gets a line as each task
     starts and ends and, every ``progress_every_s``, the tasks still running.
     Every microVM carries this run's owner labels (:func:`validate_owner`);
@@ -732,6 +903,7 @@ def validate_gateway(cfg: Any, gateway: Any, objects: Any, *, trials_dir: str | 
         results: list[dict[str, Any]] = []
 
         stopped = threading.Event()  # set on SIGTERM / SIGINT: no trial starts after it
+        abandoned: list[threading.Thread] = []  # trials cancelled past their task's limit
         say = progress or (lambda line: logger.info("%s", line))
         running: dict[str, float] = {}  # task -> monotonic start, for the progress lines
         done_n = [0]
@@ -740,8 +912,10 @@ def validate_gateway(cfg: Any, gateway: Any, objects: Any, *, trials_dir: str | 
             tid, e = job
             staged = Path(str(e["staged"]))
             started = time.monotonic()
-            deadline = started + float(task_timeout_s)
+            limit_s = task_limit_s(staged, task_timeout_s)
+            deadline = started + limit_s
             timed_out: list[str] = []
+            definite: list[str] = []
             errors: dict[str, str | None] = {}
             trial_s: dict[str, float] = {}
 
@@ -753,13 +927,18 @@ def validate_gateway(cfg: Any, gateway: Any, objects: Any, *, trials_dir: str | 
                     return None, f"{TASK_TIMEOUT_REASON}: no time left for the {agent} trial", False
                 try:
                     got = _bounded(lambda: trial(staged, gateway, Path(trials_dir), agent),
-                                   deadline - t0, agent, float(task_timeout_s))
+                                   deadline - t0, agent, limit_s, abandoned)
                 finally:
                     trial_s[agent] = round(time.monotonic() - t0, 1)
                 if isinstance(got, tuple) and len(got) > 1:
                     errors[agent] = got[1]
                     if str(got[1] or "").startswith(TASK_TIMEOUT_REASON):
                         timed_out.append(agent)
+                    elif agent == "oracle" and got[0] is None and not (len(got) > 2 and got[2]):
+                        why = definite_trial_failure(got[1])
+                        if why is not None:  # the nop trial would fail the same way: not run
+                            definite.append(why)
+                            return None, got[1], True
                 return got
 
             with write_lock:
@@ -772,7 +951,9 @@ def validate_gateway(cfg: Any, gateway: Any, objects: Any, *, trials_dir: str | 
                     running.pop(tid, None)
                 return
             check = deterministic_healthcheck(errors) if res.get("passed") is None else None
-            if check is not None:
+            if definite:
+                res.update(passed=False, reason=f"[C1] {definite[0]}"[:1000])
+            elif check is not None:
                 res.update(passed=False, reason=(
                     f"[C1] the oracle and the nop trial failed the same healthcheck (a task problem, not "
                     f"retried): {check}. Hint: the task's [environment.healthcheck] waits for something its "
@@ -781,9 +962,8 @@ def validate_gateway(cfg: Any, gateway: Any, objects: Any, *, trials_dir: str | 
             res["trial_s"] = dict(trial_s)
             if timed_out:
                 res["timed_out"] = True
-                logger.warning("sandbox validate %s/%s: the %s trial ran past --task-timeout-s %g s; recorded as "
-                               "infra (checked again by the next validate)", host_key, tid, timed_out[0],
-                               float(task_timeout_s))
+                logger.warning("sandbox validate %s/%s: the %s trial ran past the per-task limit %g s; recorded as "
+                               "infra (checked again by the next validate)", host_key, tid, timed_out[0], limit_s)
             res["digest"] = e.get("digest")
             res["commit"] = e.get("commit")  # the task files it judged (ready.validation_current)
             with write_lock:
@@ -850,6 +1030,10 @@ def validate_gateway(cfg: Any, gateway: Any, objects: Any, *, trials_dir: str | 
                     else:
                         os.environ[key] = value
         released = release(run, shard, inc) if jobs else None  # what a timed-out trial left behind
+        unwinding = _join_abandoned(abandoned, TIMED_OUT_UNWIND_S)
+        if unwinding:
+            logger.warning("sandbox validate %s: %d timed-out trial(s) still unwinding after %.0f s; their microVMs "
+                           "were released by this run's owner labels", host_key, unwinding, TIMED_OUT_UNWIND_S)
     results.sort(key=lambda r: r["task_id"])
     doc = ready_mod.read_manifest(objects, cfg.ready_key) or ready_mod.empty(cfg.run)
     passed = sorted(tid for tid in doc.get("tasks") or {}
@@ -897,7 +1081,7 @@ def status_gateway(cfg: Any, gateway: Any, objects: Any, *,
         v = e.get("validation") or {}
         if not e:
             out["unprocessed"].append(tid)
-        elif e.get("error"):
+        elif e.get("error") and not _build_infra_error(e["error"]):
             out["unqualified"].setdefault(item_of(e["error"]) or "other", []).append(tid)
         elif v.get("passed") is False and ready_mod.validation_current(e):
             out["unqualified"].setdefault(item_of(v.get("reason")) or "other", []).append(tid)

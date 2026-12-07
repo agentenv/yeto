@@ -4,7 +4,9 @@ Read from the readiness manifest (and the catalog, for each task's repository,
 commit and path); no gateway is contacted. A task is a *task problem* when:
 
 * ``prepare`` recorded it unqualified (``error``: a static ``A*`` item, or a
-  ``B*`` item such as a missing commit or a build that pulls an archive alias);
+  ``B*`` item such as a missing commit or a build that pulls an archive alias;
+  a failed build an earlier yeto recorded as ``B2``/``B3`` that is the gateway's
+  failure by today's rules is listed as infra);
 * ``validate`` judged it at its current images and commit and it failed
   (``C1``-``C4``: the oracle short of 1, the nop above 0, ...);
 A warning an earlier yeto recorded (A12 was one) does not make a task a problem
@@ -86,9 +88,19 @@ def _repo_name(repo: str | None) -> str:
     return name[:-4] if name.endswith(".git") else name
 
 
+def _build_infra(e: Mapping[str, Any]) -> bool:
+    """A recorded B2/B3 that is a gateway failure (an earlier yeto took it as the task's)."""
+    from .agentenv_publish import build_infra_error  # noqa: PLC0415
+
+    return bool(e.get("error")) and build_infra_error(str(e["error"]))
+
+
 def _infra_text(e: Mapping[str, Any]) -> str | None:
     if e.get("infra_error"):
         return f"prepare: {e['infra_error']}"
+    if _build_infra(e):
+        return f"prepare: {e['error']} (an earlier yeto took this gateway failure as the task's; " \
+               "the next prepare tries it again)"
     v = e.get("validation") or {}
     if v and v.get("passed") is None and v.get("reason"):
         return f"validate: {v['reason']}"
@@ -113,7 +125,7 @@ def classify(e: Mapping[str, Any], host_key: str, task_id: str, doc: Mapping[str
         data["undeclared_files"] = undeclared
     if warnings:
         data["warnings"] = warnings
-    if e.get("error"):
+    if e.get("error") and not _build_infra(e):
         reason, fix = _split_fix(str(e["error"]))
         item = _item_of(reason) or "other"
         if item == "A12" and not fix:

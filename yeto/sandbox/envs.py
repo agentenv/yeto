@@ -40,7 +40,9 @@ sampler its share of what the gateway holds.
 
 A gateway's disk only grows: AgentENV has no API to delete a published image.
 ``min_free_gb`` (default 50, GiB; 0 turns the check off) is where ``prepare``
-stops starting new tasks (:mod:`.agentenv_disk`): free space is read from the
+stops publishing new tasks (:mod:`.agentenv_disk`; they are still fetched and
+statically checked on the control machine, so its catalog cache grows by the
+git mirrors and LFS archives, about 0.3 GB a task): free space is read from the
 gateway's ``GET /nodes`` disk metrics, on the file system holding ``disk_path``
 (default ``/var/lib/aenv``, AgentENV's data directory) less ``disk_reserved_pct``
 (default 5, ext4's root reserve: the API's free space counts it, ``df`` Avail does

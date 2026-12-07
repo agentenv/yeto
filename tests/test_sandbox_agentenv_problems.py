@@ -278,3 +278,27 @@ def test_cli_prepare_passes_recheck_and_allow(tmp_path, monkeypatch, capsys):
     assert sandbox_cli.main(_parser().parse_args(base + ["--recheck", "--allow-undeclared-artifacts"])) == 0
     assert seen["recheck"] is True and seen["allow_undeclared_artifacts"] is True
 
+
+
+# ------------------------------------------- 12.22: a recorded gateway failure is not skipped
+
+B2_409 = ("[B2] import python:3.12@sha256:1 as aenv/t1-environment-main:1: `aenv build --image` failed (1): "
+          "Created image build 7b1f Preparing image builder... Building image... Error: HTTP error: 409 Conflict")
+
+
+def test_a_b2_an_earlier_yeto_recorded_for_a_gateway_409_is_prepared_again_and_listed_as_infra(tmp_path):
+    objects, calls = DirObjects(tmp_path / "store"), Calls(tmp_path)
+    _seed(objects, "t1", prepared=False, error=B2_409, commit=SHA["t1"], staged=None)
+    _seed(objects, "t2", prepared=False, commit=SHA["t2"], staged=None,
+          error="[B3] build x: `aenv build --image` failed (1): process \"/bin/sh -c make\" did not complete "
+                "successfully: exit code: 2")
+    report = ap.problems_gateway(_cfg(), _gw(), objects, catalog=_entries("t1", "t2"))
+    assert [p["task_id"] for p in report["problems"]] == ["t2"]
+    infra = {r["task_id"]: r for r in report["infra"]}
+    assert "409 Conflict" in infra["t1"]["reason"] and infra["t1"]["stage"] == "prepare"
+    status = ao.status_gateway(_cfg(), _gw(), objects, catalog=_entries("t1", "t2"))
+    assert status["unqualified"] == {"B3": ["t2"]} and "t1" in status["undetermined"]
+    out = _prepare(tmp_path, objects, calls, ("t1", "t2"))
+    assert calls.of("t1") == ["fetch", "check", "discover", "publish", "rewrite"], "not skipped as unqualified"
+    assert calls.of("t2") == [] and [r["task_id"] for r in out["skipped_unqualified"]] == ["t2"]
+    assert out["prepared"] == ["t1"] and _host(objects, "t1")["error"] is None

@@ -824,18 +824,20 @@ HC = "HealthcheckError: Healthcheck failed after 120 consecutive retries: test -
 
 def test_the_same_healthcheck_failure_in_oracle_and_nop_is_the_tasks(tmp_path):
     """12-07 (907): the oracle and the nop trial, each a fresh microVM, failed the same
-    healthcheck. That is the task's (C1, not retried), not infra; a different or a
-    single healthcheck failure stays infra."""
+    healthcheck. That is the task's (C1, not retried), not infra; a healthcheck error
+    that is not Harbor's ran-out-of-retries (so the nop still runs) failing differently,
+    or only once, stays infra."""
     objects = DirObjects(tmp_path)
     for tid in ("hc", "hc_once", "hc_other"):
         _seed(objects, tid)
+    other = "HealthcheckError: probe exec failed: test -f /workspace/.target-ready"
 
     def trial(task_dir, gateway, trials_dir, agent):
         tid = task_dir.name
         if tid == "hc" or (tid == "hc_once" and agent == "oracle"):
-            return None, HC, False
+            return None, other, False
         if tid == "hc_other":
-            return None, HC if agent == "oracle" else HC.replace(".target-ready", ".other"), False
+            return None, other if agent == "oracle" else other.replace(".target-ready", ".other"), False
         return 0.0, None, False
 
     out = ao.validate_gateway(_cfg(), _gw(), objects, trial=trial, lock=FakeLock)
@@ -923,3 +925,154 @@ def test_validate_releases_what_a_timed_out_trial_left_when_it_ends(tmp_path):
                               release=lambda *owner: released.append(owner) or ([], 0))
     assert len(released) == 1 and released[0][1] == "validate-gw1"
     assert out["released"] == {"deleted": [], "found": 0} and out["owner"]["shard"] == "validate-gw1"
+
+
+# 12.16 ------------------------------------------------------------------------------
+
+
+def test_an_oracle_healthcheck_that_ran_out_of_retries_is_judged_without_a_nop(tmp_path):
+    """12-07 (907): the oracle's and the nop's healthcheck each took ~11 minutes to run out
+    of retries. Harbor's ran-out-of-retries is the task's: C1 at once, no nop trial."""
+    objects = DirObjects(tmp_path)
+    _seed(objects, "hc")
+    _seed(objects, "fine")
+    runs = []
+
+    def trial(task_dir, gateway, trials_dir, agent):
+        runs.append((task_dir.name, agent))
+        if task_dir.name == "hc":
+            return None, HC, False
+        return (1.0 if agent == "oracle" else 0.0), None, False
+
+    out = ao.validate_gateway(_cfg(), _gw(), objects, trial=trial, lock=FakeLock)
+    got = {r["task_id"]: r for r in out["results"]}
+    assert ("hc", "nop") not in runs and ("hc", "oracle") in runs
+    assert got["hc"]["passed"] is False and ao.item_of(got["hc"]["reason"]) == "C1"
+    assert "healthcheck never passed" in got["hc"]["reason"] and "nop trial was not run" in got["hc"]["reason"]
+    assert "Hint:" in got["hc"]["reason"] and set(got["hc"]["trial_s"]) == {"oracle"}
+    assert got["fine"]["passed"] is True
+    assert ao.status_gateway(_cfg(), _gw(), objects)["unqualified"] == {"C1": ["hc"]}
+
+
+@pytest.mark.parametrize("error,definite", [
+    (("ComposeInfraError: x: `aenv compose build` failed (1) for services web; ... "
+      "process \"/bin/sh -c make\" did not complete successfully: exit code: 2"), True),
+    (("ComposeInfraError: x: `aenv compose build` failed (1) for services web; Created image build b1 "
+      "Preparing image builder... Building image... Error: HTTP error: 409 Conflict"), False),
+    ("ComposeInfraError: x: `aenv compose build` failed (1) for services web; something new", False),
+    ("AgentenvError: sandbox create failed: HTTP 503", False),
+    (None, False),
+])
+def test_an_oracle_build_failure_is_judged_at_once_only_when_it_is_the_tasks(error, definite):
+    assert (ao.definite_trial_failure(error) is not None) is definite
+
+
+def test_a_definite_oracle_build_failure_skips_the_nop(tmp_path):
+    objects = DirObjects(tmp_path)
+    _seed(objects, "b")
+    runs = []
+    err = ("ComposeInfraError: x: `aenv compose build` failed (1) for services web; "
+           "ERROR: failed to solve: dockerfile parse error on line 3: unknown instruction: RUNN")
+
+    def trial(task_dir, gateway, trials_dir, agent):
+        runs.append(agent)
+        return None, err, False
+
+    got = ao.validate_gateway(_cfg(), _gw(), objects, trial=trial, lock=FakeLock)["results"][0]
+    assert runs == ["oracle"] and got["passed"] is False and got["reason"].startswith("[C1] the oracle trial's compose")
+
+
+# 12.15 ------------------------------------------------------------------------------
+
+
+def test_the_default_task_limit_is_600_s_or_the_tasks_healthcheck_plus_a_margin(tmp_path):
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / "task.toml").write_text("[environment]\ndocker_image = 'x:1'\n")
+    assert ao.DEFAULT_VALIDATE_TASK_TIMEOUT_S == 600.0
+    assert ao.task_limit_s(plain, None) == 600.0
+    assert ao.task_limit_s(tmp_path / "missing", None) == 600.0
+    slow = tmp_path / "slow"  # 907-like: 120 retries 5 s apart
+    slow.mkdir()
+    (slow / "task.toml").write_text("[environment.healthcheck]\ncommand = 'test -f /x'\ninterval_sec = 5\n"
+                                    "retries = 120\nstart_period_sec = 30\n")
+    assert ao.healthcheck_budget_s(slow) == 30 + 120 * 6
+    assert ao.task_limit_s(slow, None) == 30 + 120 * 6 + ao.HEALTHCHECK_MARGIN_S
+    quick = tmp_path / "quick"
+    quick.mkdir()
+    (quick / "task.toml").write_text("[environment.healthcheck]\ncommand = 'true'\n")  # Harbor defaults
+    assert ao.healthcheck_budget_s(quick) == 3 * 6 and ao.task_limit_s(quick, None) == 600.0
+    assert ao.task_limit_s(slow, 120.0) == 120.0, "an explicit --task-timeout-s is the limit as given"
+
+
+def test_validate_without_a_limit_uses_each_tasks_own(tmp_path, monkeypatch):
+    objects = DirObjects(tmp_path)
+    _seed(objects, "t0")
+    seen = []
+    real = ao._bounded
+    monkeypatch.setattr(ao, "_bounded", lambda call, timeout_s, agent, limit_s=0.0, abandoned=None:
+                        seen.append(limit_s) or real(call, timeout_s, agent, limit_s, abandoned))
+    ao.validate_gateway(_cfg(), _gw(), objects, lock=FakeLock,
+                        trial=lambda *a: ((1.0 if a[3] == "oracle" else 0.0), None, False))
+    assert seen == [600.0, 600.0]
+
+
+def test_the_cli_validate_passes_no_limit_unless_given(tmp_path, monkeypatch, capsys):
+    import yeto.sandbox.envs as envs_mod
+
+    monkeypatch.setattr(envs_mod, "load_envs", lambda path, run=None: _cfg())
+    monkeypatch.setenv("YETO_SANDBOX_DIR", str(tmp_path / "state"))
+    got = []
+    report = {"gateway": "gw1", "host": HK, "checked": 0, "results": [], "passed": [], "skipped_cached": [],
+              "skipped_cached_failed": 0, "scope": {"kind": "manifest", "tasks": 0, "outside_catalog": []},
+              "timed_out": [], "released": None}
+    monkeypatch.setattr(ao, "validate_gateway", lambda cfg, gw, objects, **kw: got.append(kw["task_timeout_s"])
+                        or report)
+    base = ["sandbox", "validate", "--envs", "e.json", "--store", str(tmp_path / "store"), "--gateway", "gw1"]
+    for extra in ([], ["--task-timeout-s", "900"]):
+        args = _parser().parse_args(base + extra)
+        sandbox_cli.main(args)
+    assert got == [None, 900.0]
+
+
+# 12.13 ------------------------------------------------------------------------------
+
+
+def test_a_timed_out_trial_is_cancelled_and_cleaned_up_before_validate_returns(tmp_path):
+    """12-07: a timed-out trial's teardown ran in the interpreter's shutdown ("cannot schedule
+    new futures after interpreter shutdown", a misleading "delete failed"). It is cancelled at
+    the limit and its teardown (the microVM delete) is done before validate returns."""
+    import asyncio
+
+    objects = DirObjects(tmp_path)
+    _seed(objects, "stuck")
+    cleaned = []
+
+    async def stuck_trial():
+        try:
+            await asyncio.sleep(30)
+        finally:
+            await asyncio.to_thread(cleaned.append, "deleted")  # needs a live executor
+
+    def trial(task_dir, gateway, trials_dir, agent):
+        return asyncio.run(ao._cancellable(stuck_trial()))
+
+    began = time.monotonic()
+    out = ao.validate_gateway(_cfg(), _gw(), objects, trial=trial, lock=FakeLock, task_timeout_s=0.3)
+    assert time.monotonic() - began < 10
+    assert cleaned == ["deleted"], "the trial's teardown ran before validate returned"
+    assert out["timed_out"] == ["stuck"]
+    assert not ao._TRIALS
+
+
+def test_join_abandoned_is_bounded():
+    import threading as th
+
+    gate = th.Event()
+    t = th.Thread(target=gate.wait, args=(5,), daemon=True)
+    t.start()
+    began = time.monotonic()
+    assert ao._join_abandoned([t], 0.2) == 1 and time.monotonic() - began < 2
+    gate.set()
+    t.join(2)
+    assert ao._join_abandoned([t], 0.2) == 0
