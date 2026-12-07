@@ -279,9 +279,13 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
                     entry: Callable[[TaskWarmup], dict[str, Any]] | None = None,
                     merge: Callable[..., None] | None = None,
                     lock: Callable[[Any, str, str], Any] | None = None,
-                    disk: Callable[[Any], Any] | None = None) -> dict[str, Any]:
+                    disk: Callable[[Any], Any] | None = None, progress: Callable[[str], None] | None = None,
+                    progress_every_s: float | None = None) -> dict[str, Any]:
     """Prepare the catalog's tasks on ``gateway`` (module doc). Returns the summary;
-    ``disk`` reads the gateway's free space (:func:`.agentenv_disk.read_gateway_disk`)."""
+    ``disk`` reads the gateway's free space (:func:`.agentenv_disk.read_gateway_disk`).
+    ``progress`` (default: the log) gets a line as each task starts and ends (its time,
+    ``[k/n]`` of the catalog's tasks, skipped ones counted) and, every ``progress_every_s``
+    (default :data:`VALIDATE_PROGRESS_EVERY_S`), the tasks still running."""
     from .agentenv_disk import DiskGuard  # noqa: PLC0415
 
     entries = _catalog(cfg, catalog, load)
@@ -317,6 +321,16 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
         out: dict[str, Any] = {"gateway": gateway.name, "host": host_key, "total": len(entries), "prepared": [],
                                "skipped": [], "unqualified": [], "infra": [], "disk_low": []}
         guard = DiskGuard(gateway, read=disk)
+        say = progress or (lambda line: logger.info("%s", line))
+        running: dict[str, float] = {}  # task -> monotonic start, for the progress lines
+        done_n = [0]
+        every_s = VALIDATE_PROGRESS_EVERY_S if progress_every_s is None else float(progress_every_s)
+
+        def ended(tid: str) -> str:
+            """``[k/n]`` once ``tid`` is done (write_lock held)."""
+            running.pop(tid, None)
+            done_n[0] += 1
+            return f"[{done_n[0]}/{len(entries)}]"
 
         def one(e: CatalogEntry) -> None:
             old = _host_entry(previous, host_key, e.task_id)
@@ -327,11 +341,18 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
                     _mark(staged, e.task_id, host_key, old.get("digest"), e.commit)
                 with write_lock:
                     out["skipped"].append(e.task_id)
+                    ended(e.task_id)  # counted, not printed: a rerun of a prepared catalog stays quiet
                 return
             if not guard.allow(e.task_id):  # before fetch: the staged copy and the entry stay as they were
                 with write_lock:
                     out["disk_low"].append(e.task_id)
+                    k = ended(e.task_id)
+                say(f"sandbox prepare {host_key}/{e.task_id}: not started (gateway disk below min_free_gb) {k}")
                 return
+            started = time.monotonic()
+            with write_lock:
+                running[e.task_id] = started
+            say(f"sandbox prepare {host_key}/{e.task_id}: started")
             w = TaskWarmup(task_id=e.task_id)
             try:
                 w.staged = Path(fetch(e, stage, cache_root=cache))
@@ -372,9 +393,34 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
                     out["infra"].append({"task_id": e.task_id, "error": w.infra_error})
                 else:
                     out["prepared"].append(e.task_id)
+                k = ended(e.task_id)
+            verdict = "unqualified" if w.error else "infra" if w.infra_error else "prepared"
+            images = len(w.published or {})
+            say(f"sandbox prepare {host_key}/{e.task_id}: {verdict} in {time.monotonic() - started:.0f} s"
+                + (f" ({images} image{'s' if images != 1 else ''})" if w.ok else "") + f" {k}"
+                + (f" {w.error or w.infra_error}"[:300] if not w.ok else ""))
+
+        def report_running() -> None:
+            with write_lock:
+                now, rows = time.monotonic(), sorted(running.items(), key=lambda kv: kv[1])
+                n = done_n[0]
+            if rows:
+                say(f"sandbox prepare {host_key}: {n}/{len(entries)} done; running: "
+                    + ", ".join(f"{t} {(now - t0) / 60:.0f} min" for t, t0 in rows[:10])
+                    + (" ..." if len(rows) > 10 else ""))
 
         with ThreadPoolExecutor(max_workers=max(1, int(getattr(gateway, "import_parallel", 4) or 1))) as pool:
-            list(pool.map(one, entries))
+            futures = [pool.submit(one, e) for e in entries]
+            next_report = time.monotonic() + every_s
+            for future in futures:
+                while True:
+                    try:
+                        future.result(timeout=max(0.05, min(0.5, every_s)))
+                        break
+                    except FuturesTimeout:
+                        if time.monotonic() >= next_report:
+                            next_report = time.monotonic() + every_s
+                            report_running()
         if guard.enabled:
             previous_stop = (((previous or {}).get("hosts") or {}).get(host_key) or {}).get("disk_stop")
             record = guard.manifest_record()

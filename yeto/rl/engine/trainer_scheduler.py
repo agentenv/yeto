@@ -29,7 +29,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from yeto.rl.pool_client import LeaveReason
+from yeto.rl.leave_code import LeaveReason  # not pool_client: that imports torch
 
 from .trainer_lifecycle import BacklogStats, Decision, Hold, LifecycleState, Start, Stop
 
