@@ -63,14 +63,16 @@ def add_parser(sub: Any) -> None:
     gateway(st)
     va = ssub.add_parser("validate", help="oracle must score 1, nop 0; writes the result to the manifest",
                          epilog="exit 0 when every task checked passed, 1 when any failed or was infra (the "
-                                "summary counts passed / failed / infra / skipped_cached), 2 on a setup error "
+                                "summary's `this run` line counts passed / failed / infra / skipped_cached, the "
+                                "`ready in the manifest` line below it is the whole list), 2 on a setup error "
                                 "written before any verdict (e.g. with --gateway no AgentENV key: neither the "
                                 "gateway's api_key_env nor an `aenv auth login` stored for its api_url)")
     common(va)
     va.add_argument("--task", action="append", default=None)
     va.add_argument("--force", action="store_true", help="check tasks already validated again")
     va.add_argument("--trials-dir", default="/tmp/yeto_sandbox_trials")
-    va.add_argument("--out", default=None, help="write the ids of the tasks that passed here (one per line)")
+    va.add_argument("--out", default=None, help="write the ready list here, one task id per line: every task of "
+                                                "the manifest with a passing verdict, not only this run's")
     va.add_argument("--all-manifest", action="store_true",
                     help="with --gateway: check every task of the manifest, not only the catalog's")
     va.add_argument("--task-timeout-s", type=float, default=None, metavar="S",
@@ -294,8 +296,7 @@ def _brief(cmd: str, report: dict[str, Any]) -> str:
         for r in report["results"]:
             lines.append(f"{r['host']}/{r['task_id']}: passed={r.get('passed')} oracle={r.get('oracle')} "
                          f"nop={r.get('nop')} {r.get('reason') or ''}".rstrip())
-        lines.append(f"passed: {len(report['passed'])}")
-        lines += _validate_counts(report)
+        lines += _validate_summary(report)
     elif cmd == "assign":
         for h, r in report["hosts"].items():
             lines.append(f"{h}: {len(r['samplers'])} samplers, containers {r['containers_needed'] or '?'}"
@@ -425,14 +426,18 @@ def gateway_main(args: argparse.Namespace, cfg: Any) -> int:
     return code
 
 
-def _validate_counts(report: dict[str, Any]) -> list[str]:
-    """The count line of ``validate --gateway`` (this run's verdicts, the cached ones apart)
-    and, with infra verdicts, their first 20 task ids and most common reason."""
+def _validate_summary(report: dict[str, Any]) -> list[str]:
+    """The closing lines of ``validate``: this run's verdicts first (its infra ids, their most
+    common reason and the verdicts it skipped indented under that count), then the standing
+    ready list of the whole manifest, which this run's scope does not bound. The two counts
+    carry different labels on purpose: "passed 39" of a one-task run read as this run's result
+    (``--json`` keeps the field names, this is the line a human reads)."""
     results = report.get("results") or []
     infra = [r for r in results if r.get("passed") is None]
-    lines = [f"passed {sum(1 for r in results if r.get('passed') is True)}, "
+    cached = report.get("skipped_cached") or []
+    lines = [f"this run: passed {sum(1 for r in results if r.get('passed') is True)}, "
              f"failed {sum(1 for r in results if r.get('passed') is False)} (unqualified), infra {len(infra)}, "
-             f"skipped_cached {len(report.get('skipped_cached') or [])}"]
+             f"skipped_cached {len(cached)}"]
     if infra:
         ids = [r["task_id"] for r in infra]
         reasons = Counter(str(r.get("reason") or "?")[:300] for r in infra)
@@ -440,6 +445,10 @@ def _validate_counts(report: dict[str, Any]) -> list[str]:
         lines.append(f"  INFRA {len(ids)} (checked again by the next validate): {' '.join(ids[:20])}"
                      + (" ..." if len(ids) > 20 else ""))
         lines.append(f"  most common infra reason ({n}/{len(ids)}): {reason}")
+    if cached:
+        lines.append(f"  skipped_cached: {len(cached)}, of them failed {report.get('skipped_cached_failed', 0)}")
+    lines.append(f"ready in the manifest: {len(report['passed'])} task(s) with a passing verdict "
+                 "(the whole list, not this run)")
     return lines
 
 
@@ -494,10 +503,7 @@ def _brief_gateway(cmd: str, report: dict[str, Any]) -> str:
                             if outside else ""))
         if report.get("timed_out"):
             lines.append(f"timed out (infra, task_timeout): {' '.join(report['timed_out'])}")
-        lines.append(f"passed: {len(report['passed'])}")
-        lines += _validate_counts(report)
-        if cached:
-            lines.append(f"skipped_cached: {len(cached)}, of them failed {report.get('skipped_cached_failed', 0)}")
+        lines += _validate_summary(report)
     else:
         c = report["counts"]
         lines = [(f"{host}: ready {c['ready']} unqualified {c['unqualified']} undetermined {c['undetermined']} "
