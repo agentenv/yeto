@@ -39,12 +39,17 @@ AGENT_EXIT_EXCEPTIONS = frozenset({"NonZeroAgentExitCodeError"})
 POLICY_OUTPUT_ERROR_REASON = "policy_output_error"
 
 
-def policy_output_failure(trajectory: AgentTrajectory, policy_errors: Sequence[str]) -> AgentTrajectory:
-    """ABORTED by the agent's exit after the recorder refused a malformed model reply -> POLICY_LIMIT, reward 0.
+def policy_output_failure(trajectory: AgentTrajectory, policy_errors: Sequence[str],
+                          *, reward_range: tuple[float, float] = (0.0, 1.0)) -> AgentTrajectory:
+    """ABORTED by the agent's exit after the recorder refused a malformed model reply -> POLICY_LIMIT.
 
     A tool call that is not valid JSON, and
     a conversation that outgrew the context (the policy's own length budget),
-    are the policy's failures, trained as a 0 reward, not infrastructure aborts.
+    are the policy's failures, trained as a negative, not infrastructure aborts.
+    The reward is the verifier's if it ran (:class:`~.types.Outcome` POLICY_LIMIT,
+    as :func:`classify` scores the other policy-limit exceptions), else the low
+    end of the range: a trial whose agent filled the context after the verifier
+    had already scored it is trained on that score, not on a 0.
     Fail closed: only the agent-exit exception, and only with a recorded
     refusal, is re-classified; every other ABORTED stays ABORTED.
     """
@@ -52,7 +57,9 @@ def policy_output_failure(trajectory: AgentTrajectory, policy_errors: Sequence[s
     if (trajectory.outcome is not Outcome.ABORTED or not policy_errors or verdict is None
             or verdict.exception_type not in AGENT_EXIT_EXCEPTIONS):
         return trajectory
-    return replace(trajectory, outcome=Outcome.POLICY_LIMIT, reward=0.0,
+    low, high = reward_range
+    reward = verified_reward(verdict.rewards, low=low, high=high) if verdict.rewards else low
+    return replace(trajectory, outcome=Outcome.POLICY_LIMIT, reward=reward,
                    reason=f"{POLICY_OUTPUT_ERROR_REASON}: {policy_errors[0][:200]}")
 
 

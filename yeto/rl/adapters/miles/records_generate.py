@@ -17,8 +17,9 @@ on verl:
   are kept (no dynamic filter), so an ABORTED sample never triggers a new
   sandbox.
 
-A malformed model reply that ends the agent is a trained 0 (POLICY_LIMIT),
-not ABORTED (:func:`~yeto.rl.agentic.outcome.policy_output_failure`).
+A malformed model reply that ends the agent is trained as POLICY_LIMIT, not
+ABORTED (:func:`~yeto.rl.agentic.outcome.policy_output_failure`: the verifier's
+reward if it ran, else 0).
 
 Rollout-process environment (besides the Harbor/boat variables of
 ``harbor_agent``):

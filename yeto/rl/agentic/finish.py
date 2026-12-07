@@ -6,8 +6,8 @@ and the engine sampler's ``AgenticRound``) end a sample the same way:
 
 1. close the recorder session (a recorder that cannot account for its tokens
    makes the sample ABORTED);
-2. a malformed model reply that ended the agent is a 0 reward, not ABORTED
-   (``outcome.policy_output_failure``);
+2. a malformed model reply that ended the agent is POLICY_LIMIT, not ABORTED
+   (``outcome.policy_output_failure``: the verifier's reward if it ran, else 0);
 3. join the calls into prompt / response / mask / log-probs (``join_turns``
    with ``rebase``: a call that re-rendered the history restarts the stream;
    one that does not even repeat the first prompt is ABORTED);
