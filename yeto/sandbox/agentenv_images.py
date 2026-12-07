@@ -82,6 +82,7 @@ from yeto.sandbox.agentenv_types import (
     REGISTRY,
     REPO_ENVIRONMENT,
     ArchiveSpec,
+    BaseImage,
     Finding,
     ImageNeed,
     TaskDefinitionError,
@@ -412,6 +413,145 @@ def layout_digests(layout: Path, digest: str) -> set[str]:
     return found
 
 
+# -- Dockerfile base images -------------------------------------------------------
+
+_DIRECTIVE_RE = re.compile(r"^#\s*([A-Za-z]+)\s*=\s*(\S+)\s*$")
+_HEREDOC_RE = re.compile(r"<<(-?)([\"']?)([A-Za-z_][A-Za-z0-9_]*)\2")
+_HEREDOC_INSTRUCTIONS = ("RUN", "COPY", "ADD")
+_ARG_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# ``$NAME``, ``${NAME}``, ``${NAME:-default}``, ``${NAME-default}``: what a FROM line may
+# hold; any other form (``${NAME:+x}``, ``${NAME#x}`` ...) leaves a ``$`` and is unresolved.
+_VARIABLE_RE = re.compile(
+    r"\$(?:\{(?P<braced>[A-Za-z_][A-Za-z0-9_]*)(?:(?P<op>:?-)(?P<default>[^}$]*))?\}"
+    r"|(?P<bare>[A-Za-z_][A-Za-z0-9_]*))")
+
+
+def _logical_lines(text: str) -> list[str]:
+    """A Dockerfile's instructions, continuations joined; comments and heredoc bodies dropped."""
+    lines = text.splitlines()
+    escape = "\\"
+    for line in lines:  # parser directives head the file
+        directive = _DIRECTIVE_RE.match(line)
+        if directive is None:
+            break
+        if directive.group(1).lower() == "escape" and directive.group(2) in ("\\", "`"):
+            escape = directive.group(2)
+    out: list[str] = []
+    current = ""
+    heredocs: list[tuple[bool, str]] = []
+    for line in lines:
+        if heredocs:
+            strip_tabs, word = heredocs[0]
+            if (line.lstrip("\t") if strip_tabs else line).rstrip("\r") == word:
+                heredocs.pop(0)
+            continue
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue  # also inside a continuation, as BuildKit reads it
+        if stripped.endswith(escape):
+            current += stripped[:-len(escape)] + " "
+            continue
+        instruction = (current + stripped).strip()
+        current = ""
+        out.append(instruction)
+        if instruction.split(None, 1)[0].upper() in _HEREDOC_INSTRUCTIONS:
+            heredocs += [(dash == "-", word) for dash, _quote, word in _HEREDOC_RE.findall(instruction)]
+    if current.strip():
+        out.append(current.strip())
+    return out
+
+
+def _expand(text: str, values: Mapping[str, str | None]) -> str | None:
+    """``text`` with build arguments substituted; ``None`` when one has no known value."""
+    unresolved = False
+
+    def value(match: re.Match[str]) -> str:
+        nonlocal unresolved
+        current = values.get(match.group("braced") or match.group("bare"))
+        if match.group("op"):
+            empty = current is None or (match.group("op") == ":-" and current == "")
+            return match.group("default") if empty else str(current)
+        if current is None:
+            unresolved = True
+            return ""
+        return current
+
+    expanded = _VARIABLE_RE.sub(value, text)
+    return None if unresolved or "$" in expanded else expanded
+
+
+def _unquote(text: str) -> str:
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+        return text[1:-1]
+    return text
+
+
+def dockerfile_bases(text: str, build_args: Mapping[str, str | None] | None = None
+                     ) -> list[tuple[str, str | None]]:
+    """``[(as written, as resolved | None)]``: every image a Dockerfile reads from outside.
+
+    That is each ``FROM`` image and each ``COPY --from`` image -- not ``scratch``, not
+    an earlier stage (``FROM ... AS <stage>``), not a stage index.  ``FROM`` flags
+    (``--platform=...``) are skipped.  Build arguments are the global ``ARG`` lines
+    (before the first ``FROM``) with their defaults, overridden by ``build_args`` for
+    the ones declared, as BuildKit expands a ``FROM``; a reference that needs an
+    argument with no value (or a form of expansion other than ``$X``, ``${X}``,
+    ``${X:-default}``, ``${X-default}``) resolves to ``None``.
+    """
+    given = dict(build_args or {})
+    values: dict[str, str | None] = {}
+    stages: set[str] = set()
+    seen_from = False
+    out: list[tuple[str, str | None]] = []
+
+    def add(raw: str) -> None:
+        if raw.lower() in stages or raw.isdigit():
+            return
+        resolved = _expand(raw, values)
+        if resolved is not None and (resolved.lower() == "scratch" or resolved.lower() in stages):
+            return
+        out.append((raw, resolved))
+
+    for line in _logical_lines(text):
+        keyword, _, rest = line.partition(" ")
+        keyword = keyword.upper()
+        if keyword == "ARG" and not seen_from:
+            for token in rest.split():
+                name, eq, default = token.partition("=")
+                if not _ARG_NAME_RE.match(name):
+                    continue
+                if name in given and given[name] is not None:
+                    values[name] = given[name]
+                else:
+                    values[name] = _expand(_unquote(default), values) if eq else None
+        elif keyword == "FROM":
+            seen_from = True
+            words = [w for w in rest.split() if not w.startswith("--")]
+            if not words:
+                continue
+            add(words[0])
+            if len(words) >= 3 and words[1].lower() == "as":
+                stages.add(words[2].lower())
+        elif keyword == "COPY":
+            for word in rest.split():
+                if word.lower().startswith("--from="):
+                    add(word.split("=", 1)[1])
+                elif not word.startswith("--"):
+                    break
+    return out
+
+
+def familiar_name(ref: str) -> str:
+    """``ref`` as BuildKit keys a named build context (``reference.FamiliarString``,
+    ``:latest`` trimmed): ``docker.io/library/python:latest`` -> ``python``."""
+    name, at, pinned = _canonical(ref).partition("@")
+    if name.startswith("docker.io/library/") and "/" not in name[len("docker.io/library/"):]:
+        name = name[len("docker.io/library/"):]
+    elif name.startswith("docker.io/"):
+        name = name[len("docker.io/"):]
+    return (name + at + pinned).removesuffix(":latest")
+
+
 # -- discovery -----------------------------------------------------------------
 
 
@@ -499,14 +639,62 @@ class _Collector:
                             "directory inside the task", "Move the build context into the task directory.")
             return
         ref = str(image) if isinstance(image, str) and image else None
-        self.needs.append(ImageNeed(scope, service, BUILD, ref=ref, context=directory, compose_file=compose_file))
+        section = build if isinstance(build, dict) else {}
+        where = f"{scope}/{compose_file.name}: services.{service}.build"
+        inline = section.get("dockerfile_inline")
+        if isinstance(inline, str):
+            bases = self.bases(where, inline, section.get("args"))
+        else:
+            bases = self.bases(where, directory / str(section.get("dockerfile") or "Dockerfile"),
+                               section.get("args"))
+        self.needs.append(ImageNeed(scope, service, BUILD, ref=ref, context=directory, compose_file=compose_file,
+                                    bases=bases or (), shipped=self.shipped() if bases is not None else ()))
+
+    def shipped(self) -> tuple[str, ...]:
+        return tuple(sorted(set(self.archived) | set(self.aliases)))
+
+    def bases(self, where: str, dockerfile: Path | str, args: Any) -> tuple[BaseImage, ...] | None:
+        """The images the task ships that ``dockerfile`` (a path, or inline text) builds from;
+        ``None`` when the task ships none (nothing to hand a build).  A ``FROM`` whose build
+        argument has no value is left to the build, with a warning: it may name one."""
+        if not self.archived and not self.aliases:
+            return None
+        if isinstance(dockerfile, Path):
+            try:
+                text = dockerfile.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return ()  # the build reports a missing Dockerfile itself
+        else:
+            text = dockerfile
+        found: dict[str, BaseImage] = {}
+        for raw, resolved in dockerfile_bases(text, _build_args(args)):
+            if resolved is None:
+                self.findings.append(Finding(
+                    "A5", "warning",
+                    f"{where}: base image {raw!r} depends on a build argument with no value yeto can "
+                    f"resolve, so it is left to the build; if it is one of the images the task ships "
+                    f"({', '.join(familiar_name(n) for n in self.shipped())}), the build pulls it from a "
+                    "registry and fails",
+                    "Write the image out in FROM, or give the ARG a default (ARG BASE=name:tag)."))
+                continue
+            canonical = _canonical(resolved)
+            if canonical in self.archived:
+                base = BaseImage(resolved, archive=self.archived[canonical])
+            elif canonical in self.aliases:
+                base = BaseImage(resolved, ref=self.aliases[canonical])
+            else:
+                continue  # a public base image: the build pulls it
+            found.setdefault(familiar_name(resolved), base)
+        return tuple(found[key] for key in sorted(found))
 
     def main_fallback(self, scope: str, declared: Any, directory: Path, where: str) -> None:
         """Main without a compose image: the task.toml image, else ``<directory>/Dockerfile``."""
         if declared:
             self.image(scope, MAIN_SERVICE, declared, None, where)
         elif (directory / "Dockerfile").is_file():
-            self.needs.append(ImageNeed(scope, MAIN_SERVICE, DOCKERFILE, context=directory))
+            bases = self.bases(f"{scope}/Dockerfile", directory / "Dockerfile", None)
+            self.needs.append(ImageNeed(scope, MAIN_SERVICE, DOCKERFILE, context=directory, bases=bases or (),
+                                        shipped=self.shipped() if bases is not None else ()))
         else:
             self.fail("A5", f"{scope}: main has no image: no {where}, no compose image and no "
                             f"{directory.name}/Dockerfile",
@@ -541,6 +729,30 @@ class _Collector:
             else:
                 self.fail("A5", f"{where} has neither image nor build",
                           f"Give services.{name} an image reference or a build context in the task.")
+
+
+def _build_args(args: Any) -> dict[str, str | None]:
+    """A compose ``build.args`` (mapping or ``KEY=VALUE`` list) as plain values.  A value
+    taken from the environment (``KEY`` alone, ``${VAR}``) is unknown: ``prepare`` exports
+    nothing, so ``${VAR:-default}`` is its default."""
+    if isinstance(args, dict):
+        items = [(str(key), None if value is None else str(value)) for key, value in args.items()]
+    elif isinstance(args, list):
+        items = []
+        for item in args:
+            key, eq, value = str(item).partition("=")
+            items.append((key, value if eq else None))
+    else:
+        return {}
+    out: dict[str, str | None] = {}
+    for key, value in items:
+        if value is not None:
+            defaulted = _DEFAULTED_RE.match(value.strip())
+            value = defaulted.group(1) if defaulted else value
+            if "$" in value:
+                value = None
+        out[key] = value
+    return out
 
 
 def _manifest_dirs(task_dir: Path, repo_root: Path | None) -> list[Path]:

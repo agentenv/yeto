@@ -493,9 +493,12 @@ def _hash_tree(digest: Any, root: Path) -> None:
             digest.update(b"\0")
 
 
-def _build_fingerprint(stem: str, builds: list[dict[str, Any]]) -> str:
-    """What decides the built images: each service's build section and its context's files."""
+def _build_fingerprint(stem: str, builds: list[dict[str, Any]], contexts: str = "") -> str:
+    """What decides the built images: each service's build section and its context's files
+    (and the named build contexts handed to the builds, when there are any)."""
     digest = hashlib.sha256(stem.encode() + b"\0")
+    if contexts:
+        digest.update(b"contexts\0" + contexts.encode() + b"\0")
     for entry in sorted(builds, key=lambda item: item["name"]):
         build = entry["build"]
         section = {key: build.get(key) for key in
@@ -537,7 +540,8 @@ def _built_images(output: str, wanted: set[str]) -> dict[str, str]:
 
 def build_services(planner: str, planner_file: Path, compose_path: Path, stem: str,
                    child_env: Mapping[str, str], *, runner: Runner | None = None,
-                   aenv: str | None = None) -> dict[str, str]:
+                   aenv: str | None = None, buildctl: str | None = None,
+                   contexts: str = "") -> dict[str, str]:
     """Build every service that declares ``build``; ``{service: published digest}``.
 
     The planner's ``--build`` mode says which services build and from what; the
@@ -545,6 +549,8 @@ def build_services(planner: str, planner_file: Path, compose_path: Path, stem: s
     names Docker Compose would use under ``aenv/<project>-<service>``), whose
     output file names each image by digest.  The project name carries the build
     fingerprint, so the published names of two different builds never collide.
+    ``buildctl`` replaces the BuildKit client ``aenv`` runs (a wrapper that adds named
+    build contexts); ``contexts`` describes what it adds, for the fingerprint.
     """
     plan, _stderr = _run_planner(planner, planner_file, compose_path, f"yeto-{stem}-build",
                                  child_env, build=True)
@@ -554,7 +560,7 @@ def build_services(planner: str, planner_file: Path, compose_path: Path, stem: s
         return {}
     builders = {entry["name"] for entry in builds}
     wanted = builders | {entry["name"] for entry in entries if entry.get("builtBy") in builders}
-    fingerprint = _build_fingerprint(stem, builds)
+    fingerprint = _build_fingerprint(stem, builds, contexts)
     with _BUILD_LOCKS_GUARD:
         lock = _BUILD_LOCKS.setdefault(fingerprint, threading.Lock())
     with lock:
@@ -563,21 +569,24 @@ def build_services(planner: str, planner_file: Path, compose_path: Path, stem: s
             return {name: cached[name] for name in wanted}
         images = _run_compose_build(planner, planner_file, compose_path,
                                     f"yeto-{stem[:40]}-{fingerprint[:12]}", child_env, wanted,
-                                    runner=runner, aenv=aenv)
+                                    runner=runner, aenv=aenv, buildctl=buildctl)
         _BUILT[fingerprint] = images
         return dict(images)
 
 
 def _run_compose_build(planner: str, planner_file: Path, compose_path: Path, project: str,
                        child_env: Mapping[str, str], wanted: set[str], *,
-                       runner: Runner | None, aenv: str | None) -> dict[str, str]:
+                       runner: Runner | None, aenv: str | None, buildctl: str | None = None) -> dict[str, str]:
     run = subprocess.run if runner is None else runner
     binary = aenv or shutil.which(AENV_NAME) or AENV_NAME
     with tempfile.TemporaryDirectory(prefix="yeto-compose-build-") as scratch:
         output = Path(scratch) / "compose.aenv.yaml"
         argv = [binary, "compose", "build", "-f", str(planner_file),
                 "--project-directory", str(compose_path.parent), "-p", project,
-                "--planner", planner, "--output", str(output), "--progress", "plain"]
+                "--planner", planner, "--output", str(output)]
+        if buildctl:
+            argv += ["--buildctl", buildctl]
+        argv += ["--progress", "plain"]
         try:
             result = run(argv, env=dict(child_env), stdin=subprocess.DEVNULL, capture_output=True,
                          text=True, timeout=BUILD_TIMEOUT_S)

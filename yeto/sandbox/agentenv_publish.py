@@ -26,6 +26,20 @@ published twice:
 * ``build:`` services: :func:`..agentenv_compose.build_services` (``aenv compose
   build``), which names the result by digest itself.
 
+A Dockerfile (of either kind) may build ``FROM`` an image the task ships itself
+(:attr:`.agentenv_types.ImageNeed.bases`: in its archive, e.g. ``FROM
+yetalabs/907:20261205``, or mapped to a registry reference by its image
+manifest).  No registry has that name, and the gateway builder cannot pull an
+``aenv/...`` image either, so the build is handed each such image as a BuildKit
+named build context under the name the Dockerfile uses -- the archive's local
+OCI layout (``oci-layout://``), or the mapped reference pinned to its digest
+(``docker-image://``) -- through the same ``--buildctl`` wrapper as an archive
+import (:func:`buildctl_contexts_wrapper`).  The staged Dockerfile is left as
+authored; the base images' digests are folded into the build's source digest.
+A build that still pulls a shipped image (a ``FROM`` behind a build argument
+with no value) is the task's fault (``B3``, with the fix), not a registry
+credential problem to retry.
+
 Imports, builds and local archive work are throttled separately (the gateway's
 ``import_parallel`` and ``build_parallel``, ``archive_parallel`` here), across
 every thread calling :meth:`Publisher.publish`.  A task's own definition faults
@@ -61,6 +75,7 @@ from .agentenv_types import (
     DOCKERFILE,
     REGISTRY,
     ArchiveSpec,
+    BaseImage,
     ImageNeed,
     Published,
     TaskDefinitionError,
@@ -380,23 +395,65 @@ IMPORT_DOCKERFILE = 'FROM {source}\nRUN ["true"]\n'
 ARCHIVE_CONTEXT = "yeto-archive"
 #: ``aenv build --buildctl`` wrapper: ``aenv`` provisions the gateway builder and runs
 #: ``<buildctl> --addr ... build ...``; for that build the wrapper lets BuildKit read
-#: the unpacked layout from this machine as the ``FROM`` image.  ``aenv`` has no flag
-#: for it (0.2.6); ``aenv-buildctl`` (BuildKit) has ``--oci-layout``.
+#: unpacked layouts from this machine as named build contexts (``FROM`` images).
+#: ``aenv`` has no flag for it (0.2.6); ``aenv-buildctl`` (BuildKit) has ``--oci-layout``.
 BUILDCTL_WRAPPER = """#!/bin/sh
 for arg in "$@"; do
   if [ "$arg" = build ]; then
-    exec {buildctl} "$@" --oci-layout {store}={layout} --opt {context}
+    exec {buildctl} "$@" {extra}
   fi
 done
 exec {buildctl} "$@"
 """
 
 
+def buildctl_contexts_wrapper(buildctl: str, layouts: Mapping[str, Path], contexts: Mapping[str, str]) -> str:
+    """:data:`BUILDCTL_WRAPPER` adding the OCI ``layouts`` (``{store: directory}``) and the
+    named build ``contexts`` (``{name: source}``, e.g. ``oci-layout://<store>@<digest>``)."""
+    extra = [arg for store, layout in layouts.items() for arg in ("--oci-layout", f"{store}={layout}")]
+    extra += [arg for name, source in contexts.items() for arg in ("--opt", f"context:{name}={source}")]
+    return BUILDCTL_WRAPPER.format(buildctl=shlex.quote(buildctl), extra=" ".join(shlex.quote(a) for a in extra))
+
+
 def buildctl_wrapper(buildctl: str, layout: Path, digest: str) -> str:
-    """:data:`BUILDCTL_WRAPPER` for the image ``digest`` of the OCI ``layout``."""
-    return BUILDCTL_WRAPPER.format(
-        buildctl=shlex.quote(buildctl), store="yeto", layout=shlex.quote(str(layout)),
-        context=shlex.quote(f"context:{ARCHIVE_CONTEXT}=oci-layout://yeto@{digest}"))
+    """The wrapper of an archive import: the image ``digest`` of the OCI ``layout`` as
+    :data:`ARCHIVE_CONTEXT`."""
+    return buildctl_contexts_wrapper(buildctl, {"yeto": layout},
+                                     {ARCHIVE_CONTEXT: f"oci-layout://yeto@{digest}"})
+
+
+def with_bases(digest: str, bases: Mapping[str, str]) -> str:
+    """A build's source digest with the digests of the shipped images it builds from."""
+    if not bases:
+        return digest
+    text = "\n".join([digest] + [f"FROM {name}@{bases[name]}" for name in sorted(bases)])
+    return "sha256:" + hashlib.sha256(text.encode()).hexdigest()
+
+
+#: What a build's failure says when it went to a registry for an image.
+_PULL_RE = re.compile(r"load metadata for|failed to resolve|pull access denied|not found|manifest unknown",
+                      re.IGNORECASE)
+
+
+def shipped_pull(message: str, needs: Sequence[ImageNeed]) -> str | None:
+    """The image the task ships that a failed build of ``needs`` tried to pull, if any."""
+    if not (_AUTH_RE.search(message) or _PULL_RE.search(message)):
+        return None
+    from .agentenv_images import familiar_name
+
+    for name in sorted({name for need in needs for name in need.shipped}):
+        for spelling in dict.fromkeys((name, familiar_name(name))):
+            if re.search(rf"(?<![\w./-]){re.escape(spelling)}(?![\w.-])", message):
+                return familiar_name(name)
+    return None
+
+
+def shipped_pull_error(message: str, image: str) -> TaskDefinitionError:
+    return TaskDefinitionError(
+        "B3", f"{message}\n-> the build pulled {image} from a registry, but that image ships with the task "
+              "(its image archive or manifest); prepare hands such a base image to the build only when the "
+              f"Dockerfile names it literally or through an ARG with a default. Fix: write `FROM {image}` "
+              "(or `ARG BASE=" + image + "` before the first FROM) so it is resolved from the archive.")
 
 
 def _aenv_ref(name: str) -> str:
@@ -527,12 +584,12 @@ class Publisher:
                     published[key] = self._publish_archive(task_id, need, workdir, restored,
                                                            expected.get(key))
                 elif need.kind == DOCKERFILE:
-                    published[key] = self._publish_dockerfile(task_id, need)
+                    published[key] = self._publish_dockerfile(task_id, need, workdir, restored)
                 if need.kind in (REGISTRY, ARCHIVE):
                     same[(need.kind, need.ref or "")] = published[key]
             builds = [need for need in needs if need.kind == BUILD]
             if builds:
-                published.update(self._publish_builds(task_dir, builds))
+                published.update(self._publish_builds(task_dir, builds, workdir, restored))
             unknown = [need for need in needs if need.kind not in (REGISTRY, ARCHIVE, DOCKERFILE, BUILD)]
             if unknown:
                 raise TaskDefinitionError(
@@ -578,11 +635,7 @@ class Publisher:
                          restored: dict[ArchiveSpec, OciArchive], expected: str | None) -> Published:
         if need.archive is None or not need.ref:
             raise TaskDefinitionError("B3", f"service {need.service}: archive source without its image")
-        with self._archives:
-            archive = restored.get(need.archive)
-            if archive is None:
-                archive = self._restore(need.archive, workdir)
-                restored[need.archive] = archive
+        archive = self._restored(need.archive, workdir, restored)
         digest = archive.digests.get(_canonical_ref(need.ref))
         if not digest:
             raise TaskDefinitionError(
@@ -596,6 +649,53 @@ class Publisher:
         if not self._known(target):
             self._import_layout(target, archive.layout, digest, workdir, need)
         return Published(aenv_ref=target, source_digest=digest, kind=ARCHIVE)
+
+    def _restored(self, spec: ArchiveSpec, workdir: Path, restored: dict[ArchiveSpec, OciArchive]) -> OciArchive:
+        with self._archives:
+            archive = restored.get(spec)
+            if archive is None:
+                archive = self._restore(spec, workdir)
+                restored[spec] = archive
+        return archive
+
+    def _base_contexts(self, bases: Sequence[BaseImage], workdir: Path,
+                       restored: dict[ArchiveSpec, OciArchive]
+                       ) -> tuple[dict[str, Path], dict[str, str], dict[str, str]]:
+        """``(layouts, contexts, digests)`` handing ``bases`` to a build: ``{store: OCI layout}``,
+        ``{name in the Dockerfile: named-context source}`` and ``{name: image digest}``."""
+        from .agentenv_images import familiar_name
+
+        layouts: dict[str, Path] = {}
+        stores: dict[Path, str] = {}
+        contexts: dict[str, str] = {}
+        digests: dict[str, str] = {}
+        for base in bases:
+            name = familiar_name(base.name)
+            if name in contexts:
+                continue
+            if base.archive is not None:
+                archive = self._restored(base.archive, workdir, restored)
+                digest = archive.digests.get(_canonical_ref(base.name))
+                if not digest:
+                    raise TaskDefinitionError(
+                        "B3", f"base image {base.name}: the archive holds "
+                              f"{', '.join(sorted(archive.digests)) or 'no image'}, not it")
+                store = stores.setdefault(Path(archive.layout), f"yeto{len(stores)}")
+                layouts[store] = Path(archive.layout)
+                contexts[name] = f"oci-layout://{store}@{digest}"
+            elif base.ref:
+                digest = self._registry_digest(base.ref)
+                contexts[name] = f"docker-image://{base.ref.partition('@')[0]}@{digest}"
+            else:
+                continue
+            digests[name] = digest
+        return layouts, contexts, digests
+
+    def _write_wrapper(self, path: Path, layouts: Mapping[str, Path], contexts: Mapping[str, str]) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(buildctl_contexts_wrapper(self._buildctl_path(), layouts, contexts), encoding="utf-8")
+        path.chmod(0o700)
+        return path
 
     def _import_layout(self, target: str, layout: Path, digest: str, workdir: Path, need: ImageNeed) -> None:
         """``target`` on the gateway from the image ``digest`` of the local OCI ``layout``."""
@@ -628,26 +728,44 @@ class Publisher:
                 f"`{self._aenv_binary}` or on PATH")
         return found
 
-    def _publish_dockerfile(self, task_id: str, need: ImageNeed) -> Published:
+    def _publish_dockerfile(self, task_id: str, need: ImageNeed, workdir: Path,
+                            restored: dict[ArchiveSpec, OciArchive]) -> Published:
         if need.context is None:
             raise TaskDefinitionError("B3", f"service {need.service}: Dockerfile source without a path")
         path = Path(need.context)
         context, dockerfile = (path.parent, path) if path.is_file() else (path, path / "Dockerfile")
         if not dockerfile.is_file():
             raise TaskDefinitionError("B3", f"service {need.service}: no Dockerfile at {dockerfile}")
-        digest = context_digest(context, dockerfile)
+        layouts, contexts, bases = self._base_contexts(need.bases, workdir, restored)
+        digest = with_bases(context_digest(context, dockerfile), bases)
         target = _aenv_ref(self._name(task_id, need.scope, need.service, digest))
         if not self._known(target):
+            wrapper = workdir / f"buildctl-{need.scope}-{need.service}.sh"
             argv = [self._aenv_binary, "build", "--image", "--name", target[len(AENV_PREFIX):],
-                    "-f", str(dockerfile), "--progress", "plain", str(context)]
-            with self._builds:
-                self._run(self._aenv, argv, env=self.aenv_env(), timeout=IMPORT_TIMEOUT_S,
-                          what=f"build {dockerfile} as {target}", item="B3")
+                    "-f", str(dockerfile)]
+            if contexts:
+                argv += ["--buildctl", str(self._write_wrapper(wrapper, layouts, contexts))]
+            argv += ["--progress", "plain", str(context)]
+            try:
+                with self._builds:
+                    self._run(self._aenv, argv, env=self.aenv_env(), timeout=IMPORT_TIMEOUT_S,
+                              what=f"build {dockerfile} as {target}", item="B3")
+            except WarmupInfraError as exc:
+                image = shipped_pull(str(exc), [need])
+                if image is not None:
+                    raise shipped_pull_error(str(exc), image) from None
+                raise
+            finally:
+                wrapper.unlink(missing_ok=True)
         return Published(aenv_ref=target, source_digest=digest, kind=DOCKERFILE)
 
-    def _publish_builds(self, task_dir: Path, needs: list[ImageNeed]) -> dict[str, Published]:
-        """``build:`` services, one ``aenv compose build`` per Compose file (it builds them all)."""
+    def _publish_builds(self, task_dir: Path, needs: list[ImageNeed], workdir: Path,
+                        restored: dict[ArchiveSpec, OciArchive]) -> dict[str, Published]:
+        """``build:`` services, one ``aenv compose build`` per Compose file (it builds them all);
+        the shipped base images of every service of the file go to each of its builds."""
         from yeto.rl.harness.harbor import agentenv_compose as compose
+
+        from .agentenv_images import familiar_name
 
         by_file: dict[Path, list[ImageNeed]] = {}
         for need in needs:
@@ -658,6 +776,13 @@ class Publisher:
         for compose_path, group in by_file.items():
             verifier = compose_path.parent.name == "tests"
             toml_dir = compose_path.parent.parent
+            layouts, contexts, bases = self._base_contexts(
+                [base for need in group for base in need.bases], workdir, restored)
+            extra: dict[str, Any] = {}
+            wrapper = workdir / f"buildctl-{compose_path.parent.name}-compose.sh"
+            if contexts:
+                extra = {"buildctl": str(self._write_wrapper(wrapper, layouts, contexts)),
+                         "contexts": "\n".join(f"{name}@{bases[name]}" for name in sorted(bases))}
             try:
                 # As plan_compose does: Harbor-only services dropped, main given its image.
                 document, changed = compose._prepare_document(
@@ -668,7 +793,7 @@ class Publisher:
                     with self._builds:
                         images = self._build_services(
                             planner, planner_file, compose_path, compose._stem(task_dir),
-                            self.aenv_env(), runner=self._aenv, aenv=self._aenv_binary)
+                            self.aenv_env(), runner=self._aenv, aenv=self._aenv_binary, **extra)
                 finally:
                     if planner_file != compose_path:
                         planner_file.unlink(missing_ok=True)
@@ -677,15 +802,21 @@ class Publisher:
             except compose.ComposeInfraError as exc:
                 text = str(exc)
                 if "`aenv compose build` failed" in text:
+                    image = shipped_pull(text, group)
+                    if image is not None:
+                        raise shipped_pull_error(text, image) from None
                     raise classify(text, "B3") from None
                 raise WarmupInfraError(text) from None
+            finally:
+                wrapper.unlink(missing_ok=True)
             for need in group:
                 image = images.get(need.service)
                 if not image:
                     raise TaskDefinitionError(
                         "B3", f"service {need.service}: `aenv compose build` published no image for it")
-                digest = (context_digest(Path(need.context)) if need.context and Path(need.context).is_dir()
-                          else image)
+                own = {name: bases[name] for name in (familiar_name(b.name) for b in need.bases) if name in bases}
+                digest = (with_bases(context_digest(Path(need.context)), own)
+                          if need.context and Path(need.context).is_dir() else image)
                 published[need_key(need.scope, need.service)] = Published(
                     aenv_ref=image, source_digest=digest, kind=BUILD)
         return published
