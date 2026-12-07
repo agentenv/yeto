@@ -31,7 +31,10 @@ def add_parser(sub: Any) -> None:
         q.add_argument("--catalog", default=None, metavar="PATH",
                        help="task catalog (yeto-task-catalog/1) for --gateway (overrides agentic.envs.catalog)")
 
-    pr = ssub.add_parser("prepare", help="pull/build images, bake the agent runtime, start sidecars (idempotent)")
+    pr = ssub.add_parser("prepare", help="pull/build images, bake the agent runtime, start sidecars (idempotent)",
+                         epilog="with --gateway: no task starts once the gateway's free disk is below its "
+                                "min_free_gb (default 50 GiB; tasks running finish); exit 3 then, the unstarted "
+                                "tasks listed as DISK_LOW and in `yeto sandbox status`")
     common(pr)
     pr.add_argument("--task", action="append", default=None, help="only this task id (repeatable)")
     pr.add_argument("--stage-dir", default=None, help="rendered per-host task directories "
@@ -272,6 +275,10 @@ def gateway_main(args: argparse.Namespace, cfg: Any) -> int:
                                                   only=args.task, catalog=catalog,
                                                   cache_root=state_root() / "catalog-cache", work_root=base / "work")
             code = 0 if report["ok"] else 1
+            if (report.get("disk") or {}).get("stopped"):
+                from .agentenv_disk import DISK_STOP_EXIT  # noqa: PLC0415
+
+                code = DISK_STOP_EXIT  # stopped on the gateway's min_free_gb: not a task failure
         elif cmd == "validate":
             timeout = (agentenv_ops.DEFAULT_VALIDATE_TASK_TIMEOUT_S if args.task_timeout_s is None
                        else float(args.task_timeout_s))
@@ -307,6 +314,17 @@ def _brief_gateway(cmd: str, report: dict[str, Any]) -> str:
                   f"unqualified {len(report['unqualified'])} infra {len(report['infra'])} of {report['total']}")]
         lines += [f"  UNQUALIFIED {r['task_id']}: {r['error']}" for r in report["unqualified"]]
         lines += [f"  INFRA {r['task_id']}: {r['error']} (retried by the next prepare)" for r in report["infra"]]
+        disk = report.get("disk") or {}
+        low = report.get("disk_low") or []
+        if disk.get("stopped"):
+            lines.insert(0, f"STOPPED ON GATEWAY DISK (exit 3): {disk.get('message')}")
+            lines.append(f"  DISK_LOW not started {len(low)}: {' '.join(low[:20])}" + (" ..." if len(low) > 20 else ""))
+        elif disk.get("unknown_warning"):
+            lines.append(f"  WARNING disk: {disk['unknown_warning']}")
+        elif disk.get("enabled") and disk.get("last"):
+            last = disk["last"]
+            lines.append(f"  disk: {last.get('free_gb', 0):.1f} GiB free on {last.get('mount') or '?'} "
+                         f"({last.get('source')}), min_free_gb {disk.get('min_free_gb'):g}")
     elif cmd == "validate":
         lines = [f"{host}/{r['task_id']}: passed={r.get('passed')} oracle={r.get('oracle')} "
                  f"nop={r.get('nop')} {r.get('reason') or ''}".rstrip() for r in report["results"]]
@@ -336,6 +354,15 @@ def _brief_gateway(cmd: str, report: dict[str, Any]) -> str:
             ids = report[name]
             if ids:
                 lines.append(f"  {name} {len(ids)}: {' '.join(ids[:20])}" + (" ..." if len(ids) > 20 else ""))
+        stop = report.get("disk_low")
+        if stop:
+            ids = stop.get("tasks") or []
+            free = stop.get("free_gb")
+            lines.append(f"  disk_low {len(ids)} (left unstarted by the last prepare: "
+                         + (f"gateway {free:.1f} GiB free < min_free_gb {stop.get('min_free_gb'):g}"
+                            if stop.get("reason") == "disk_low" and free is not None
+                            else "gateway free space unknown, disk_unknown: stop")
+                         + f"): {' '.join(ids[:20])}" + (" ..." if len(ids) > 20 else ""))
         commits = {tid: t.get("commit") for tid, t in (report.get("tasks") or {}).items() if t.get("commit")}
         if commits:
             shown = [f"{tid}@{str(c)[:12]}" for tid, c in sorted(commits.items())]

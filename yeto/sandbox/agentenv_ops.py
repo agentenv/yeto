@@ -11,6 +11,11 @@
   where it stopped. A task definition error is recorded as ``error``
   (``"[A7] ..."``, not retried); an infrastructure failure as ``infra_error``
   (retried by the next run). One task's failure never stops the others.
+  Before each task starts, the gateway's free disk is checked against its
+  ``min_free_gb`` (:mod:`.agentenv_disk`): below it no further task starts (those
+  running finish), the unstarted ones are listed as ``disk_low`` (not written per
+  task: their entries stay as they were) and the gateway's ``disk_stop`` record in
+  the manifest says why, for ``status``.
 * ``validate`` (:func:`validate_gateway`): oracle (must score 1) and nop (must
   score 0) through the ``agentenv`` provider on the staged copy, no model
   endpoint; the verdict logic is :func:`.ops.judge`, the docker hosts' own.
@@ -273,8 +278,12 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
                     load: Callable[[Path], list[CatalogEntry]] | None = None,
                     entry: Callable[[TaskWarmup], dict[str, Any]] | None = None,
                     merge: Callable[..., None] | None = None,
-                    lock: Callable[[Any, str, str], Any] | None = None) -> dict[str, Any]:
-    """Prepare the catalog's tasks on ``gateway`` (module doc). Returns the summary."""
+                    lock: Callable[[Any, str, str], Any] | None = None,
+                    disk: Callable[[Any], Any] | None = None) -> dict[str, Any]:
+    """Prepare the catalog's tasks on ``gateway`` (module doc). Returns the summary;
+    ``disk`` reads the gateway's free space (:func:`.agentenv_disk.read_gateway_disk`)."""
+    from .agentenv_disk import DiskGuard  # noqa: PLC0415
+
     entries = _catalog(cfg, catalog, load)
     if entries is None:
         raise EnvsError("no task catalog: set agentic.envs.catalog or pass --catalog")
@@ -306,7 +315,8 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
         previous = ready_mod.read_manifest(objects, cfg.ready_key)
         write_lock = threading.Lock()  # merge is read-modify-write: one task at a time
         out: dict[str, Any] = {"gateway": gateway.name, "host": host_key, "total": len(entries), "prepared": [],
-                               "skipped": [], "unqualified": [], "infra": []}
+                               "skipped": [], "unqualified": [], "infra": [], "disk_low": []}
+        guard = DiskGuard(gateway, read=disk)
 
         def one(e: CatalogEntry) -> None:
             old = _host_entry(previous, host_key, e.task_id)
@@ -317,6 +327,10 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
                     _mark(staged, e.task_id, host_key, old.get("digest"), e.commit)
                 with write_lock:
                     out["skipped"].append(e.task_id)
+                return
+            if not guard.allow(e.task_id):  # before fetch: the staged copy and the entry stay as they were
+                with write_lock:
+                    out["disk_low"].append(e.task_id)
                 return
             w = TaskWarmup(task_id=e.task_id)
             try:
@@ -361,11 +375,18 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
 
         with ThreadPoolExecutor(max_workers=max(1, int(getattr(gateway, "import_parallel", 4) or 1))) as pool:
             list(pool.map(one, entries))
-    for k in ("prepared", "skipped"):
+        if guard.enabled:
+            previous_stop = (((previous or {}).get("hosts") or {}).get(host_key) or {}).get("disk_stop")
+            record = guard.manifest_record()
+            if record is not None or previous_stop is not None:
+                held.check()
+                ready_mod.merge_host(objects, cfg.ready_key, cfg.run, host_key, {"disk_stop": record})
+    for k in ("prepared", "skipped", "disk_low"):
         out[k].sort()
     for k in ("unqualified", "infra"):
         out[k].sort(key=lambda r: r["task_id"])
-    out["ok"] = not out["unqualified"] and not out["infra"]
+    out["disk"] = guard.report()
+    out["ok"] = not out["unqualified"] and not out["infra"] and not out["disk_low"] and not guard.stopped.is_set()
     return out
 
 
@@ -699,6 +720,11 @@ def status_gateway(cfg: Any, gateway: Any, objects: Any, *,
             out["undetermined"].append(tid)
     out["counts"] = {"ready": len(out["ready"]), "unqualified": sum(len(v) for v in out["unqualified"].values()),
                      "undetermined": len(out["undetermined"]), "unprocessed": len(out["unprocessed"])}
+    stop = ((doc.get("hosts") or {}).get(host_key) or {}).get("disk_stop")
+    if isinstance(stop, Mapping):  # the last prepare stopped on the gateway's min_free_gb
+        pending = set(out["unprocessed"]) | set(out["undetermined"])
+        out["disk_low"] = {k: v for k, v in stop.items() if k != "tasks"}
+        out["disk_low"]["tasks"] = sorted(t for t in stop.get("tasks") or [] if t in pending)
     out["unqualified"] = dict(sorted(out["unqualified"].items()))
     out["warnings"] = dict(sorted(out["warnings"].items()))
     return out
