@@ -530,12 +530,9 @@ class Publisher:
             if key:
                 home = tempfile.mkdtemp(prefix="yeto-aenv-")
                 weakref.finalize(self, shutil.rmtree, home, True)
-                credentials = Path(home) / "aenv" / "credentials"
-                credentials.parent.mkdir(parents=True)
-                credentials.touch(mode=0o600)
-                credentials.write_text(
-                    f"url = {json.dumps(self.gateway.api_url)}\napi_key = {json.dumps(key)}\n",
-                    encoding="utf-8")
+                from yeto.rl.harness.harbor.agentenv_compose import write_aenv_credentials  # noqa: PLC0415
+
+                write_aenv_credentials(home, self.gateway.api_url, key)
                 env["XDG_CONFIG_HOME"] = home
             self._aenv_env = env
             return env

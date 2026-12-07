@@ -32,7 +32,7 @@ import time
 from yeto.names import name_arg
 from . import runs
 from .exact_argparse import ExactArgumentParser
-from .losses import LOSS_FUNCTIONS
+from .loss_names import LOSS_FUNCTIONS  # not .losses: that imports torch
 from .rl.engine.run_flags import CLI, add_rl_flags
 from .launch.syncer_region import default_syncer_region
 from .status_metrics import render_tape_summary

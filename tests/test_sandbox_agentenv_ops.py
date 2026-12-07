@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import threading
 import time
 from pathlib import Path
@@ -220,6 +221,40 @@ def test_a_task_definition_error_from_publish_is_unqualified(tmp_path):
     calls.publish = publish
     out = _prepare(tmp_path, objects, calls, ("t0",))
     assert out["unqualified"] == [{"task_id": "t0", "error": "[B3] no staging registry for archive images"}]
+
+
+def test_prepare_reports_each_task_and_its_time(tmp_path):
+    """12.4: each task prepared says when it starts and ends (verdict, time, [k/n] of the
+    catalog, skipped ones counted but not printed); the tasks still running are listed
+    every progress_every_s; the summary is unchanged."""
+    objects = DirObjects(tmp_path / "store")
+    _prepare(tmp_path, objects, Calls(tmp_path), ("t0",))  # t0 is skipped by the next run
+    calls = Calls(tmp_path, bad={"t2"}, infra={"t3"})
+    inner = calls.publish
+
+    def slow(tid, d, needs, w, expected_digests=None):
+        if tid == "t1":
+            time.sleep(0.3)
+        return inner(tid, d, needs, w, expected_digests)
+
+    calls.publish = slow
+    lines: list[str] = []
+    out = _prepare(tmp_path, objects, calls, ("t0", "t1", "t2", "t3"), progress=lines.append,
+                   progress_every_s=0.1)
+    assert out["skipped"] == ["t0"] and out["prepared"] == ["t1"]
+    assert not any("/t0:" in ln for ln in lines)
+    assert f"sandbox prepare {HK}/t1: started" in lines
+    (done,) = [ln for ln in lines if ln.startswith(f"sandbox prepare {HK}/t1: prepared in ")]
+    assert re.fullmatch(rf"sandbox prepare {HK}/t1: prepared in \d+ s \(1 image\) \[\d/4\]", done)
+    (bad,) = [ln for ln in lines if ln.startswith(f"sandbox prepare {HK}/t2: unqualified in ")]
+    assert "[A8] main is privileged" in bad
+    (infra,) = [ln for ln in lines if ln.startswith(f"sandbox prepare {HK}/t3: infra in ")]
+    assert infra.endswith("gateway 502")
+    # the skipped t0 is counted but not printed; tasks run in parallel, so the printed k's are
+    # three distinct values of 1..4 in whatever order the tasks finish
+    ks = [int(re.search(r"\[(\d)/4\]", ln).group(1)) for ln in lines if "/4]" in ln]
+    assert len(ks) == 3 and len(set(ks)) == 3 and set(ks) <= {1, 2, 3, 4}
+    assert any(ln.startswith(f"sandbox prepare {HK}: ") and "done; running: t1 0 min" in ln for ln in lines)
 
 
 def test_prepare_refuses_while_another_holds_the_store_lock(tmp_path):

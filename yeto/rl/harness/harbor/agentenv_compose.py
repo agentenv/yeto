@@ -28,6 +28,7 @@ builds) and runs under the plain ``python`` that drives the harness.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import json
@@ -39,7 +40,7 @@ import tempfile
 import threading
 import tomllib
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -574,6 +575,48 @@ def build_services(planner: str, planner_file: Path, compose_path: Path, stem: s
         return dict(images)
 
 
+def write_aenv_credentials(config_home: str | Path, api_url: str, api_key: str) -> Path:
+    """Write the file ``aenv`` reads its gateway URL and key from (``aenv auth``'s
+    ``$XDG_CONFIG_HOME/aenv/credentials``, TOML ``url`` / ``api_key``; aenv 0.2.6
+    ``crates/aenv/src/auth.rs``) under ``config_home``, mode 0600; returns its path."""
+    credentials = Path(config_home) / "aenv" / "credentials"
+    credentials.parent.mkdir(parents=True, exist_ok=True)
+    credentials.touch(mode=0o600)
+    credentials.write_text(f"url = {json.dumps(str(api_url))}\napi_key = {json.dumps(str(api_key))}\n",
+                           encoding="utf-8")
+    return credentials
+
+
+@contextlib.contextmanager
+def aenv_login_env(env: Mapping[str, str]) -> Iterator[dict[str, str]]:
+    """``env`` for an ``aenv`` command, pointed at the gateway the AgentENV client uses.
+
+    ``aenv`` takes its gateway only from the credentials ``aenv auth`` stored (no
+    environment variable); a fresh control machine or a sampler container has none,
+    while the trial's client has the gateway in ``AGENTENV_API_URL`` (or
+    ``E2B_API_URL``) and the key in ``AGENTENV_API_KEY`` (``E2B_API_KEY``,
+    ``AGENTENV_API_KEY_FILE``). With both, the command runs with a private
+    ``XDG_CONFIG_HOME`` holding them (as ``yeto sandbox prepare`` runs ``aenv build``),
+    removed afterwards; without them the stored login is used, as before."""
+    out = dict(env)
+    url = (out.get("AGENTENV_API_URL") or out.get("E2B_API_URL") or "").strip()
+    key = None
+    if url:
+        from .agentenv_client import AgentenvError, load_token  # noqa: PLC0415
+
+        try:
+            key = load_token(out)
+        except AgentenvError:
+            key = None
+    if not key:
+        yield out
+        return
+    with tempfile.TemporaryDirectory(prefix="yeto-aenv-") as home:
+        write_aenv_credentials(home, url, key)
+        out["XDG_CONFIG_HOME"] = home
+        yield out
+
+
 def _run_compose_build(planner: str, planner_file: Path, compose_path: Path, project: str,
                        child_env: Mapping[str, str], wanted: set[str], *,
                        runner: Runner | None, aenv: str | None, buildctl: str | None = None) -> dict[str, str]:
@@ -673,8 +716,10 @@ def plan_compose(task_dir: str | Path, *, flag: str | None, env: Mapping[str, st
         services_doc = document.get("services") if isinstance(document, dict) else None
         if isinstance(services_doc, dict) and any(
                 isinstance(body, dict) and body.get("build") for body in services_doc.values()):
-            built = build_services(planner_path, planner_file, compose_path, _stem(toml_dir),
-                                   child_env, runner=build_runner)
+            # the build talks to the trial's gateway with its key, whatever ``aenv auth`` stored
+            with aenv_login_env(child_env) as build_env:
+                built = build_services(planner_path, planner_file, compose_path, _stem(toml_dir),
+                                       build_env, runner=build_runner)
             if built:
                 _use_built_images(document, built)
                 if planner_file != compose_path:

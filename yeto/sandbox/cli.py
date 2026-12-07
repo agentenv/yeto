@@ -253,6 +253,11 @@ def _brief(cmd: str, report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _progress_line(line: str) -> None:
+    """A prepare / validate progress line: stderr, flushed (stdout keeps the summary)."""
+    print(f"[yeto sandbox] {line}", file=sys.stderr, flush=True)
+
+
 def gateway_main(args: argparse.Namespace, cfg: Any) -> int:
     """``prepare / validate / status --gateway NAME`` (:mod:`.agentenv_ops`)."""
     from pathlib import Path  # noqa: PLC0415
@@ -273,7 +278,8 @@ def gateway_main(args: argparse.Namespace, cfg: Any) -> int:
             base = state_root() / cfg.run / "agentenv" / gw.name
             report = agentenv_ops.prepare_gateway(cfg, gw, objects, stage_root=args.stage_dir or base / "stage",
                                                   only=args.task, catalog=catalog,
-                                                  cache_root=state_root() / "catalog-cache", work_root=base / "work")
+                                                  cache_root=state_root() / "catalog-cache", work_root=base / "work",
+                                                  progress=_progress_line)
             code = 0 if report["ok"] else 1
             if (report.get("disk") or {}).get("stopped"):
                 from .agentenv_disk import DISK_STOP_EXIT  # noqa: PLC0415
@@ -286,8 +292,7 @@ def gateway_main(args: argparse.Namespace, cfg: Any) -> int:
                 report = agentenv_ops.validate_gateway(cfg, gw, objects, trials_dir=args.trials_dir, only=args.task,
                                                        force=args.force, catalog=catalog,
                                                        all_manifest=args.all_manifest, task_timeout_s=timeout,
-                                                       progress=lambda line: print(f"[yeto sandbox] {line}",
-                                                                                   file=sys.stderr, flush=True))
+                                                       progress=_progress_line)
             except agentenv_ops.ValidateInterrupted as stop:
                 print(f"[yeto sandbox] validate interrupted by signal {stop.signum}; released this run's "
                       f"microVMs: {stop.released}", file=sys.stderr, flush=True)
