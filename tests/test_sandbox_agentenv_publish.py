@@ -565,3 +565,91 @@ def test_one_image_two_services_is_published_once(tmp_path):
     out = make(aenv=aenv).publish("t", tmp_path, needs, tmp_path / "w")
     assert out["tests/target"] == out["environment/target"]
     assert len([c for c in aenv.calls if c[1] == "build"]) == 1
+
+
+# -- 12.22: a gateway / backend failure of a build is infra, not the task's -----------
+
+# 12-07 (two nodes, object-storage backend): the layer upload hit ``write part timeout``,
+# the build session went to error and ``aenv build`` failed on its BuildKit tunnel with
+# tungstenite's 409. Recorded as B2 then, so the task was skipped at its commit for good.
+LOG_409 = ("Created image build 7b1f0c2e-5d1a-4f0e-9a43-0c6f0f1d2e3a\nPreparing image builder...\n"
+           "Building image...\nError: HTTP error: 409 Conflict")
+RUN_FAILED = ('#7 [2/3] RUN make\n#7 ERROR: process "/bin/sh -c make" did not complete successfully: exit code: 2\n'
+              "Error: BuildKit build failed (exit status: 1)")
+FROM_MISSING = ("ERROR: failed to solve: failed to resolve source metadata for docker.io/library/nope:1: "
+                "docker.io/library/nope:1: not found\nError: BuildKit build failed (exit status: 1)")
+
+
+@pytest.mark.parametrize("stderr", [
+    LOG_409,
+    "Error: build failed: backend error: write part timeout",
+    "Error: build failed: put object: upload part 3: write part timeout",
+    "Error: HTTP 409: build is not in a buildable state",
+    "Error: HTTP 502: bad gateway",
+    "ERROR: failed to solve: rpc error: code = Unavailable desc = error reading from server: EOF",
+    "Error: BuildKit tunnel closed",
+    "Error: build deadline exceeded",
+    "#5 ERROR: process \"/bin/sh -c pip install x\" did not complete successfully: exit code: 137",
+    "Error: something nobody has seen before",  # not known to be the task's: retried
+])
+def test_a_gateway_or_backend_build_failure_is_infra(tmp_path, stderr):
+    for need in (ImageNeed(scope="environment", service="main", kind=REGISTRY, ref="python:3.12"),):
+        aenv = Runner([(lambda a: a[1] == "build", (1, "", stderr))])
+        with pytest.raises(WarmupInfraError):
+            make(aenv=aenv).publish("t", tmp_path, [need], tmp_path / "w")
+    env_dir = tmp_path / "environment"
+    env_dir.mkdir(exist_ok=True)
+    (env_dir / "Dockerfile").write_text("FROM ubuntu:24.04\nRUN make\n")
+    dockerfile = ImageNeed(scope="environment", service="main", kind=DOCKERFILE, context=env_dir)
+    aenv = Runner([(lambda a: a[1] == "build", (1, "", stderr))])
+    with pytest.raises(WarmupInfraError):
+        make(aenv=aenv).publish("t", tmp_path, [dockerfile], tmp_path / "w")
+
+
+@pytest.mark.parametrize("stderr", [
+    RUN_FAILED,
+    FROM_MISSING,
+    "ERROR: failed to solve: dockerfile parse error on line 3: unknown instruction: RUNN",
+    'ERROR: failed to solve: failed to compute cache key: failed to calculate checksum of ref x: "/app": not found',
+    "Error: HTTP 404: image 'x' not found",
+])
+def test_a_build_the_task_itself_breaks_is_unqualified(tmp_path, stderr):
+    env_dir = tmp_path / "environment"
+    env_dir.mkdir()
+    (env_dir / "Dockerfile").write_text("FROM ubuntu:24.04\nRUN make\n")
+    need = ImageNeed(scope="environment", service="main", kind=DOCKERFILE, context=env_dir)
+    aenv = Runner([(lambda a: a[1] == "build", (1, "", stderr))])
+    with pytest.raises(TaskDefinitionError) as info:
+        make(aenv=aenv).publish("t", tmp_path, [need], tmp_path / "w")
+    assert info.value.item == "B3"
+
+
+def test_a_compose_build_that_hit_the_gateway_409_is_infra(tmp_path):
+    from yeto.rl.harness.harbor.agentenv_compose import ComposeInfraError
+
+    compose = tmp_path / "task" / "environment" / "docker-compose.yaml"
+    compose.parent.mkdir(parents=True)
+    compose.write_text("services:\n  main:\n    build: .\n")
+    need = ImageNeed(scope="environment", service="main", kind=BUILD, compose_file=compose)
+
+    def build(*a, **k):
+        raise ComposeInfraError(f"{compose}: `aenv compose build` failed (1) for services main; reproduce with "
+                                f"`aenv compose build -f {compose}`: {LOG_409}")
+
+    with pytest.raises(WarmupInfraError):
+        make(build=build).publish("t", tmp_path / "task", [need], tmp_path / "w")
+
+
+def test_build_infra_error_names_the_b2_an_earlier_yeto_recorded_for_a_gateway_failure():
+    recorded = ("[B2] import python:3.12@sha256:1 as aenv/t-environment-main:1: `aenv build --image` failed (1): "
+                + LOG_409)
+    assert pub.build_infra_error(recorded)
+    assert pub.build_infra_error("[B3] x: `aenv compose build` failed (1) for services main; ... "
+                                 "Error: build failed: backend error: write part timeout")
+    assert not pub.build_infra_error("[B3] build Dockerfile as aenv/x: `aenv build --image` failed (1): " + RUN_FAILED)
+    assert not pub.build_infra_error("[B2] image x: the registry has no such manifest (HTTP 404)")
+    assert not pub.build_infra_error("[A8] main is privileged")
+    assert not pub.build_infra_error(None)
+    shipped = pub.shipped_pull_error("build x: `aenv build --image` failed (1): pull access denied for yetalabs/907",
+                                     "yetalabs/907:1")
+    assert not pub.build_infra_error(str(shipped)), "a build pulling a shipped image stays the task's"

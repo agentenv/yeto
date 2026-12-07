@@ -267,12 +267,16 @@ def _skip_reason(old: Mapping[str, Any], commit: str, *, recheck: bool, allow_un
     not reach a verdict (``passed`` null, e.g. a healthcheck that never passes): such a
     task is checked again and ends unqualified instead of being validated again and
     again. ``unqualified``: its definition error at this commit stands (the task files
-    cannot have changed), unless ``recheck`` or, for an A12 error, ``allow_undeclared``."""
+    cannot have changed), unless ``recheck`` or, for an A12 error, ``allow_undeclared``, or
+    it is a failed build an earlier yeto recorded as ``B2``/``B3`` that is the gateway's
+    failure by today's rules (:func:`.agentenv_publish.build_infra_error`)."""
     if old.get("commit") != commit or recheck:
         return None
     error = old.get("error")
     if error:
         if allow_undeclared and item_of(error) == UNDECLARED_ARTIFACTS_ITEM:
+            return None
+        if _build_infra_error(error):  # a gateway failure an earlier yeto took as the task's
             return None
         return "unqualified"
     if not old.get("prepared") or old.get("infra_error"):
@@ -282,6 +286,12 @@ def _skip_reason(old: Mapping[str, Any], commit: str, *, recheck: bool, allow_un
             and any(earlier_a12_warning(w) for w in old.get("warnings") or [])):
         return None
     return "prepared"
+
+
+def _build_infra_error(error: Any) -> bool:
+    from .agentenv_publish import build_infra_error  # noqa: PLC0415
+
+    return build_infra_error(error)
 
 
 def earlier_a12_warning(text: Any) -> bool:
@@ -897,7 +907,7 @@ def status_gateway(cfg: Any, gateway: Any, objects: Any, *,
         v = e.get("validation") or {}
         if not e:
             out["unprocessed"].append(tid)
-        elif e.get("error"):
+        elif e.get("error") and not _build_infra_error(e["error"]):
             out["unqualified"].setdefault(item_of(e["error"]) or "other", []).append(tid)
         elif v.get("passed") is False and ready_mod.validation_current(e):
             out["unqualified"].setdefault(item_of(v.get("reason")) or "other", []).append(tid)
