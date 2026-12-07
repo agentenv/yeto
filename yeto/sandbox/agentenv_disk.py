@@ -15,9 +15,13 @@ Where the free space comes from (:func:`read_gateway_disk`):
 1. ``GET <api_url>/nodes`` with ``X-API-Key``. AgentENV 0.2.5 returns each node's
    ``metrics.disks`` (``mountPoint``, ``usedBytes``, ``totalBytes``: statvfs of the
    node's real mounts, ``src/observability/host.rs``); the disk is the mount that
-   holds ``disk_path`` (longest prefix; default ``/var/lib/aenv``), free is
-   ``totalBytes - usedBytes`` (statvfs ``f_bfree``: includes the root-reserved
-   blocks, so up to ~5 % more than ``df``'s Avail on ext4), the least over nodes.
+   holds ``disk_path`` (longest prefix; default ``/var/lib/aenv``), the least over
+   nodes. ``totalBytes - usedBytes`` is statvfs ``f_bfree``: it includes the blocks
+   ext4 reserves for root (5 % of the disk by default), which no image import can
+   use, so it reads more than ``df``'s Avail (12-07: 30 GiB read while ``df`` said
+   20 GB). Free is therefore ``totalBytes - usedBytes - totalBytes * disk_reserved_pct
+   / 100`` (gateway key, default 5; 0 for a file system without a root reserve, e.g.
+   XFS, or a disk tuned with ``tune2fs -m``), an estimate of Avail.
    With observability off the list is empty.
 2. ``disk_check_command`` when set: a shell command run on this machine whose last
    output line is the free GiB (e.g. ``ssh gw df -BG --output=avail /var/lib/aenv |
@@ -48,6 +52,9 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 GIB = float(1 << 30)
+#: ext4's default root reserve (``mke2fs -m 5``): the share of the disk the nodes API
+#: counts as free that no import can use
+DEFAULT_RESERVED_PCT = 5.0
 NODES_TIMEOUT_S = 15.0
 COMMAND_TIMEOUT_S = 60.0
 #: ``yeto sandbox prepare --gateway`` exit status when it stopped on the disk guard
@@ -70,6 +77,7 @@ class DiskReading:
     source: str = "none"  # nodes_api | command | none
     error: str | None = None
     at: float = 0.0
+    reserved_gb: float | None = None  # nodes_api: the root reserve estimate taken off (disk_reserved_pct)
 
     def describe(self) -> str:
         if self.free_gb is None:
@@ -77,7 +85,8 @@ class DiskReading:
         where = f" on {self.mount}" if self.mount else ""
         node = f" node {self.node}" if self.node else ""
         total = f" of {self.total_gb:.1f}" if self.total_gb is not None else ""
-        return f"{self.free_gb:.1f}{total} GiB free{where}{node} ({self.source})"
+        reserve = (f", less {self.reserved_gb:.1f} GiB root reserve estimate" if self.reserved_gb else "")
+        return f"{self.free_gb:.1f}{total} GiB free{where}{node} ({self.source}{reserve})"
 
 
 def _no_proxy_http(url: str, headers: Mapping[str, str], timeout: float) -> tuple[int, bytes]:
@@ -110,8 +119,9 @@ def _holds(mount: str, path: str) -> bool:
     return mount == "/" or path == mount or path.startswith(mount + "/")
 
 
-def free_from_nodes(nodes: Any, path: str) -> DiskReading:
-    """The least free space over ``nodes`` (``GET /nodes``) of the mount holding ``path``."""
+def free_from_nodes(nodes: Any, path: str, reserved_pct: float = DEFAULT_RESERVED_PCT) -> DiskReading:
+    """The least free space over ``nodes`` (``GET /nodes``) of the mount holding ``path``:
+    ``total - used`` less ``reserved_pct`` % of ``total`` (the root reserve, module doc)."""
     if not isinstance(nodes, list):
         return DiskReading(None, error="GET /nodes did not return a list")
     if not nodes:
@@ -131,8 +141,9 @@ def free_from_nodes(nodes: Any, path: str) -> DiskReading:
             return DiskReading(None, node=name, error=f"node {name}: disk {disk.get('mountPoint')} has no byte counts")
         if total <= 0:
             return DiskReading(None, node=name, error=f"node {name}: disk {disk['mountPoint']} reports 0 bytes")
-        here = DiskReading(free_gb=max(0, total - used) / GIB, total_gb=total / GIB, mount=disk["mountPoint"],
-                           node=name, source="nodes_api")
+        reserved = total * max(0.0, float(reserved_pct)) / 100.0
+        here = DiskReading(free_gb=max(0.0, total - used - reserved) / GIB, total_gb=total / GIB,
+                           mount=disk["mountPoint"], node=name, source="nodes_api", reserved_gb=reserved / GIB)
         if best is None or (here.free_gb or 0.0) < (best.free_gb or 0.0):
             best = here
     assert best is not None
@@ -156,7 +167,9 @@ def read_nodes(gateway: Any, environ: Mapping[str, str], http: Http) -> DiskRead
         nodes = json.loads(body)
     except ValueError:
         return DiskReading(None, error="GET /nodes answered no JSON")
-    return free_from_nodes(nodes, str(getattr(gateway, "disk_path", None) or "/var/lib/aenv"))
+    pct = getattr(gateway, "disk_reserved_pct", None)
+    return free_from_nodes(nodes, str(getattr(gateway, "disk_path", None) or "/var/lib/aenv"),
+                           DEFAULT_RESERVED_PCT if pct is None else float(pct))
 
 
 _NUMBER = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*(?:G|GB|GiB)?\s*$", re.IGNORECASE)

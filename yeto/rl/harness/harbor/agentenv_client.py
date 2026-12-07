@@ -32,6 +32,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -40,6 +41,14 @@ from typing import Any, Protocol
 from yeto.rl.agentic.loop_local import LoopLocal
 
 from . import breaker_settings
+
+# ``command_status`` waits at most this long for a background command (the SDK's
+# ``CommandHandle.wait`` runs in a daemon thread of its own), then answers
+# ``running=True``: no caller thread is ever held by a stream that never ends.
+COMMAND_WAIT_SLICE_S = 30.0
+# while a command runs, whether its microVM still exists is asked at most this often
+# (``Sandbox.get_info``); gone: the status call raises instead of waiting for ever
+SANDBOX_PROBE_INTERVAL_S = 120.0
 
 API_KEY_ENV = "AGENTENV_API_KEY"
 SDK_API_KEY_ENV = "E2B_API_KEY"  # the SDK's own name; accepted as a fallback
@@ -359,6 +368,9 @@ class SdkAgentenvClient:
         self._boxes: dict[str, object] = {}  # sandbox_id -> e2b.Sandbox (data plane)
         self._handles: dict[tuple[str, int], object] = {}  # (sandbox_id, pid) -> CommandHandle
         self._done: dict[tuple[str, int], CommandStatus] = {}
+        self._waiters: dict[tuple[str, int], _CommandWaiter] = {}
+        self._wait_slice_s = COMMAND_WAIT_SLICE_S
+        self._probe_interval_s = SANDBOX_PROBE_INTERVAL_S
 
     # -- connection opts ------------------------------------------------------
 
@@ -632,6 +644,8 @@ class SdkAgentenvClient:
         for key in [k for k in self._handles if k[0] == sandbox_id]:
             self._handles.pop(key, None)
             self._done.pop(key, None)
+        for key in [k for k in self._waiters if k[0] == sandbox_id]:
+            self._waiters.pop(key).disconnect()
         from e2b import Sandbox
         from e2b.exceptions import SandboxException
 
@@ -661,29 +675,65 @@ class SdkAgentenvClient:
         return pid
 
     def command_status(self, sandbox_id: str, process_id: int) -> CommandStatus:
+        """The command's status, waiting at most :data:`COMMAND_WAIT_SLICE_S` for it to end.
+
+        The SDK's ``CommandHandle.wait`` reads a bidi stream with no timeout of its own
+        (a background command must outlive any stream cap), and when the microVM is
+        deleted under it the stream may never end. So the wait runs in a daemon
+        thread (:class:`_CommandWaiter`) and this call answers ``running=True`` once
+        the slice is up: the caller (``vm_exec``) polls again, its own timeout holds,
+        and no executor thread stays blocked (nothing holds the interpreter's exit).
+        While the command runs, at most every :data:`SANDBOX_PROBE_INTERVAL_S` the
+        microVM is looked up; gone, the call raises :class:`AgentenvError`."""
         key = (sandbox_id, process_id)
         if key in self._done:
             return self._done[key]
-        handle = self._handles.get(key)
-        if handle is None:
-            raise AgentenvError(f"agentenv has no command {process_id} on {sandbox_id}")
-        from e2b import CommandExitException
+        waiter = self._waiters.get(key)
+        if waiter is None:
+            handle = self._handles.get(key)
+            if handle is None:
+                raise AgentenvError(f"agentenv has no command {process_id} on {sandbox_id}")
+            waiter = self._waiters[key] = _CommandWaiter(handle, f"agentenv-wait-{sandbox_id}-{process_id}",
+                                                         next_probe=time.monotonic() + self._probe_interval_s)
+        if waiter.finished.wait(self._wait_slice_s):
+            self._waiters.pop(key, None)
+            if waiter.error is not None:
+                raise waiter.error
+            assert waiter.status is not None
+            self._done[key] = waiter.status
+            self._handles.pop(key, None)
+            return waiter.status
+        now = time.monotonic()
+        if now >= waiter.next_probe:
+            waiter.next_probe = now + self._probe_interval_s
+            gone = self._sandbox_gone(sandbox_id)
+            if gone:
+                self._waiters.pop(key, None)
+                self._handles.pop(key, None)
+                waiter.disconnect()
+                raise AgentenvError(f"agentenv sandbox {sandbox_id} is gone while command {process_id} ran "
+                                    f"({gone}); its output stream was abandoned")
+        return CommandStatus(running=True, exit_code=None, stdout="", stderr="")
 
-        # ``wait`` blocks until the background command exits; the sandbox layer
-        # runs this in a worker thread and kills the command on cancel/timeout.
+    def _sandbox_gone(self, sandbox_id: str) -> str | None:
+        """Why the microVM ``sandbox_id`` no longer exists, or None: it does, or the
+        lookup failed for another reason (a gateway hiccup is not a deletion)."""
+        from e2b import Sandbox
+
         try:
-            result = handle.wait()
-            status = CommandStatus(running=False, exit_code=result.exit_code,
-                                   stdout=result.stdout, stderr=result.stderr)
-        except CommandExitException as exc:
-            status = CommandStatus(running=False, exit_code=exc.exit_code,
-                                   stdout=exc.stdout, stderr=exc.stderr)
-        self._done[key] = status
-        self._handles.pop(key, None)
-        return status
+            info = Sandbox.get_info(sandbox_id=sandbox_id, **self._opts())
+        except Exception as exc:  # noqa: BLE001 - judged by what it says
+            name, text = type(exc).__name__, str(exc).lower()
+            if "notfound" in name.lower() or "not found" in text or "already deleted" in text:
+                return f"{name}: the gateway does not know it"
+            return None
+        state = str(getattr(info, "state", "") or "").lower()
+        return f"state {state}" if state in ("killed", "deleted", "terminated") else None
 
     def stop_command(self, sandbox_id: str, process_id: int) -> None:
         handle = self._handles.pop((sandbox_id, process_id), None)
+        # a waiter left behind ends with the killed command (or stays parked: a daemon)
+        self._waiters.pop((sandbox_id, process_id), None)
         if handle is not None:
             handle.kill()  # cancelling the coroutine does not stop the guest process
         else:
@@ -706,6 +756,47 @@ class SdkAgentenvClient:
         name = type(exc).__name__
         cls = AgentenvQuotaError if "RateLimit" in name else AgentenvError
         return cls(f"agentenv {op} failed: {_error_text(exc)}")
+
+
+class _CommandWaiter:
+    """``handle.wait()`` of one background command in a daemon thread: a stream that
+    never ends (its microVM deleted under it) parks only this thread, and a daemon
+    thread never holds the interpreter's exit (no executor joins it)."""
+
+    def __init__(self, handle: Any, name: str, *, next_probe: float) -> None:
+        self.handle = handle
+        self.finished = threading.Event()
+        self.status: CommandStatus | None = None
+        self.error: BaseException | None = None
+        self.next_probe = next_probe
+        threading.Thread(target=self._run, name=name, daemon=True).start()
+
+    def _run(self) -> None:
+        try:
+            from e2b import CommandExitException
+        except ImportError:  # a stand-in SDK without it: any raise is an error
+            CommandExitException = ()  # type: ignore[assignment]  # noqa: N806
+        try:
+            result = self.handle.wait()
+            self.status = CommandStatus(running=False, exit_code=result.exit_code,
+                                        stdout=result.stdout, stderr=result.stderr)
+        except CommandExitException as exc:  # type: ignore[misc]
+            self.status = CommandStatus(running=False, exit_code=exc.exit_code,
+                                        stdout=exc.stdout, stderr=exc.stderr)
+        except BaseException as exc:  # noqa: BLE001 - re-raised by command_status
+            self.error = exc
+        finally:
+            self.finished.set()
+
+    def disconnect(self) -> None:
+        """Close the command's stream, best effort (the SDK's ``disconnect``; the guest
+        command is not killed by it)."""
+        close = getattr(self.handle, "disconnect", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:  # noqa: BLE001 - the daemon thread is the backstop
+                pass
 
 
 def _error_text(exc: BaseException) -> str:

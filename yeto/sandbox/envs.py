@@ -42,7 +42,9 @@ A gateway's disk only grows: AgentENV has no API to delete a published image.
 ``min_free_gb`` (default 50, GiB; 0 turns the check off) is where ``prepare``
 stops starting new tasks (:mod:`.agentenv_disk`): free space is read from the
 gateway's ``GET /nodes`` disk metrics, on the file system holding ``disk_path``
-(default ``/var/lib/aenv``, AgentENV's data directory); where the API gives none,
+(default ``/var/lib/aenv``, AgentENV's data directory) less ``disk_reserved_pct``
+(default 5, ext4's root reserve: the API's free space counts it, ``df`` Avail does
+not; 0 on a file system without one); where the API gives none,
 from ``disk_check_command`` (run on this machine, prints the free GiB) if set;
 when neither answers, ``disk_unknown`` decides: ``continue`` (default; said in
 prepare's output) or ``stop``.
@@ -141,9 +143,10 @@ class TaskEnv:
 GATEWAY_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}")
 GATEWAY_KEYS = ("name", "api_url", "api_key_env", "sandbox_url", "import_parallel", "build_parallel",
                 "validate_parallel", "staging_registry", "max_sandboxes", "min_free_gb", "disk_path",
-                "disk_check_command", "disk_unknown")
+                "disk_check_command", "disk_unknown", "disk_reserved_pct")
 DEFAULT_MIN_FREE_GB = 50.0
 DEFAULT_DISK_PATH = "/var/lib/aenv"  # AgentENV's data directory (its image cache and snapshots)
+DEFAULT_DISK_RESERVED_PCT = 5.0  # ext4's default root reserve, taken off the nodes API's free space
 DISK_UNKNOWN = ("continue", "stop")
 
 
@@ -164,6 +167,7 @@ class AgentenvGateway:
     disk_path: str = DEFAULT_DISK_PATH  # the gateway path whose file system is checked
     disk_check_command: str | None = None  # fallback when GET /nodes gives no disk: prints free GiB
     disk_unknown: str = "continue"  # free space unknown: continue (said in the output) or stop
+    disk_reserved_pct: float = DEFAULT_DISK_RESERVED_PCT  # % of the disk the nodes API counts free, root-only
 
 
 @dataclass
@@ -310,6 +314,12 @@ def _disk_fields(g: Mapping[str, Any], where: str) -> dict[str, Any]:
         if not isinstance(v, str) or not v.strip():
             raise EnvsError(f"{where}.disk_check_command must be a non-empty shell command")
         out["disk_check_command"] = v.strip()
+    if "disk_reserved_pct" in g:
+        v = g["disk_reserved_pct"]
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or not 0 <= v < 50:
+            raise EnvsError(f"{where}.disk_reserved_pct must be a percentage in [0, 50) (the file system's root "
+                            f"reserve; 0 for none), got {v!r}")
+        out["disk_reserved_pct"] = float(v)
     if "disk_unknown" in g:
         v = g["disk_unknown"]
         if v not in DISK_UNKNOWN:

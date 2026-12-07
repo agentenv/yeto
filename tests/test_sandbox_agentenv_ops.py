@@ -780,6 +780,65 @@ def test_a_task_past_its_time_limit_is_infra_and_the_others_go_on(tmp_path):
     assert got["stuck"]["reason"].startswith("infra: task_timeout")
     assert out["timed_out"] == ["stuck"]
     assert "timed out (infra, task_timeout): stuck" in sandbox_cli._brief_gateway("validate", out)
+    assert "(--task-timeout-s 0.3 s)" in got["stuck"]["reason"]
+    assert got["stuck"]["elapsed_s"] < 5 and set(got["stuck"]["trial_s"]) == {"oracle"}
+
+
+HC = "HealthcheckError: Healthcheck failed after 120 consecutive retries: test -f /workspace/.target-ready"
+
+
+def test_the_same_healthcheck_failure_in_oracle_and_nop_is_the_tasks(tmp_path):
+    """12-07 (907): the oracle and the nop trial, each a fresh microVM, failed the same
+    healthcheck. That is the task's (C1, not retried), not infra; a different or a
+    single healthcheck failure stays infra."""
+    objects = DirObjects(tmp_path)
+    for tid in ("hc", "hc_once", "hc_other"):
+        _seed(objects, tid)
+
+    def trial(task_dir, gateway, trials_dir, agent):
+        tid = task_dir.name
+        if tid == "hc" or (tid == "hc_once" and agent == "oracle"):
+            return None, HC, False
+        if tid == "hc_other":
+            return None, HC if agent == "oracle" else HC.replace(".target-ready", ".other"), False
+        return 0.0, None, False
+
+    out = ao.validate_gateway(_cfg(), _gw(), objects, trial=trial, lock=FakeLock)
+    got = {r["task_id"]: r for r in out["results"]}
+    assert got["hc"]["passed"] is False and ao.item_of(got["hc"]["reason"]) == "C1"
+    assert "failed the same healthcheck (a task problem, not retried)" in got["hc"]["reason"]
+    assert "test -f /workspace/.target-ready" in got["hc"]["reason"] and "Hint:" in got["hc"]["reason"]
+    assert got["hc_once"]["passed"] is None and got["hc_other"]["passed"] is None
+    status = ao.status_gateway(_cfg(), _gw(), objects)
+    assert status["unqualified"] == {"C1": ["hc"]}
+    assert ao.deterministic_healthcheck({"oracle": HC, "nop": "  " + HC}) == HC
+    assert ao.deterministic_healthcheck({"oracle": HC, "nop": None}) is None
+
+
+def test_validate_reports_each_task_and_its_time(tmp_path):
+    """Each task says when it starts and ends (with its time, and each trial's); the
+    tasks still running are listed every progress_every_s; the brief shows the times."""
+    objects = DirObjects(tmp_path)
+    _seed(objects, "slow")
+    _seed(objects, "quick")
+
+    def trial(task_dir, gateway, trials_dir, agent):
+        if task_dir.name == "slow":
+            time.sleep(0.3)
+        return (1.0 if agent == "oracle" else 0.0), None, False
+
+    lines: list[str] = []
+    out = ao.validate_gateway(_cfg(), _gw(validate_parallel=2), objects, trial=trial, lock=FakeLock,
+                              progress=lines.append, progress_every_s=0.2)
+    got = {r["task_id"]: r for r in out["results"]}
+    assert got["slow"]["elapsed_s"] >= 0.6 and got["slow"]["trial_s"]["oracle"] >= 0.3
+    assert set(got["quick"]["trial_s"]) == {"oracle", "nop"}
+    assert f"sandbox validate {HK}/slow: started" in lines
+    done = [ln for ln in lines if ln.startswith(f"sandbox validate {HK}/slow: passed=True in ")]
+    assert len(done) == 1 and "(oracle 0 s, nop 0 s) [2/2]" in done[0]
+    assert any(ln.startswith(f"sandbox validate {HK}: 1/2 done; running: slow ") for ln in lines)
+    brief = sandbox_cli._brief_gateway("validate", out)
+    assert f"{HK}/slow: passed=True oracle=1.0 nop=0.0 1s" in brief or f"{HK}/slow: passed=True oracle=1.0 nop=0.0 0s" in brief
 
 
 def test_validate_labels_its_microvms_and_releases_them_on_sigterm(tmp_path):

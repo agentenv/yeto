@@ -285,7 +285,9 @@ def gateway_main(args: argparse.Namespace, cfg: Any) -> int:
             try:
                 report = agentenv_ops.validate_gateway(cfg, gw, objects, trials_dir=args.trials_dir, only=args.task,
                                                        force=args.force, catalog=catalog,
-                                                       all_manifest=args.all_manifest, task_timeout_s=timeout)
+                                                       all_manifest=args.all_manifest, task_timeout_s=timeout,
+                                                       progress=lambda line: print(f"[yeto sandbox] {line}",
+                                                                                   file=sys.stderr, flush=True))
             except agentenv_ops.ValidateInterrupted as stop:
                 print(f"[yeto sandbox] validate interrupted by signal {stop.signum}; released this run's "
                       f"microVMs: {stop.released}", file=sys.stderr, flush=True)
@@ -327,7 +329,8 @@ def _brief_gateway(cmd: str, report: dict[str, Any]) -> str:
                          f"({last.get('source')}), min_free_gb {disk.get('min_free_gb'):g}")
     elif cmd == "validate":
         lines = [f"{host}/{r['task_id']}: passed={r.get('passed')} oracle={r.get('oracle')} "
-                 f"nop={r.get('nop')} {r.get('reason') or ''}".rstrip() for r in report["results"]]
+                 f"nop={r.get('nop')}" + (f" {r['elapsed_s']:.0f}s" if r.get("elapsed_s") is not None else "")
+                 + f" {r.get('reason') or ''}".rstrip() for r in report["results"]]
         cached = report.get("skipped_cached") or []
         lines += [f"{host}/{c['task_id']}: skipped (verdict current; --force checks again) passed={c['passed']}"
                   + ("" if c["passed"] is True else f" [{c.get('item') or 'other'}] {c.get('reason') or ''}".rstrip())

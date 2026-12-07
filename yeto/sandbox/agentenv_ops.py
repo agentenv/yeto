@@ -449,6 +449,10 @@ def agentenv_trial(task_dir: str | Path, gateway: Any, trials_dir: str | Path, a
 # then is left (its microVM deleted by the owner release) and the task recorded as infra
 DEFAULT_VALIDATE_TASK_TIMEOUT_S = 1800.0
 TASK_TIMEOUT_REASON = "task_timeout"
+#: while validate runs, the tasks still running (and for how long) are reported this often
+VALIDATE_PROGRESS_EVERY_S = 300.0
+#: the exception Harbor raises when a task's ``[environment.healthcheck]`` never passed
+HEALTHCHECK_ERROR = "HealthcheckError"
 VALIDATE_SHARD_PREFIX = "validate-"  # the owner shard of validate's microVMs: validate-<gateway>
 
 
@@ -491,7 +495,19 @@ def release_validate_sandboxes(gateway: Any, run: str, shard: str, inc: str) -> 
         return None
 
 
-def _bounded(call: Callable[[], Any], timeout_s: float, agent: str) -> Any:
+def deterministic_healthcheck(errors: Mapping[str, str | None]) -> str | None:
+    """The healthcheck failure the oracle and the nop trial of one task both hit, the
+    same way (``HealthcheckError`` with the same message), or None. Each trial is a
+    fresh microVM from the same images: a healthcheck that fails identically twice is
+    the task's (its check waits for something its services never provide), not the
+    infrastructure's."""
+    seen = [" ".join(str(errors.get(agent) or "").split()) for agent in ("oracle", "nop")]
+    if all(e.startswith(f"{HEALTHCHECK_ERROR}:") for e in seen) and seen[0] == seen[1]:
+        return seen[0]
+    return None
+
+
+def _bounded(call: Callable[[], Any], timeout_s: float, agent: str, limit_s: float = 0.0) -> Any:
     """``call()`` (one trial) in a daemon thread, at most ``timeout_s``; past it the
     trial is left running (its microVM goes with the owner release) and the result is
     an infra failure with reason :data:`TASK_TIMEOUT_REASON`."""
@@ -508,7 +524,7 @@ def _bounded(call: Callable[[], Any], timeout_s: float, agent: str) -> Any:
     worker.join(max(0.0, timeout_s))
     if worker.is_alive():
         return (None, f"{TASK_TIMEOUT_REASON}: the {agent} trial was still running when validate's per-task "
-                      f"limit ran out (--task-timeout-s)", False)
+                      f"limit ran out (--task-timeout-s {limit_s:g} s)", False)
     if "error" in box:
         raise box["error"]
     return box["value"]
@@ -522,7 +538,8 @@ def validate_gateway(cfg: Any, gateway: Any, objects: Any, *, trials_dir: str | 
                      load: Callable[[Path], list[CatalogEntry]] | None = None, all_manifest: bool = False,
                      task_timeout_s: float = DEFAULT_VALIDATE_TASK_TIMEOUT_S,
                      release: Callable[[str, str, str], Any] | None = None,
-                     handle_signals: bool = True) -> dict[str, Any]:
+                     handle_signals: bool = True, progress: Callable[[str], None] | None = None,
+                     progress_every_s: float = VALIDATE_PROGRESS_EVERY_S) -> dict[str, Any]:
     """Oracle / nop of every task prepared on ``gateway`` and not validated at its current
     digest and commit (all prepared tasks with ``force``); each verdict is written back as
     it lands. A task skipped because its verdict is current keeps that verdict: it is
@@ -537,7 +554,12 @@ def validate_gateway(cfg: Any, gateway: Any, objects: Any, *, trials_dir: str | 
 
     Each task gets ``task_timeout_s`` for its trials together: past it the task is
     infra (``passed`` None, reason ``infra: task_timeout: ...``, ``timed_out``) and the
-    rest go on. Every microVM carries this run's owner labels (:func:`validate_owner`);
+    rest go on. A task whose oracle and nop trials both fail the same healthcheck
+    (:func:`deterministic_healthcheck`) is unqualified (``[C1]``), not infra: running it
+    again would only fail again. Each result carries ``elapsed_s`` (the task) and
+    ``trial_s`` (each trial); ``progress`` (default: the log) gets a line as each task
+    starts and ends and, every ``progress_every_s``, the tasks still running.
+    Every microVM carries this run's owner labels (:func:`validate_owner`);
     the run releases them when it ends, and on SIGTERM / SIGINT (``handle_signals``, main
     thread only) releases them at once and raises :class:`ValidateInterrupted`."""
     from yeto.rl.harness.harbor import agentenv_labels as labels  # noqa: PLC0415
@@ -591,26 +613,53 @@ def validate_gateway(cfg: Any, gateway: Any, objects: Any, *, trials_dir: str | 
         results: list[dict[str, Any]] = []
 
         stopped = threading.Event()  # set on SIGTERM / SIGINT: no trial starts after it
+        say = progress or (lambda line: logger.info("%s", line))
+        running: dict[str, float] = {}  # task -> monotonic start, for the progress lines
+        done_n = [0]
 
         def one(job: tuple[str, dict[str, Any]]) -> None:
             tid, e = job
             staged = Path(str(e["staged"]))
-            deadline = time.monotonic() + float(task_timeout_s)
-            timed_out = []
+            started = time.monotonic()
+            deadline = started + float(task_timeout_s)
+            timed_out: list[str] = []
+            errors: dict[str, str | None] = {}
+            trial_s: dict[str, float] = {}
 
             def run_agent(agent: str) -> Any:
                 if stopped.is_set():  # interrupted between this task's trials: no new microVM
                     raise _Stopped(tid)
-                got = _bounded(lambda: trial(staged, gateway, Path(trials_dir), agent),
-                               deadline - time.monotonic(), agent)
-                if isinstance(got, tuple) and len(got) > 1 and str(got[1] or "").startswith(TASK_TIMEOUT_REASON):
-                    timed_out.append(agent)
+                t0 = time.monotonic()
+                if timed_out:  # the oracle used the task's whole limit: no nop microVM is started
+                    return None, f"{TASK_TIMEOUT_REASON}: no time left for the {agent} trial", False
+                try:
+                    got = _bounded(lambda: trial(staged, gateway, Path(trials_dir), agent),
+                                   deadline - t0, agent, float(task_timeout_s))
+                finally:
+                    trial_s[agent] = round(time.monotonic() - t0, 1)
+                if isinstance(got, tuple) and len(got) > 1:
+                    errors[agent] = got[1]
+                    if str(got[1] or "").startswith(TASK_TIMEOUT_REASON):
+                        timed_out.append(agent)
                 return got
 
+            with write_lock:
+                running[tid] = started
+            say(f"sandbox validate {host_key}/{tid}: started")
             try:
                 res = judge(run_agent, items=True)
             except _Stopped:
+                with write_lock:
+                    running.pop(tid, None)
                 return
+            check = deterministic_healthcheck(errors) if res.get("passed") is None else None
+            if check is not None:
+                res.update(passed=False, reason=(
+                    f"[C1] the oracle and the nop trial failed the same healthcheck (a task problem, not "
+                    f"retried): {check}. Hint: the task's [environment.healthcheck] waits for something its "
+                    f"services never provide (e.g. a route or file the probe expects); fix the task")[:1000])
+            res["elapsed_s"] = round(time.monotonic() - started, 1)
+            res["trial_s"] = dict(trial_s)
             if timed_out:
                 res["timed_out"] = True
                 logger.warning("sandbox validate %s/%s: the %s trial ran past --task-timeout-s %g s; recorded as "
@@ -622,6 +671,21 @@ def validate_gateway(cfg: Any, gateway: Any, objects: Any, *, trials_dir: str | 
                 held.check()
                 merge(objects, cfg.ready_key, cfg.run, host_key, tid, {"validation": res})
                 results.append({"task_id": tid, "host": host_key, **res})
+                running.pop(tid, None)
+                done_n[0] += 1
+                n = done_n[0]
+            say(f"sandbox validate {host_key}/{tid}: passed={res.get('passed')} in {res['elapsed_s']:.0f} s "
+                f"(oracle {trial_s.get('oracle', 0):.0f} s, nop {trial_s.get('nop', 0):.0f} s) [{n}/{len(jobs)}]"
+                + ("" if res.get("passed") else f" {res.get('reason') or ''}"[:300]))
+
+        def report_running() -> None:
+            with write_lock:
+                now, rows = time.monotonic(), sorted(running.items(), key=lambda kv: kv[1])
+                n = done_n[0]
+            if rows:
+                say(f"sandbox validate {host_key}: {n}/{len(jobs)} done; running: "
+                    + ", ".join(f"{t} {(now - t0) / 60:.0f} min" for t, t0 in rows[:10])
+                    + (" ..." if len(rows) > 10 else ""))
 
         previous_env = {k: os.environ.get(k) for k in owner_env}
         handlers: dict[int, Any] = {}
@@ -637,12 +701,16 @@ def validate_gateway(cfg: Any, gateway: Any, objects: Any, *, trials_dir: str | 
         pool = ThreadPoolExecutor(max_workers=max(1, int(getattr(gateway, "validate_parallel", 4) or 1)))
         try:
             futures = [pool.submit(one, job) for job in jobs]
+            next_report = time.monotonic() + progress_every_s
             for future in futures:
                 while True:
                     try:
                         future.result(timeout=0.5)  # short waits: a signal is handled between them
                         break
                     except FuturesTimeout:
+                        if time.monotonic() >= next_report:
+                            next_report = time.monotonic() + progress_every_s
+                            report_running()
                         continue
         except ValidateInterrupted as stop:
             stopped.set()
