@@ -382,6 +382,9 @@ class Reducer:
         self.operator_stops: list[dict] = []  # our own stop of the run (sources.operator_stops_near)
         self._run_meta_cache: tuple | None = None
         self.label: str | None = None  # display label when compared (7.6)
+        # ``--label``: the page's run name when neither --run, the store path nor the tapes name one
+        self.name_fallback: str | None = None
+        self.sampler_only = False  # ``--sampler-only``: no trainer by design (alerts.trainer_missing)
         self.compare: list["Reducer"] = []  #
         self.sft = sft_mod.SftState()  # ms-swift SFT islands + syncer side streams (sft.py)
         self._source_island: dict[str, str] = {}  # tape path -> the island its records name
@@ -2121,7 +2124,10 @@ class Reducer:
             global_status = {"level": "ok", "text": "all healthy"}
         run, inferred = self.run_name()
         return {
-            "run": run, "run_inferred": inferred, "operator_stop": stop, "run_kind": self.run_kind(),
+            "run": run, "run_inferred": inferred,
+            # the name is the page's --label: not a run the CLI knows (no `yeto status <run>`)
+            "run_from_label": bool(run) and not self.run and not inferred and run == self.name_fallback,
+            "operator_stop": stop, "run_kind": self.run_kind(),
             "run_end": ended,
             "mode": "live" if live else "offline", "now": now,
             "data_ts": self.max_ts, "first_ts": self.min_ts, "global_status": global_status,
@@ -2151,10 +2157,13 @@ class Reducer:
         return self._run_meta_cache
 
     def run_name(self) -> tuple[str | None, bool]:
-        """(name, inferred): ``--run`` wins; otherwise inferred from the tapes (8.3)."""
+        """(name, inferred): ``--run`` wins; otherwise inferred from the tapes (8.3); else
+        the ``--label`` of the page (``name_fallback``, not inferred)."""
         if self.run:
             return self.run, False
         name = self._run_meta()[1]
+        if name is None and self.name_fallback:
+            return self.name_fallback, False
         return name, name is not None
 
     def run_kind(self) -> str:

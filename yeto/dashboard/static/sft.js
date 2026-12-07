@@ -554,6 +554,9 @@ function rlm(V){
   var trs=cs.filter(function(c){return c.role!=="sampler"&&c.role!=="unrecognized"}),sps=cs.filter(function(c){return c.role==="sampler"});
   var unk=cs.filter(function(c){return c.role==="unrecognized"}),act=cs.filter(function(c){return c.role!=="unrecognized"});
   var RR=function(c){return ((X[c.id]||{}).rounds||[]).filter(function(r){return fin(r.ts)})},SR=function(c){return ((S[c.id]||{}).rounds||[]).filter(function(r){return fin(r.ts)})};
+  // a sampler's group writes [time, groups, policy version]: an agentic sampler's written groups
+  // (async_rl writes_series; its last group can land after its last round), else its rounds
+  var GW=function(c){var w=(S[c.id]||{}).writes;return w?w:SR(c).map(function(r){return [r.ts,r.groups,r.policy_version]})};
   var tsum=function(key){var v=0,n=0;Object.keys(TR).forEach(function(i){if(fin(TR[i][key])){v+=TR[i][key];n++}});return n?v:null};
   var ssum=function(key){var v=0,n=0;Object.keys(S).forEach(function(i){if(fin(S[i][key])){v+=S[i][key];n++}});return n?v:null};
   // zero-variance groups the trainer saw: rl_local_round.zero_variance_group_ratio × the round's trained groups
@@ -725,7 +728,7 @@ function rlm(V){
     {name:zvs.length?(FLT&&!sb("zero_variance_dropped").length?"zero-variance groups (samplers, kept: zero advantage)":"zero-variance groups (samplers, dropped)"):"zero-variance groups (trainer, zero advantage)",color:PAL[5],pts:zvs.length?zvs:zvt},
     {name:"truncated samples",color:PAL[1],pts:sb("truncated"),empty:sz("truncated")},{name:"infra-dropped groups",color:PAL[8],pts:sb("dropped_groups"),empty:sz("dropped_groups")}],yfmt:function(v){return +v.toFixed(1)+""},yaxis:true,yint:true});
   foldEmpty(g,"rFleetNone");balanceGrid("rFleet",340,4);
-  rlCost(V,cs,trs,sps,RR,SR,t0,t1,tp);
+  rlCost(V,cs,trs,sps,RR,SR,GW,t0,t1,tp);
 }
 /* a fleet of async islands: the syncer's total steps (syncer_config.total_steps on its tape) give the finish;
    the tapes carry no FLOP or parameter counts, so there is no MFU card rather than an "n/a" one */
@@ -752,7 +755,7 @@ function fleetCost(V,ck){
     var sub=String(x[2]).replace(/ · completed rounds only n\/a/,""),miss=/\bn\/a\b/.test(String(x[1])+" "+sub);
     // any other count the tapes lack is a dash, and the card says so
     return [x[0],String(x[1]).replace(NA,"—"),sub.replace(NA,"—")+(miss?" · —: not on the tapes":""),x[3]]})}
-function rlCost(V,cs,trs,sps,RR,SR,t0,t1,tp){
+function rlCost(V,cs,trs,sps,RR,SR,GW,t0,t1,tp){
   $("rCostH").textContent="Cost / efficiency over "+overLabel();
   var X=V.islands||{};
   var waitS=function(c,a,b){return sum(((X[c.id]||{}).rounds||[]).filter(function(r){return r.phases&&r.phases.R&&inR(r.phases.R[1],a,b)}).map(function(r){return r.dur.R}))};
@@ -760,7 +763,7 @@ function rlCost(V,cs,trs,sps,RR,SR,t0,t1,tp){
   function agg(a,b){var o={groups:0,tok:0,billT:0,billS:0,effT:0,effS:0,wait:0,wall:0,cur:0};
     cs.forEach(function(c){var bh=rlBilled(V,c),span=bh.src==="events"?null:[((X[c.id]||{}).ready_ts)||(X[c.id]||{}).first_ts,(X[c.id]||{}).last_ts];
       var ov=span?(fin(span[0])&&fin(span[1])?Math.max(0,Math.min(b,span[1])-Math.max(a,span[0])):0):spanOverlap(bh.spans||[],a,b),cards=c.cards;
-      if(c.role==="sampler"){o.billS+=ov*cards;SR(c).forEach(function(r){if(inR(r.ts,a,b)){o.effS+=(r.generate_s||0)*cards;o.groups+=r.groups||0}})}
+      if(c.role==="sampler"){o.billS+=ov*cards;SR(c).forEach(function(r){if(inR(r.ts,a,b))o.effS+=(r.generate_s||0)*cards});GW(c).forEach(function(p){if(inR(p[0],a,b))o.groups+=p[1]||0})}
       else{o.billT+=ov*cards;RR(c).forEach(function(r){if(inR(r.ts,a,b)){o.effT+=(r.step_s||0)*cards;o.tok+=r.tokens||0;o.wall+=r.round_s||0}});o.wait+=waitS(c,a,b);
         var w=CW[c.id];if(w)o.cur+=spanOverlap([[w.since,NOW]],a,b)}}); // the round in progress, still waiting
     o.bill=o.billT+o.billS;o.eff=o.effT+o.effS;o.util=o.bill?o.eff/o.bill:null;o.tpc=o.billT?o.tok/o.billT:null;o.wsDone=o.wall?o.wait/o.wall:null;o.ws=o.wall+o.cur?(o.wait+o.cur)/(o.wall+o.cur):null;return o}
@@ -782,7 +785,7 @@ function rlCost(V,cs,trs,sps,RR,SR,t0,t1,tp){
   $("rCostK").innerHTML=ck.map(function(x){return '<div class="kc"><div class="kt">'+esc(x[0])+'</div><div class="kv">'+esc(x[1])+'</div><div class="ks">'+esc(x[2])+'</div>'+x[3]+'</div>'}).join("");
   $("rCost").innerHTML=card("rcG","Groups per hour","stacked by sampler")+card("rcCh","Card-hours per hour","billed card time vs effective (train step / generate)")+
     card("rcW","Trainer waiting per hour","rollout-phase seconds (waiting on the buffer) per trainer; yellow: the round still waiting now")+card("rcPv","Groups by policy version","per hour, stacked by the version the sampler generated with (no task labels on the tapes)");
-  chart("rcG",{kind:"bars",bucket:3600,series:sps.map(function(c){return {name:c.label,color:c.color,pts:SR(c).map(function(r){return [r.ts,r.groups]})}}),yfmt:k});
+  chart("rcG",{kind:"bars",bucket:3600,series:sps.map(function(c){return {name:c.label,color:c.color,pts:GW(c).map(function(p){return [p[0],p[1]]})}}),yfmt:k});
   var HB=RANGE_H<=1?600:3600,hrs=[];for(var h=Math.floor(t0/HB)*HB;h<t1;h+=HB)hrs.push(h);
   var bill=hrs.map(function(h){var a=agg(h,h+HB);return [[h+HB/2,a.bill/3600],[h+HB/2,a.eff/3600]]});
   chart("rcCh",{series:[{name:"Card-hours",color:PAL[0],pts:bill.map(function(x){return x[0]}).filter(function(p){return p[1]>0})},{name:"Effective",color:PAL[2],pts:bill.map(function(x){return x[1]}).filter(function(p,i){return bill[i][0][1]>0})}],yfmt:function(v){return k(v,2)}});
@@ -790,7 +793,7 @@ function rlCost(V,cs,trs,sps,RR,SR,t0,t1,tp){
   var cwPts=function(c){var w=CW[c.id],o=[];if(!w)return o;for(var h=Math.floor(w.since/3600)*3600;h<NOW;h+=3600){var v=spanOverlap([[w.since,NOW]],h,h+3600);if(v>0)o.push([Math.min(NOW,Math.max(w.since,h+1)),v])}return o};
   chart("rcW",{kind:"bars",bucket:3600,series:trs.map(function(c){return {name:c.label,color:c.color,pts:((X[c.id]||{}).rounds||[]).filter(function(r){return r.phases&&r.phases.R}).map(function(r){return [r.phases.R[1],r.dur.R]})}})
     .concat(trs.filter(function(c){return CW[c.id]}).map(function(c){return {name:c.label+" current round (in progress)",color:"#eab308",pts:cwPts(c)}})),yfmt:dur});
-  var pv={};sps.forEach(function(c){SR(c).forEach(function(r){var v=r.policy_version==null?"?":"v"+r.policy_version;(pv[v]=pv[v]||[]).push([r.ts,r.groups])})});
+  var pv={};sps.forEach(function(c){GW(c).forEach(function(p){var v=p[2]==null?"?":"v"+p[2];(pv[v]=pv[v]||[]).push([p[0],p[1]])})});
   chart("rcPv",{kind:"bars",bucket:3600,series:Object.keys(pv).sort(function(a,b){return (parseInt(a.slice(1),10)||-1)-(parseInt(b.slice(1),10)||-1)}).map(function(v,i){return {name:v,color:PAL[i%PAL.length],pts:pv[v]}}),yfmt:k});
   foldEmpty([["rcG","Groups per hour","stacked by sampler"],["rcCh","Card-hours per hour",""],["rcW","Trainer waiting per hour",""],["rcPv","Groups by policy version",""]],"rCostNone");balanceGrid("rCost",340,4);
 }
