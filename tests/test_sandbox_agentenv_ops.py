@@ -250,7 +250,10 @@ def test_prepare_reports_each_task_and_its_time(tmp_path):
     assert "[A8] main is privileged" in bad
     (infra,) = [ln for ln in lines if ln.startswith(f"sandbox prepare {HK}/t3: infra in ")]
     assert infra.endswith("gateway 502")
-    assert sorted(re.search(r"\[(\d)/4\]", ln).group(1) for ln in lines if "/4]" in ln) == ["2", "3", "4"]
+    # the skipped t0 is counted but not printed; tasks run in parallel, so the printed k's are
+    # three distinct values of 1..4 in whatever order the tasks finish
+    ks = [int(re.search(r"\[(\d)/4\]", ln).group(1)) for ln in lines if "/4]" in ln]
+    assert len(ks) == 3 and len(set(ks)) == 3 and set(ks) <= {1, 2, 3, 4}
     assert any(ln.startswith(f"sandbox prepare {HK}: ") and "done; running: t1 0 min" in ln for ln in lines)
 
 
