@@ -21,7 +21,7 @@
       "agentenv_gateways": [{"name": "g1", "api_url": "https://gw.example:8443",
                              "api_key_env": "AGENTENV_API_KEY", "sandbox_url": null,
                              "import_parallel": 4, "build_parallel": 2, "validate_parallel": 4,
-                             "max_sandboxes": 256}],
+                             "max_sandboxes": 256, "min_free_gb": 50}],
       "catalog": "./catalog.yaml"        # yeto-task-catalog/1 (see yeto.sandbox.catalog)
     }
 
@@ -37,6 +37,15 @@ A gateway's ``max_sandboxes`` caps the microVMs each sampler on it holds at once
 :mod:`.gate`). Unlike a docker host's it is not counted across samplers: two
 samplers on a gateway with ``max_sandboxes: 8`` may hold 16 together, so give each
 sampler its share of what the gateway holds.
+
+A gateway's disk only grows: AgentENV has no API to delete a published image.
+``min_free_gb`` (default 50, GiB; 0 turns the check off) is where ``prepare``
+stops starting new tasks (:mod:`.agentenv_disk`): free space is read from the
+gateway's ``GET /nodes`` disk metrics, on the file system holding ``disk_path``
+(default ``/var/lib/aenv``, AgentENV's data directory); where the API gives none,
+from ``disk_check_command`` (run on this machine, prints the free GiB) if set;
+when neither answers, ``disk_unknown`` decides: ``continue`` (default; said in
+prepare's output) or ``stop``.
 
 Several hosts: with ``agentic.setup.sandbox.docker_host`` set to ``"envs"`` each
 sampler drives one host of ``hosts``, picked by its shard index (:func:`assign_host`:
@@ -62,6 +71,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import tomllib
@@ -130,7 +140,11 @@ class TaskEnv:
 
 GATEWAY_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}")
 GATEWAY_KEYS = ("name", "api_url", "api_key_env", "sandbox_url", "import_parallel", "build_parallel",
-                "validate_parallel", "staging_registry", "max_sandboxes")
+                "validate_parallel", "staging_registry", "max_sandboxes", "min_free_gb", "disk_path",
+                "disk_check_command", "disk_unknown")
+DEFAULT_MIN_FREE_GB = 50.0
+DEFAULT_DISK_PATH = "/var/lib/aenv"  # AgentENV's data directory (its image cache and snapshots)
+DISK_UNKNOWN = ("continue", "stop")
 
 
 @dataclass(frozen=True)
@@ -146,6 +160,10 @@ class AgentenvGateway:
     validate_parallel: int = 4
     staging_registry: str | None = None  # no longer used: archives are imported from this machine
     max_sandboxes: int | None = None  # microVMs of each sampler at once (per sampler, not shared; see gate)
+    min_free_gb: float = DEFAULT_MIN_FREE_GB  # prepare starts no new task below this (GiB); 0: no check
+    disk_path: str = DEFAULT_DISK_PATH  # the gateway path whose file system is checked
+    disk_check_command: str | None = None  # fallback when GET /nodes gives no disk: prints free GiB
+    disk_unknown: str = "continue"  # free space unknown: continue (said in the output) or stop
 
 
 @dataclass
@@ -273,6 +291,33 @@ def _positive_int(value: Any, what: str) -> int:
     return value
 
 
+def _disk_fields(g: Mapping[str, Any], where: str) -> dict[str, Any]:
+    """A gateway entry's disk guard keys (module doc), checked."""
+    out: dict[str, Any] = {}
+    if "min_free_gb" in g:
+        v = g["min_free_gb"]
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+            raise EnvsError(f"{where}.min_free_gb must be a number of GiB >= 0 (0 turns the disk check off), "
+                            f"got {v!r}")
+        out["min_free_gb"] = float(v)
+    if "disk_path" in g:
+        v = g["disk_path"]
+        if not isinstance(v, str) or not v.strip().startswith("/"):
+            raise EnvsError(f"{where}.disk_path must be an absolute path on the gateway, got {v!r}")
+        out["disk_path"] = v.strip()
+    if g.get("disk_check_command") is not None:
+        v = g["disk_check_command"]
+        if not isinstance(v, str) or not v.strip():
+            raise EnvsError(f"{where}.disk_check_command must be a non-empty shell command")
+        out["disk_check_command"] = v.strip()
+    if "disk_unknown" in g:
+        v = g["disk_unknown"]
+        if v not in DISK_UNKNOWN:
+            raise EnvsError(f"{where}.disk_unknown must be one of {list(DISK_UNKNOWN)}, got {v!r}")
+        out["disk_unknown"] = v
+    return out
+
+
 def _gateways(items: Any) -> list[AgentenvGateway]:
     if items is None:
         return []
@@ -302,7 +347,8 @@ def _gateways(items: Any) -> list[AgentenvGateway]:
         out.append(AgentenvGateway(
             name=name, api_url=g["api_url"].strip(), api_key_env=g.get("api_key_env") or "AGENTENV_API_KEY",
             sandbox_url=g.get("sandbox_url"), staging_registry=g.get("staging_registry"),
-            max_sandboxes=None if cap is None else _positive_int(cap, f"{where}.max_sandboxes"), **ints))
+            max_sandboxes=None if cap is None else _positive_int(cap, f"{where}.max_sandboxes"), **ints,
+            **_disk_fields(g, where)))
     names = [g.name for g in out]
     dup = sorted({n for n in names if names.count(n) > 1})
     if dup:

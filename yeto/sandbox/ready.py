@@ -126,6 +126,10 @@ class ReadyView:
 #     "aenv_images": {"<scope>/<service>": "aenv/..."},
 #     "digest": "<16 hex>" | null,          # of every source_digest: a change voids "validation"
 #     "warnings": ["[A12] ..."]
+#
+# and its host facts ``hosts["agentenv:<name>"]`` carry ``disk_stop``: null, or what the
+# last prepare that stopped on the gateway's ``min_free_gb`` left unstarted and why
+# (``agentenv_disk.DiskGuard.manifest_record``; cleared by a prepare that did not stop).
 
 
 def sources_digest(sources: Mapping[str, Mapping[str, Any]]) -> str | None:
@@ -178,6 +182,17 @@ def merge_task(objects: Any, key: str, run: str, host_key: str, task_id: str,
             name in update and entry.get(name) != update[name] for name in ("digest", "commit")):
         update["validation"] = None
     entry.update(update)
+    doc["updated"] = time.time()
+    objects.write(key, json.dumps(doc, sort_keys=True, indent=1).encode())
+    return doc
+
+
+def merge_host(objects: Any, key: str, run: str, host_key: str, fields: Mapping[str, Any]) -> dict[str, Any]:
+    """Merge ``fields`` into the manifest's host facts of ``host_key`` (field-wise) and
+    write it; a gateway keeps its ``disk_stop`` there (:mod:`.agentenv_disk`)."""
+    doc = read_manifest(objects, key) or empty(run)
+    doc["run"] = run
+    doc.setdefault("hosts", {}).setdefault(host_key, {}).update(fields)
     doc["updated"] = time.time()
     objects.write(key, json.dumps(doc, sort_keys=True, indent=1).encode())
     return doc
