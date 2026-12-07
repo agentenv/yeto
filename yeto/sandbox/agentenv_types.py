@@ -73,6 +73,18 @@ class ArchiveSpec:
 
 
 @dataclass(frozen=True)
+class BaseImage:
+    """An image a Dockerfile builds ``FROM`` (or copies ``--from``) that the task ships
+    itself: inside one of its image archives, or mapped to a registry reference by an
+    image manifest. A registry has it under that name only by accident, so the build is
+    handed it as a named build context instead of pulling it."""
+
+    name: str  # the reference as the build resolves it (build arguments expanded)
+    archive: ArchiveSpec | None = None
+    ref: str | None = None  # the registry reference an image manifest maps ``name`` to
+
+
+@dataclass(frozen=True)
 class ImageNeed:
     """One image a task runs. ``service`` is the compose service (``main`` for task.toml's
     image); ``scope`` is ``environment`` or ``tests`` (the separate verifier's project)."""
@@ -84,6 +96,10 @@ class ImageNeed:
     context: Path | None = None  # Dockerfile or build context directory
     archive: ArchiveSpec | None = None
     compose_file: Path | None = None  # None: task.toml's [environment].docker_image
+    # ``build`` / ``dockerfile`` sources: the shipped images the Dockerfile builds from, and
+    # the canonical name of every image the task ships (to name a base the build missed).
+    bases: tuple[BaseImage, ...] = ()
+    shipped: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
