@@ -7,8 +7,10 @@ publishes, ``C*`` what ``validate`` runs): see :mod:`.agentenv_standard`.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 #: Source kinds of a service image.
 REGISTRY, ARCHIVE, DOCKERFILE, BUILD = "registry", "archive", "dockerfile", "build"
@@ -26,6 +28,14 @@ REPO_ENVIRONMENT = ".repo-environment"
 #: Written into a staged copy by ``prepare``: the gateway and the image digest the copy
 #: runs, so a sampler dispenses a task only when its copy matches the manifest.
 STAGED_MARKER = ".yeto-warmup.json"
+
+#: Key, in the staged marker (``{aenv_ref: config}``) and in a gateway's manifest entry
+#: (``{"<scope>/<service>": config}``), of what ``prepare`` learned of each image's OCI
+#: config: ``{"entrypoint": [...] | None, "user": "...", "workdir": "..."}``, a field
+#: present only when it is known (:mod:`.agentenv_image_config`). The AgentENV
+#: single-image provider reads ``entrypoint`` from the marker to start the image's
+#: ENTRYPOINT as Docker does (``agentenv_env.AgentenvEnvironment``).
+IMAGE_CONFIGS_KEY = "image_configs"
 
 
 def gateway_host_key(name: str) -> str:
@@ -109,6 +119,8 @@ class Published:
     aenv_ref: str  # aenv/... or sha256:...
     source_digest: str  # what the name was derived from (registry/image/context digest)
     kind: str
+    # What is known of the image's OCI config (see IMAGE_CONFIGS_KEY); None: nothing.
+    config: Mapping[str, Any] | None = field(default=None, compare=False)
 
 
 @dataclass

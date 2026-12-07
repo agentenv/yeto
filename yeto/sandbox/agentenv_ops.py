@@ -52,6 +52,7 @@ from typing import Any
 
 from . import ready as ready_mod
 from .agentenv_types import (
+    IMAGE_CONFIGS_KEY,
     STAGED_MARKER,
     CatalogEntry,
     Finding,
@@ -298,11 +299,16 @@ def _raise_blocking(findings: Iterable[Finding]) -> None:
         raise TaskDefinitionError(bad.item, bad.message + (f" (fix: {bad.fix})" if bad.fix else ""))
 
 
-def _mark(staged: Path, task_id: str, host_key: str, digest: Any, commit: Any = None) -> None:
+def _mark(staged: Path, task_id: str, host_key: str, digest: Any, commit: Any = None,
+          image_configs: Mapping[str, Any] | None = None) -> None:
     """The staged copy's marker: the images it runs and the task commit it holds
-    (:data:`.agentenv_types.STAGED_MARKER`; the sampler's gate compares both)."""
-    (staged / STAGED_MARKER).write_text(json.dumps({"task_id": task_id, "host": host_key, "digest": digest,
-                                                    "commit": commit}, sort_keys=True))
+    (:data:`.agentenv_types.STAGED_MARKER`; the sampler's gate compares both), and what
+    is known of each image's config by its ``aenv/...`` name
+    (:data:`.agentenv_types.IMAGE_CONFIGS_KEY`; the provider starts an ENTRYPOINT from it)."""
+    marker: dict[str, Any] = {"task_id": task_id, "host": host_key, "digest": digest, "commit": commit}
+    if image_configs:
+        marker[IMAGE_CONFIGS_KEY] = dict(image_configs)
+    (staged / STAGED_MARKER).write_text(json.dumps(marker, sort_keys=True))
 
 
 def _marker_commit_missing(staged: Path) -> bool:
@@ -397,7 +403,8 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
             if skip == "prepared":
                 staged = Path(str(old.get("staged") or stage / e.task_id))
                 if staged.is_dir() and _marker_commit_missing(staged):  # staged before markers (or commits)
-                    _mark(staged, e.task_id, host_key, old.get("digest"), e.commit)
+                    _mark(staged, e.task_id, host_key, old.get("digest"), e.commit,
+                          ready_mod.marker_image_configs(old))
                 with write_lock:
                     out["skipped"].append(e.task_id)
                     ended(e.task_id)  # counted, not printed: a rerun of a prepared catalog stays quiet
@@ -441,10 +448,15 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
             fields["staged"] = str(w.staged) if w.staged is not None else None
             if old.get("digest") != fields.get("digest") or old.get("commit") != e.commit:
                 fields["validation"] = None  # new images, or new task files on the same images: check again
+            elif ready_mod.image_entrypoints(old) != ready_mod.image_entrypoints(fields):
+                # The same images, but another ENTRYPOINT is started (an entry an earlier
+                # yeto prepared records none): what runs changed, so check again.
+                fields["validation"] = None
             if w.error or w.infra_error:
                 logger.warning("sandbox prepare %s/%s: %s", host_key, e.task_id, w.error or w.infra_error)
             if w.ok and w.staged is not None:
-                _mark(w.staged, e.task_id, host_key, fields.get("digest"), e.commit)
+                _mark(w.staged, e.task_id, host_key, fields.get("digest"), e.commit,
+                      ready_mod.marker_image_configs(fields))
             with write_lock:
                 held.check()
                 merge(objects, cfg.ready_key, cfg.run, host_key, e.task_id, fields)
