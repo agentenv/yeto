@@ -105,3 +105,84 @@ With `agentic.envs` in the sampler spec and `prompts.dispense.backend: "store"`,
 
 The sampler's host is `YETO_SANDBOX_HOST` (a host name), else the host whose `docker_host` equals
 `HARBOR_ENV_KWARGS.docker_host` or `DOCKER_HOST`, else the only host.
+
+## AgentENV gateways with several worker nodes
+
+`yeto sandbox prepare --gateway NAME` publishes each task image on an AgentENV gateway
+(`aenv build --image`), and trials (validate, rollouts) cold-start microVMs from it. One AgentENV
+scheduler / gateway can drive several worker nodes. Then **every worker node must use the same
+snapshot repository**: the scheduler (`round_robin` / `random`) places a create without looking
+where an image is, and an image published on one node is written to that node's repository only
+(AgentENV docs `docs/src/deployment/static-multi-node.md` and
+`docs/src/concepts/sandboxes/starting.md`, v0.2.5). Without a shared repository, measured on two
+nodes (12-07):
+
+- a create that lands on the other node is refused `HTTP 400: image tag '<name:tag>' was not found`
+  (by tag) or `HTTP 400: published OverlayBD image 'sha256:...' was not found` (by digest); about
+  half of the validate and rollout trials fail this way, and turning on `[p2p]` does not help;
+- `aenv build` itself can fail now and then, when the scheduler sends its two steps (create the
+  build record, run the build) to different nodes.
+
+With one shared repository (an S3-compatible bucket, e.g. `rclone serve s3` on one host) four
+microVMs of the same image started on the two nodes, two each.
+
+Set it on **every** worker node (the same values on each), in the node's AgentENV config:
+
+```toml
+# an S3-compatible object store all nodes reach (AgentENV v0.2.5 keys,
+# docs/src/configuration/reference.md)
+[snapshot]
+repository_backend = "oss"
+
+[backend.oss]
+endpoint = "http://s3.example.internal:9000"    # the same bucket and prefix on every node
+bucket = "aenv-repo"
+prefix = "repo/"
+region = "us-east-1"                              # required, also for a non-AWS store
+addressing_style = "path"                         # e.g. MinIO / rclone serve s3
+access_key_id = "..."                             # or credential_process = "..."
+access_key_secret = "..."
+cache_max_size_gb = 10                            # node-local cache of the repository
+```
+
+```toml
+# or a file system every node mounts at the same path (NFS, CephFS, ...)
+[snapshot]
+repository_backend = "posix_fs"
+
+[backend.posix_fs]
+snapshot_store = "/mnt/shared/aenv-snapshot-store"
+```
+
+Restart the nodes after the change. Images published before it stay in the old node-local
+repository: run `prepare --gateway NAME --recheck` so every task is published again into the shared
+one, then `yeto sandbox doctor` to confirm.
+
+Published images are only ever added: AgentENV has no API that deletes one, so the shared
+repository only grows (about 2.2-2.4 GiB per prepared task measured). Give it its own capacity,
+apart from the nodes' local disks, and size it for every task you will prepare. The gateway disk
+guard (`min_free_gb`, the least free space over the nodes from `GET /nodes`) does not see an
+object store's or a shared file system's capacity.
+
+How yeto reports and checks it:
+
+- A create refused as image not found by a gateway whose `GET /nodes` lists more than one node
+  raises `AgentenvImageNotOnNode`; its message names the missing shared repository and the
+  settings above. It is an infrastructure failure: validate records the task as infra (checked
+  again by the next validate, listed apart from task problems in `yeto sandbox problems`), and a
+  sampler retries the trial. With one node the refusal reads as before (the image was never
+  published: `aenv build --image`).
+- `yeto sandbox doctor --envs spec.json --gateway NAME [--store <run store> | --image aenv/<name>:<tag>]
+  [--per-node 2] [--timeout-s 300]` reads `GET /nodes`; with more than one node it starts
+  `per-node` x nodes microVMs of one published image at once (an image the readiness manifest
+  records for the gateway, a single-image task first, unless `--image` names one), holds them until
+  all answered, and deletes them. Each carries owner labels (`yeto_shard=doctor-<gateway>`) and a
+  10-minute TTL, and a labelled sweep runs at the end, so nothing is left behind. Exit 0: passed
+  (or a single node); 4: a create failed (the message says what to configure); 2: node count
+  unknown or no image to start.
+- `validate --gateway` runs the same check first when the gateway has more than one node and an
+  image is already published there, and stops with exit 4 when it fails, before any task runs
+  (`--no-doctor` skips it). `prepare --gateway` runs it too but only warns and goes on: prepare
+  is also how images get into a repository the nodes share from now on. With one node, or
+  `GET /nodes` not answering, both start as before. A sampler start logs a warning when the
+  gateway has more than one node.

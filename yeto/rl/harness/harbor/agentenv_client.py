@@ -94,6 +94,10 @@ DEFAULT_REQUEST_TIMEOUT_S = 120.0  # cold creates take tens of seconds
 # AgentENV REST allows a fork fan-out of 1-100; the SDK caps it at 20.  Take
 # the stricter bound.  TODO(verify on hardware): the real per-call limit.
 MAX_FORK_COUNT = 20
+# ``GET /nodes`` (the worker count a missing-image refusal is read against): its timeout
+# and how long one answer is kept
+NODES_TIMEOUT_S = 10.0
+NODES_CACHE_S = 60.0
 # AgentENV ``/sandboxes-cold`` accepts at most this many ``attachedDrives``.
 MAX_EXTRA_DRIVES = 24
 
@@ -158,6 +162,33 @@ def text_names_missing_image(text: str, image: str) -> bool:
     return re.search(pattern, text) is not None
 
 
+# AgentENV's refusal of a create whose image the node that took it has not got, whichever
+# image it names (src/image/resolver.rs): by tag ``image tag '<name:tag>' was not found``,
+# by digest ``published OverlayBD image 'sha256:...' was not found``.
+_ANY_MISSING_IMAGE_RE = re.compile(r"\bimage (?:tag )?\S+ was not found", re.IGNORECASE)
+# Where AgentENV documents the shared repository of a multi-node deployment (v0.2.5).
+SHARED_REPOSITORY_DOCS = ("AgentENV docs/src/deployment/static-multi-node.md and "
+                          "docs/src/concepts/sandboxes/starting.md")
+SHARED_REPOSITORY_FIX = (
+    "every AgentENV worker node behind one scheduler must use the same snapshot repository: on each node "
+    "set [snapshot] repository_backend = \"oss\" with [backend.oss] pointing at the same S3-compatible bucket, "
+    "or repository_backend = \"posix_fs\" with [backend.posix_fs] snapshot_store on a file system all nodes "
+    f"mount ({SHARED_REPOSITORY_DOCS}); without it an image published on one node is not found on the "
+    "others and the scheduler places creates without looking where images are. "
+    "`yeto sandbox doctor --gateway NAME` checks it")
+
+
+def text_names_any_missing_image(text: str) -> bool:
+    """Whether ``text`` is AgentENV saying some image was not found (by tag or by digest)."""
+    return _ANY_MISSING_IMAGE_RE.search(text or "") is not None
+
+
+def multi_node_missing_image_hint(nodes: int) -> str:
+    """The hint of a create refused for a missing image by a gateway with ``nodes`` (> 1) workers."""
+    return (f" (the gateway has {nodes} worker nodes and the node that took this create has not got the image; "
+            f"if `yeto sandbox prepare` published it, {SHARED_REPOSITORY_FIX})")
+
+
 def cold_start_hint(status: int, text: str, body: dict[str, object]) -> str:
     """What to change after a refused cold start, unless the refusal is about the key
     or the quota: build a missing image, or the disk size the create asked for and the
@@ -216,6 +247,15 @@ class AgentenvUnreachable(AgentenvError):
     front of it (:func:`unreachable_error`). It says nothing about the task or the
     trial, and Harbor records its class name, so a sampler tells it apart by name
     (``agentic_round.gateway_unreachable``) even after the policy ran."""
+
+
+class AgentenvImageNotOnNode(AgentenvError):
+    """A create refused because its image was not found (:func:`text_names_any_missing_image`)
+    by a gateway with more than one worker node: the nodes do not share one snapshot
+    repository (:data:`SHARED_REPOSITORY_FIX`), so the image is on some nodes and not on the
+    one the scheduler picked. An infrastructure failure, never the task's: another create
+    may land on a node that has the image. A single-node gateway raises :class:`AgentenvError`
+    for the same text (the image was never published there)."""
 
 
 # a proxy in front of the gateway answering that the gateway is down (a 500 is the gateway answering)
@@ -444,6 +484,7 @@ class SdkAgentenvClient:
         self._waiters: dict[tuple[str, int], _CommandWaiter] = {}
         self._wait_slice_s = COMMAND_WAIT_SLICE_S
         self._probe_interval_s = SANDBOX_PROBE_INTERVAL_S
+        self._nodes_seen: tuple[float, int | None] | None = None  # (monotonic, node_count())
 
     # -- connection opts ------------------------------------------------------
 
@@ -576,6 +617,10 @@ class SdkAgentenvClient:
             secrets = [*(env.values() if isinstance(env, dict) else ()), self._api_key]
             text = mask_secrets(_body_text(exc.response), secrets)
             hint = cold_start_hint(status, text, body) if path == "/sandboxes-cold" else ""
+            if 400 <= status < 500 and status not in (401, 402, 403, 429) and text_names_any_missing_image(text):
+                nodes = self.node_count()
+                if nodes is not None and nodes > 1:
+                    cls, hint = AgentenvImageNotOnNode, multi_node_missing_image_hint(nodes)
             said = gateway_message(text)
             raise cls(f"agentenv {op} failed: HTTP {status}" + (f": {said}" if said else "") + hint,
                       status=status, gateway_text=text) from None
@@ -593,6 +638,29 @@ class SdkAgentenvClient:
                                     f"(gateway ignored secure; set {INSECURE_ENV}=1 to allow)")
             self._tokens[sandbox_id] = token
         return sandbox_id
+
+    def node_count(self) -> int | None:
+        """How many worker nodes the gateway lists (``GET /nodes`` with the key), kept for
+        :data:`NODES_CACHE_S`; None when the gateway does not say (no URL, a failed call, an
+        answer that is not a list). Only asked when a create was refused for a missing image."""
+        import httpx
+
+        now = time.monotonic()
+        cached = getattr(self, "_nodes_seen", None)
+        if cached is not None and now - cached[0] < NODES_CACHE_S:
+            return cached[1]
+        count: int | None = None
+        base = self._api_url
+        if base:
+            try:
+                resp = httpx.get(f"{base.rstrip('/')}/nodes", headers={"X-API-Key": self._api_key},
+                                 timeout=min(NODES_TIMEOUT_S, self._request_timeout_s), trust_env=False)
+                data = resp.json() if resp.status_code == 200 else None
+                count = len(data) if isinstance(data, list) else None
+            except Exception:  # noqa: BLE001 - unknown: the refusal keeps its single-node reading
+                count = None
+        self._nodes_seen = (now, count)
+        return count
 
     def list_sandboxes(self, metadata: dict[str, str]) -> list:
         """The live sandboxes of this API key (every listed state: running and paused)

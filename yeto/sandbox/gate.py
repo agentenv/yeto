@@ -401,6 +401,8 @@ class SandboxGate:
         for attempt in range(GATEWAY_PROBE_ATTEMPTS):
             try:
                 probe()
+                if self.gateway_probe is None:
+                    self._warn_multi_node()
                 return
             except Exception as exc:  # noqa: BLE001 - re-raised with the fix
                 error = exc
@@ -410,6 +412,21 @@ class SandboxGate:
             f"AgentENV gateway {self.gateway.name}: the control plane at {url or '(probe)'} does not answer "
             f"this sampler ({type(error).__name__}: {str(error)[:200]}); check AGENTENV_API_URL and "
             "AGENTENV_API_KEY here, or wait for the gateway before starting the sampler") from error
+
+    def _warn_multi_node(self) -> None:
+        """A warning (never a failure) at sampler start when the gateway lists more than one
+        worker node: they must share one snapshot repository, or creates landing on a node
+        without the image fail (``AgentenvImageNotOnNode``); ``yeto sandbox doctor`` checks it."""
+        try:
+            from yeto.rl.harness.harbor.agentenv_client import process_client  # noqa: PLC0415
+
+            nodes = process_client().node_count()
+        except Exception:  # noqa: BLE001 - a hint only
+            return
+        if nodes is not None and nodes > 1:
+            logger.warning("AgentENV gateway %s has %d worker nodes: they must share one snapshot repository "
+                           "or creates on a node without the image fail; `yeto sandbox doctor --gateway %s` "
+                           "checks it", self.gateway.name, nodes, self.gateway.name)
 
     def check_room(self) -> None:
         """Raise :class:`EnvsError` when a cap on this sampler's sandboxes is below the

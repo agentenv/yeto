@@ -150,23 +150,34 @@ def free_from_nodes(nodes: Any, path: str, reserved_pct: float = DEFAULT_RESERVE
     return best
 
 
-def read_nodes(gateway: Any, environ: Mapping[str, str], http: Http) -> DiskReading:
+def fetch_nodes(gateway: Any, environ: Mapping[str, str], http: Http) -> tuple[list[Any] | None, str | None]:
+    """``GET <api_url>/nodes`` of ``gateway`` with its key: ``(nodes, None)``, or ``(None, why)``
+    when there is no key, the call fails or the answer is not a JSON list."""
     key_env = str(getattr(gateway, "api_key_env", None) or "AGENTENV_API_KEY")
     key = environ.get(key_env) or _stored_key(str(gateway.api_url), environ)
     if not key:
-        return DiskReading(None, error=f"no gateway key ({key_env} unset, no aenv login for {gateway.api_url})")
+        return None, f"no gateway key ({key_env} unset, no aenv login for {gateway.api_url})"
     try:
         status, body = http(f"{str(gateway.api_url).rstrip('/')}/nodes", {"X-API-Key": key,
                                                                             "Accept": "application/json"},
                             NODES_TIMEOUT_S)
     except Exception as exc:  # noqa: BLE001 - any transport failure: unknown
-        return DiskReading(None, error=f"GET /nodes failed: {type(exc).__name__}: {str(exc)[:200]}")
+        return None, f"GET /nodes failed: {type(exc).__name__}: {str(exc)[:200]}"
     if status != 200:
-        return DiskReading(None, error=f"GET /nodes answered HTTP {status}")
+        return None, f"GET /nodes answered HTTP {status}"
     try:
         nodes = json.loads(body)
     except ValueError:
-        return DiskReading(None, error="GET /nodes answered no JSON")
+        return None, "GET /nodes answered no JSON"
+    if not isinstance(nodes, list):
+        return None, "GET /nodes did not return a list"
+    return nodes, None
+
+
+def read_nodes(gateway: Any, environ: Mapping[str, str], http: Http) -> DiskReading:
+    nodes, error = fetch_nodes(gateway, environ, http)
+    if nodes is None:
+        return DiskReading(None, error=error)
     pct = getattr(gateway, "disk_reserved_pct", None)
     return free_from_nodes(nodes, str(getattr(gateway, "disk_path", None) or "/var/lib/aenv"),
                            DEFAULT_RESERVED_PCT if pct is None else float(pct))

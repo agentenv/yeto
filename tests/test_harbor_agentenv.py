@@ -757,6 +757,9 @@ def test_refused_create_carries_the_gateway_text(record_client, monkeypatch):
             'for env FLAG=flag{s3cr3t-value} key secret-key-1"}')
     client = _RefusingClient(400, text)
     monkeypatch.setattr(httpx, "post", client.post)
+    # one worker node: the refusal reads as an image never published (AgentenvImageNotOnNode otherwise)
+    monkeypatch.setattr(httpx, "get", lambda url, **kw: httpx.Response(200, json=[{"id": "n1"}],
+                                                                        request=httpx.Request("GET", url)))
     with pytest.raises(AgentenvError) as err:
         client.create(template="aenv/aenv-compose:145c3cdcf7574251", ttl_seconds=60, metadata=None,
                       env={"FLAG": "flag{s3cr3t-value}"}, idempotency_key="i", drives=[DRIVE])
@@ -764,6 +767,7 @@ def test_refused_create_carries_the_gateway_text(record_client, monkeypatch):
     assert message.startswith("agentenv cold start failed: HTTP 400: image tag 'aenv-compose:")
     assert "was not found" in message and "aenv build --image" in message
     assert "s3cr3t" not in message and "secret-key-1" not in message
+    assert type(err.value) is AgentenvError
     assert err.value.status == 400 and err.value.missing_image("aenv/aenv-compose:145c3cdcf7574251")
     assert not err.value.missing_image("aenv/aenv-compose:0000000000000000")
 
