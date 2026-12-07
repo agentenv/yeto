@@ -11,6 +11,12 @@
   where it stopped. A task definition error is recorded as ``error``
   (``"[A7] ..."``, not retried); an infrastructure failure as ``infra_error``
   (retried by the next run). One task's failure never stops the others.
+  A task recorded unqualified at its catalog commit is skipped by the next run
+  (``skipped_unqualified``: nothing is fetched again) until the catalog moves it
+  to another commit, or ``recheck`` asks. A separate verifier that reads agent
+  files ``[[artifacts]]`` does not declare (A12) is an error like any other:
+  nothing of the task is published (``allow_undeclared_artifacts`` takes it as a
+  warning, for debugging a task).
   Before each task starts, the gateway's free disk is checked against its
   ``min_free_gb`` (:mod:`.agentenv_disk`): below it no further task starts (those
   running finish), the unstarted ones are listed as ``disk_low`` (not written per
@@ -242,6 +248,46 @@ def image_digests(task_dir: Path) -> dict[str, str]:
     return out
 
 
+UNDECLARED_ARTIFACTS_ITEM = "A12"
+ALLOWED_NOTE = " (allowed by --allow-undeclared-artifacts)"
+
+
+def _relax_artifacts(findings: Iterable[Finding]) -> list[Finding]:
+    """A12 errors as warnings (``prepare --allow-undeclared-artifacts``)."""
+    return [Finding(f.item, "warning", f.message + ALLOWED_NOTE, f.fix)
+            if f.item == UNDECLARED_ARTIFACTS_ITEM and f.level == "error" else f for f in findings]
+
+
+def _skip_reason(old: Mapping[str, Any], commit: str, *, recheck: bool, allow_undeclared: bool) -> str | None:
+    """Why ``prepare`` leaves a task alone at catalog ``commit`` (None: it is prepared again).
+
+    ``prepared``: published without error at this commit -- unless an A12 warning an
+    earlier yeto recorded (it took A12 as one) would now stop it and its validate could
+    not reach a verdict (``passed`` null, e.g. a healthcheck that never passes): such a
+    task is checked again and ends unqualified instead of being validated again and
+    again. ``unqualified``: its definition error at this commit stands (the task files
+    cannot have changed), unless ``recheck`` or, for an A12 error, ``allow_undeclared``."""
+    if old.get("commit") != commit or recheck:
+        return None
+    error = old.get("error")
+    if error:
+        if allow_undeclared and item_of(error) == UNDECLARED_ARTIFACTS_ITEM:
+            return None
+        return "unqualified"
+    if not old.get("prepared") or old.get("infra_error"):
+        return None
+    verdict = old.get("validation")
+    if (not allow_undeclared and isinstance(verdict, Mapping) and verdict.get("passed") is None
+            and any(earlier_a12_warning(w) for w in old.get("warnings") or [])):
+        return None
+    return "prepared"
+
+
+def earlier_a12_warning(text: Any) -> bool:
+    """A recorded A12 warning that an earlier yeto wrote (not one ``--allow-undeclared-artifacts`` let pass)."""
+    return item_of(text) == UNDECLARED_ARTIFACTS_ITEM and ALLOWED_NOTE not in str(text)
+
+
 def _blocking(findings: Iterable[Finding]) -> Finding | None:
     return next((f for f in findings if f.level == "error"), None)
 
@@ -280,8 +326,13 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
                     merge: Callable[..., None] | None = None,
                     lock: Callable[[Any, str, str], Any] | None = None,
                     disk: Callable[[Any], Any] | None = None, progress: Callable[[str], None] | None = None,
-                    progress_every_s: float | None = None) -> dict[str, Any]:
+                    progress_every_s: float | None = None, recheck: bool = False,
+                    allow_undeclared_artifacts: bool = False) -> dict[str, Any]:
     """Prepare the catalog's tasks on ``gateway`` (module doc). Returns the summary;
+    ``skipped_unqualified`` lists the tasks left alone because they are recorded
+    unqualified at their catalog commit (``task_id``, ``item``, ``error``; also counted in
+    ``skipped``); ``recheck`` fetches and checks them again (a newer yeto may judge
+    them otherwise). ``allow_undeclared_artifacts`` takes A12 as a warning;
     ``disk`` reads the gateway's free space (:func:`.agentenv_disk.read_gateway_disk`).
     ``progress`` (default: the log) gets a line as each task starts and ends (its time,
     ``[k/n]`` of the catalog's tasks, skipped ones counted) and, every ``progress_every_s``
@@ -319,7 +370,8 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
         previous = ready_mod.read_manifest(objects, cfg.ready_key)
         write_lock = threading.Lock()  # merge is read-modify-write: one task at a time
         out: dict[str, Any] = {"gateway": gateway.name, "host": host_key, "total": len(entries), "prepared": [],
-                               "skipped": [], "unqualified": [], "infra": [], "disk_low": []}
+                               "skipped": [], "skipped_unqualified": [], "unqualified": [], "infra": [],
+                               "disk_low": []}
         guard = DiskGuard(gateway, read=disk)
         say = progress or (lambda line: logger.info("%s", line))
         running: dict[str, float] = {}  # task -> monotonic start, for the progress lines
@@ -334,8 +386,15 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
 
         def one(e: CatalogEntry) -> None:
             old = _host_entry(previous, host_key, e.task_id)
-            if (old.get("prepared") and not old.get("error") and not old.get("infra_error")
-                    and old.get("commit") == e.commit):
+            skip = _skip_reason(old, e.commit, recheck=recheck, allow_undeclared=allow_undeclared_artifacts)
+            if skip == "unqualified":  # the same task files: the same verdict; nothing fetched or published
+                with write_lock:
+                    out["skipped"].append(e.task_id)
+                    out["skipped_unqualified"].append({"task_id": e.task_id, "item": item_of(old["error"]),
+                                                       "error": old["error"]})
+                    ended(e.task_id)
+                return
+            if skip == "prepared":
                 staged = Path(str(old.get("staged") or stage / e.task_id))
                 if staged.is_dir() and _marker_commit_missing(staged):  # staged before markers (or commits)
                     _mark(staged, e.task_id, host_key, old.get("digest"), e.commit)
@@ -357,6 +416,8 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
             try:
                 w.staged = Path(fetch(e, stage, cache_root=cache))
                 w.findings = list(check(w.staged))
+                if allow_undeclared_artifacts:
+                    w.findings = _relax_artifacts(w.findings)
                 _raise_blocking(w.findings)  # an unqualified task goes no further: nothing is built or published
                 w.needs, found = discover(w.staged)
                 # discovery re-notices what the check already warned about (e.g. a stray compose file)
@@ -429,7 +490,7 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
                 ready_mod.merge_host(objects, cfg.ready_key, cfg.run, host_key, {"disk_stop": record})
     for k in ("prepared", "skipped", "disk_low"):
         out[k].sort()
-    for k in ("unqualified", "infra"):
+    for k in ("unqualified", "infra", "skipped_unqualified"):
         out[k].sort(key=lambda r: r["task_id"])
     out["disk"] = guard.report()
     out["ok"] = not out["unqualified"] and not out["infra"] and not out["disk_low"] and not guard.stopped.is_set()

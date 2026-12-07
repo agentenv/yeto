@@ -441,12 +441,44 @@ def test_a11_unknown_target_name(tmp_path: Path) -> None:
 READS_RUN_SH = "#!/bin/sh\n[ -s /workspace/run.sh ] && sh /workspace/run.sh\ncat /flag > /tmp/x\n"
 
 
-def test_a12_undeclared_artifact_warns(tmp_path: Path) -> None:
+def test_a12_undeclared_artifact_of_a_separate_verifier_is_an_error(tmp_path: Path) -> None:
     task = make_task(tmp_path, toml='artifacts = ["/flag"]\n' + separate_toml(),
                      files={"tests/test.sh": READS_RUN_SH})
     findings = st.check_task(task)
-    assert [(f.item, f.level) for f in findings] == [("A12", st.WARNING)]
-    assert "/workspace/run.sh" in findings[0].message and st.blocking(findings) is None
+    assert [(f.item, f.level) for f in findings] == [("A12", st.ERROR)]
+    assert st.blocking(findings) is findings[0]
+    assert "/workspace/run.sh" in findings[0].message and 'environment_mode = "separate"' in findings[0].message
+    assert '[[artifacts]] source = "/workspace/run.sh" destination = "run.sh"' in findings[0].fix
+    assert st.undeclared_paths(findings[0].message) == ["/workspace/run.sh"]
+
+
+def test_a12_lists_every_undeclared_path_once_globs_included(tmp_path: Path) -> None:
+    script = ("#!/bin/sh\n[ -s /workspace/run.sh ] && sh /workspace/run.sh\n"
+              "for f in /workspace/stage_*.txt; do cat \"$f\"; done\ncat /workspace/run.sh /flag\n")
+    task = make_task(tmp_path, toml='artifacts = ["/flag"]\n' + separate_toml(), files={"tests/test.sh": script})
+    [finding] = st.check_task(task)
+    assert finding.item == "A12" and finding.level == st.ERROR
+    assert st.undeclared_paths(finding.message) == ["/workspace/run.sh", "/workspace/stage_*.txt"]
+
+
+def test_a12_a_declared_file_matching_the_glob_counts(tmp_path: Path) -> None:
+    script = "#!/bin/sh\nfor f in /workspace/stage_*.txt; do cat \"$f\"; done\n"
+    task = make_task(tmp_path, toml='artifacts = ["/flag", "/workspace/stage_1.txt"]\n' + separate_toml(),
+                     files={"tests/test.sh": script})
+    assert st.check_task(task) == []
+
+
+def test_a12_same_container_verifier_reads_the_agent_files_freely(tmp_path: Path) -> None:
+    """Without a separate verifier the files are there: no A12 at all."""
+    task = make_task(tmp_path, files={"tests/test.sh": READS_RUN_SH})
+    assert "A12" not in items(st.check_task(task))
+
+
+def test_undeclared_paths_reads_the_earlier_message_too() -> None:
+    old = ("[A12] tests/test.sh reads /workspace/run.sh, which no [[artifacts]] entry declares; a separate "
+           "verifier cannot see the agent's files")
+    assert st.undeclared_paths(old) == ["/workspace/run.sh"]
+    assert st.undeclared_paths("[C2] oracle_reward=0.25") == []
 
 
 @pytest.mark.parametrize("declared", [
@@ -548,15 +580,15 @@ def test_planner_refusals_map_to_items(tmp_path: Path, extra: str, item: str) ->
     assert errors(make_task(tmp_path, compose=COMPOSE + extra), planner=REAL_PLANNER) == {item}
 
 
-# -- delivered tasks (only warnings) -------------------------------------------------
+# -- delivered tasks -------------------------------------------------------------------
 
 
 @pytest.mark.skipif(not (TASK_785 / "task.toml").is_file(), reason="delivery task 785 not present")
 @pytest.mark.parametrize("planner", [None, REAL_PLANNER])
-def test_task_785_passes_with_warnings(planner: str | None) -> None:
+def test_task_785_fails_only_a12(planner: str | None) -> None:
     findings = st.check_task(TASK_785, planner=planner)
-    assert st.blocking(findings) is None
-    assert {(f.item, f.level) for f in findings} == {("A3", st.WARNING), ("A12", st.WARNING)}
+    assert st.blocking(findings).item == "A12"
+    assert {(f.item, f.level) for f in findings} == {("A3", st.WARNING), ("A12", st.ERROR)}
     assert any("/workspace/run.sh" in f.message for f in findings)
 
 
