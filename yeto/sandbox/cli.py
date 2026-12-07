@@ -1,4 +1,4 @@
-"""``yeto sandbox {prepare,status,validate,teardown,assign,check}`` (see :mod:`yeto.sandbox.ops`;
+"""``yeto sandbox {prepare,status,validate,problems,teardown,assign,check}`` (see :mod:`yeto.sandbox.ops`;
 with ``--gateway``, an AgentENV gateway: :mod:`yeto.sandbox.agentenv_ops`)."""
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from typing import Any
 def add_parser(sub: Any) -> None:
     p = sub.add_parser("sandbox", help="task environments on sandbox hosts (agentic.envs): "
                        "prepare / status / validate / teardown")
-    ssub = p.add_subparsers(dest="sandbox_command", metavar="{prepare,status,validate,teardown,assign,check}")
+    ssub = p.add_subparsers(dest="sandbox_command", metavar="{prepare,status,validate,problems,teardown,assign,check}")
     ssub.required = True
 
     def common(q: argparse.ArgumentParser) -> None:
@@ -39,6 +39,12 @@ def add_parser(sub: Any) -> None:
     pr.add_argument("--task", action="append", default=None, help="only this task id (repeatable)")
     pr.add_argument("--stage-dir", default=None, help="rendered per-host task directories "
                     "(default ~/.yeto/sandbox/<run>/stage; with --gateway ~/.yeto/sandbox/<run>/agentenv/<name>/stage)")
+    pr.add_argument("--recheck", action="store_true",
+                    help="with --gateway: fetch and check again the tasks recorded unqualified at their catalog "
+                         "commit (skipped otherwise until the catalog names another commit)")
+    pr.add_argument("--allow-undeclared-artifacts", action="store_true",
+                    help="with --gateway: take A12 (a separate verifier reads agent files [[artifacts]] does not "
+                         "declare) as a warning and publish the task anyway; for debugging a task, off by default")
     gateway(pr)
     st = ssub.add_parser("status", help="containers, disk, image readiness, sidecar health per host")
     common(st)
@@ -55,6 +61,15 @@ def add_parser(sub: Any) -> None:
                     help="with --gateway: the longest one task's oracle and nop trials may take together; past it "
                          "the task is recorded as infra (task_timeout) and the others go on (default 1800)")
     gateway(va)
+    pb = ssub.add_parser("problems", help="with --gateway: the tasks not ready because of their own definition "
+                         "(static A*/B* errors, validate C1-C4), for the task authors; infrastructure failures "
+                         "listed apart",
+                         epilog="writes <prefix>.md (for the task authors) and <prefix>.json "
+                                "(schema yeto.sandbox-problems/v1); reads only the readiness manifest and the "
+                                "catalog, no gateway is contacted")
+    common(pb)
+    pb.add_argument("--out", required=True, metavar="PREFIX", help="write PREFIX.md and PREFIX.json")
+    gateway(pb)
     td = ssub.add_parser("teardown", help="remove this run's labelled sidecars and trial containers (and their networks); nothing else")
     common(td)
     td.add_argument("--images", action="store_true", help="also remove images this run built")
@@ -171,6 +186,9 @@ def main(args: argparse.Namespace) -> int:
         return 1 if any("> max_sandboxes" in w for w in report["warnings"]) else 0
     if getattr(args, "gateway", None):
         return gateway_main(args, cfg)
+    if cmd == "problems":
+        print("[yeto sandbox] problems needs --gateway", file=sys.stderr)
+        return 2
     if getattr(args, "catalog", None):
         print("[yeto sandbox] --catalog needs --gateway", file=sys.stderr)
         return 2
@@ -279,7 +297,8 @@ def gateway_main(args: argparse.Namespace, cfg: Any) -> int:
             report = agentenv_ops.prepare_gateway(cfg, gw, objects, stage_root=args.stage_dir or base / "stage",
                                                   only=args.task, catalog=catalog,
                                                   cache_root=state_root() / "catalog-cache", work_root=base / "work",
-                                                  progress=_progress_line)
+                                                  progress=_progress_line, recheck=args.recheck,
+                                                  allow_undeclared_artifacts=args.allow_undeclared_artifacts)
             code = 0 if report["ok"] else 1
             if (report.get("disk") or {}).get("stopped"):
                 from .agentenv_disk import DISK_STOP_EXIT  # noqa: PLC0415
@@ -302,6 +321,13 @@ def gateway_main(args: argparse.Namespace, cfg: Any) -> int:
             if args.out:
                 Path(args.out).write_text("".join(f"{t}\n" for t in report["passed"]))
             code = 0 if all(r.get("passed") is True for r in report["results"]) else 1
+        elif cmd == "problems":
+            from . import agentenv_problems  # noqa: PLC0415
+
+            report = agentenv_problems.problems_gateway(cfg, gw, objects, catalog=catalog)
+            md, js = agentenv_problems.write_report(report, args.out)
+            report["written"] = [str(md), str(js)]
+            code = 0
         else:
             report, code = agentenv_ops.status_gateway(cfg, gw, objects, catalog=catalog), 0
     except agentenv_ops.GatewayLockedError as exc:
@@ -320,6 +346,14 @@ def _brief_gateway(cmd: str, report: dict[str, Any]) -> str:
         lines = [(f"{host}: prepared {len(report['prepared'])} skipped {len(report['skipped'])} "
                   f"unqualified {len(report['unqualified'])} infra {len(report['infra'])} of {report['total']}")]
         lines += [f"  UNQUALIFIED {r['task_id']}: {r['error']}" for r in report["unqualified"]]
+        known = report.get("skipped_unqualified") or []
+        if known:
+            by_item: dict[str, list[str]] = {}
+            for r in known:
+                by_item.setdefault(r.get("item") or "other", []).append(r["task_id"])
+            lines.append(f"  skipped {len(known)} unqualified at the same commit (--recheck checks them again): "
+                         + "; ".join(f"[{item}] {len(ids)}: {' '.join(ids[:10])}" + (" ..." if len(ids) > 10 else "")
+                                     for item, ids in sorted(by_item.items())))
         lines += [f"  INFRA {r['task_id']}: {r['error']} (retried by the next prepare)" for r in report["infra"]]
         disk = report.get("disk") or {}
         low = report.get("disk_low") or []
@@ -332,6 +366,14 @@ def _brief_gateway(cmd: str, report: dict[str, Any]) -> str:
             last = disk["last"]
             lines.append(f"  disk: {last.get('free_gb', 0):.1f} GiB free on {last.get('mount') or '?'} "
                          f"({last.get('source')}), min_free_gb {disk.get('min_free_gb'):g}")
+    elif cmd == "problems":
+        c = report["counts"]
+        lines = [f"{host}: {c['task_problems']} task(s) with definition problems, {c['infra']} infra, "
+                 f"{c['ready']} ready, {c['pending']} pending, {c['stale']} stale, {c['unprocessed']} unprocessed "
+                 f"of {report['total']}"]
+        lines += [f"  [{item}] {n}" for item, n in c["by_item"].items()]
+        lines += [f"  {name} {n}" for name, n in (c.get("related") or {}).items()]
+        lines += [f"  wrote {p}" for p in report.get("written") or []]
     elif cmd == "validate":
         lines = [f"{host}/{r['task_id']}: passed={r.get('passed')} oracle={r.get('oracle')} "
                  f"nop={r.get('nop')}" + (f" {r['elapsed_s']:.0f}s" if r.get("elapsed_s") is not None else "")

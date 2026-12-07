@@ -22,6 +22,7 @@ and ports are normalised here.
 
 from __future__ import annotations
 
+import fnmatch
 import os
 import re
 import tempfile
@@ -69,7 +70,7 @@ ITEMS: dict[str, tuple[str, str]] = {
     "A11": ("A", ("The agent addresses targets by service name or RLF_TARGET_HOST/RLF_TARGET_PORT; "
                  "a loopback target maps to exactly one service.")),
     "A12": ("A", ("Files a separate verifier reads from the agent side (e.g. /flag, run.sh) are declared "
-                 "in [[artifacts]] (warning only).")),
+                 "in [[artifacts]].")),
     "A13": ("A", "A separate verifier's environment under tests/ meets A3-A11 as well."),
     "A14": ("A", "Every image is linux/amd64."),
     "A15": ("A", ("A separate verifier's tests/docker-compose.yaml comes with the agent's "
@@ -112,8 +113,9 @@ _ARCHIVE_SHA_RE = re.compile(r"^\s*(?:stream|archive)\s+sha256:?\s*`?([0-9a-f]{6
 _SHA256_LINE_RE = re.compile(r"^(?P<hex>[0-9a-f]{64})\s+\*?(?P<name>\S+)\s*$")
 _MANIFEST_IMAGE_RE = re.compile(rf"^{_DOMAIN}{ac._OCI_COMPONENT}(?:/{ac._OCI_COMPONENT})*:{ac._TAG}$")
 _FROM_PLATFORM_RE = re.compile(r"^\s*FROM\s+--platform=(\S+)", re.IGNORECASE | re.MULTILINE)
-# Absolute paths a test script names (not preceded by a path or variable character).
-_SCRIPT_PATH_RE = re.compile(r"(?<![\w$.}/~-])(/[A-Za-z0-9_.@-]+(?:/[A-Za-z0-9_.@-]+)*)")
+# Absolute paths a test script names (not preceded by a path or variable character); a
+# component after the first may be a glob (``/workspace/stage_*.txt``).
+_SCRIPT_PATH_RE = re.compile(r"(?<![\w$.}/~-])(/[A-Za-z0-9_.@-]+(?:/[A-Za-z0-9_.@*?-]+)*)")
 # Paths a verifier owns itself; a reference to them needs no artifact.
 _VERIFIER_PREFIXES = ("/logs", "/tests", "/tmp", "/dev", "/proc", "/sys", "/usr", "/bin", "/sbin",
                       "/lib", "/lib64", "/etc", "/var", "/run", "/solution")
@@ -815,8 +817,12 @@ def _artifact_sources(document: Mapping[str, Any]) -> list[str]:
 def _check_artifacts(task_dir: Path, document: Mapping[str, Any], report: _Report) -> None:
     """Paths ``tests/test.sh`` names that the separate verifier can only get from the agent.
 
-    A heuristic, hence a warning: a script may decide at run time what it reads,
-    and a path it names may come from its own image.
+    A separate verifier runs in its own container and receives only the files
+    ``[[artifacts]]`` declares; a file the script reads that is not declared is never
+    there, so the reference solution cannot score full marks. One error lists every
+    such path. A heuristic all the same (a path it names may come from the verifier's
+    own image): ``yeto sandbox prepare --allow-undeclared-artifacts`` takes it as a
+    warning instead.
     """
     try:
         script = (task_dir / "tests" / "test.sh").read_text(encoding="utf-8", errors="replace")
@@ -834,14 +840,39 @@ def _check_artifacts(task_dir: Path, document: Mapping[str, Any], report: _Repor
             path = path.rstrip(".")
             if path not in named:
                 named.append(path)
+    missing: list[str] = []
     for path in named:
         pure = PurePosixPath(path)
         if path in own or any(path == prefix or path.startswith(prefix + "/")
                               for prefix in _VERIFIER_PREFIXES):
             continue
         if any(path == source or pure.is_relative_to(source) or PurePosixPath(source).is_relative_to(path)
-               for source in declared):
+               or fnmatch.fnmatchcase(source, path) for source in declared):
             continue
-        report.add("A12", f"tests/test.sh reads {path}, which no [[artifacts]] entry declares; a separate "
-                   "verifier cannot see the agent's files", f"if the agent writes {path}, add [[artifacts]] "
-                   f"source = \"{path}\" to task.toml", level=WARNING)
+        missing.append(path)
+    if missing:
+        report.add("A12", undeclared_artifacts_message(missing), undeclared_artifacts_fix(missing))
+
+
+def undeclared_artifacts_message(paths: Iterable[str]) -> str:
+    """A12's message; :func:`undeclared_paths` reads the paths back."""
+    return (f"tests/test.sh reads {', '.join(paths)}, which no [[artifacts]] entry declares; a separate "
+            "verifier ([verifier].environment_mode = \"separate\") gets only the declared artifacts from the "
+            "agent's container, so the reference solution cannot score full marks")
+
+
+def undeclared_artifacts_fix(paths: Iterable[str]) -> str:
+    tables = " ".join(f"[[artifacts]] source = \"{p}\" destination = \"{PurePosixPath(p).name}\";"
+                      for p in paths)
+    return (f"declare each file the agent writes in task.toml ({tables} a glob stands for one entry per "
+            "file, or declare its directory) and have tests/ read it where the verifier receives it, or grade "
+            "without the agent's files")
+
+
+_UNDECLARED_RE = re.compile(r"reads (?P<paths>/.+?), which no \[\[artifacts\]\] entry declares")
+
+
+def undeclared_paths(message: str | None) -> list[str]:
+    """The paths of an A12 message (this version's or an earlier one's), else []."""
+    match = _UNDECLARED_RE.search(message or "")
+    return [p.strip() for p in match["paths"].split(", ")] if match else []
