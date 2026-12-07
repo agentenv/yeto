@@ -7,11 +7,10 @@ commit and path); no gateway is contacted. A task is a *task problem* when:
   ``B*`` item such as a missing commit or a build that pulls an archive alias);
 * ``validate`` judged it at its current images and commit and it failed
   (``C1``-``C4``: the oracle short of 1, the nop above 0, ...);
-* it is not ready and a warning recorded by an earlier yeto names an item that
-  now disqualifies a task (:data:`BLOCKING_WARNINGS`: A12; one that
-  ``--allow-undeclared-artifacts`` let pass does not count).
-
-Infrastructure failures (``infra_error``, a verdict that could not be reached)
+A warning an earlier yeto recorded (A12 was one) does not make a task a problem
+by itself: the check that wrote it may have read the files otherwise (its paths
+are kept in ``data``); the next ``prepare`` checks such a task again when its
+validate could not reach a verdict. Infrastructure failures (``infra_error``, a verdict that could not be reached)
 are listed apart and are not the authors' to fix. Tasks prepared at another commit
 than the catalog's (``stale``) are checked again by the next ``prepare`` and are
 not listed. The report goes to ``<prefix>.md`` (for the task authors) and
@@ -31,8 +30,6 @@ from . import ready as ready_mod
 from .agentenv_types import CatalogEntry, gateway_host_key
 
 SCHEMA = "yeto.sandbox-problems/v1"
-#: Items an earlier yeto recorded as warnings that now disqualify a task.
-BLOCKING_WARNINGS = frozenset({"A12"})
 _FIX_RE = re.compile(r"\s*\(fix: (?P<fix>.*)\)\s*$", re.DOTALL)
 _STAGES = {"A": "static", "B": "prepare", "C": "validate"}
 # What the authors do about a failed validate item (the verdict carries no fix of its own).
@@ -47,9 +44,6 @@ _VALIDATE_FIX = {
            "make every check depend on what the agent produced"),
     "C4": "a microVM was left behind after the trial: make every service exit when the trial ends",
 }
-
-
-ALLOWED_NOTE = "(allowed by --allow-undeclared-artifacts)"
 
 
 def _item_of(text: str | None) -> str | None:
@@ -78,6 +72,11 @@ def _a12_fix(paths: Sequence[str]) -> str:
     from .agentenv_standard import undeclared_artifacts_fix  # noqa: PLC0415
 
     return undeclared_artifacts_fix(paths or ["<file>"])
+
+
+def _natural(task_id: str) -> tuple[Any, ...]:
+    """Numeric ids by value first (``509`` before ``1000``), then the rest by name."""
+    return (0, int(task_id), "") if task_id.isdigit() else (1, 0, task_id)
 
 
 def _repo_name(repo: str | None) -> str:
@@ -131,18 +130,9 @@ def classify(e: Mapping[str, Any], host_key: str, task_id: str, doc: Mapping[str
         return "problem", {"item": item, "stage": "validate", "reason": reason, "fix": fix, "data": data}
     if ready_mod.ready_for_dispatch(doc, host_key, task_id):
         return "ready", {}
-    blocking = [w for w in warnings if _item_of(w) in BLOCKING_WARNINGS and ALLOWED_NOTE not in w]
     infra = _infra_text(e)
-    if blocking:
-        item = _item_of(blocking[0]) or "other"
-        if infra:
-            data["infra"] = infra
-        return "problem", {"item": item, "stage": _STAGES.get(item[:1], "prepare"), "reason": blocking[0],
-                           "fix": _a12_fix(undeclared) if item == "A12" else "", "data": data,
-                           "note": "recorded as a warning by an earlier yeto, which published the task; "
-                                   "this yeto stops such a task before publishing"}
     if infra:
-        return "infra", {"reason": infra, "stage": infra.split(":", 1)[0]}
+        return "infra", {"reason": infra, "stage": infra.split(":", 1)[0], "data": data}
     return "pending", {}
 
 
@@ -158,8 +148,8 @@ def problems_gateway(cfg: Any, gateway: Any, objects: Any, *,
     doc = ready_mod.read_manifest(objects, cfg.ready_key) or ready_mod.empty(cfg.run)
     entries = _catalog(cfg, catalog, load)
     by_id = {e.task_id: e for e in entries} if entries is not None else {}
-    ids = sorted(by_id) if entries is not None else sorted(
-        t for t in doc.get("tasks") or {} if _host_entry(doc, host_key, t))
+    ids = sorted(by_id if entries is not None else
+                 [t for t in doc.get("tasks") or {} if _host_entry(doc, host_key, t)], key=_natural)
     out: dict[str, Any] = {"schema": SCHEMA, "gateway": gateway.name, "host": host_key, "run": cfg.run,
                            "generated_at": time.time(), "manifest_updated": doc.get("updated"),
                            "catalog": entries is not None, "total": len(ids), "problems": [], "infra": [],
@@ -181,8 +171,8 @@ def problems_gateway(cfg: Any, gateway: Any, objects: Any, *,
         by_item[p["item"]] = by_item.get(p["item"], 0) + 1
     order = {item: k for k, item in enumerate(ITEMS)}
     by_item = dict(sorted(by_item.items(), key=lambda kv: (order.get(kv[0], len(order)), kv[0])))
-    with_a12 = sum(1 for r in out["problems"] + out["infra"]
-                   if r.get("item") == "A12" or (r.get("data") or {}).get("undeclared_files"))
+    with_a12 = sum(1 for r in out["problems"] if r.get("item") == "A12"
+                   or (r.get("data") or {}).get("undeclared_files"))
     out["counts"] = {"task_problems": len(out["problems"]), "by_item": by_item, "infra": len(out["infra"]),
                      "ready": len(out["ready"]), "pending": len(out["pending"]), "stale": len(out["stale"]),
                      "unprocessed": len(out["unprocessed"]),
@@ -205,8 +195,6 @@ def _key_data(data: Mapping[str, Any]) -> str:
         parts.append(f"oracle {data.get('oracle')}, nop {data.get('nop')}")
     if data.get("undeclared_files"):
         parts.append("undeclared: " + ", ".join(f"`{p}`" for p in data["undeclared_files"]))
-    if data.get("infra"):
-        parts.append("also failed on infrastructure")
     return "; ".join(parts) or "-"
 
 
@@ -240,10 +228,6 @@ def render_markdown(report: Mapping[str, Any]) -> str:
         lines += ["", "Reason and fix:", ""]
         for p in rows:
             line = f"- `{p['task_id']}` ({p['stage']}): {_cell(p['reason'])}"
-            if p.get("note"):
-                line += f" ({_cell(p['note'])})"
-            if (p.get("data") or {}).get("infra"):
-                line += f" Last attempt: {_cell(p['data']['infra'], 300)}"
             lines.append(line)
             if p.get("fix"):
                 lines.append(f"  - Fix: {_cell(p['fix'])}")
@@ -251,9 +235,11 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     if report["infra"]:
         lines += ["## Infrastructure failures (not task problems)", "",
                   "Retried by the next `prepare` / `validate`; listed for completeness.", "",
-                  "| Task | Repository | Commit | Stage | Error |", "|---|---|---|---|---|"]
+                  "| Task | Repository | Commit | Stage | Error | Warnings |", "|---|---|---|---|---|---|"]
         lines += [f"| `{r['task_id']}` | {_cell(_repo_name(r.get('repo')))} | `{str(r.get('commit') or '')[:12]}` | "
-                  f"{r['stage']} | {_cell(r['reason'], 300)} |" for r in report["infra"]]
+                  f"{r['stage']} | {_cell(r['reason'], 300)} | "
+                  f"{_cell('; '.join((r.get('data') or {}).get('warnings') or []), 200) or '-'} |"
+                  for r in report["infra"]]
         lines.append("")
     return "\n".join(lines)
 

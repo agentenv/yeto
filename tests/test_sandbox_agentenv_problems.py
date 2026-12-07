@@ -192,12 +192,12 @@ def test_problems_classify_task_definition_problems_apart_from_infra(tmp_path):
     catalog = _manifest(objects)
     out = ap.problems_gateway(_cfg(), _gw(), objects, catalog=catalog)
     probs = {p["task_id"]: p for p in out["problems"]}
-    assert set(probs) == {"a12", "c2", "c3", "old", "a8"}
-    assert out["counts"]["by_item"] == {"A8": 1, "A12": 2, "C2": 1, "C3": 1}
-    assert {r["task_id"] for r in out["infra"]} == {"infra", "timeout"}
+    assert set(probs) == {"a12", "c2", "c3", "a8"}
+    assert out["counts"]["by_item"] == {"A8": 1, "A12": 1, "C2": 1, "C3": 1}
+    assert {r["task_id"] for r in out["infra"]} == {"infra", "old", "timeout"}
     assert out["ready"] == ["ok"] and out["pending"] == ["pend"] and out["unprocessed"] == ["new"]
     assert [s["task_id"] for s in out["stale"]] == ["stale"]
-    assert out["counts"]["related"] == {"with_undeclared_artifacts_A12": 3}
+    assert out["counts"]["related"] == {"with_undeclared_artifacts_A12": 2}
     a12 = probs["a12"]
     assert a12["stage"] == "static" and a12["repo"] == "https://github.com/org/a12.git"
     assert a12["path"] == "tasks/a12" and a12["commit"] == catalog[0].commit
@@ -207,8 +207,10 @@ def test_problems_classify_task_definition_problems_apart_from_infra(tmp_path):
     assert c2["stage"] == "validate" and c2["data"]["oracle"] == 0.25 and c2["data"]["nop"] == 0.0
     assert "likely cause" in c2["fix"] and "/workspace/run.sh" in c2["fix"]
     assert probs["c3"]["fix"].startswith("the empty solution") and probs["c3"]["data"]["nop"] == 0.2
-    old = probs["old"]
-    assert old["item"] == "A12" and old["data"]["infra"].startswith("validate: infra: task_timeout")
+    # an earlier yeto's A12 warning alone is no verdict (its check may have read the files otherwise):
+    # infra, the warning kept; the next prepare checks it again
+    old = {r["task_id"]: r for r in out["infra"]}["old"]
+    assert old["stage"] == "validate" and old["data"]["undeclared_files"] == ["/workspace/run.sh"]
     assert probs["a8"]["fix"] == "drop privileged"
     infra = {r["task_id"]: r for r in out["infra"]}
     assert infra["infra"]["stage"] == "prepare" and "401" in infra["infra"]["reason"]
@@ -221,7 +223,7 @@ def test_problems_markdown_and_json_files(tmp_path):
     md, js = ap.write_report(out, tmp_path / "out" / "problems-x")
     assert md.name == "problems-x.md" and js.name == "problems-x.json"
     doc = json.loads(js.read_text())
-    assert doc["schema"] == ap.SCHEMA and doc["counts"]["task_problems"] == 5
+    assert doc["schema"] == ap.SCHEMA and doc["counts"]["task_problems"] == 4
     text = md.read_text()
     assert "## [A12] " in text and "## [C2] " in text and "## Infrastructure failures (not task problems)" in text
     assert "| `c2` | org/c2 | `" in text and "oracle 0.25, nop 0.0" in text
@@ -233,7 +235,7 @@ def test_problems_without_a_catalog_take_the_manifest(tmp_path):
     _manifest(objects)
     out = ap.problems_gateway(_cfg(), _gw(), objects)
     assert out["catalog"] is False and out["unprocessed"] == [] and out["stale"] == []
-    assert {p["task_id"] for p in out["problems"]} == {"a12", "c2", "c3", "old", "a8", "stale"}
+    assert {p["task_id"] for p in out["problems"]} == {"a12", "c2", "c3", "a8", "stale"}
 
 
 def test_cli_problems_writes_both_files(tmp_path, monkeypatch, capsys):
@@ -247,8 +249,8 @@ def test_cli_problems_writes_both_files(tmp_path, monkeypatch, capsys):
                                  "--gateway", "gw1", "--out", str(tmp_path / "p")])
     assert sandbox_cli.main(args) == 0
     text = capsys.readouterr().out
-    assert text.startswith(f"{HK}: 5 task(s) with definition problems, 2 infra, 1 ready")
-    assert "  [A12] 2" in text and (tmp_path / "p.md").is_file() and (tmp_path / "p.json").is_file()
+    assert text.startswith(f"{HK}: 4 task(s) with definition problems, 3 infra, 1 ready")
+    assert "  [A12] 1" in text and (tmp_path / "p.md").is_file() and (tmp_path / "p.json").is_file()
     args = _parser().parse_args(["sandbox", "problems", "--envs", "e.json", "--store", str(tmp_path / "store"),
                                  "--out", str(tmp_path / "p")])
     assert sandbox_cli.main(args) == 2 and "needs --gateway" in capsys.readouterr().err
