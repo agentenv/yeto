@@ -215,7 +215,10 @@ def test_prepare_stops_starting_tasks_below_min_free_gb(tmp_path):
     out = _prepare(tmp_path, objects, calls, ("t0", "t1", "t2", "t3"), _disk_gw(), [_reading(60.0), _reading(49.0)])
     assert out["prepared"] == ["t0"] and out["disk_low"] == ["t1", "t2", "t3"]
     assert out["ok"] is False and out["infra"] == [] and out["unqualified"] == []
-    assert calls.of("t1") == [] and calls.of("t3") == [], "an unstarted task is not even fetched"
+    assert calls.of("t1") == ["fetch", "check"] and calls.of("t3") == ["fetch", "check"], \
+        "an unstarted task is fetched and checked, never discovered or published"
+    assert not (tmp_path / "stage" / "t1").exists(), "checked in a scratch copy, removed after"
+    assert not any((tmp_path / "work" / ao.DISK_PRECHECK_DIR).glob("*"))
     assert out["disk"]["stopped"] and out["disk"]["reason"] == "disk_low" and out["disk"]["checks"] == 2
     assert "49.0 of 149.0 GiB free" in out["disk"]["message"] and "min_free_gb 50" in out["disk"]["message"]
     doc = ready_mod.read_manifest(objects, KEY)
@@ -223,6 +226,52 @@ def test_prepare_stops_starting_tasks_below_min_free_gb(tmp_path):
     assert "t1" not in doc["tasks"] and "t3" not in doc["tasks"], "no infra_error to retry forever"
     stop = doc["hosts"][HK]["disk_stop"]
     assert stop["tasks"] == ["t1", "t2", "t3"] and stop["free_gb"] == 49.0 and stop["min_free_gb"] == 50.0
+
+
+def test_below_min_free_gb_a_task_its_static_checks_reject_is_still_unqualified(tmp_path):
+    """12.19: the disk guard stops publishing, not checking: a task an A* error stops
+    before publishing takes no gateway disk, so it is recorded unqualified (and so listed
+    by ``problems``) even below min_free_gb; one that passes is left unstarted, its staged
+    copy and entry untouched."""
+    objects, calls = DirObjects(tmp_path / "store"), Calls(tmp_path, bad={"t1"})
+    staged = tmp_path / "stage" / "t2"
+    staged.mkdir(parents=True)
+    (staged / "task.toml").write_text("# the copy prepared at an older commit\n")
+    _seed(objects, "t2", staged=str(staged), validation={"passed": True, "digest": "sha256:t2"})
+    before = ready_mod.read_manifest(objects, KEY)["tasks"]["t2"]
+    lines = []
+    out = ao.prepare_gateway(_cfg(), _disk_gw(), objects, stage_root=tmp_path / "stage",
+                             catalog=_entries("t1", "t2"), disk=lambda gw: _reading(10.0), progress=lines.append,
+                             **calls.kw())
+    assert [r["task_id"] for r in out["unqualified"]] == ["t1"] and "[A8]" in out["unqualified"][0]["error"]
+    assert out["disk_low"] == ["t2"] and out["prepared"] == []
+    assert calls.of("t1") == ["fetch", "check"] and calls.of("t2") == ["fetch", "check"]
+    doc = ready_mod.read_manifest(objects, KEY)
+    t1 = doc["tasks"]["t1"]["hosts"][HK]
+    assert t1["error"].startswith("[A8]") and t1["prepared"] is False and t1["staged"] is None
+    assert doc["tasks"]["t2"] == before
+    assert staged.joinpath("task.toml").read_text() == "# the copy prepared at an older commit\n"
+    assert doc["hosts"][HK]["disk_stop"]["tasks"] == ["t2"], "only the task left unstarted"
+    assert any("t1: checking only (gateway disk below min_free_gb)" in line for line in lines)
+    assert any("t2: not started (gateway disk below min_free_gb; its static checks passed)" in line for line in lines)
+    # the next run skips t1 at its commit like any unqualified task
+    again = ao.prepare_gateway(_cfg(), _disk_gw(), objects, stage_root=tmp_path / "stage",
+                               catalog=_entries("t1"), disk=lambda gw: _reading(10.0), **calls.kw())
+    assert [r["task_id"] for r in again["skipped_unqualified"]] == ["t1"]
+
+
+def test_below_min_free_gb_a_check_that_cannot_run_leaves_the_task_unstarted(tmp_path):
+    objects, calls = DirObjects(tmp_path / "store"), Calls(tmp_path)
+    kw = calls.kw()
+
+    def fetch(entry, stage_root, *, cache_root):
+        raise ao.WarmupInfraError("git: could not connect")
+
+    kw["fetch"] = fetch
+    out = ao.prepare_gateway(_cfg(), _disk_gw(), objects, stage_root=tmp_path / "stage",
+                             catalog=_entries("t0"), disk=lambda gw: _reading(10.0), **kw)
+    assert out["disk_low"] == ["t0"] and out["infra"] == []
+    assert "t0" not in (ready_mod.read_manifest(objects, KEY).get("tasks") or {})
 
 
 def test_prepare_does_not_check_for_tasks_already_prepared(tmp_path):
