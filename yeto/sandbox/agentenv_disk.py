@@ -228,8 +228,10 @@ class DiskGuard:
     def enabled(self) -> bool:
         return self.min_free_gb > 0
 
-    def allow(self, task_id: str) -> bool:
-        """Whether task ``task_id`` may start; False records it as not started."""
+    def allow(self, task_id: str, *, record: bool = True) -> bool:
+        """Whether task ``task_id`` may publish; False records it as not started (unless
+        ``record`` is False: :meth:`not_started_task` records it later, once its static
+        checks found nothing that makes it unqualified anyway)."""
         if not self.enabled:
             return True
         with self._lock:
@@ -248,9 +250,15 @@ class DiskGuard:
                 elif reading.free_gb < self.min_free_gb:
                     self._stop(REASON_LOW, reading)
             if self.stopped.is_set():
-                self.not_started.append(task_id)
+                if record:
+                    self.not_started.append(task_id)
                 return False
             return True
+
+    def not_started_task(self, task_id: str) -> None:
+        """Record ``task_id`` as not started (after ``allow(task_id, record=False)`` said no)."""
+        with self._lock:
+            self.not_started.append(task_id)
 
     def _stop(self, reason: str, reading: DiskReading) -> None:
         self.reason, self.stop_reading = reason, reading
