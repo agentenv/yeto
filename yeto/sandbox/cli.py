@@ -1,4 +1,4 @@
-"""``yeto sandbox {prepare,status,validate,problems,teardown,assign,check}`` (see :mod:`yeto.sandbox.ops`;
+"""``yeto sandbox {prepare,status,validate,problems,doctor,teardown,assign,check}`` (see :mod:`yeto.sandbox.ops`;
 with ``--gateway``, an AgentENV gateway: :mod:`yeto.sandbox.agentenv_ops`)."""
 
 from __future__ import annotations
@@ -13,7 +13,8 @@ from typing import Any
 def add_parser(sub: Any) -> None:
     p = sub.add_parser("sandbox", help="task environments on sandbox hosts (agentic.envs): "
                        "prepare / status / validate / teardown")
-    ssub = p.add_subparsers(dest="sandbox_command", metavar="{prepare,status,validate,problems,teardown,assign,check}")
+    ssub = p.add_subparsers(dest="sandbox_command",
+                            metavar="{prepare,status,validate,problems,doctor,teardown,assign,check}")
     ssub.required = True
 
     def common(q: argparse.ArgumentParser) -> None:
@@ -30,6 +31,11 @@ def add_parser(sub: Any) -> None:
                        "(not with --host)")
         q.add_argument("--catalog", default=None, metavar="PATH",
                        help="task catalog (yeto-task-catalog/1) for --gateway (overrides agentic.envs.catalog)")
+
+    def no_doctor(q: argparse.ArgumentParser) -> None:
+        q.add_argument("--no-doctor", action="store_true",
+                       help="with --gateway: skip the multi-node check run first when the gateway has more than one "
+                            "worker node (see `yeto sandbox doctor`)")
 
     pr = ssub.add_parser("prepare", help="pull/build images, bake the agent runtime, start sidecars (idempotent)",
                          epilog="with --gateway: no task is published once the gateway's free disk is below its "
@@ -48,6 +54,7 @@ def add_parser(sub: Any) -> None:
                     help="with --gateway: take A12 (a separate verifier reads agent files [[artifacts]] does not "
                          "declare) as a warning and publish the task anyway; for debugging a task, off by default")
     gateway(pr)
+    no_doctor(pr)
     st = ssub.add_parser("status", help="containers, disk, image readiness, sidecar health per host")
     common(st)
     gateway(st)
@@ -64,6 +71,7 @@ def add_parser(sub: Any) -> None:
                          "the task is recorded as infra (task_timeout) and the others go on (default 600, or "
                          "the task's declared healthcheck time + 300 when longer)")
     gateway(va)
+    no_doctor(va)
     pb = ssub.add_parser("problems", help="with --gateway: the tasks not ready because of their own definition "
                          "(static A*/B* errors, validate C1-C4), for the task authors; infrastructure failures "
                          "listed apart",
@@ -73,6 +81,25 @@ def add_parser(sub: Any) -> None:
     common(pb)
     pb.add_argument("--out", required=True, metavar="PREFIX", help="write PREFIX.md and PREFIX.json")
     gateway(pb)
+    dr = ssub.add_parser("doctor", help="with --gateway: check that every worker node behind an AgentENV gateway "
+                         "starts a published image (the nodes share one snapshot repository)",
+                         epilog="reads GET /nodes; with more than one node starts --per-node x nodes microVMs of one "
+                                "published image at once, then deletes them (owner labels, short TTL, a labelled "
+                                "sweep at the end). Exit 0: passed or a single node; 4: a create failed (the "
+                                "message says what to configure); 2: node count unknown or no image")
+    dr.add_argument("--envs", required=True, help="sampler spec JSON (its agentic.envs) or a standalone envs JSON")
+    dr.add_argument("--gateway", required=True, metavar="NAME",
+                    help="an AgentENV gateway of agentic.envs.agentenv_gateways")
+    dr.add_argument("--store", default=None,
+                    help="the run store with the readiness manifest: an image prepared there is started "
+                         "(not needed with --image)")
+    dr.add_argument("--image", default=None, metavar="REF",
+                    help="the published image to start (aenv/<name>:<tag>; default: one from the manifest)")
+    dr.add_argument("--run", default=None, help="run label (overrides agentic.envs.run)")
+    dr.add_argument("--per-node", type=int, default=2, metavar="N", help="microVMs per worker node (default 2)")
+    dr.add_argument("--timeout-s", type=float, default=300.0, metavar="S",
+                    help="the longest the creates may take together (default 300)")
+    dr.add_argument("--json", action="store_true", help="print JSON")
     td = ssub.add_parser("teardown", help="remove this run's labelled sidecars and trial containers (and their networks); nothing else")
     common(td)
     td.add_argument("--images", action="store_true", help="also remove images this run built")
@@ -176,6 +203,8 @@ def main(args: argparse.Namespace) -> int:
         print(f"[yeto sandbox] {exc}", file=sys.stderr)
         return 2
     cmd = args.sandbox_command
+    if cmd == "doctor":
+        return doctor_main(args, cfg)
     if cmd == "assign":
         from .envs import assignment_report  # noqa: PLC0415
 
@@ -279,6 +308,49 @@ def _progress_line(line: str) -> None:
     print(f"[yeto sandbox] {line}", file=sys.stderr, flush=True)
 
 
+def doctor_main(args: argparse.Namespace, cfg: Any) -> int:
+    """``yeto sandbox doctor --gateway NAME`` (:mod:`.agentenv_doctor`)."""
+    from . import agentenv_doctor, agentenv_ops, ready  # noqa: PLC0415
+    from .agentenv_types import gateway_host_key  # noqa: PLC0415
+    from .envs import EnvsError  # noqa: PLC0415
+
+    try:
+        gw = agentenv_ops.find_gateway(cfg, args.gateway)
+        image, tid = args.image, None
+        if not image and args.store:
+            image, tid = agentenv_doctor.pick_image(ready.read_manifest(_gateway_objects(args.store), cfg.ready_key),
+                                                    gateway_host_key(gw.name))
+        report = agentenv_doctor.run_doctor(gw, image=image, image_task=tid, run=str(cfg.run),
+                                            per_node=args.per_node, timeout_s=args.timeout_s)
+    except (EnvsError, ValueError) as exc:
+        print(f"[yeto sandbox] {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(report, indent=1, sort_keys=True, default=str) if args.json else agentenv_doctor.brief(report))
+    return {True: 0, False: agentenv_doctor.DOCTOR_FAIL_EXIT}.get(report.get("ok"), 2)
+
+
+def _gateway_preflight(args: argparse.Namespace, cfg: Any, gw: Any, objects: Any) -> int | None:
+    """The multi-node check before ``prepare`` / ``validate --gateway`` (:func:`.agentenv_doctor.preflight`):
+    the exit status when it failed, else None."""
+    if getattr(args, "no_doctor", False) or args.sandbox_command not in ("prepare", "validate"):
+        return None
+    from . import agentenv_doctor  # noqa: PLC0415
+
+    failed = agentenv_doctor.preflight(cfg, gw, objects, say=_progress_line)
+    if failed is None:
+        return None
+    if args.sandbox_command == "prepare":
+        # prepare goes on: it is also how images are published again into a repository the
+        # nodes now share (an image recorded earlier may sit in one node's old repository)
+        _progress_line(f"WARNING multi-node check failed; prepare goes on (after the nodes share one repository, "
+                       f"`prepare --recheck` publishes every task into it): {failed['message']}")
+        return None
+    print(json.dumps({"doctor": failed}, indent=1, sort_keys=True, default=str) if args.json
+          else f"STOPPED BY THE MULTI-NODE CHECK (exit {agentenv_doctor.DOCTOR_FAIL_EXIT}; --no-doctor skips it): "
+               f"{failed['message']}")
+    return agentenv_doctor.DOCTOR_FAIL_EXIT
+
+
 def gateway_main(args: argparse.Namespace, cfg: Any) -> int:
     """``prepare / validate / status --gateway NAME`` (:mod:`.agentenv_ops`)."""
     from pathlib import Path  # noqa: PLC0415
@@ -295,6 +367,9 @@ def gateway_main(args: argparse.Namespace, cfg: Any) -> int:
         gw = agentenv_ops.find_gateway(cfg, args.gateway)
         objects = _gateway_objects(args.store)
         catalog = Path(args.catalog).expanduser() if args.catalog else None
+        stopped = _gateway_preflight(args, cfg, gw, objects)
+        if stopped is not None:
+            return stopped
         if cmd == "prepare":
             base = state_root() / cfg.run / "agentenv" / gw.name
             report = agentenv_ops.prepare_gateway(cfg, gw, objects, stage_root=args.stage_dir or base / "stage",
