@@ -64,6 +64,8 @@ def test_envs_disk_keys_default_and_parse():
     assert g.min_free_gb == 0.0 and g.disk_path == "/data/aenv"
     assert g.disk_check_command == "ssh gw df -BG" and g.disk_unknown == "stop"
     assert _envs(min_free_gb=12.5).gateways[0].min_free_gb == 12.5
+    assert _envs().gateways[0].disk_reserved_pct == 5.0
+    assert _envs(disk_reserved_pct=0).gateways[0].disk_reserved_pct == 0.0
 
 
 @pytest.mark.parametrize("bad", [-1, "50", True, None, float("nan"), float("inf")])
@@ -75,7 +77,10 @@ def test_envs_min_free_gb_must_be_a_number_ge_0(bad):
 @pytest.mark.parametrize("key,bad,match", [("disk_path", "var/lib/aenv", "absolute path"),
                                            ("disk_path", 3, "absolute path"),
                                            ("disk_check_command", " ", "non-empty shell command"),
-                                           ("disk_unknown", "ignore", "disk_unknown must be one of")])
+                                           ("disk_unknown", "ignore", "disk_unknown must be one of"),
+                                           ("disk_reserved_pct", -1, "disk_reserved_pct must be a percentage"),
+                                           ("disk_reserved_pct", 50, "disk_reserved_pct must be a percentage"),
+                                           ("disk_reserved_pct", "5", "disk_reserved_pct must be a percentage")])
 def test_envs_disk_keys_refuse_bad_values(key, bad, match):
     with pytest.raises(EnvsError, match=match):
         _envs(**{key: bad})
@@ -87,10 +92,12 @@ def test_envs_disk_keys_refuse_bad_values(key, bad, match):
 def test_free_from_nodes_takes_the_mount_holding_the_path_and_the_least_node():
     nodes = [_node(("/", "ext4", 100, 149), ("/var/lib/aenv", "xfs", 10, 500), ("/run", "tmpfs", 0, 8)),
              _node(("/", "overlay", 120, 149), node_id="n2")]
-    r = ad.free_from_nodes(nodes, "/var/lib/aenv")
+    r = ad.free_from_nodes(nodes, "/var/lib/aenv", reserved_pct=0)
     assert (r.node, r.mount, round(r.free_gb)) == ("n2", "/", 29)
-    r = ad.free_from_nodes(nodes[:1], "/var/lib/aenv/images")
+    r = ad.free_from_nodes(nodes[:1], "/var/lib/aenv/images", reserved_pct=0)
     assert (r.mount, round(r.free_gb), round(r.total_gb)) == ("/var/lib/aenv", 490, 500)
+    r = ad.free_from_nodes(nodes, "/var/lib/aenv")  # default: 5 % of the disk is root's
+    assert (r.node, round(r.free_gb, 2), round(r.reserved_gb, 2)) == ("n2", 21.55, 7.45)
     assert ad.free_from_nodes([], "/").free_gb is None  # observability off: no node
     assert "no disk holding" in ad.free_from_nodes([_node(("/run", "tmpfs", 0, 8))], "/var/lib/aenv").error
     assert ad.free_from_nodes({"x": 1}, "/").free_gb is None
@@ -106,7 +113,27 @@ def test_read_gateway_disk_from_nodes_api_sends_the_key():
     gw = AgentenvGateway(name="g1", api_url="https://gw/", api_key_env="GW_KEY")
     r = ad.read_gateway_disk(gw, environ={"GW_KEY": "k"}, http=http, clock=lambda: 7.0)
     assert seen == {"url": "https://gw/nodes", "key": "k"}
-    assert (r.source, round(r.free_gb), r.at) == ("nodes_api", 50, 7.0)
+    assert (r.source, round(r.free_gb, 2), r.at) == ("nodes_api", 42.55, 7.0)
+
+
+def test_nodes_api_free_space_is_read_as_df_avail_less_the_root_reserve():
+    """12-07: the nodes API said 30 GiB free (total - used) while ``df`` Avail said 20 GB.
+    The 5 % root reserve of a 200 GiB ext4 disk is taken off, so min_free_gb 20 holds at
+    20 of Avail, not at ~10."""
+    nodes = [_node(("/", "ext4", 170, 200))]
+    r = ad.free_from_nodes(nodes, "/var/lib/aenv")
+    assert round(r.free_gb) == 20 and round(r.reserved_gb) == 10
+    assert "less 10.0 GiB root reserve estimate" in r.describe()
+    gw = AgentenvGateway(name="g1", api_url="https://gw", api_key_env="GW_KEY")
+    r = ad.read_gateway_disk(gw, environ={"GW_KEY": "k"}, http=lambda u, h, t: (200, json.dumps(nodes).encode()))
+    assert round(r.free_gb) == 20
+    xfs = AgentenvGateway(name="g1", api_url="https://gw", api_key_env="GW_KEY", disk_reserved_pct=0.0)
+    r = ad.read_gateway_disk(xfs, environ={"GW_KEY": "k"}, http=lambda u, h, t: (200, json.dumps(nodes).encode()))
+    assert round(r.free_gb) == 30 and not r.reserved_gb and "reserve" not in r.describe()
+    assert ad.free_from_nodes([_node(("/", "ext4", 199, 200))], "/").free_gb == 0.0  # never negative
+    guard = ad.DiskGuard(SimpleNamespace(name="g1", min_free_gb=20.0, disk_unknown="continue"),
+                         read=lambda _gw: ad.free_from_nodes([_node(("/", "ext4", 171, 200))], "/var/lib/aenv"))
+    assert guard.allow("t1") is False and guard.reason == ad.REASON_LOW  # 19 GiB of Avail: below 20
 
 
 def test_read_gateway_disk_uses_the_stored_aenv_login_for_this_gateway(tmp_path):
