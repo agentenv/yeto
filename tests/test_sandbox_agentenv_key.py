@@ -208,3 +208,51 @@ def test_validate_summary_counts_and_infra(capsys):
     assert "most common infra reason (24/25): infra: no route" in brief
     clean = sandbox_cli._brief_gateway("validate", {**report, "results": report["results"][:2]})
     assert "infra 0" in clean and "INFRA" not in clean
+
+
+def _one_task_report() -> dict:
+    """A one-task run on a gateway whose manifest already holds 39 passing tasks (12-07)."""
+    return {"host": HK, "scope": {"kind": "task", "tasks": 1},
+            "passed": [f"r{n:02d}" for n in range(39)],
+            "results": [],
+            "skipped_cached": [{"task_id": "r00", "passed": True, "reason": None, "item": None}],
+            "skipped_cached_failed": 0}
+
+
+def test_the_run_count_and_the_ready_list_never_share_a_label(capsys):
+    """Task 12.25: the summary's two counts mean different things, so neither may be called
+    plain "passed": this run's verdicts are labelled `this run` and the manifest's standing
+    ready list `ready in the manifest`. A run that checked one task printed "passed: 39"
+    above "passed 0, ...", which read as 39 of this run's tasks passing."""
+    lines = sandbox_cli._brief_gateway("validate", _one_task_report()).splitlines()
+    assert [x for x in lines if x.startswith("passed")] == []  # the ambiguous label is gone
+    run = [x for x in lines if x.startswith("this run: ")]
+    ready = [x for x in lines if x.startswith("ready in the manifest: ")]
+    assert run == ["this run: passed 0, failed 0 (unqualified), infra 0, skipped_cached 1"]  # from results
+    assert ready == ["ready in the manifest: 39 task(s) with a passing verdict (the whole list, not this run)"]
+    assert lines.index(run[0]) < lines.index(ready[0])  # this run first, the standing list closes
+    assert lines[lines.index(run[0]) + 1] == "  skipped_cached: 1, of them failed 0"  # grouped under it
+
+
+def test_both_counts_come_from_their_own_source(capsys):
+    """The run line counts ``results`` (and the cached verdicts apart), the ready line
+    ``report['passed']``; neither number moves with the other."""
+    report = _one_task_report()
+    report["results"] = [{"task_id": "r39", "passed": True}, {"task_id": "bad", "passed": False},
+                         {"task_id": "i0", "passed": None, "reason": "infra: no route"}]
+    brief = sandbox_cli._brief_gateway("validate", report)
+    assert "this run: passed 1, failed 1 (unqualified), infra 1, skipped_cached 1" in brief
+    assert "ready in the manifest: 39 task(s)" in brief  # unchanged by this run's 3 verdicts
+    fewer = sandbox_cli._brief_gateway("validate", {**report, "passed": ["r00"]})
+    assert "this run: passed 1, failed 1 (unqualified), infra 1, skipped_cached 1" in fewer
+    assert "ready in the manifest: 1 task(s)" in fewer
+
+
+def test_the_docker_host_summary_carries_the_same_two_labels(capsys):
+    """``validate`` without --gateway prints the same pair (one place builds both)."""
+    report = {"checked": 1, "passed": ["t0", "t1"],
+              "results": [{"task_id": "t0", "host": "h1", "passed": True, "oracle": 1.0, "nop": 0.0}]}
+    lines = sandbox_cli._brief("validate", report).splitlines()
+    assert [x for x in lines if x.startswith("passed")] == []
+    assert lines[-2:] == ["this run: passed 1, failed 0 (unqualified), infra 0, skipped_cached 0",
+                          "ready in the manifest: 2 task(s) with a passing verdict (the whole list, not this run)"]

@@ -54,7 +54,7 @@ def test_prepare_validate_and_status_need_no_torch(tmp_path):
                                "min_free_gb": 0}]}))
     common = ("--envs", "envs.json", "--store", str(tmp_path / "store"), "--gateway", "gw1")
     for command, expected in (("prepare", "agentenv:gw1: prepared 0 skipped 0"),
-                              ("validate", "passed: 0"),
+                              ("validate", "ready in the manifest: 0 task(s)"),
                               ("status", "agentenv:gw1: ready 0")):
         proc = _yeto(tmp_path, "sandbox", command, *common)
         assert proc.returncode == 0 and "torch" not in proc.stderr, (command, proc.stderr[-2000:])

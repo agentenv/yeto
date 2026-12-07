@@ -685,7 +685,7 @@ def test_the_staged_copy_of_another_commit_is_not_dispensed(tmp_path):
 def test_validate_names_every_task_it_skips_with_the_verdict_it_keeps(tmp_path, caplog, capsys, monkeypatch):
     """Without --force a task whose verdict is current is skipped: each one is logged with
     that verdict (and the failure's item code) and counted, so a task still unqualified is
-    never skipped silently (validate printed only "passed: 10" before)."""
+    never skipped silently (validate printed only the ready-list count before)."""
     objects = DirObjects(tmp_path)
     _seed(objects, "ok", validation={"passed": True, "digest": "sha256:ok"})
     _seed(objects, "bad", validation={"passed": False, "digest": "sha256:bad", "reason": "[C1] web is unhealthy"})
@@ -703,7 +703,7 @@ def test_validate_names_every_task_it_skips_with_the_verdict_it_keeps(tmp_path, 
     assert f"{HK}/ok: skipped" in logged and "passed=True" in logged
     brief = sandbox_cli._brief_gateway("validate", out)
     assert f"{HK}/bad: skipped (verdict current; --force checks again) passed=False [C1]" in brief
-    assert brief.splitlines()[-1] == "skipped_cached: 2, of them failed 1"
+    assert "  skipped_cached: 2, of them failed 1" in brief.splitlines()
 
 
 def test_a_holder_with_another_boot_id_is_never_judged_dead_from_here(monkeypatch):
