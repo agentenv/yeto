@@ -87,6 +87,11 @@ class GatewayLockedError(RuntimeError):
     """Another prepare / validate holds the store lock."""
 
 
+class GatewayKeyMissing(EnvsError):
+    """No AgentENV key for the gateway (:func:`.agentenv_disk.gateway_key`): a setup error of
+    the whole run, raised before any task is judged (the CLI exits 2)."""
+
+
 def find_gateway(cfg: Any, name: str) -> Any:
     """The ``agentenv_gateways`` entry ``name`` of ``cfg`` (EnvsError when there is none)."""
     for gw in getattr(cfg, "gateways", None) or []:
@@ -366,12 +371,20 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
     ``disk`` reads the gateway's free space (:func:`.agentenv_disk.read_gateway_disk`).
     ``progress`` (default: the log) gets a line as each task starts and ends (its time,
     ``[k/n]`` of the catalog's tasks, skipped ones counted) and, every ``progress_every_s``
-    (default :data:`VALIDATE_PROGRESS_EVERY_S`), the tasks still running."""
-    from .agentenv_disk import DiskGuard  # noqa: PLC0415
+    (default :data:`VALIDATE_PROGRESS_EVERY_S`), the tasks still running. With the real
+    publisher (no ``publisher``) and neither a key nor any stored aenv login
+    (:func:`.agentenv_disk.prepare_key_check`), :class:`GatewayKeyMissing` is raised first."""
+    from .agentenv_disk import DiskGuard, prepare_key_check  # noqa: PLC0415
 
     entries = _catalog(cfg, catalog, load)
     if entries is None:
         raise EnvsError("no task catalog: set agentic.envs.catalog or pass --catalog")
+    if publisher is None:  # the real aenv CLI: without any key every build would only be infra
+        key_error, key_warning = prepare_key_check(gateway)
+        if key_error:
+            raise GatewayKeyMissing(key_error)
+        if key_warning:
+            (progress or (lambda line: logger.warning("%s", line)))(f"WARNING {key_warning}")
     if only:
         wanted = set(only)
         entries = [e for e in entries if e.task_id in wanted]
@@ -564,8 +577,9 @@ def gateway_environ(gateway: Any, environ: Mapping[str, str] | None = None) -> d
     out = {"AGENTENV_API_URL": str(gateway.api_url)}
     if getattr(gateway, "sandbox_url", None):
         out["AGENTENV_SANDBOX_URL"] = str(gateway.sandbox_url)
-    key_env = str(getattr(gateway, "api_key_env", None) or "AGENTENV_API_KEY")
-    key = env.get(key_env)
+    from .agentenv_disk import gateway_key  # noqa: PLC0415
+
+    key = gateway_key(gateway, env)  # its api_key_env, else the aenv login stored for its api_url
     if key:
         out["AGENTENV_API_KEY"] = key
     return out
@@ -583,9 +597,10 @@ def agentenv_trial(task_dir: str | Path, gateway: Any, trials_dir: str | Path, a
 
     task_dir = Path(task_dir).expanduser()
     env = gateway_environ(gateway)
-    key_env = str(getattr(gateway, "api_key_env", None) or "AGENTENV_API_KEY")
-    if "AGENTENV_API_KEY" not in env:
-        return None, f"no AgentENV key: {key_env} is not set", False
+    if "AGENTENV_API_KEY" not in env:  # validate_gateway checks this before any task
+        from .agentenv_disk import missing_key_message  # noqa: PLC0415
+
+        return None, missing_key_message(gateway), False
     with _env_lock:  # the provider's process client reads the gateway from the environment
         os.environ.update(env)
     settings = HarborSettings(tasks_dir=task_dir.parent, trials_dir=Path(trials_dir).expanduser())
@@ -851,11 +866,19 @@ def validate_gateway(cfg: Any, gateway: Any, objects: Any, *, trials_dir: str | 
     starts and ends and, every ``progress_every_s``, the tasks still running.
     Every microVM carries this run's owner labels (:func:`validate_owner`);
     the run releases them when it ends, and on SIGTERM / SIGINT (``handle_signals``, main
-    thread only) releases them at once and raises :class:`ValidateInterrupted`."""
+    thread only) releases them at once and raises :class:`ValidateInterrupted`.
+    With the real provider (no ``trial``) and no key for the gateway
+    (:func:`.agentenv_disk.gateway_key`), :class:`GatewayKeyMissing` is raised before
+    anything is read or written."""
     from yeto.rl.harness.harbor import agentenv_labels as labels  # noqa: PLC0415
 
     from .ops import judge  # noqa: PLC0415
 
+    if trial is None:  # the real provider: without a key every task would only be recorded infra
+        from .agentenv_disk import gateway_key, missing_key_message  # noqa: PLC0415
+
+        if not gateway_key(gateway):
+            raise GatewayKeyMissing(missing_key_message(gateway))
     trial = trial or agentenv_trial
     merge = merge or ready_mod.merge_task
     host_key = gateway_host_key(gateway.name)

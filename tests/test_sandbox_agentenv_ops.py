@@ -360,6 +360,7 @@ def test_agentenv_trial_classifies_with_a_fake_harness_and_no_model(tmp_path, mo
     from yeto.rl.harness.harbor.agentenv_compose import ComposeDefinitionError
 
     monkeypatch.setenv("GW1_KEY", "k-secret")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))  # no stored aenv login
     for name in ("AGENTENV_API_URL", "AGENTENV_API_KEY", "AGENTENV_SANDBOX_URL"):
         monkeypatch.delenv(name, raising=False)
     task = tmp_path / "stage" / "t0"
@@ -390,7 +391,7 @@ def test_agentenv_trial_classifies_with_a_fake_harness_and_no_model(tmp_path, mo
     assert ao.agentenv_trial(task, _gw(), tmp_path, "nop", harness=harness_of(infra))[2] is False
     monkeypatch.delenv("GW1_KEY")
     r = ao.agentenv_trial(task, _gw(), tmp_path, "nop", harness=harness_of(ok))
-    assert r == (None, "no AgentENV key: GW1_KEY is not set", False)
+    assert r[0] is None and r[2] is False and "GW1_KEY is not set" in r[1] and "aenv auth login" in r[1]
 
 
 # ------------------------------------------------------------------- status

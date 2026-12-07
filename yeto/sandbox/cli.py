@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import sys
+from collections import Counter
 from typing import Any
 
 
@@ -42,7 +43,9 @@ def add_parser(sub: Any) -> None:
                                 "min_free_gb (default 50 GiB; tasks running finish); the rest are still fetched "
                                 "and statically checked on this machine (its catalog cache, ~0.3 GB a task), so "
                                 "the ones the checks reject are recorded unqualified; exit 3 then, the unstarted "
-                                "tasks listed as DISK_LOW and in `yeto sandbox status`")
+                                "tasks listed as DISK_LOW and in `yeto sandbox status`; exit 2 before any task "
+                                "when there is no AgentENV key at all (neither the gateway's api_key_env nor a "
+                                "stored `aenv auth login`)")
     common(pr)
     pr.add_argument("--task", action="append", default=None, help="only this task id (repeatable)")
     pr.add_argument("--stage-dir", default=None, help="rendered per-host task directories "
@@ -58,7 +61,11 @@ def add_parser(sub: Any) -> None:
     st = ssub.add_parser("status", help="containers, disk, image readiness, sidecar health per host")
     common(st)
     gateway(st)
-    va = ssub.add_parser("validate", help="oracle must score 1, nop 0; writes the result to the manifest")
+    va = ssub.add_parser("validate", help="oracle must score 1, nop 0; writes the result to the manifest",
+                         epilog="exit 0 when every task checked passed, 1 when any failed or was infra (the "
+                                "summary counts passed / failed / infra / skipped_cached), 2 on a setup error "
+                                "written before any verdict (e.g. with --gateway no AgentENV key: neither the "
+                                "gateway's api_key_env nor an `aenv auth login` stored for its api_url)")
     common(va)
     va.add_argument("--task", action="append", default=None)
     va.add_argument("--force", action="store_true", help="check tasks already validated again")
@@ -288,6 +295,7 @@ def _brief(cmd: str, report: dict[str, Any]) -> str:
             lines.append(f"{r['host']}/{r['task_id']}: passed={r.get('passed')} oracle={r.get('oracle')} "
                          f"nop={r.get('nop')} {r.get('reason') or ''}".rstrip())
         lines.append(f"passed: {len(report['passed'])}")
+        lines += _validate_counts(report)
     elif cmd == "assign":
         for h, r in report["hosts"].items():
             lines.append(f"{h}: {len(r['samplers'])} samplers, containers {r['containers_needed'] or '?'}"
@@ -417,6 +425,24 @@ def gateway_main(args: argparse.Namespace, cfg: Any) -> int:
     return code
 
 
+def _validate_counts(report: dict[str, Any]) -> list[str]:
+    """The count line of ``validate --gateway`` (this run's verdicts, the cached ones apart)
+    and, with infra verdicts, their first 20 task ids and most common reason."""
+    results = report.get("results") or []
+    infra = [r for r in results if r.get("passed") is None]
+    lines = [f"passed {sum(1 for r in results if r.get('passed') is True)}, "
+             f"failed {sum(1 for r in results if r.get('passed') is False)} (unqualified), infra {len(infra)}, "
+             f"skipped_cached {len(report.get('skipped_cached') or [])}"]
+    if infra:
+        ids = [r["task_id"] for r in infra]
+        reasons = Counter(str(r.get("reason") or "?")[:300] for r in infra)
+        reason, n = reasons.most_common(1)[0]
+        lines.append(f"  INFRA {len(ids)} (checked again by the next validate): {' '.join(ids[:20])}"
+                     + (" ..." if len(ids) > 20 else ""))
+        lines.append(f"  most common infra reason ({n}/{len(ids)}): {reason}")
+    return lines
+
+
 def _brief_gateway(cmd: str, report: dict[str, Any]) -> str:
     host = report["host"]
     if cmd == "prepare":
@@ -469,6 +495,7 @@ def _brief_gateway(cmd: str, report: dict[str, Any]) -> str:
         if report.get("timed_out"):
             lines.append(f"timed out (infra, task_timeout): {' '.join(report['timed_out'])}")
         lines.append(f"passed: {len(report['passed'])}")
+        lines += _validate_counts(report)
         if cached:
             lines.append(f"skipped_cached: {len(cached)}, of them failed {report.get('skipped_cached_failed', 0)}")
     else:

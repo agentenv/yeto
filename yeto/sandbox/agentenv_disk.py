@@ -100,18 +100,63 @@ def _no_proxy_http(url: str, headers: Mapping[str, str], timeout: float) -> tupl
         return int(exc.code), b""
 
 
-def _stored_key(api_url: str, environ: Mapping[str, str]) -> str | None:
-    """The key ``aenv auth`` stored for ``api_url`` (``$XDG_CONFIG_HOME/aenv/credentials``),
-    the login ``aenv build`` falls back to without the key in the environment."""
+def _stored_login(environ: Mapping[str, str]) -> dict[str, Any] | None:
+    """The login ``aenv auth`` stored (``$XDG_CONFIG_HOME/aenv/credentials``, TOML ``url`` /
+    ``api_key``), or None without a readable file."""
     base = environ.get("XDG_CONFIG_HOME") or str(Path(environ.get("HOME") or Path.home()) / ".config")
     try:
         doc = tomllib.loads((Path(base) / "aenv" / "credentials").read_text())
     except (OSError, tomllib.TOMLDecodeError):
         return None
-    if str(doc.get("url") or "").rstrip("/") != api_url.rstrip("/"):
+    return doc if isinstance(doc.get("api_key"), str) and doc.get("api_key") else None
+
+
+def _stored_key(api_url: str, environ: Mapping[str, str]) -> str | None:
+    """The key ``aenv auth`` stored for ``api_url`` (``$XDG_CONFIG_HOME/aenv/credentials``),
+    the login ``aenv build`` falls back to without the key in the environment."""
+    doc = _stored_login(environ)
+    if doc is None or str(doc.get("url") or "").rstrip("/") != api_url.rstrip("/"):
         return None
-    key = doc.get("api_key")
-    return key if isinstance(key, str) and key else None
+    return str(doc["api_key"])
+
+
+def gateway_key_env(gateway: Any) -> str:
+    """The environment variable that holds ``gateway``'s key (``api_key_env``)."""
+    return str(getattr(gateway, "api_key_env", None) or "AGENTENV_API_KEY")
+
+
+def gateway_key(gateway: Any, environ: Mapping[str, str] | None = None) -> str | None:
+    """``gateway``'s AgentENV key: its ``api_key_env`` variable, else the key ``aenv auth``
+    stored for its ``api_url`` (:func:`_stored_key`), else None. The one rule of the
+    yeto sandbox CLI (the disk guard, ``validate``, ``prepare``'s check), the same login
+    ``aenv build`` falls back to."""
+    env = os.environ if environ is None else environ
+    return env.get(gateway_key_env(gateway)) or _stored_key(str(gateway.api_url), env)
+
+
+def missing_key_message(gateway: Any, environ: Mapping[str, str] | None = None) -> str:
+    """Why :func:`gateway_key` found no key for ``gateway``, and the two ways to give one."""
+    env = os.environ if environ is None else environ
+    stored = _stored_login(env)
+    login = ("no aenv login stored" if stored is None
+             else f"the aenv login stored is for {stored.get('url') or '?'}, not {gateway.api_url}")
+    return (f"no AgentENV key for gateway {getattr(gateway, 'name', '?')}: {gateway_key_env(gateway)} is not set "
+            f"and {login}. Export {gateway_key_env(gateway)}=<key>, or run `aenv auth login` with the url "
+            f"{gateway.api_url}")
+
+
+def prepare_key_check(gateway: Any, environ: Mapping[str, str] | None = None) -> tuple[str | None, str | None]:
+    """``(error, warning)`` of ``prepare --gateway``'s key check. ``aenv build`` uses the key
+    of :func:`gateway_key`, else whatever login ``aenv auth`` stored: no key and no stored
+    login at all is an error (every build would fail); a login stored for another url is
+    only a warning (prepare went on with it before this check, e.g. the same gateway under
+    another url)."""
+    env = os.environ if environ is None else environ
+    if gateway_key(gateway, env):
+        return None, None
+    if _stored_login(env) is None:
+        return missing_key_message(gateway, env), None
+    return None, missing_key_message(gateway, env) + "; aenv build uses the stored login as it is"
 
 
 def _holds(mount: str, path: str) -> bool:
@@ -153,8 +198,8 @@ def free_from_nodes(nodes: Any, path: str, reserved_pct: float = DEFAULT_RESERVE
 def fetch_nodes(gateway: Any, environ: Mapping[str, str], http: Http) -> tuple[list[Any] | None, str | None]:
     """``GET <api_url>/nodes`` of ``gateway`` with its key: ``(nodes, None)``, or ``(None, why)``
     when there is no key, the call fails or the answer is not a JSON list."""
-    key_env = str(getattr(gateway, "api_key_env", None) or "AGENTENV_API_KEY")
-    key = environ.get(key_env) or _stored_key(str(gateway.api_url), environ)
+    key_env = gateway_key_env(gateway)
+    key = gateway_key(gateway, environ)
     if not key:
         return None, f"no gateway key ({key_env} unset, no aenv login for {gateway.api_url})"
     try:
