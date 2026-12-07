@@ -123,8 +123,38 @@ _INFRA_RE = re.compile(
     r"error sending request|transport error|name resolution|no such host|temporary failure|"
     r"network is unreachable|no route to host|broken pipe|unexpected eof|tls handshake|"
     r"service unavailable|bad gateway|gateway time|too many requests|rate limit|"
-    r"(?:http|status|code)[ :]*(?:429|5\d\d)\b",
+    r"(?:http|status|code)[ :]*(?:408|409|423|425|429|5\d\d)\b|"
+    # a build step killed (out of memory on the builder): the builder's room, not the task
+    r"exit code:? ?137\b|signal: killed|"
+    # The gateway or its storage backend failed mid-build: ``aenv build``'s BuildKit tunnel
+    # handshake refused (tungstenite's ``HTTP error: 409 Conflict`` once the build session went
+    # to error, e.g. a layer upload to object storage hit ``write part timeout``), the build
+    # session lost, or BuildKit's gRPC saying the service, not the Dockerfile, failed.
+    r"http error[: ]+\d{3}|\b409 conflict\b|backend error|internal server error|write part|"
+    r"multipart|upload part|deadline exceeded|context canceled|buildkit tunnel closed|"
+    r"build interrupted|unexpected build status|response id mismatch|start buildctl|"
+    r"connection error|dial tcp|stream error|goaway|"
+    r"rpc error: code = (?:Unavailable|DeadlineExceeded|ResourceExhausted|Aborted|Internal|Canceled)\b",
     re.IGNORECASE)
+# What only the task's own definition makes a build fail with: the same input fails the
+# same way every time. A build failure that says neither this nor :data:`_INFRA_RE` is
+# taken as infra (retried by the next run) rather than as the task's fault: an unqualified
+# task is skipped at its commit for good (``prepare``'s ``skipped_unqualified``), so only a
+# failure known to be the task's may make it one.
+_DEFINITE_BUILD_RE = re.compile(
+    # a Dockerfile step exited non-zero (BuildKit, the classic builder, compose)
+    r"did not complete successfully|exit code:? ?[1-9]\d*|executor failed running|returned a non-zero code|"
+    # the Dockerfile itself
+    r"dockerfile parse error|failed to parse|parse error|unknown instruction|unknown flag|"
+    r"failed to read dockerfile|failed to compute cache key|failed to calculate checksum|"
+    r"no such file or directory|invalid reference format|could not be found|"
+    # a FROM image that does not exist (a refused pull is credentials: _AUTH_RE, infra)
+    r"failed to resolve source metadata|manifest unknown|repository does not exist|"
+    r"(?:http|status)[ :]*(?:400|404|422)\b",
+    re.IGNORECASE)
+# The text of a build that failed (``Publisher._run`` / ``aenv compose build``): a recorded
+# ``B2``/``B3`` with it may be one an earlier yeto took as the task's (:func:`build_infra_error`).
+_BUILD_FAILED_RE = re.compile(r"`aenv (?:compose )?build[^`]*` failed \(")
 # The gateway refused this machine's ``aenv`` key (``crates/aenv/src/client/mod.rs``).
 _GATEWAY_AUTH_RE = re.compile(r"HTTP 401 Unauthorized|run `aenv auth`|not authenticated")
 # A registry refused the credentials the gateway (or this machine) has: the
@@ -547,7 +577,23 @@ def classify(message: str, item: str) -> Exception:
         return WarmupInfraError(f"private registry auth: {message}")
     if _INFRA_RE.search(message):
         return WarmupInfraError(message)
-    return TaskDefinitionError(item, message)
+    if _DEFINITE_BUILD_RE.search(message):
+        return TaskDefinitionError(item, message)
+    return WarmupInfraError(f"build failure not known to be the task's (retried by the next run): {message}")
+
+
+def build_infra_error(recorded: str | None) -> bool:
+    """A recorded ``[B2]``/``[B3]`` error that is a failed build :func:`classify` now takes
+    as infra (an earlier yeto took every build failure it could not place as the task's,
+    e.g. the gateway's ``HTTP error: 409 Conflict`` when its storage backend timed out):
+    ``prepare`` tries such a task again instead of skipping it, and ``problems`` lists it
+    as infra. A build that pulled an image the task ships (:func:`shipped_pull_error`)
+    stays the task's."""
+    text = str(recorded or "")
+    m = re.match(r"\[(B2|B3)\] ", text)
+    if not m or not _BUILD_FAILED_RE.search(text) or "ships with the task" in text:
+        return False
+    return isinstance(classify(text[m.end():], m.group(1)), WarmupInfraError)
 
 
 class Publisher:
