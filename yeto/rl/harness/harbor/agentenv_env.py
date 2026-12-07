@@ -44,6 +44,24 @@ compose microVM is never pooled (``_pool`` stays ``None``): a cold create is
 the only path whose correctness does not depend on forking the inner docker.
 Nor is a microVM with a non-public policy: its egress would carry over to the
 next task, and the pool has no reset for it.
+
+Image ENTRYPOINT (single image): AgentENV boots the image's rootfs with its ENV,
+WORKDIR and USER as envd's defaults but does not run its ENTRYPOINT.  Harbor's
+Docker provider keeps the ENTRYPOINT and replaces only CMD with ``sleep infinity``
+(``docker-compose-prebuilt.yaml``), and tasks rely on it (a separate verifier
+image whose ENTRYPOINT starts its own target, e.g.).  So once the microVM is up
+(directories made, environment dir copied, baseline egress set) ``start`` runs
+``ENTRYPOINT + ["sh", "-c", "sleep infinity"]`` detached in the guest, with the
+image's ENV and WORKDIR (envd's defaults, or the recorded WORKDIR) and its USER
+(``root`` when the image sets none, as Docker; another user is envd's default,
+which the gateway sets to the image's USER), its output in
+:data:`ENTRYPOINT_LOG`.  It does not wait for it: a failing ENTRYPOINT is only
+logged, the task's own health checks and verifier show it.  The ENTRYPOINT is the
+one ``yeto sandbox prepare`` recorded for the image in the staged copy's marker
+(:data:`yeto.sandbox.agentenv_types.IMAGE_CONFIGS_KEY`); an image with none, or a
+task not staged by prepare, runs as before.  Off with ``image_entrypoint=False`` or
+``YETO_AGENTENV_IMAGE_ENTRYPOINT=0``.  A microVM that runs an ENTRYPOINT is never
+pooled: its processes would outlive the recycle.
 """
 
 from __future__ import annotations
@@ -82,6 +100,7 @@ from .agentenv_client import (
     process_quota,
 )
 from .agentenv_compose import (
+    KEEPALIVE_COMMAND,
     MAIN_SERVICE,
     ComposeDefinitionError,
     ComposeInfraError,
@@ -124,6 +143,57 @@ REACH_URL_ENV_VARS: tuple[tuple[str, str], ...] = (
 # env vars are its aliases.  Skipping it (escape hatch only) re-exposes the
 # silent-zero-burn failure mode.
 SKIP_REACH_ENV = "YETO_AGENTENV_SKIP_REACH_CHECK"  # "1": enabled false
+
+# Image ENTRYPOINT of a single-image microVM (module doc).  "0" turns it off where
+# the ``image_entrypoint`` environment kwarg is not given.
+IMAGE_ENTRYPOINT_ENV = "YETO_AGENTENV_IMAGE_ENTRYPOINT"
+ENTRYPOINT_LOG = "/tmp/yeto-entrypoint.log"
+ENTRYPOINT_START_TIMEOUT_S = 60.0
+# How far above the environment dir (``environment/``, ``tests/``, a step's tests
+# dir) the staged task's marker is looked for.
+_MARKER_LEVELS = 3
+
+
+def image_config_for(environment_dir: Path, image: str | None) -> dict[str, Any] | None:
+    """What ``prepare`` recorded of ``image``'s OCI config in the staged task's marker
+    (the first ``.yeto-warmup.json`` at or above ``environment_dir``); ``None``
+    without a marker or a record for ``image``."""
+    from yeto.sandbox.agentenv_types import IMAGE_CONFIGS_KEY, STAGED_MARKER  # noqa: PLC0415
+
+    if not image:
+        return None
+    directory = Path(environment_dir)
+    for _ in range(_MARKER_LEVELS):
+        marker = directory / STAGED_MARKER
+        if marker.is_file():
+            try:
+                configs = json.loads(marker.read_text()).get(IMAGE_CONFIGS_KEY) or {}
+            except (OSError, ValueError, AttributeError):
+                logger.warning("agentenv: staged marker %s unreadable; no image ENTRYPOINT", marker)
+                return None
+            config = configs.get(image) if isinstance(configs, dict) else None
+            return dict(config) if isinstance(config, dict) else None
+        directory = directory.parent
+    return None
+
+
+def entrypoint_command(entrypoint: list[str], log: str = ENTRYPOINT_LOG) -> str:
+    """The guest command that starts ``entrypoint`` + the keep-alive CMD detached (its
+    own session, so it outlives this exec), appends its output to ``log`` and returns."""
+    script = ('exec >>"$0" 2>&1 </dev/null; echo "[yeto] $(date -u +%FT%TZ) image ENTRYPOINT + CMD: $*"; '
+              'exec "$@"')
+    run = shlex.join(["sh", "-c", script, log, *entrypoint, *KEEPALIVE_COMMAND])
+    return (f"if command -v setsid >/dev/null 2>&1; then setsid {run} >/dev/null 2>&1 </dev/null & "
+            f"else nohup {run} >/dev/null 2>&1 </dev/null & fi; echo $!")
+
+
+def _entrypoint_user(config: Mapping[str, Any]) -> str | None:
+    """``root`` when the image sets no USER (or root), as Docker runs it; otherwise
+    envd's default user (the gateway sets it to the image's USER) -- also when unknown."""
+    if "user" not in config:
+        return None
+    name = str(config.get("user") or "").partition(":")[0]
+    return "root" if name in ("", "root", "0") else None
 
 # -- compose guest image ------------------------------------------------------
 #
@@ -964,6 +1034,10 @@ class AgentenvEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
     ``pool``: ``True`` takes the process
     :class:`~.agentenv_pool.AgentenvSandboxPool`, a pool object takes that one,
     ``None`` (default) follows ``YETO_AGENTENV_POOL=1``, ``False`` never pools.
+
+    ``image_entrypoint``: start the image's ENTRYPOINT on a single-image microVM
+    (module doc); ``None`` (default) follows ``YETO_AGENTENV_IMAGE_ENTRYPOINT``
+    (on unless ``0``).
     """
 
     def __init__(self, *args: Any, ttl_s: int | None = None, client: Any = None,
@@ -971,7 +1045,8 @@ class AgentenvEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                  pool: bool | AgentenvSandboxPool | None = None,
                  reach_endpoints: Mapping[str, str] | None = None,
                  compose_interpolation_env: Mapping[str, str] | None = None,
-                 aenv_images: Mapping[str, str] | None = None, **kwargs: Any) -> None:
+                 aenv_images: Mapping[str, str] | None = None,
+                 image_entrypoint: bool | None = None, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         # ``{docker_ref: aenv_ref}`` for compose images (see agentenv_compose.load_image_map).
         if aenv_images is not None and not isinstance(aenv_images, Mapping):
@@ -998,6 +1073,19 @@ class AgentenvEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             # it was left on, and the pool cannot set one: own the microVM instead.
             logger.info("agentenv %s: non-public network policy, not pooled", self.session_id)
             self._pool = None
+        # The image ENTRYPOINT this single-image microVM starts (None: none).
+        self._entrypoint_config: dict[str, Any] | None = None
+        self._entrypoint_pid: str | None = None
+        if image_entrypoint is None:
+            image_entrypoint = os.environ.get(IMAGE_ENTRYPOINT_ENV, "").strip() != "0"
+        if image_entrypoint and not self._uses_compose:
+            config = image_config_for(self.environment_dir, self.task_env_config.docker_image)
+            if config and config.get("entrypoint"):
+                self._entrypoint_config = config
+                if self._pool is not None:
+                    # Its processes would outlive the recycle into the next task.
+                    logger.info("agentenv %s: image ENTRYPOINT, not pooled", self.session_id)
+                    self._pool = None
         self._sandbox: AgentenvSandbox | None = None
         self._failed_io = False
         self._compose_guest: Any = None  # a ComposeGuest while a compose project runs
@@ -1128,11 +1216,38 @@ class AgentenvEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             # the workdir for a prebuilt image, as its own providers do.
             await self._upload_environment_dir_after_start()
             await self._install_baseline_network()
+            await self._start_image_entrypoint()
             await self._network_check()
         except BaseException as exc:
             self._failed_io = not isinstance(exc, asyncio.CancelledError)
             await self.stop(delete=True)
             raise
+
+    async def _start_image_entrypoint(self) -> None:
+        """Start the image's ENTRYPOINT with the keep-alive CMD, detached (module doc).
+
+        Returns once the guest has forked it; a failure to start it is logged, not
+        raised (the trial goes on: the task's health checks and verifier show it)."""
+        config = self._entrypoint_config
+        if not config:
+            return
+        entrypoint = [str(part) for part in config["entrypoint"]]
+        try:
+            out = await self._box().vm_exec(
+                entrypoint_command(entrypoint), timeout_s=ENTRYPOINT_START_TIMEOUT_S,
+                cwd=str(config.get("workdir") or "") or None, user=_entrypoint_user(config))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - logged; the task's own checks show it
+            logger.warning("agentenv %s: image ENTRYPOINT %s not started: %r", self.session_id, entrypoint, exc)
+            return
+        if out.return_code != 0:
+            logger.warning("agentenv %s: image ENTRYPOINT %s not started (exit %s): %s", self.session_id,
+                           entrypoint, out.return_code, (out.stderr or out.stdout).strip()[-500:])
+            return
+        self._entrypoint_pid = (out.stdout or "").strip() or None
+        logger.info("agentenv %s: image ENTRYPOINT %s started (pid %s, log %s)", self.session_id,
+                    entrypoint, self._entrypoint_pid, ENTRYPOINT_LOG)
 
     async def _install_baseline_network(self) -> None:
         """Put the task's baseline egress on the sandbox. Harbor only calls

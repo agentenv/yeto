@@ -53,6 +53,7 @@ import base64
 import fnmatch
 import hashlib
 import json
+import logging
 import os
 import re
 import shlex
@@ -86,6 +87,8 @@ from .agentenv_types import (
 if TYPE_CHECKING:
     from .agentenv_images import OciArchive
     from .envs import AgentenvGateway
+
+logger = logging.getLogger(__name__)
 
 Runner = Callable[..., Any]
 # ``http(request, timeout) -> (status, headers, body)``; a non-2xx answer is a
@@ -154,9 +157,24 @@ def parse_reference(ref: str) -> tuple[str, str, str]:
     return host, repository, digest if at else tag
 
 
+class _NoAuthElsewhere(urllib.request.HTTPRedirectHandler):
+    """A redirect to another host (a registry's blob storage, e.g. a CDN with a signed
+    URL) does not carry the registry's ``Authorization``: the storage refuses a second
+    credential, and the token is the registry's."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and urllib.parse.urlsplit(newurl).netloc != urllib.parse.urlsplit(req.full_url).netloc:
+            new.remove_header("Authorization")
+        return new
+
+
+_OPENER = urllib.request.build_opener(_NoAuthElsewhere)
+
+
 def _urllib_http(request: urllib.request.Request, timeout: float) -> tuple[int, Mapping[str, str], bytes]:
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _OPENER.open(request, timeout=timeout) as response:
             return response.status, dict(response.headers.items()), response.read()
     except urllib.error.HTTPError as exc:
         return exc.code, dict(exc.headers.items()) if exc.headers else {}, exc.read() or b""
@@ -195,6 +213,80 @@ def _header(headers: Mapping[str, str], name: str) -> str | None:
     return None
 
 
+def _authorization(ref: str, repository: str, headers: Mapping[str, str], credentials: tuple[str, str] | None,
+                   fetch: Callable[[urllib.request.Request], tuple[int, Mapping[str, str], bytes]],
+                   user_env: str, token_env: str) -> str | None:
+    """The ``Authorization`` a registry's 401 challenge (``headers``) asks for: a bearer
+    token from its realm (anonymous, or with ``credentials``), or Basic with
+    ``credentials``; ``None`` when no answer can be made."""
+    scheme_name, params = _challenge(_header(headers, "WWW-Authenticate") or "")
+    if scheme_name == "bearer" and params.get("realm"):
+        query = {key: params[key] for key in ("service", "scope") if params.get(key)}
+        query.setdefault("scope", f"repository:{repository}:pull")
+        token_headers = {}
+        if credentials:
+            token_headers["Authorization"] = "Basic " + base64.b64encode(
+                f"{credentials[0]}:{credentials[1]}".encode()).decode()
+        token_url = params["realm"] + "?" + urllib.parse.urlencode(query)
+        t_status, _t_headers, t_body = fetch(urllib.request.Request(token_url, headers=token_headers))
+        if t_status != 200:
+            raise WarmupInfraError(
+                f"image {ref}: registry token request failed (HTTP {t_status}); "
+                f"private registry auth: check {user_env}/{token_env} or {REGISTRY_AUTH_ENV}")
+        try:
+            answer = json.loads(t_body or b"{}")
+            token = answer.get("token") or answer.get("access_token")
+        except (ValueError, AttributeError):
+            token = None
+        if not token:
+            raise WarmupInfraError(f"image {ref}: registry token response carries no token")
+        return f"Bearer {token}"
+    if scheme_name == "basic" and credentials:
+        return "Basic " + base64.b64encode(f"{credentials[0]}:{credentials[1]}".encode()).decode()
+    return None
+
+
+def _registry_api(ref: str) -> tuple[str, str, str]:
+    """``(registry host, API base URL, repository)`` of ``ref``."""
+    host, repository, _tag = parse_reference(ref)
+    api = DOCKER_HUB_API if host == DOCKER_HUB else host
+    scheme = "http" if host.split(":")[0] in ("localhost", "127.0.0.1") else "https"
+    return host, f"{scheme}://{api}/v2/{repository}", repository
+
+
+def registry_get(ref: str, path: str, accept: str, *, http: Http = _urllib_http,
+                 env: Mapping[str, str] | None = None, user_env: str = DOCKERHUB_USER_ENV,
+                 token_env: str = DOCKERHUB_TOKEN_ENV) -> bytes:
+    """The body of ``GET /v2/<repository of ref>/<path>`` (a manifest or a blob), with the
+    credentials :func:`registry_digest` uses; anything but HTTP 200 raises
+    :class:`WarmupInfraError`."""
+    env = os.environ if env is None else env
+    host, base, repository = _registry_api(ref)
+    url = f"{base}/{path}"
+    credentials = _registry_credentials(host, env, user_env, token_env)
+
+    def fetch(request: urllib.request.Request) -> tuple[int, Mapping[str, str], bytes]:
+        try:
+            return http(request, HTTP_TIMEOUT_S)
+        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+            raise WarmupInfraError(f"image {ref}: registry unreachable: {exc}") from None
+
+    def get(authorization: str | None) -> tuple[int, Mapping[str, str], bytes]:
+        headers = {"Accept": accept}
+        if authorization:
+            headers["Authorization"] = authorization
+        return fetch(urllib.request.Request(url, headers=headers))
+
+    status, headers, body = get(None)
+    if status == 401:
+        authorization = _authorization(ref, repository, headers, credentials, fetch, user_env, token_env)
+        if authorization is not None:
+            status, headers, body = get(authorization)
+    if status != 200:
+        raise WarmupInfraError(f"image {ref}: registry answered HTTP {status} for {path}")
+    return body
+
+
 def registry_digest(ref: str, *, http: Http = _urllib_http, env: Mapping[str, str] | None = None,
                     user_env: str = DOCKERHUB_USER_ENV, token_env: str = DOCKERHUB_TOKEN_ENV) -> str:
     """The manifest digest ``ref`` names now (``sha256:...``); an ``@sha256:`` pin is used as is.
@@ -230,32 +322,8 @@ def registry_digest(ref: str, *, http: Http = _urllib_http, env: Mapping[str, st
     authorization: str | None = None
     status, headers, body = manifest(None)
     if status == 401:
-        scheme_name, params = _challenge(_header(headers, "WWW-Authenticate") or "")
-        if scheme_name == "bearer" and params.get("realm"):
-            query = {key: params[key] for key in ("service", "scope") if params.get(key)}
-            query.setdefault("scope", f"repository:{repository}:pull")
-            token_headers = {}
-            if credentials:
-                token_headers["Authorization"] = "Basic " + base64.b64encode(
-                    f"{credentials[0]}:{credentials[1]}".encode()).decode()
-            token_url = params["realm"] + "?" + urllib.parse.urlencode(query)
-            t_status, _t_headers, t_body = fetch(urllib.request.Request(token_url, headers=token_headers))
-            if t_status != 200:
-                raise WarmupInfraError(
-                    f"image {ref}: registry token request failed (HTTP {t_status}); "
-                    f"private registry auth: check {user_env}/{token_env} or {REGISTRY_AUTH_ENV}")
-            try:
-                answer = json.loads(t_body or b"{}")
-                token = answer.get("token") or answer.get("access_token")
-            except (ValueError, AttributeError):
-                token = None
-            if not token:
-                raise WarmupInfraError(f"image {ref}: registry token response carries no token")
-            authorization = f"Bearer {token}"
-            status, headers, body = manifest(authorization)
-        elif scheme_name == "basic" and credentials:
-            authorization = "Basic " + base64.b64encode(
-                f"{credentials[0]}:{credentials[1]}".encode()).decode()
+        authorization = _authorization(ref, repository, headers, credentials, fetch, user_env, token_env)
+        if authorization is not None:
             status, headers, body = manifest(authorization)
     if status == 404:
         raise TaskDefinitionError("B2", f"image {ref}: the registry has no such manifest (HTTP 404)")
@@ -460,6 +528,17 @@ def _aenv_ref(name: str) -> str:
     return name if name.startswith(AENV_PREFIX) else AENV_PREFIX + name
 
 
+def _best_effort(what: str, read: Callable[[], Mapping[str, Any] | None]) -> dict[str, Any] | None:
+    """``read()`` as a plain dict; ``None`` (unknown, logged) when it fails: an image whose
+    config is unknown is published all the same, its ENTRYPOINT is just not started."""
+    try:
+        found = read()
+    except Exception as exc:  # noqa: BLE001 - best effort
+        logger.warning("%s not read: %r", what, exc)
+        return None
+    return dict(found) if found is not None else None
+
+
 def classify(message: str, item: str) -> Exception:
     """A failed command's text as infra (retry) or the task's own fault (standard ``item``)."""
     if _GATEWAY_AUTH_RE.search(message):
@@ -483,6 +562,13 @@ class Publisher:
     on trust); ``name`` / ``restore`` / ``layout_digests`` / ``build_services`` are
     :func:`.agentenv_images.publish_name`, :func:`.agentenv_images.unpack_archive`,
     :func:`.agentenv_images.layout_digests` and :func:`..agentenv_compose.build_services`.
+
+    Each published image also carries what is known of its OCI config
+    (:attr:`.agentenv_types.Published.config`, :mod:`.agentenv_image_config`): read from
+    an archive's layout, a Dockerfile, or ``registry_config(ref, digest)`` for a
+    registry image -- by default :func:`.agentenv_image_config.registry_image_config`
+    when ``registry_digest`` is the real lookup, and nothing when it is a stand-in (a
+    caller that fakes the registry fakes its configs too).
     """
 
     def __init__(self, gateway: AgentenvGateway, *, aenv: Runner = subprocess.run,
@@ -492,6 +578,7 @@ class Publisher:
                  name: Callable[[str, str, str, str], str] = _default_publish_name,
                  restore: Callable[[ArchiveSpec, Path], OciArchive] = _default_restore,
                  layout_digests: Callable[[Path, str], set[str]] = _default_layout_digests,
+                 registry_config: Callable[[str, str], Mapping[str, Any] | None] | None = None,
                  archive_parallel: int = 1, aenv_binary: str = "aenv", buildctl: str | None = None,
                  planner: str | None = None, env: Mapping[str, str] | None = None) -> None:
         self.gateway = gateway
@@ -502,6 +589,12 @@ class Publisher:
         self._name = name
         self._restore = restore
         self._layout_digests = layout_digests
+        if registry_config is None:
+            from .agentenv_image_config import registry_image_config  # noqa: PLC0415
+
+            real = registry_digest is globals()["registry_digest"]
+            registry_config = registry_image_config if real else (lambda ref, digest: None)
+        self._registry_config = registry_config
         self._aenv_binary = aenv_binary
         self._buildctl = buildctl
         self._planner = planner
@@ -612,7 +705,8 @@ class Publisher:
         if not self._known(target):
             source = f"{ref.partition('@')[0]}@{digest}"
             self._import(target, source, workdir, need, item="B2")
-        return Published(aenv_ref=target, source_digest=digest, kind=REGISTRY)
+        config = _best_effort(f"image config of {ref}", lambda: self._registry_config(ref, digest))
+        return Published(aenv_ref=target, source_digest=digest, kind=REGISTRY, config=config)
 
     def _known(self, aenv_ref: str) -> bool:
         return self._exists is not None and self._exists(aenv_ref)
@@ -645,7 +739,10 @@ class Publisher:
         target = _aenv_ref(self._name(task_id, need.scope, need.service, digest))
         if not self._known(target):
             self._import_layout(target, archive.layout, digest, workdir, need)
-        return Published(aenv_ref=target, source_digest=digest, kind=ARCHIVE)
+        from .agentenv_image_config import layout_image_config  # noqa: PLC0415
+
+        config = _best_effort(f"image config of {need.ref}", lambda: layout_image_config(Path(archive.layout), digest))
+        return Published(aenv_ref=target, source_digest=digest, kind=ARCHIVE, config=config)
 
     def _restored(self, spec: ArchiveSpec, workdir: Path, restored: dict[ArchiveSpec, OciArchive]) -> OciArchive:
         with self._archives:
@@ -754,7 +851,29 @@ class Publisher:
                 raise
             finally:
                 wrapper.unlink(missing_ok=True)
-        return Published(aenv_ref=target, source_digest=digest, kind=DOCKERFILE)
+        from .agentenv_image_config import dockerfile_image_config  # noqa: PLC0415
+
+        config = _best_effort(f"image config of {dockerfile}", lambda: dockerfile_image_config(
+            dockerfile.read_text(encoding="utf-8", errors="replace"),
+            base=lambda ref: self._base_config(ref, need.bases, workdir, restored)))
+        return Published(aenv_ref=target, source_digest=digest, kind=DOCKERFILE, config=config)
+
+    def _base_config(self, ref: str, bases: Sequence[BaseImage], workdir: Path,
+                     restored: dict[ArchiveSpec, OciArchive]) -> Mapping[str, Any] | None:
+        """The config of the image a Dockerfile builds ``FROM``: one the task ships (its
+        archive's layout, or the registry reference its manifest maps it to), else the
+        registry's."""
+        from .agentenv_image_config import layout_image_config  # noqa: PLC0415
+        from .agentenv_images import familiar_name  # noqa: PLC0415
+
+        name = familiar_name(ref)
+        shipped = next((b for b in bases if familiar_name(b.name) == name), None)
+        if shipped is not None and shipped.archive is not None:
+            archive = self._restored(shipped.archive, workdir, restored)
+            digest = archive.digests.get(_canonical_ref(shipped.name))
+            return layout_image_config(Path(archive.layout), digest) if digest else None
+        source = shipped.ref if shipped is not None and shipped.ref else ref
+        return self._registry_config(source, self._registry_digest(source))
 
     def _publish_builds(self, task_dir: Path, needs: list[ImageNeed], workdir: Path,
                         restored: dict[ArchiveSpec, OciArchive]) -> dict[str, Published]:

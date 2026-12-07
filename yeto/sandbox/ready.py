@@ -124,6 +124,8 @@ class ReadyView:
 #     "infra_error": null | "...",          # retried by the next prepare
 #     "sources": {"<scope>/<service>": {"kind": "...", "ref": "..." | null, "source_digest": "..."}},
 #     "aenv_images": {"<scope>/<service>": "aenv/..."},
+#     "image_configs": {"<scope>/<service>": {"entrypoint": [...] | null, "user": "...", "workdir": "..."}},
+#                                           # what is known of each image's OCI config (agentenv_image_config)
 #     "digest": "<16 hex>" | null,          # of every source_digest: a change voids "validation"
 #     "warnings": ["[A12] ..."]
 #
@@ -160,10 +162,30 @@ def warmup_entry(w: Any) -> dict[str, Any]:
         "infra_error": w.infra_error,
         "sources": sources,
         "aenv_images": {key: p.aenv_ref for key, p in sorted(w.published.items())},
+        "image_configs": {key: dict(p.config) for key, p in sorted(w.published.items()) if p.config is not None},
         "digest": sources_digest(sources),
         "prepared_at": time.time(),
         "warnings": [f"[{f.item}] {f.message}" for f in w.findings if f.level == "warning"],
     }
+
+
+def image_entrypoints(entry: Mapping[str, Any]) -> dict[str, list[str]]:
+    """``{aenv_ref: ENTRYPOINT}`` of the images of a gateway entry that have one (what
+    the single-image provider starts, so a change in it is a change in what runs)."""
+    refs = entry.get("aenv_images") or {}
+    out: dict[str, list[str]] = {}
+    for key, config in (entry.get("image_configs") or {}).items():
+        entrypoint = (config or {}).get("entrypoint") if isinstance(config, Mapping) else None
+        if entrypoint and key in refs:
+            out[str(refs[key])] = list(entrypoint)
+    return out
+
+
+def marker_image_configs(entry: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """``{aenv_ref: config}`` of a gateway entry, as the staged marker carries it."""
+    refs = entry.get("aenv_images") or {}
+    return {str(refs[key]): dict(config) for key, config in sorted((entry.get("image_configs") or {}).items())
+            if key in refs and isinstance(config, Mapping)}
 
 
 def merge_task(objects: Any, key: str, run: str, host_key: str, task_id: str,
