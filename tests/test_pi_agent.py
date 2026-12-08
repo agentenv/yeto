@@ -30,6 +30,7 @@ def test_setup_command_writes_both_files(tmp_path):
     assert model["contextWindow"] == pc.UNBOUNDED_CONTEXT_WINDOW
     settings = json.loads((agent_dir / "settings.json").read_text())
     assert settings["compaction"] == {"enabled": False}
+    assert settings["cacheWarming"] == "off"  # pi 1.5.1 defaults to "idle" (extra warming calls)
     assert settings["defaultProjectTrust"] == "never"
     assert settings["httpIdleTimeoutMs"] == 1_800_000
 

@@ -82,6 +82,14 @@ and the redacted tail of that directory's logs. Bounded per trial, per group
 uploader copies it into the run store with the rest of the tape, so a group that
 lost every trial -- and wrote no group data at all -- is still attributable.
 
+Gateway call accounting (``agentic``, from the records proxy's records of each
+trial the call settled, kept or ABORTED; a cancelled trial has none):
+``chain_breaks`` by reason, ``sidecar_calls`` / ``sidecar_prompt_tokens`` /
+``sidecar_completion_tokens`` by sidecar class (every known key, 0 when none;
+:data:`CALL_ACCOUNTING`), ``rebase_trials`` (trials whose joined stream a
+rebase restarted) and ``rebase_dropped_trainable_tokens`` (the policy tokens
+those rebases turned into context: sampled, never trained).
+
 Buffer sample (``engine_sampler.sample_record`` keys, so the trainer readers
 are unchanged): ``tokens`` = prompt ids + response ids of the joined stream,
 ``response_length``, ``rollout_log_probs`` (0 at mask-0 positions),
@@ -138,8 +146,8 @@ from .sample_buffer import ShardFenced
 from .policy_versions import engine_weight_version
 from .sampler_breakers import trip
 from .sampler_engine import FINISH_LENGTH, FINISH_STOP, SamplerEngineError, updates_during_generation
-from .timeline import (COMPACTION_KEY, CompactionTally, compaction_config, compaction_log_line, drained_fields,
-                       live_segments, segment_bucket)
+from .timeline import (COMPACTION_KEY, TITO_CHAIN_BREAK_REASONS, CompactionTally, compaction_config,
+                       compaction_log_line, drained_fields, live_segments, segment_bucket)
 
 logger = logging.getLogger(__name__)
 AGENT_TASK_KEY = "agent_task"
@@ -341,6 +349,11 @@ COMPACTION_REBUILD_FLAGS = ("task_truncated", "last_step_truncated")
 # Optional boolean of a segment that ends with a summary: it hit the summary turn's max_tokens
 # before a complete summary (``summary_ok`` is False then; the turn trains as generated).
 COMPACTION_SUMMARY_FLAGS = ("summary_truncated",)
+# Gateway call accounting of the round event (module doc): field -> the keys it always has.
+# The records proxy's sidecar classes (gateway core.SIDECAR_CLASSES; not imported: the gateway is optional).
+SIDECAR_CLASSES = ("compaction", "auxiliary", "subagent", "sidecar")
+CALL_ACCOUNTING = {"chain_breaks": TITO_CHAIN_BREAK_REASONS, "sidecar_calls": SIDECAR_CLASSES,
+                   "sidecar_prompt_tokens": SIDECAR_CLASSES, "sidecar_completion_tokens": SIDECAR_CLASSES}
 
 
 def agentic_samples(item: PromptItem, finished: Any, *, version: int, provenance: Mapping[str, str],
@@ -618,6 +631,24 @@ class _Tally:
     no_room: int = 0  # kept trials that ended with no room for a compaction summary
     rebuild_cuts: Counter[str] = dataclasses.field(default_factory=Counter)  # COMPACTION_REBUILD_FLAGS set
     compaction: CompactionTally = dataclasses.field(default_factory=CompactionTally)  # written samples
+    # gateway call accounting (module doc): CALL_ACCOUNTING field -> counts
+    calls: dict[str, Counter[str]] = dataclasses.field(
+        default_factory=lambda: {name: Counter() for name in CALL_ACCOUNTING})
+    rebase_trials: int = 0
+    rebase_dropped: int = 0  # mask-1 tokens the rebases turned into context
+
+    def add_calls(self, calls: Any) -> None:
+        """Sum one trial's ``FinishedSample.calls`` (None or not a mapping: nothing)."""
+        if not isinstance(calls, Mapping):
+            return
+        for name, counts in calls.items():
+            if name in self.calls and isinstance(counts, Mapping):
+                self.calls[name].update({str(k): int(v) for k, v in counts.items()})
+
+    def call_fields(self) -> dict[str, dict[str, int]]:
+        """The round event's call accounting: every known key, 0 when none (module doc)."""
+        return {name: {key: self.calls[name][key] for key in sorted({*known, *self.calls[name]})}
+                for name, known in CALL_ACCOUNTING.items()}
 
 
 def _by_round(entries: Sequence[tuple[int, float]]) -> list[tuple[int, list[float]]]:
@@ -1379,6 +1410,7 @@ class AgenticRound(EngineRound):
                 lost[finished.reason] += 1
                 tally.compaction.lose(finished, finished.reason, drained)
                 continue
+            tally.add_calls(getattr(finished, "calls", None))
             if finished.segments is None or finished.trajectory.outcome is Outcome.ABORTED:
                 aborted += 1
                 definition += int(definition_error(finished))
@@ -1400,6 +1432,7 @@ class AgenticRound(EngineRound):
                 continue
             streams = [p.tokens for p in getattr(finished, "parts", ())] or [finished.segments]
             rebased += int(any(getattr(seg, "rebased_turns", 0) > 0 for seg in streams))
+            tally.rebase_dropped += sum(int(getattr(seg, "rebase_dropped_tokens", 0)) for seg in streams)
             turns = [int(t.policy_version) for t in finished.turns if t.policy_version is not None]
             start = group.start_versions[j]
             if self.live:  # the oldest version of any turn: the trainer's age gate and TIS see it
@@ -1421,6 +1454,7 @@ class AgenticRound(EngineRound):
         if state.open == 0:
             del self._rounds[rid]
         tally.trials += n
+        tally.rebase_trials += rebased
         tally.lost.update(lost)
         tally.retried.update(group.retry_reasons)
         reason = None
@@ -1549,7 +1583,10 @@ class AgenticRound(EngineRound):
                    "retried_trials": sum(tally.retried.values()), "lost_trials": n_lost,
                    "infra_retries_total": dict(sorted(self.retries_total.items())),
                    "infra_retries_exhausted_total": self.retries_exhausted,
-                   "session_collisions_total": self.session_collisions}
+                   "session_collisions_total": self.session_collisions,
+                   # gateway call accounting (module doc)
+                   **tally.call_fields(), "rebase_trials": tally.rebase_trials,
+                   "rebase_dropped_trainable_tokens": tally.rebase_dropped}
         if self.drop_zero_variance:  # only with spec drop_zero_variance_groups (absent otherwise)
             agentic["zero_variance_groups"] = tally.zero_variance
             agentic["zero_variance_groups_total"] = self.zero_variance_total

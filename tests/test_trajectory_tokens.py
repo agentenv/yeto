@@ -27,7 +27,8 @@ def _proxy() -> RecordsProxy:
     proxy = RecordsProxy(engine, TEMPLATE, model="policy", signed_sampling=SIGNED)
     proxy.calls = []  # type: ignore[attr-defined]
 
-    async def handle(entry: str, body: dict[str, Any], *, trajectory_id: str) -> dict[str, Any]:
+    async def handle(entry: str, body: dict[str, Any], *, trajectory_id: str,
+                     call_class: str | None = None) -> dict[str, Any]:
         proxy.calls.append((entry, trajectory_id))
         return {"id": "x", "object": "chat.completion", "choices": [], "trajectory": trajectory_id}
 

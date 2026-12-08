@@ -19,6 +19,11 @@ outcome counters match the samples.  A ``token_alignment`` abort carries a
 differing token and the decoded tokens around it, the trial directory) for
 the round's ``rl_agentic_trial_lost`` event.
 
+Call accounting: a recorder with ``take_call_accounting`` (the records proxy's)
+gives the gateway's counts of the closed session (chain breaks by reason,
+sidecar calls and tokens per class); :attr:`FinishedSample.calls` carries them,
+an ABORTED sample's too, for the round event.
+
 CompactionRL (``segmented=True``, the engine sampler's agentic round, with a
 recorder that has ``close_segments``): a trial the records proxy compacted is
 one stream per compaction segment.  Steps 3-4 run per segment (each segment's
@@ -39,7 +44,7 @@ unchanged.
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -85,6 +90,8 @@ class FinishedSample:
     # a compacted trial (two or more segments, each joined); empty: one stream in ``segments``
     parts: tuple[CompactionSegment, ...] = ()
     compacting: bool = False  # recorded through a compacting records proxy (``segmented``)
+    # the gateway's call accounting of the trial (module doc), None from a recorder without one
+    calls: Mapping[str, Any] | None = None
 
 
 LOSS_CONTEXT_TOKENS = 16
@@ -134,6 +141,18 @@ async def finish_sample(trajectory: AgentTrajectory, recorder: TokenRecorder, se
                         max_prompt_len: int | None = None, segmented: bool = False) -> FinishedSample:
     """Steps 1-4 of the module doc for one closed trial. ``segmented``: read the
     calls per compaction segment when the recorder can (module doc)."""
+    try:
+        finished = await _finish(trajectory, recorder, session, metrics, max_response_len=max_response_len,
+                                 max_prompt_len=max_prompt_len, segmented=segmented)
+    finally:  # closed (or failed to close): the accounting is taken either way
+        take = getattr(recorder, "take_call_accounting", None)
+        calls = None if take is None else take(session)
+    return replace(finished, calls=calls) if isinstance(calls, Mapping) else finished
+
+
+async def _finish(trajectory: AgentTrajectory, recorder: TokenRecorder, session: str,
+                  metrics: HarnessMetrics, *, max_response_len: int,
+                  max_prompt_len: int | None, segmented: bool) -> FinishedSample:
     turns: Sequence[TokenTurn] = ()
     loss: dict[str, Any] | None = None
     recorded: Sequence[CompactionSegment] = ()
