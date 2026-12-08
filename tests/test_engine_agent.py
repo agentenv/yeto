@@ -25,7 +25,7 @@ from yeto.rl.engine.policy_release import (
 from yeto.rl.engine.release_delta import ReleaseDeltaError
 from yeto.rl.engine.resume import CheckpointStore
 from yeto.rl.engine.sampler_checks import PostLoadChecks
-from yeto.rl.engine.sampler_engine import SamplerEngineError
+from yeto.rl.engine.sampler_engine import EngineUnavailable, SamplerEngineError
 
 SECRET = "s3cret-agent"
 
@@ -728,65 +728,6 @@ def test_a_successful_heal_resets_the_backoff(tmp_path):
     assert agent.heal_once() == "restarted"  # no backoff left
 
 
-def test_the_watchdog_resumes_then_kills_a_stalled_engine(tmp_path):
-    releases, _ = _store(tmp_path)
-    tape = _Tape()
-    calls = []
-
-    def liveness(engine, timeout_s):
-        calls.append(("probe", timeout_s))
-        raise SamplerEngineError("generation timed out")
-
-    agent, engine = _agent(releases, tape=tape, liveness=liveness, unpause=lambda e, t: calls.append(("resume", t)),
-                           watchdog_timeout_s=1.0, watchdog_resume_after=2, watchdog_kill_after=4)
-    agent.boot()
-    assert [agent.watchdog_once() for _ in range(4)] == ["failed", "resumed", "failed", "killed"]
-    assert [c[0] for c in calls].count("resume") == 1
-    assert engine.served_version() is None and not agent.state()["checked"]
-    assert tape.events("rl_engine_agent_engine_stalled")
-    assert agent.heal_once() == "restarted" and agent.state()["checked"]
-
-
-def test_the_watchdog_skips_while_an_operation_runs_and_resets_on_a_good_probe(tmp_path):
-    releases, _ = _store(tmp_path)
-    answers = []
-
-    def liveness(engine, timeout_s):
-        if answers.pop(0):
-            raise SamplerEngineError("stalled")
-
-    agent, _ = _agent(releases, liveness=liveness, unpause=lambda e, t: None, watchdog_kill_after=2,
-                      watchdog_resume_after=5)
-    agent.boot()
-    answers.extend([True, False, True])
-    assert agent.watchdog_once() == "failed"
-    assert agent.watchdog_once() is None  # healthy again: the count starts over
-    assert agent.watchdog_once() == "failed" and agent.state()["checked"]
-    with agent._lock:
-        agent._busy = "load"
-    assert agent.watchdog_once() is None and not answers  # not probed during a load
-
-
-def test_the_watchdog_does_not_pile_up_probes_on_a_hung_engine(tmp_path):
-    releases, _ = _store(tmp_path)
-    hung = threading.Event()
-    started = []
-
-    def liveness(engine, timeout_s):
-        started.append(1)
-        hung.wait(10)
-
-    agent, _ = _agent(releases, liveness=liveness, unpause=lambda e, t: None, watchdog_timeout_s=0.05,
-                      watchdog_resume_after=9, watchdog_kill_after=9)
-    agent.boot()
-    try:
-        assert agent.watchdog_once() == "failed"
-        assert agent.watchdog_once() == "failed"
-        assert started == [1]  # the first probe still hangs: no second one
-    finally:
-        hung.set()
-
-
 def test_the_default_liveness_probe_passes_on_a_serving_engine(tmp_path):
     engine = CrashableEngine()
     engine.start(None, 0)
@@ -1089,3 +1030,282 @@ def test_the_launcher_reports_an_agent_that_dies_at_start(tmp_path):
                          env={**os.environ, "YETO_ENGINE_AGENT_START_CHECK_S": "1"})
     assert out.returncode == 3, out
     assert "started engine agent" not in out.stdout and "boom at start" in out.stdout + out.stderr
+
+
+# ------------------------------------------------------------------ second review round
+def test_a_crash_and_a_failed_restart_never_blacklist_the_served_release(tmp_path):
+    releases, (r1,) = _store(tmp_path)
+    clock = _Clock()
+    agent, engine = _agent(releases, clock=clock, max_heal_failures=9)
+    agent.boot()
+    _loaded(agent, r1)
+    agent.load(_record(r1))
+    engine.crash()
+    engine.fail_always = "vllm exited with code 137 during start"
+    assert agent.heal_once() == "failed"
+    status, answer = agent.attach(_record(r1), 1)  # the host's rejoin during the backoff
+    assert status == 202 and answer["ready"]["engine_exited"]
+    engine.fail_always = None
+    clock.now += 60.0
+    assert agent.heal_once() == "restarted"
+    assert agent.attach(_record(r1), 1)[0] == 200 and agent.state()["bad_releases"] == []
+
+
+def test_an_engine_crash_while_loading_a_release_does_not_blacklist_it(tmp_path):
+    releases, (r1, r2) = _store(tmp_path, versions=(1, 2))
+    agent, engine = _agent(releases, max_heal_failures=9)
+    agent.boot()
+    _loaded(agent, r1)
+    agent.load(_record(r1))
+    _loaded(agent, r2)
+    engine.fail_names = {r2.path}  # exit 137 while loading r2: the engine's error, not r2's
+    with pytest.raises(ea.AgentError) as failed:
+        agent.load(_record(r2))
+    assert failed.value.body["reason"] == "check_failed:load" and failed.value.body["release_error"] is False
+    assert agent.state()["bad_releases"] == [] and agent.state()["ordered"]["seq"] == 1
+    engine.fail_names = set()
+    assert agent.heal_once() == "restarted" and agent.state()["served"]["seq"] == 1
+    assert agent.load(_record(r2))["state"]["served"]["seq"] == 2
+
+
+def test_a_check_that_fails_because_the_engine_went_away_is_the_engines_error(tmp_path):
+    releases, (r1,) = _store(tmp_path)
+    agent, engine = _agent(releases, max_heal_failures=9)
+    agent.boot()
+    _loaded(agent, r1)
+    real_score = engine.score
+
+    def gone(*a, **kw):
+        engine._version = None
+        raise EngineUnavailable("vllm at http://127.0.0.1:8000: no answer", status=0)
+
+    engine.score = gone
+    with pytest.raises(ea.AgentError) as failed:
+        agent.load(_record(r1))
+    engine.score = real_score
+    assert failed.value.body["reason"] == "check_failed:checks" and failed.value.body["release_error"] is False
+    assert agent.state()["bad_releases"] == []
+
+
+def test_attach_to_an_engine_that_died_unnoticed_answers_202(tmp_path):
+    releases, (r1,) = _store(tmp_path)
+    agent, engine = _agent(releases)
+    agent.boot()
+    _loaded(agent, r1)
+    agent.load(_record(r1))
+    engine.crash()  # the monitor has not looked yet
+    status, answer = agent.attach(_record(r1), 1)
+    assert status == 202 and answer["ready"]["engine_exited"] and not agent.state()["checked"]
+    with pytest.raises(ea.AgentError) as down:
+        agent.load(_record(r1))
+    assert down.value.status == 503
+
+
+def test_boot_falls_back_to_the_base_on_any_error_of_the_newest_release(tmp_path):
+    releases = FakeReleases(tmp_path / "cache", latest=_release(3))
+    tape = _Tape()
+    agent, engine = _agent(releases, tape=tape, start_on_latest=True)
+    real = agent.loader.__class__.__call__
+
+    def broken_index(self, release, directory):
+        raise KeyError("weight_map")  # an index the overlay cannot read
+
+    agent.loader.__class__.__call__ = broken_index
+    try:
+        agent.boot()
+    finally:
+        agent.loader.__class__.__call__ = real
+    assert agent.state()["served"] == {"seq": None, "version": 0, "policy_hash": None} and agent.state()["checked"]
+    assert "KeyError" in tape.events("rl_engine_agent_start_fallback")[0]["reason"]
+    assert agent.state()["heal_failures"] == 0
+
+
+def test_the_same_untouched_error_of_one_release_counts_once_then_makes_it_bad(tmp_path):
+    releases, (r1,) = _store(tmp_path)
+    fatal = []
+    agent, _ = _agent(releases, max_consecutive_load_failures=3, on_fatal=fatal.append)
+    agent.boot()
+    _loaded(agent, r1)
+    real = agent.loader.__class__.__call__
+    agent.loader.__class__.__call__ = lambda self, release, directory: (_ for _ in ()).throw(ValueError("bad index"))
+    try:
+        statuses = []
+        for _ in range(5):  # the host's rejoin asks again and again
+            try:
+                agent.attach(_record(r1), 1)
+            except ea.AgentError as error:
+                statuses.append(error.status)
+    finally:
+        agent.loader.__class__.__call__ = real
+    assert statuses == [500, 500, 422, 422, 422] and not fatal
+    assert agent.state()["heal_failures"] == 1 and agent.state()["bad_releases"][0]["seq"] == 1
+
+
+def test_a_heal_that_fails_before_touching_the_engine_backs_off_too(tmp_path):
+    releases, _ = _store(tmp_path)
+    clock = _Clock()
+    agent, engine = _agent(releases, clock=clock, max_heal_failures=9)
+    agent.boot()
+    engine.crash()
+    real_start = agent.loader.start
+    agent.loader.start = lambda directory, version, release=None: (_ for _ in ()).throw(OSError(28, "full"))
+    assert agent.heal_once() == "failed"
+    assert agent.heal_once() is None  # backing off, not again at the next look
+    assert agent.attach(None, 0)[0] == 202
+    agent.loader.start = real_start
+    clock.now += 60.0
+    assert agent.heal_once() == "restarted"
+
+
+def test_the_agent_refuses_an_engine_that_cannot_reload_in_place(tmp_path):
+    spec = _spec(tmp_path)
+    with pytest.raises(entry.AgentSpecError, match="in_place_reload"):
+        entry.build_agent(spec, environ={}, incarnation="i", emit=_Tape(),
+                          engine=CrashableEngine(expert_matrices=None, in_place=False),
+                          releases=FakeReleases(tmp_path / "cache"))
+
+
+def test_a_broken_reload_restarts_the_previous_release_instead_of_reloading_in_place(tmp_path):
+    releases, (r1, r2) = _store(tmp_path, versions=(1, 2))
+    agent, engine = _agent(releases, max_heal_failures=9)
+    agent.boot()
+    for release in (r1, r2):
+        _loaded(agent, release)
+    agent.load(_record(r1))
+    real_load = engine.load
+
+    def broken(release_dir, version):
+        engine._version = None
+        raise RuntimeError("worker died mid-reload")
+
+    engine.load = broken
+    with pytest.raises(ea.AgentError):
+        agent.load(_record(r2))
+    engine.load = real_load
+    assert agent.heal_once() == "restarted"
+    assert agent.loader.last_load["reload_mode"] == "restart" and agent.state()["served"]["seq"] == 1
+
+
+def test_a_release_pruned_before_its_pin_is_fetched_again(tmp_path):
+    class Pruning(FakeReleases):
+        def pinned(self, release):
+            import contextlib
+            import shutil
+
+            shutil.rmtree(self.root / release.path, ignore_errors=True)  # a prune just before the pin
+            return contextlib.nullcontext()
+
+    releases = Pruning(tmp_path / "cache")
+    agent, engine = _agent(releases)
+    agent.boot()
+    _loaded(agent, _release(1))
+    with pytest.raises(ea.AgentError) as gone:
+        agent.load(_record(_release(1)))
+    assert gone.value.status == 409 and gone.value.body["error_kind"] == ea.NOT_ON_DISK
+    assert agent.state()["served"]["version"] == 0 and agent.state()["checked"]
+    _wait_on_disk(agent, 1)
+    assert [seq for seq, _ in releases.resolved] == [1, 1]  # fetched again
+
+
+def test_the_cache_prune_keeps_the_merged_lora_of_a_pinned_or_served_release(tmp_path):
+    from yeto.rl.engine.object_store import DirectoryObjectStore
+
+    root = tmp_path / "bucket"
+    store = CheckpointStore(root)
+    store.objects = DirectoryObjectStore(root)
+    releases = PolicyReleaseStore(store, keep=8, clock=lambda: 1.0, cache_dir=tmp_path / "cache")
+    for name in ("r1-v1", "r1-v1.merged", "r2-v2", "r2-v2.merged", "r3-v3.merged"):
+        (tmp_path / "cache" / name).mkdir(parents=True)
+    releases.serving = "r1-v1"
+    with releases.pinned(_release(2)):
+        releases._prune_cache(keep=())
+    assert sorted(p.name for p in (tmp_path / "cache").iterdir()) == ["r1-v1", "r1-v1.merged", "r2-v2", "r2-v2.merged"]
+
+
+def test_the_kill_of_a_stalled_engine_is_dropped_when_an_operation_ran_meanwhile(tmp_path):
+    releases, _ = _store(tmp_path)
+    agent, engine = _agent(releases)
+    agent.boot()
+    with agent._lock:
+        ops = agent._ops
+        agent._ops += 1  # a load ran between the probe and the kill
+    assert agent._kill_stalled("stalled", ops=ops) is False and engine.served_version() == 0
+
+
+class _Hung:
+    """A one-token probe that waits in the queue until released."""
+
+    def __init__(self):
+        self.release = threading.Event()
+        self.started = 0
+
+    def __call__(self, engine, timeout_s):
+        self.started += 1
+        self.release.wait(30)
+
+
+def _watch(tmp_path, *, progress, health=None, **kw):
+    releases, _ = _store(tmp_path)
+    clock = _Clock()
+    hung = _Hung()
+    calls = []
+    agent, engine = _agent(releases, clock=clock, liveness=hung, progress=progress,
+                           health=health or (lambda e, t: None), unpause=lambda e, t: calls.append("resume"),
+                           watchdog_timeout_s=120.0, watchdog_stall_window_s=900.0, watchdog_health_failures=3, **kw)
+    agent.boot()
+    return agent, engine, clock, hung, calls
+
+
+def test_the_watchdog_never_kills_an_engine_that_makes_progress_behind_a_long_queue(tmp_path):
+    tokens = iter(range(0, 10**9, 1000))
+    agent, engine, clock, hung, calls = _watch(tmp_path, progress=lambda e, t: float(next(tokens)))
+    try:
+        outcomes = []
+        for _ in range(60):  # 60 minutes of a one-token probe that never returns
+            outcomes.append(agent.watchdog_once())
+            clock.now += 60.0
+        assert set(outcomes) == {None} and calls == [] and engine.served_version() == 0
+        assert hung.started == 1  # one probe, never piled up
+    finally:
+        hung.release.set()
+
+
+def test_the_watchdog_resumes_then_kills_when_nothing_moves_for_the_window(tmp_path):
+    agent, engine, clock, hung, calls = _watch(tmp_path, progress=lambda e, t: 500.0)
+    try:
+        outcomes = []
+        for _ in range(20):
+            outcomes.append(agent.watchdog_once())
+            clock.now += 60.0
+            if outcomes[-1] == "killed":
+                break
+        assert outcomes.count("resumed") == 1 and outcomes[-1] == "killed"
+        assert outcomes.index("resumed") >= 15  # not before the 900 s window
+        assert calls == ["resume"] and engine.served_version() is None
+        assert agent.heal_once() == "restarted"
+    finally:
+        hung.release.set()
+
+
+def test_the_watchdog_acts_on_health_failures_in_a_row(tmp_path):
+    health = []
+
+    def failing(engine, timeout_s):
+        if health.pop(0):
+            raise SamplerEngineError("/health: no answer")
+
+    agent, engine, clock, hung, calls = _watch(tmp_path, progress=lambda e, t: None, health=failing)
+    hung.release.set()
+    health.extend([True, True, False, True, True, True, True])
+    outcomes = [agent.watchdog_once() for _ in range(7)]
+    assert outcomes == ["unhealthy", "unhealthy", None, "unhealthy", "unhealthy", "resumed", "killed"]
+    assert calls == ["resume"]
+
+
+def test_the_progress_counter_is_read_from_vllm_metrics():
+    text = ("# TYPE vllm:generation_tokens_total counter\n"
+            'vllm:generation_tokens_total{engine="0",model_name="m"} 1200.0\n'
+            'vllm:generation_tokens_total{engine="1",model_name="m"} 34.0\n'
+            'vllm:prompt_tokens_total{model_name="m"} 9.0\n')
+    assert ea.metrics_generation_tokens(text) == 1234.0
+    assert ea.metrics_generation_tokens("# nothing\n") is None

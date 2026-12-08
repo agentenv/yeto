@@ -407,10 +407,19 @@ def test_a_rolled_back_or_known_bad_release_keeps_the_agents_fields():
 
 
 def test_a_resume_that_fails_after_the_attach_fails_the_attach():
-    engine, vllm, agent = _engine()
-    vllm.routes.pop(("POST", "/resume"))  # 404: the dev-mode routes are off, or the server cannot resume
+    class Busy(_Vllm):
+        busy = True
+
+        def __call__(self, method, url, body, timeout):
+            if self.busy and url.endswith("/resume"):
+                return 503, {"error": "engine core busy"}
+            return super().__call__(method, url, body, timeout)
+
+    vllm = Busy()
+    engine, vllm, agent = _engine(vllm=vllm)
     with pytest.raises(EngineUnavailable, match="/resume after the attach failed"):
         engine.start(None, 0)
+    vllm.busy = False
     assert engine._process is None and engine.served_version() is None
     vllm.routes[("POST", "/resume")] = {}
     engine.start(None, 0)
@@ -622,3 +631,48 @@ def test_the_adapter_drives_a_real_agent_over_http(tmp_path, monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+# ------------------------------------------------------------------ second review round
+def test_a_resume_404_says_the_nodes_vllm_has_no_dev_routes():
+    engine, vllm, agent = _engine()
+    vllm.routes.pop(("POST", "/resume"))  # 404: the node's vLLM runs without in_place_reload
+    with pytest.raises(SamplerEngineError, match="no dev-mode routes") as failed:
+        engine.start(None, 0)
+    assert not isinstance(failed.value, EngineUnavailable) and engine._process is None
+
+
+def test_rejoin_fails_fast_while_the_agents_engine_is_down():
+    engine, vllm, agent = _engine()
+    engine.start(None, 0)
+    agent.state = {**agent.state, "checked": False, "served": None,
+                   "engine_exited": "vllm exited with code 137", "heal_retry_in_s": 15.0}
+    before = len(agent.paths("POST"))
+    with pytest.raises(EngineUnavailable, match="engine is down"):
+        engine.rejoin(None, 0)
+    assert len(agent.paths("POST")) == before  # no attach sent
+
+
+def test_a_load_the_engine_failed_is_the_engines_error_not_the_releases():
+    error = release_error({"error_kind": "not_loaded", "reason": "check_failed:load", "message": "exit 137",
+                           "engine_touched": True, "release_error": False, "engine_error": True}, status=422)
+    assert isinstance(error, EngineUnavailable)
+
+
+def test_a_state_answer_older_than_a_load_is_not_cached():
+    engine, vllm, agent = _engine(agent_state_ttl_s=60.0)
+    engine.start(None, 0)
+    old = dict(agent.state)
+    real = agent.__call__
+
+    def slow_state(method, url, body, timeout, headers):
+        if url.endswith("/agent/state"):
+            answer = (200, dict(old))
+            engine._forget_state()  # a load answered while this state request was in flight
+            return answer
+        return real(method, url, body, timeout, headers)
+
+    engine._http = _Wire(vllm, slow_state)
+    slow_state.url = agent.url
+    engine.agent_state(fresh=True)
+    assert engine._state is None  # the stale answer was not cached

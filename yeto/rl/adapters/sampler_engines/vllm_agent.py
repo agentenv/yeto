@@ -50,8 +50,11 @@ server again instead of skipping the checks. ``start`` and ``rejoin`` send
 ``/resume`` once they attached (idempotent, within the control-call timeout): a
 host ``/resume`` that failed earlier detached the adapter and may have left the
 server paused; a ``/resume`` that fails now fails the attach
-(:class:`EngineUnavailable`). The agent's watchdog is the node-side guard against
-the same.
+(:class:`EngineUnavailable`; a 404: the node's vLLM runs without the dev-mode routes,
+``in_place_reload`` off, :class:`SamplerEngineError`). The agent's watchdog is the
+node-side guard against the same. While the agent's engine is down (it exited, or
+its restart backs off: ``engine_exited`` in the agent's state), ``rejoin`` fails at
+once and ``start`` waits for the agent's restart.
 
 ``start`` / ``load`` take the release (a :class:`~yeto.rl.engine.policy_release.PolicyRelease`,
 its record, or a handle with a ``release`` attribute), not a directory: the engine
@@ -66,8 +69,9 @@ A release error the agent reports is raised as the follower's
 :class:`~yeto.rl.engine.policy_release.ReleaseDigestMismatch`, ``download`` /
 ``not_loaded`` -> :class:`~yeto.rl.engine.policy_release.ReleaseNotLoaded` (the
 loader's ``reason``; ``fields`` keeps ``engine_touched``, ``release_error``,
-``rolled_back`` and ``known_bad``); an agent that went fatal or does not answer ->
-:class:`~yeto.rl.engine.sampler_engine.EngineUnavailable`.
+``rolled_back`` and ``known_bad``); a load that failed because the engine failed
+(``engine_error``, not the release's), an engine that is down, an agent that went
+fatal or does not answer -> :class:`~yeto.rl.engine.sampler_engine.EngineUnavailable`.
 
 The section takes the ``vllm-remote`` fields plus ``options.agent_url``,
 ``options.agent_secret_file``, ``options.agent_timeout_s`` (default 30: the
@@ -130,6 +134,9 @@ def release_error(answer: Any, *, status: int = 0, what: str = "agent") -> Excep
         return ReleaseDeltaError(message, file=file)
     if kind == DOWNLOAD:
         return ReleaseNotLoaded(message, reason="download_failed", fields={"agent_error_kind": kind})
+    if kind == NOT_LOADED and doc.get("engine_error") and not doc.get("release_error"):
+        return EngineUnavailable(f"{message} (the engine failed, not the release; the agent restarts it)",
+                                 status=503)
     if kind == NOT_LOADED:
         fields = dict(doc.get("fields") or {})
         fields["engine_touched"] = bool(doc.get("engine_touched", True))
@@ -220,6 +227,7 @@ class AgentEngine(VllmRemoteEngine):
         self._state_lock = threading.Lock()
         self._state: dict[str, Any] | None = None
         self._state_at: float | None = None
+        self._state_generation = 0  # bumped by _forget_state: an older answer is not cached
         # what the agent answered serving after this adapter's last start / load / rejoin
         # (incarnation, seq, policy_hash, version); None: nothing ordered (module doc)
         self._expected: dict[str, Any] | None = None
@@ -248,18 +256,21 @@ class AgentEngine(VllmRemoteEngine):
             if (not fresh and self._state is not None and self._state_at is not None
                     and now - self._state_at < float(self.options.agent_state_ttl_s)):
                 return self._state
+            generation = self._state_generation
         status, data = self.agent_call("GET", "/agent/state", timeout_s=float(self.options.agent_state_timeout_s))
         if status != 200 or not isinstance(data, Mapping):
             raise release_error(data, status=status, what=f"engine agent at {self.agent_url} /agent/state")
         state = dict(data)
         with self._state_lock:
-            self._state, self._state_at = state, self._clock()
+            if generation == self._state_generation:  # no start / load / attach answered meanwhile
+                self._state, self._state_at = state, self._clock()
             self.last_agent_state = state
         return state
 
     def _forget_state(self) -> None:
         with self._state_lock:
             self._state, self._state_at = None, None
+            self._state_generation += 1
 
     def _ordered(self, state: Mapping[str, Any], record: Mapping[str, Any] | None, version: int, *,
                  what: str) -> dict[str, Any]:
@@ -358,6 +369,10 @@ class AgentEngine(VllmRemoteEngine):
         if state.get("busy"):
             raise EngineUnavailable(f"engine agent at {self.agent_url} is busy ({state['busy']}); "
                                     "the next probe tries again", status=0)
+        if state.get("engine_exited"):
+            raise EngineUnavailable(f"engine agent at {self.agent_url}: its engine is down "
+                                    f"({str(state['engine_exited'])[:300]}; restart in "
+                                    f"{state.get('heal_retry_in_s', 0)} s); the next probe tries again", status=0)
         timeout = float(self.options.agent_timeout_s)
         try:
             status, data = self.agent_call("POST", "/agent/attach", {"record": record, "version": int(version)},
@@ -370,8 +385,10 @@ class AgentEngine(VllmRemoteEngine):
             self._forget_state()
         if status == 202:
             ready = (data or {}).get("ready") if isinstance(data, Mapping) else None
-            raise EngineUnavailable(f"engine agent at {self.agent_url}: the agent still starts or the release still "
-                                    f"downloads on the node ({ready}); the next probe tries again", status=0)
+            why = ("its engine is down, the agent restarts it" if isinstance(ready, Mapping)
+                   and ready.get("engine_exited") else "the agent still starts or the release still downloads")
+            raise EngineUnavailable(f"engine agent at {self.agent_url}: {why} on the node ({ready}); "
+                                    "the next probe tries again", status=0)
         if status != 200 or not isinstance(data, Mapping):
             raise release_error(data, status=status, what=f"engine agent at {self.agent_url} rejoin")
         ordered = self._ordered(data.get("state") or {}, record, int(version), what="rejoin")
@@ -395,11 +412,15 @@ class AgentEngine(VllmRemoteEngine):
 
     def _resume_after_attach(self) -> dict[str, Any]:
         """``/resume`` once attached (module doc); a failure fails the attach."""
-        try:
-            self.call("POST", "/resume")
-        except SamplerEngineError as error:
+        status, data = self.send("POST", f"{self.config.url}/resume", None, float(self.CONTROL_TIMEOUT_S))
+        if status == 404:
+            raise SamplerEngineError(f"vllm at {self.config.url}: /resume after the attach answered 404: the node's "
+                                     "vLLM has no dev-mode routes (server.in_place_reload off on the node); the "
+                                     "engine agent needs in_place_reload: true")
+        if status != 200:
             raise EngineUnavailable(f"vllm at {self.config.url}: /resume after the attach failed (the server may "
-                                    f"be paused): {error}", status=int(getattr(error, "status", 0) or 0)) from None
+                                    f"be paused): {'no answer' if status == 0 else f'HTTP {status}'}: "
+                                    f"{str(data)[:300]}", status=int(status))
         return {"resumed_after_attach": True}
 
     def currently_serves(self) -> Path | None:
@@ -426,7 +447,8 @@ class AgentEngine(VllmRemoteEngine):
                 raise release_error(data, status=status, what=f"engine agent at {self.agent_url} attach")
             if self._clock() >= deadline:
                 ready = (data or {}).get("ready") if isinstance(data, Mapping) else None
-                raise EngineUnavailable(f"engine agent at {self.agent_url}: the release still downloads after "
+                raise EngineUnavailable(f"engine agent at {self.agent_url}: the release still downloads (or the "
+                                        f"agent still starts or restarts its engine) after "
                                         f"{self.config.start_timeout_s:g} s ({ready})", status=0)
             self._sleep(float(self.options.agent_poll_s))
 

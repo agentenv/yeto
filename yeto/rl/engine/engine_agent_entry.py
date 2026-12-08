@@ -20,7 +20,9 @@ The spec is an engine sampler spec's node half (:mod:`.engine_sampler_entry`):
   the optional restart and watchdog settings of :class:`~.engine_agent.EngineAgent`
   (``max_heal_failures``, ``heal_backoff_s``, ``heal_backoff_max_s``,
   ``watchdog_interval_s`` (0: off), ``watchdog_timeout_s``,
-  ``watchdog_resume_after``, ``watchdog_kill_after``, ``stop_wait_s``). The
+  ``watchdog_stall_window_s``, ``watchdog_health_failures``, ``release_bad_after``,
+  ``stop_wait_s``). The engine must reload in place (``server.in_place_reload``:
+  true): the agent refuses any other at start. The
   server binds 127.0.0.1 only (the host reaches it through the node's reverse
   tunnel); every request must carry the secret (the file's content, stripped) in
   the ``X-Yeto-Agent-Secret`` header: none answers 401, another 403.
@@ -52,12 +54,15 @@ malformed body or record, 503 ``fatal`` once the agent goes down):
   not on disk (prefetch first); 422 ``not_loaded`` when the loader refused it or a
   check failed (``reason``, ``engine_touched``, ``release_error``, ``rolled_back``:
   what the engine serves again, ``fields.known_bad``: refused before, not loaded
-  again); 500 ``error`` for a node error (``engine_touched``); 503 while the agent
-  still starts;
+  again; ``release_error`` false with ``engine_error``: the engine failed, not the
+  release, and is restarted on what it served before); 500 ``error`` for a node
+  error (``engine_touched``); 503 while the agent still starts or the engine is
+  down (``ready.engine_exited``: the agent restarts it first);
 * ``POST /agent/attach {"record" | null, "version"?}``: make the engine serve the
   release (null: the start weights). 200 once it serves it, checked (``report``
-  None: it served it already); 202 while the agent still starts (``ready.booting``)
-  or the release downloads (``ready``): call again; 409 ``version_mismatch`` for
+  None: it served it already); 202 while the agent still starts (``ready.booting``),
+  the engine is down or its restart backs off (``ready.engine_exited``,
+  ``ready.retry_in_s``) or the release downloads (``ready``): call again; 409 ``version_mismatch`` for
   null at another version than the start weights; 422 for a download that cannot
   succeed (``digest`` / ``delta`` / ``fatal``) and as ``load`` (``not_loaded``);
 * ``POST /agent/mark_served {"seq"}``: 200 once the other downloads are dropped
@@ -95,9 +100,10 @@ from .engine_agent import (
     DEFAULT_HEAL_BACKOFF_S,
     DEFAULT_POLL_S,
     DEFAULT_STOP_WAIT_S,
+    DEFAULT_RELEASE_BAD_AFTER,
+    DEFAULT_WATCHDOG_HEALTH_FAILURES,
     DEFAULT_WATCHDOG_INTERVAL_S,
-    DEFAULT_WATCHDOG_KILL_AFTER,
-    DEFAULT_WATCHDOG_RESUME_AFTER,
+    DEFAULT_WATCHDOG_STALL_WINDOW_S,
     DEFAULT_WATCHDOG_TIMEOUT_S,
     ERROR,
     SECRET_HEADER,
@@ -124,8 +130,9 @@ TUNING = (("max_heal_failures", None, 1, True), ("heal_backoff_s", DEFAULT_HEAL_
           ("heal_backoff_max_s", DEFAULT_HEAL_BACKOFF_MAX_S, 0, False),
           ("watchdog_interval_s", DEFAULT_WATCHDOG_INTERVAL_S, 0, False),
           ("watchdog_timeout_s", DEFAULT_WATCHDOG_TIMEOUT_S, 1e-9, False),
-          ("watchdog_resume_after", DEFAULT_WATCHDOG_RESUME_AFTER, 1, True),
-          ("watchdog_kill_after", DEFAULT_WATCHDOG_KILL_AFTER, 1, True),
+          ("watchdog_stall_window_s", DEFAULT_WATCHDOG_STALL_WINDOW_S, 1e-9, False),
+          ("watchdog_health_failures", DEFAULT_WATCHDOG_HEALTH_FAILURES, 1, True),
+          ("release_bad_after", DEFAULT_RELEASE_BAD_AFTER, 1, True),
           ("stop_wait_s", DEFAULT_STOP_WAIT_S, 0, False))
 
 
@@ -366,6 +373,12 @@ def build_agent(spec: Mapping[str, Any], *, environ: Mapping[str, str], incarnat
         check_score_centering(spec, engine, environ)
     except SamplerSpecError as error:
         raise AgentSpecError(str(error)) from None
+    from .engine_pool import reloads_in_place  # noqa: PLC0415
+
+    if not reloads_in_place(engine):
+        raise AgentSpecError("the engine agent needs an engine that reloads releases in place "
+                             "(server.in_place_reload: true): the turn switch loads a release "
+                             "into the running server between model calls")
     hide_store_credentials(engine, environ)
     limits = spec_breakers(spec)
     from .sampler_checks import PostLoadChecks  # noqa: PLC0415

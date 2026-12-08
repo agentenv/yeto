@@ -154,6 +154,7 @@ RECORD = "RELEASE.json"
 _RELEASE_NAME = re.compile(r"r(\d+)-v\d+")
 FULL = "full"
 LORA = "lora"
+MERGED_SUFFIX = ".merged"  # a LoRA release merged into the engine's base (sampler_checks._merged_lora writes it)
 WEIGHT_FORMATS = (FULL, LORA)
 _DIGEST_CHUNK = 1 << 20
 DEFAULT_CACHE_DIR = "~/.cache/yeto/policy-releases"
@@ -846,9 +847,12 @@ class PolicyReleaseStore:
         """Drop the cached downloads except ``keep``, the served release
         (``serving``: until a new release is loaded, a restart or a whole reload
         of the engines reads the served one's files) and the releases a reader of
-        this process pinned (:meth:`pinned`: e.g. one an engine is loading)."""
+        this process pinned (:meth:`pinned`: e.g. one an engine is loading), each
+        with the merged checkpoint of a LoRA release (``<name>.merged``, what the
+        engine loads of it)."""
         keep = (*keep, self.serving) if self.serving else keep
         keep = (*keep, *self._pinned_names())
+        keep = (*keep, *(f"{name}{MERGED_SUFFIX}" for name in keep))
         for old in self.cache_dir.iterdir() if self.cache_dir.is_dir() else ():
             # The cache of another release directory (e.g. W4A8_RELEASE_DIR under the
             # default one) belongs to another store: never drop it here.

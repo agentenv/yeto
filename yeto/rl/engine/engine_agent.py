@@ -24,37 +24,58 @@ State (:meth:`EngineAgent.state`): ``engine_id``, ``incarnation``, ``served``
 serves nothing checked), ``checked`` (the engine serves ``served`` and every
 post-load check passed), ``on_disk`` (the seqs whose files are in the cache and
 checked), ``downloading``, ``base_fingerprint``, ``last_error``,
-``bad_releases`` and ``heal_failures``.
+``bad_releases``, ``heal_failures``, ``engine_exited`` (why the engine is down,
+until it is restarted), ``heal_retry_in_s`` (the backoff left) and ``watchdog``.
 
 A release's errors and the engine's errors are told apart:
 
-* the release's: the loader refused it before touching the engine, or the engine
-  loaded it and a post-load check failed. The agent remembers the release as bad
-  (another order of it is refused at once, the loader does not run again) and, when
-  the engine was touched, loads the release it served checked before again (the
-  rollback). The answer is 422 ``not_loaded``; it never counts toward going fatal
-  (whether every engine refused one release is the host loader's count);
-* the engine's: the engine does not come up (a restart that fails, a rollback that
-  fails, a node-side error such as a full disk). They count in a row
-  (``heal_failures``); the agent restarts the engine on the release it was last
-  ordered to serve with a backoff (``heal_backoff_s``, times 3 per failure, at most
-  ``heal_backoff_max_s``), and at ``max_heal_failures`` it goes fatal (the
+* the release's: with the engine healthy, the loader refused it before touching the
+  engine, or the engine loaded it and a check of the model's output failed. The
+  agent remembers the release as bad (another order of it is refused at once, the
+  loader does not run again) and, when the engine was touched, loads the release it
+  served checked before again (the rollback). The answer is 422 ``not_loaded``; it
+  never counts toward going fatal (whether every engine refused one release is the
+  host loader's count);
+* the engine's: the engine does not come up or went away (a load or a check that
+  failed because the server exited or stopped answering, a restart or a rollback
+  that fails, a node-side error such as a full disk). Such a failure never marks a
+  release bad, nor does a failure of the release the engine served checked before
+  (the rollback target). They count in a row (``heal_failures``); the agent
+  restarts the engine on the release it was last ordered to serve with a backoff
+  (``heal_backoff_s``, times 3 per failure, at most ``heal_backoff_max_s``; every
+  failed restart backs off), and at ``max_heal_failures`` it goes fatal (the
   ``sampler.load_failures`` breaker) and its process exits non-zero, so the node's
-  lifecycle manager replaces the node.
+  lifecycle manager replaces the node. While the engine is down or the restart
+  backs off, ``attach`` answers 202 (``ready.engine_exited``) and ``load`` 503;
+* the same error of one release ordered again and again (a release whose index the
+  overlay cannot read, one whose load crashes the server each time) counts once
+  toward ``heal_failures``; at ``release_bad_after`` repeats it is the release's.
 
 Self-healing: when the engine process exits on its own (the server adapter's own
-exit check), or the watchdog killed it, the agent restarts it as above; ``checked``
-is false until the checks pass. The watchdog (``watchdog_interval_s``; 0: off)
-probes an idle engine (``GET /health`` and a one-token generation, at most
-``watchdog_timeout_s``): after ``watchdog_resume_after`` failures in a row it sends
-``/resume`` once (a server a failed host ``/resume`` left paused), after
-``watchdog_kill_after`` it kills the server process group it started (a stalled
-engine) and the restart follows.
+exit check, also run by ``attach`` and ``load``), or the watchdog killed it, the
+agent restarts it as above (from a fresh server process when a load broke it, never
+an in-place reload of unknown weights); ``checked`` is false until the checks pass.
+The watchdog (``watchdog_interval_s``; 0: off) looks at an idle engine:
+
+* ``GET /health`` (``watchdog_timeout_s``) failing ``watchdog_health_failures``
+  times in a row: ``/resume`` once (a server a failed host ``/resume`` left paused),
+  one more failure: it kills the server process group it started;
+* a one-token generation that it starts and does not wait for (it may queue behind
+  long agentic requests): when it has not returned and the server generated no
+  token for ``watchdog_stall_window_s`` (vLLM's ``generation_tokens_total`` in
+  ``/metrics``), ``/resume`` once, then the kill. A long queue that makes progress
+  is never a stall; a probe still waiting is never counted as a failure.
+
+The restart follows the kill.
 
 ``start_on_latest``: the agent reads the newest release and starts the engine on it
 (resolved on this node; the host never resolves a release). A newest release that
-cannot be fetched or is refused leaves the engine on its base (the reason is on the
-tape, ``rl_engine_agent_start_fallback``); the agent starts anyway.
+cannot be fetched, is refused or fails in any other way leaves the engine on its
+base (the reason is on the tape, ``rl_engine_agent_start_fallback``); the agent
+starts anyway.
+
+The agent needs an engine that reloads a release into its running server
+(``in_place_reload``); the entry refuses any other at start.
 
 A download prunes the node's cache: the release being loaded and the one to roll
 back to are pinned (:meth:`~.policy_release.PolicyReleaseStore.pinned`) while an
@@ -90,7 +111,7 @@ from .policy_release import (
 from .release_delta import ReleaseDeltaError
 from .sampler_breakers import trip
 from .sampler_checks import LOAD_CHECK_FAILED_EVENT, PortReleaseLoader, PostLoadChecks, SamplerLoadFatal
-from .sampler_engine import SamplerEngineError, SamplingParams
+from .sampler_engine import EngineUnavailable, SamplerEngineError, SamplingParams
 
 SECRET_HEADER = "X-Yeto-Agent-Secret"  # every request carries the shared secret in this header
 DEBUG_ENV = "YETO_ENGINE_AGENT_DEBUG"  # "1": the debug endpoints are served
@@ -98,12 +119,14 @@ DEFAULT_POLL_S = 5.0
 DEFAULT_HEAL_BACKOFF_S = 5.0
 DEFAULT_HEAL_BACKOFF_MAX_S = 300.0
 HEAL_BACKOFF_FACTOR = 3.0
-# the watchdog: a one-token request may queue behind long agentic requests, so a
-# probe only fails after minutes and the engine is killed after several of them
+# the watchdog (module doc): a one-token request may queue behind long agentic
+# requests, so it judges the server by its token progress, not by the probe's wait
 DEFAULT_WATCHDOG_INTERVAL_S = 30.0
-DEFAULT_WATCHDOG_TIMEOUT_S = 120.0
-DEFAULT_WATCHDOG_RESUME_AFTER = 2
-DEFAULT_WATCHDOG_KILL_AFTER = 6
+DEFAULT_WATCHDOG_TIMEOUT_S = 30.0  # each /health, /metrics and /resume call of the watchdog
+DEFAULT_WATCHDOG_STALL_WINDOW_S = 900.0
+DEFAULT_WATCHDOG_HEALTH_FAILURES = 3
+DEFAULT_RELEASE_BAD_AFTER = 3  # the same engine-side error of one release this often: the release's
+GENERATION_TOKENS_METRIC = "vllm:generation_tokens_total"
 DEFAULT_STOP_WAIT_S = 30.0  # a stop waits this long for an engine operation in progress
 
 # error kinds of a fetch (``ready``) and of a load; the host maps them back to the
@@ -195,14 +218,53 @@ def engine_exit(engine: Any) -> str | None:
     return None if engine.served_version() is not None else "the engine serves no version"
 
 
-def engine_liveness(engine: Any, timeout_s: float) -> None:
-    """The watchdog's probe of an idle engine: ``GET /health`` within ``timeout_s``
-    (a server adapter's ``call``), then a one-token generation (the watchdog bounds
-    its wait). Raises :class:`SamplerEngineError` when either fails."""
+def engine_health(engine: Any, timeout_s: float) -> None:
+    """``GET /health`` within ``timeout_s`` (a server adapter's ``call``); an engine
+    without one is healthy while it serves a version. Raises
+    :class:`SamplerEngineError` when it fails."""
     call = getattr(engine, "call", None)
     if callable(call):
         call("GET", "/health", None, float(timeout_s))
+    elif engine.served_version() is None:
+        raise SamplerEngineError("the engine serves no version")
+
+
+def engine_liveness(engine: Any, timeout_s: float) -> None:
+    """The watchdog's one-token generation (it runs on its own thread and the
+    watchdog never waits for it: a queue of long requests delays it). Raises
+    :class:`SamplerEngineError` when it fails."""
     engine.generate_tokens([[0]], SamplingParams(max_tokens=1, temperature=0.0))
+
+
+def metrics_generation_tokens(text: str) -> float | None:
+    """The tokens the server generated so far: the sum of the
+    ``vllm:generation_tokens_total`` samples of a Prometheus ``/metrics`` text (one
+    per engine core); None when there is none."""
+    total, seen = 0.0, False
+    for line in str(text).splitlines():
+        if not line.startswith(GENERATION_TOKENS_METRIC):
+            continue
+        name = line.split("{", 1)[0].split(" ", 1)[0]
+        if name != GENERATION_TOKENS_METRIC:
+            continue
+        try:
+            total += float(line.rsplit(" ", 1)[1])
+        except (IndexError, ValueError):
+            continue
+        seen = True
+    return total if seen else None
+
+
+def engine_progress(engine: Any, timeout_s: float) -> float | None:
+    """The tokens the node's server generated so far (``GET /metrics`` of a server
+    adapter, :func:`metrics_generation_tokens`); None when it is not known."""
+    url = getattr(getattr(engine, "config", None), "url", None)
+    if not isinstance(url, str) or not url:
+        return None
+    from yeto.rl.adapters.sampler_engines.server import httpx_get_text  # noqa: PLC0415 - no adapter import at load
+
+    status, text = httpx_get_text(f"{url}/metrics", float(timeout_s))
+    return metrics_generation_tokens(text) if status == 200 else None
 
 
 def engine_resume(engine: Any, timeout_s: float) -> None:
@@ -316,15 +378,57 @@ class AgentFetch:
         return out
 
 
+class _Watch:
+    """The watchdog's view of the engine (module doc); the agent's lock guards it."""
+
+    def __init__(self) -> None:
+        self.ops = -1  # the engine operations begun when the stall clock started
+        self.probe: threading.Thread | None = None  # the one-token probe in flight
+        self.probe_error: str | None = None
+        self.forget_probe(0.0)
+
+    def rebase(self, now: float, ops: int | None) -> None:
+        """Start the stall clock and the counts again (an operation ran, or the engine
+        is down or busy); a probe in flight is kept (never two at a time)."""
+        self.health_failures = 0
+        self.resumed_for: str | None = None  # "health" / "stall": /resume was sent, the kill is next
+        self.probe_started_at = now
+        self.progress_at = now
+        self.tokens: float | None = None
+        if ops is not None:
+            self.ops = ops
+
+    def forget_probe(self, now: float) -> None:
+        """After a kill: the hung probe ends with the server."""
+        self.probe, self.probe_error = None, None
+        self.rebase(now, None)
+
+    def start_probe(self, thread: threading.Thread, now: float, tokens: float | None) -> None:
+        self.probe, self.probe_error = thread, None
+        self.probe_started_at = self.progress_at = now
+        self.tokens = tokens
+        if self.resumed_for == "stall":
+            self.resumed_for = None
+        thread.start()
+
+    def describe(self, now: float) -> dict[str, Any]:
+        running = self.probe is not None and self.probe.is_alive()
+        return {"health_failures": self.health_failures, "probe_running": running,
+                "stalled_for_s": round(now - max(self.probe_started_at, self.progress_at), 3) if running else 0.0,
+                "tokens": self.tokens, "resumed_for": self.resumed_for}
+
+
 class EngineAgent:
     """The agent (module doc). ``engine``: the node's engine adapter (not started);
     ``releases``: a :class:`~.policy_release.PolicyReleaseStore` (or the same
     ``latest`` / ``resolve`` / ``mark_served`` / ``serving`` / ``pinned`` surface);
     ``emit(event, **fields)`` writes the tape. ``on_fatal(reason)`` runs once when
     the agent goes fatal (the entry ends the process). ``exited(engine)``: why the
-    engine stopped on its own (default :func:`engine_exit`); ``liveness(engine,
-    timeout_s)`` / ``unpause(engine, timeout_s)``: the watchdog's probe and resume
-    (:func:`engine_liveness`, :func:`engine_resume`). ``max_heal_failures``: the
+    engine stopped on its own (default :func:`engine_exit`); ``health(engine,
+    timeout_s)``, ``liveness(engine, timeout_s)``, ``progress(engine, timeout_s)``
+    and ``unpause(engine, timeout_s)``: the watchdog's ``/health`` check, one-token
+    probe, token counter and resume (:func:`engine_health`, :func:`engine_liveness`,
+    :func:`engine_progress`, :func:`engine_resume`). ``max_heal_failures``: the
     engine failures in a row that make the agent fatal (default
     ``max_consecutive_load_failures``, the sampler breaker's limit)."""
 
@@ -336,13 +440,16 @@ class EngineAgent:
                  heal_backoff_max_s: float = DEFAULT_HEAL_BACKOFF_MAX_S,
                  watchdog_interval_s: float | None = DEFAULT_WATCHDOG_INTERVAL_S,
                  watchdog_timeout_s: float = DEFAULT_WATCHDOG_TIMEOUT_S,
-                 watchdog_resume_after: int = DEFAULT_WATCHDOG_RESUME_AFTER,
-                 watchdog_kill_after: int = DEFAULT_WATCHDOG_KILL_AFTER,
+                 watchdog_stall_window_s: float = DEFAULT_WATCHDOG_STALL_WINDOW_S,
+                 watchdog_health_failures: int = DEFAULT_WATCHDOG_HEALTH_FAILURES,
+                 release_bad_after: int = DEFAULT_RELEASE_BAD_AFTER,
                  stop_wait_s: float = DEFAULT_STOP_WAIT_S,
                  expected_selection_sha256: str | None = None, expected_trainable_sha256: str | None = None,
                  poll_s: float = DEFAULT_POLL_S, on_fatal: Callable[[str], None] | None = None,
                  exited: Callable[[Any], str | None] = engine_exit,
+                 health: Callable[[Any, float], None] = engine_health,
                  liveness: Callable[[Any, float], None] = engine_liveness,
+                 progress: Callable[[Any, float], float | None] = engine_progress,
                  unpause: Callable[[Any, float], None] = engine_resume,
                  clock: Callable[[], float] = time.monotonic,
                  timer: Callable[[], float] = time.perf_counter, wall: Callable[[], float] = time.time) -> None:
@@ -351,10 +458,10 @@ class EngineAgent:
         limit = int(max_consecutive_load_failures if max_heal_failures is None else max_heal_failures)
         if limit < 1 or float(heal_backoff_s) < 0 or float(heal_backoff_max_s) < float(heal_backoff_s):
             raise ValueError("max_heal_failures must be >= 1 and 0 <= heal_backoff_s <= heal_backoff_max_s")
-        if float(watchdog_timeout_s) <= 0 or int(watchdog_resume_after) < 1 \
-                or int(watchdog_kill_after) < 1 or float(stop_wait_s) < 0:
-            raise ValueError("watchdog_timeout_s must be > 0, watchdog_resume_after / watchdog_kill_after >= 1, "
-                             "stop_wait_s >= 0")
+        if float(watchdog_timeout_s) <= 0 or float(watchdog_stall_window_s) <= 0 \
+                or int(watchdog_health_failures) < 1 or int(release_bad_after) < 1 or float(stop_wait_s) < 0:
+            raise ValueError("watchdog_timeout_s and watchdog_stall_window_s must be > 0, watchdog_health_failures "
+                             "and release_bad_after >= 1, stop_wait_s >= 0")
         self.engine = engine
         self.releases = releases
         self.engine_id = str(engine_id)
@@ -372,13 +479,16 @@ class EngineAgent:
         self.heal_backoff_max_s = float(heal_backoff_max_s)
         self.watchdog_interval_s = float(watchdog_interval_s or 0.0)
         self.watchdog_timeout_s = float(watchdog_timeout_s)
-        self.watchdog_resume_after = int(watchdog_resume_after)
-        self.watchdog_kill_after = int(watchdog_kill_after)
+        self.watchdog_stall_window_s = float(watchdog_stall_window_s)
+        self.watchdog_health_failures = int(watchdog_health_failures)
+        self.release_bad_after = int(release_bad_after)
         self.stop_wait_s = float(stop_wait_s)
         self.poll_s = float(poll_s)
         self.on_fatal = on_fatal
         self._exited_of = exited
+        self._health = health
         self._liveness = liveness
+        self._progress = progress
         self._unpause = unpause
         self.clock = clock
         self.timer = timer
@@ -400,8 +510,9 @@ class EngineAgent:
         self._bad: dict[tuple[int, str, str | None], str] = {}  # releases refused on this node -> the reason
         self.heal_failures = 0  # engine failures in a row (module doc)
         self._next_heal_at = 0.0  # no restart before this (clock): the backoff
-        self._stall_failures = 0  # watchdog probes failed in a row
-        self._probe_thread: threading.Thread | None = None
+        # releases whose engine-side errors repeat: (release, error type) -> the times seen
+        self._repeats: dict[tuple[tuple[int, str, str | None], str], int] = {}
+        self._watch = _Watch()  # the watchdog's view of the engine
         self.last_error: dict[str, Any] | None = None
         self.fatal: str | None = None
         self.fatal_error: BaseException | None = None  # what made the agent fatal (its breaker's stop reason)
@@ -431,7 +542,8 @@ class EngineAgent:
                 "busy": self._busy, "booting": self._start is None, "engine_exited": self._exited,
                 "restarts": self.restarts, "load_failures": self.loader.failures,
                 "heal_failures": self.heal_failures, "max_heal_failures": self.max_heal_failures,
-                "stall_failures": self._stall_failures,
+                "heal_retry_in_s": round(max(0.0, self._next_heal_at - self.clock()), 3) if self._exited else 0.0,
+                "watchdog": self._watch.describe(self.clock()),
                 "bad_releases": [{"seq": seq, "path": path, "policy_hash": policy_hash, "reason": reason}
                                  for (seq, path, policy_hash), reason in sorted(self._bad.items(),
                                                                                 key=lambda kv: kv[0][0])],
@@ -550,7 +662,8 @@ class EngineAgent:
 
     # ------------------------------------------------------------------ load
     def load(self, record: Any) -> dict[str, Any]:
-        """Load a release whose files are on disk and check it (409 when they are not)."""
+        """Load a release whose files are on disk and check it (409 when they are
+        not; 503 while the engine is down: the agent restarts it first)."""
         release = release_of(record)
         self._check_not_fatal()
         if self._start is None:
@@ -558,6 +671,10 @@ class EngineAgent:
         self._refuse_known_bad(release)
         with self._op:
             self._check_not_fatal()
+            down = self._engine_down()
+            if down is not None:
+                raise AgentError(503, ERROR, f"the engine is down ({down['engine_exited']}); the agent restarts it "
+                                 "on the release it was last ordered to serve: attach again later", ready=down)
             fetch = self._on_disk(release)
             if fetch is None:
                 raise AgentError(409, NOT_ON_DISK, f"release r{release.seq}-v{release.version} is not on this "
@@ -568,7 +685,8 @@ class EngineAgent:
 
     def attach(self, record: Any, version: int | None = None) -> tuple[int, dict[str, Any]]:
         """Make sure the engine serves ``record`` (None: its start weights), checked.
-        ``(202, ready)`` while the agent starts or the release downloads (call again);
+        ``(202, ready)`` while the agent starts, the engine is down or its restart
+        backs off (``ready.engine_exited``), or the release downloads (call again);
         ``(200, ...)`` once it is served. ``version``: the version the caller expects
         of the start weights."""
         release = None if record is None else release_of(record)
@@ -576,10 +694,12 @@ class EngineAgent:
         if self._start is None:
             return 202, {"attached": False, "ready": {"booting": True,
                                                       "seq": None if release is None else int(release.seq)}}
-        if release is not None:
-            self._refuse_known_bad(release)
         with self._op:
             self._check_not_fatal()
+            down = self._engine_down()
+            if down is not None:
+                return 202, {"attached": False,
+                             "ready": {**down, "seq": None if release is None else int(release.seq)}}
             if release is None:
                 target = self._start
                 if version is not None and int(version) != target.version:
@@ -591,6 +711,7 @@ class EngineAgent:
                     raise AgentError(400, ERROR, f"version {version} is not the record's {release.version}")
                 if self._serves(Target(release, None, int(release.version))):
                     return 200, {"attached": True, "report": None, "state": self.state()}
+                self._refuse_known_bad(release)
                 fetch = self._on_disk(release)
                 if fetch is None:
                     with self._lock:
@@ -618,6 +739,35 @@ class EngineAgent:
                 and served.version == target.version
                 and (target.release is None or served.release == target.release))
 
+    def _engine_down(self) -> dict[str, Any] | None:
+        """Why the engine is down (the op lock is held): it exited, the watchdog killed
+        it, or a restart failed and backs off; a process that died since the last look
+        is noticed here. None while it is up."""
+        with self._lock:
+            target, exited = self._ordered, self._exited
+        if exited is None and target is not None:
+            why = self._exited_of(self.engine)
+            if why is not None:
+                self._mark_exited(why, target)
+                exited = why
+        if exited is None:
+            return None
+        with self._lock:
+            retry = max(0.0, self._next_heal_at - self.clock())
+            failures = self.heal_failures
+        return {"engine_exited": str(exited)[:600], "retry_in_s": round(retry, 3), "heal_failures": failures}
+
+    def _mark_exited(self, why: str, target: Target | None) -> None:
+        """The engine stopped serving on its own: the next serve starts a fresh server."""
+        with self._lock:
+            self._exited, self.served = str(why)[:600], None
+        self.loader._restart = True
+        last_exit = getattr(self.engine, "last_exit", None)
+        self.emit(EXITED_EVENT, engine_id=self.engine_id, reason=str(why)[:300],
+                  last_exit=_plain(last_exit) if last_exit else None,
+                  **(target.describe() if target is not None else {}))
+        self._note_error("engine_exited", why)
+
     def _pins(self, *targets: Target | None) -> ExitStack:
         """Keep the releases of ``targets`` from the cache prunes of downloads while
         an operation reads them (the store's ``pinned``)."""
@@ -639,30 +789,37 @@ class EngineAgent:
     def _serve(self, target: Target, *, op: str) -> dict[str, Any]:
         """Load ``target`` and check it (the op lock is held); a failure raises
         :class:`AgentError` after it was handled as the release's error or the
-        engine's (module doc)."""
+        engine's (module doc). A release pruned from the disk before its pin held is
+        fetched again (409 ``not_on_disk``, nothing changed)."""
         if self._stop.is_set():
             raise AgentError(503, ERROR, "the agent is stopping: no new engine operation")
         with self._lock:
-            previous, self._ordered, self._busy = self._ordered, target, op
-            served, self.served = self.served, None
-            self._ops += 1
+            previous, served = self._ordered, self.served
             fallback = served or self._good  # what the engine served checked before: the rollback
-        checked_before = self.loader.ready
         began = self.timer()
-        try:
-            try:
-                with self._pins(target, fallback):
-                    self._run_loader(target)
-            except ReleaseNotLoaded as error:
-                self._failed(target, op, error, previous=previous, served=served, fallback=fallback)
-            except AgentError:
-                raise
-            except Exception as error:  # noqa: BLE001 - an overlay / merge / engine call that failed: handled below
-                self._broke(target, op, error, previous=previous, served=served, fallback=fallback,
-                            untouched=checked_before and self.loader.ready)
-        finally:
+        with self._pins(target, fallback):
+            if target.release is not None and (target.directory is None or not target.directory.is_dir()):
+                self._prefetch(target.release)
+                raise AgentError(409, NOT_ON_DISK, f"release r{target.seq}-v{target.version} left this node's "
+                                 "disk before its load began; it is fetched again: wait for ready",
+                                 ready=self.ready(int(target.release.seq)))
             with self._lock:
-                self._busy = None
+                self._ordered, self._busy, self.served = target, op, None
+                self._ops += 1
+            checked_before = self.loader.ready
+            try:
+                try:
+                    self._run_loader(target)
+                except ReleaseNotLoaded as error:
+                    self._failed(target, op, error, previous=previous, served=served, fallback=fallback)
+                except AgentError:
+                    raise
+                except Exception as error:  # noqa: BLE001 - an overlay / merge / engine call that failed: handled below
+                    self._broke(target, op, error, previous=previous, served=served, fallback=fallback,
+                                untouched=checked_before and self.loader.ready)
+            finally:
+                with self._lock:
+                    self._busy = None
         self._settle(target)
         report = dict(self.loader.last_load or {})
         self.emit(LOADED_EVENT, engine_id=self.engine_id, op=op, load_s=round(self.timer() - began, 3),
@@ -678,7 +835,9 @@ class EngineAgent:
             self._exited = None
             self.heal_failures = 0
             self._next_heal_at = 0.0
-            self._stall_failures = 0
+            if target.release is not None:
+                key = _bad_key(target.release)
+                self._repeats = {k: n for k, n in self._repeats.items() if k[0] != key}
         if target.release is not None:
             # the served release's files are what a restart reads: no download prunes them
             # (mark_served drops the other downloads once the host settled on it)
@@ -687,35 +846,70 @@ class EngineAgent:
             except AttributeError:
                 pass
 
+    def _engine_side(self, error: ReleaseNotLoaded) -> bool:
+        """A failed load or check the engine caused: the server exited or stopped
+        answering (a node-side error, not the release's)."""
+        if not error.reason.startswith("check_failed:"):
+            return False
+        cause = error.__cause__ or error.__context__
+        if isinstance(cause, EngineUnavailable):
+            return True
+        return self._exited_of(self.engine) is not None
+
+    def _repeat(self, release: PolicyRelease, kind: str) -> int:
+        """One more engine-side error ``kind`` of ``release``; the times seen."""
+        key = (_bad_key(release), str(kind))
+        with self._lock:
+            self._repeats[key] = self._repeats.get(key, 0) + 1
+            return self._repeats[key]
+
     def _failed(self, target: Target, op: str, error: ReleaseNotLoaded, *, previous: Target | None,
                 served: Target | None, fallback: Target | None) -> None:
-        """A refusal or a failed check: the release's error (a release ordered by the
-        host or the boot), else the engine's (a restart, the start weights)."""
+        """A refusal or a failed check (module doc): the release's error when the
+        engine was healthy and the host or the boot ordered the release, else the
+        engine's."""
         touched = not (error.reason.startswith("release_refused") or error.reason == "scheme_mismatch")
         if not touched:  # the engine still serves what it served, checked
             with self._lock:
                 self._ordered, self.served = previous, served
-        self._note_error(NOT_LOADED, str(error), reason=error.reason, seq=target.seq)
+        engine_side = touched and self._engine_side(error)
+        same_as_fallback = fallback is not None and target.release is not None and fallback.release == target.release
+        self._note_error(NOT_LOADED, str(error), reason=error.reason, seq=target.seq, engine_error=engine_side)
         self.emit(LOAD_FAILED_EVENT, engine_id=self.engine_id, op=op, reason=error.reason, engine_touched=touched,
-                  **target.describe())
-        answer: dict[str, Any] = {"reason": error.reason, "fields": _plain(error.fields), "engine_touched": touched}
-        if target.release is not None and op != "heal":
-            self._remember_bad(target.release, error.reason)
-            answer["release_error"] = True
-            if touched:
-                answer["rolled_back"] = self._roll_back(fallback, failed=target)
-        else:
-            answer["release_error"] = False
+                  engine_error=engine_side, **target.describe())
+        answer: dict[str, Any] = {"reason": error.reason, "fields": _plain(error.fields), "engine_touched": touched,
+                                  "release_error": False, "engine_error": engine_side}
+        message = f"{op} of {target.describe()}: {error}"
+        if op == "heal" or target.release is None or same_as_fallback:
+            # a restart, the start weights, or what the engine served checked before: never the release's
             if op != "boot":
-                self._engine_failed(f"{op} of {target.describe()}: {error}", restart_on=target,
-                                    during_heal=op == "heal")
+                self._engine_failed(message, restart_on=target, during_heal=op == "heal")
+        elif engine_side and op != "boot":
+            repeats = self._repeat(target.release, error.reason)
+            if repeats >= self.release_bad_after:
+                self._release_error(target, f"{error.reason} ({repeats} times)", answer, fallback, touched)
+            else:
+                self._engine_failed(message, restart_on=fallback or target, count=repeats == 1)
+                answer["repeats"] = repeats
+        elif not engine_side:
+            self._release_error(target, error.reason, answer, fallback, touched)
         raise AgentError(422, NOT_LOADED, str(error), **answer) from None
+
+    def _release_error(self, target: Target, reason: str, answer: dict[str, Any], fallback: Target | None,
+                       touched: bool) -> None:
+        assert target.release is not None
+        self._remember_bad(target.release, reason)
+        answer["release_error"] = True
+        if touched:
+            answer["rolled_back"] = self._roll_back(fallback, failed=target)
 
     def _broke(self, target: Target, op: str, error: Exception, *, previous: Target | None,
                served: Target | None, fallback: Target | None, untouched: bool) -> None:
         """Anything but a refusal or a check (a full disk, a crashed worker): a node
         error. Before the engine was touched it keeps serving what it served; after,
-        it is restarted on what it served checked before."""
+        it is restarted (a fresh server, never an in-place reload of unknown weights)
+        on what it served checked before. The same error of one release ordered
+        again counts once, at ``release_bad_after`` it is the release's."""
         message = f"{type(error).__name__}: {error}"
         self._note_error(ERROR, message, seq=target.seq, op=op)
         self.emit(LOAD_FAILED_EVENT, engine_id=self.engine_id, op=op, reason="error", error=message[:300],
@@ -723,10 +917,24 @@ class EngineAgent:
         if untouched:
             with self._lock:
                 self._ordered, self.served = previous, served
-            self._engine_failed(f"{op} of {target.describe()}: {message}", restart_on=None)
-        elif op != "boot":
-            self._engine_failed(f"{op} of {target.describe()}: {message}", restart_on=fallback or target,
-                                during_heal=op == "heal")
+        else:
+            self.loader._restart = True
+        restart_on = None if untouched else (fallback or target)
+        reason = f"{op} of {target.describe()}: {message}"
+        if op == "boot":
+            pass  # the boot decides (the base, or the start fails)
+        elif op == "heal" or target.release is None or (fallback is not None and fallback.release == target.release):
+            self._engine_failed(reason, restart_on=restart_on, during_heal=op == "heal")
+        else:
+            repeats = self._repeat(target.release, f"error:{type(error).__name__}")
+            if repeats >= self.release_bad_after:
+                answer: dict[str, Any] = {"reason": f"error:{type(error).__name__}", "fields": {},
+                                          "engine_touched": not untouched, "release_error": False,
+                                          "engine_error": False, "repeats": repeats}
+                self._release_error(target, f"{message[:200]} ({repeats} times)", answer, fallback, not untouched)
+                raise AgentError(422, NOT_LOADED, f"{message} ({repeats} times for this release)",
+                                 **answer) from None
+            self._engine_failed(reason, restart_on=restart_on, count=repeats == 1)
         raise AgentError(500, ERROR, message, engine_touched=not untouched) from None
 
     def _roll_back(self, fallback: Target | None, *, failed: Target) -> dict[str, Any] | None:
@@ -749,23 +957,30 @@ class EngineAgent:
         self.emit(ROLLED_BACK_EVENT, engine_id=self.engine_id, failed=failed.describe(), **fallback.describe())
         return fallback.describe()
 
-    def _engine_failed(self, reason: str, *, restart_on: Target | None, during_heal: bool = False) -> None:
-        """One engine failure in a row (module doc). ``restart_on``: the engine is down
-        and is restarted on this target (after the backoff when a restart failed);
-        None: it still serves (a node error before it was touched)."""
+    def _engine_failed(self, reason: str, *, restart_on: Target | None, during_heal: bool = False,
+                       count: bool = True) -> None:
+        """An engine failure (module doc), one more in a row when ``count``.
+        ``restart_on``: the engine is down and is restarted on this target (a fresh
+        server); None: it still serves (a node error before it was touched).
+        ``during_heal``: a restart failed, the next one waits for the backoff."""
         with self._lock:
-            self.heal_failures += 1
+            if count:
+                self.heal_failures += 1
             failures = self.heal_failures
-            if restart_on is not None:
-                delay = 0.0
-                if during_heal:
-                    delay = min(self.heal_backoff_s * HEAL_BACKOFF_FACTOR ** (failures - 1), self.heal_backoff_max_s)
+            if during_heal:
+                delay = min(self.heal_backoff_s * HEAL_BACKOFF_FACTOR ** (max(failures, 1) - 1),
+                            self.heal_backoff_max_s)
                 self._next_heal_at = self.clock() + delay
+            elif restart_on is not None:
+                self._next_heal_at = self.clock()
+            if restart_on is not None:
                 self._ordered, self.served = restart_on, None
                 if self._exited is None:
                     self._exited = str(reason)[:600]
+        if restart_on is not None:
+            self.loader._restart = True
         self._note_error("engine_failed", reason, heal_failures=failures)
-        if failures >= self.max_heal_failures:
+        if count and failures >= self.max_heal_failures:
             message = (f"the engine failed {failures} times in a row (restarts, rollbacks and node errors; "
                        f"last: {str(reason)[:300]})")
             trip(self.emit, "sampler.load_failures", failures, self.max_heal_failures, detail=str(reason)[:300],
@@ -795,8 +1010,8 @@ class EngineAgent:
     def boot(self) -> dict[str, Any]:
         """Start the engine on its start weights and check it: the base, or with
         ``start_on_latest`` the newest release, resolved on this node (one that cannot
-        be fetched or is refused: the base, module doc). Raises
-        :class:`AgentStartError` when the engine does not come up checked."""
+        be fetched, is refused or fails in any other way: the base, module doc).
+        Raises :class:`AgentStartError` when the engine does not come up checked."""
         base = Target(None, self.base_dir, self.base_version)
         target, latest, fallback = base, None, None
         if self.start_on_latest:
@@ -817,9 +1032,9 @@ class EngineAgent:
             try:
                 report = self._serve(target, op="boot")
             except AgentError as error:
-                if target.release is None or not error.body.get("release_error"):
+                if target.release is None:
                     raise AgentStartError(f"the engine failed its start checks: {error}") from None
-                fallback = f"release r{target.seq}-v{target.version} was refused: {error}"
+                fallback = f"release r{target.seq}-v{target.version} did not start: {error}"
                 target = base
                 try:
                     report = self._serve(base, op="boot")
@@ -851,19 +1066,9 @@ class EngineAgent:
             return None
         try:
             with self._lock:
-                target, exited = self._ordered, self._exited
-            if target is None:
+                target = self._ordered
+            if target is None or self._engine_down() is None:
                 return None
-            if exited is None:
-                why = self._exited_of(self.engine)
-                if why is None:
-                    return None
-                with self._lock:
-                    self._exited, self.served = why, None
-                last_exit = getattr(self.engine, "last_exit", None)
-                self.emit(EXITED_EVENT, engine_id=self.engine_id, reason=str(why)[:300],
-                          last_exit=_plain(last_exit) if last_exit else None, **target.describe())
-                self._note_error("engine_exited", why)
             try:
                 self._serve(target, op="heal")
             except AgentError:
@@ -877,74 +1082,127 @@ class EngineAgent:
 
     # ------------------------------------------------------------------ watchdog
     def watchdog_once(self) -> str | None:
-        """One liveness probe of an idle, checked engine (module doc). Returns
-        ``"failed"``, ``"resumed"``, ``"killed"`` or None (healthy, or skipped: an
-        operation ran meanwhile, the engine is down or the agent starts)."""
+        """One look at an idle, checked engine (module doc). Returns ``"unhealthy"``
+        (a failed ``/health``), ``"resumed"``, ``"killed"`` or None (healthy, making
+        progress, still within the stall window, or skipped: an operation ran
+        meanwhile, the engine is down or the agent starts)."""
         if self.fatal is not None or self._start is None or self._stop.is_set():
             return None
+        watch = self._watch
         with self._lock:
+            now = self.clock()
             if self._busy is not None or self._exited is not None or self.served is None:
-                self._stall_failures = 0
+                watch.rebase(now, None)
                 return None
             ops = self._ops
-        error = self._probe()
+            if watch.ops != ops:  # an operation ran since the last look: its pause is no stall
+                watch.rebase(now, ops)
+        try:
+            self._health(self.engine, self.watchdog_timeout_s)
+            unhealthy = None
+        except Exception as error:  # noqa: BLE001 - the check's answer
+            unhealthy = f"{type(error).__name__}: {error}"
         with self._lock:
-            if self._busy is not None or self._ops != ops or self._exited is not None:
-                return None  # raced an operation: its pause is no stall
-            if error is None:
-                self._stall_failures = 0
+            if self._raced(ops):
                 return None
-            self._stall_failures += 1
-            failures = self._stall_failures
-        self.emit(STALLED_EVENT, engine_id=self.engine_id, failures=failures, error=str(error)[:300],
-                  resume_after=self.watchdog_resume_after, kill_after=self.watchdog_kill_after)
-        if failures >= self.watchdog_kill_after:
-            return "killed" if self._kill_stalled(error, failures) else "failed"
-        if failures == self.watchdog_resume_after:
-            try:
-                self._unpause(self.engine, self.watchdog_timeout_s)
-            except Exception as failed:  # noqa: BLE001 - recorded; the kill follows if it stays stalled
-                self._note_error("engine_stalled", f"/resume failed: {type(failed).__name__}: {failed}")
-            return "resumed"
-        return "failed"
+            if unhealthy is None:
+                watch.health_failures = 0
+                if watch.resumed_for == "health":
+                    watch.resumed_for = None
+            else:
+                watch.health_failures += 1
+            failures = watch.health_failures
+        if unhealthy is not None:
+            self.emit(STALLED_EVENT, engine_id=self.engine_id, kind="health", failures=failures,
+                      error=unhealthy[:300], health_failures=self.watchdog_health_failures)
+            why = f"/health failed {failures} times in a row (last: {unhealthy})"
+            if watch.resumed_for == "health":
+                return "killed" if self._kill_stalled(why, ops=ops) else None
+            if failures >= self.watchdog_health_failures:
+                return self._resume(why, "health", ops=ops)
+            return "unhealthy"
+        return self._look_at_progress(ops)
 
-    def _probe(self) -> str | None:
-        """One liveness probe on its own thread, waited for ``watchdog_timeout_s``;
-        the error (None: it answered). A probe that never returned is not repeated."""
+    def _raced(self, ops: int) -> bool:
+        """An operation ran (or runs) since the watchdog looked, or the engine is down."""
+        return self._busy is not None or self._ops != ops or self._exited is not None
+
+    def _look_at_progress(self, ops: int) -> str | None:
+        """The one-token probe and the token counter (module doc)."""
+        watch = self._watch
+        try:
+            tokens = self._progress(self.engine, self.watchdog_timeout_s)
+        except Exception:  # noqa: BLE001 - unknown progress: the probe alone decides
+            tokens = None
         with self._lock:
-            previous = self._probe_thread
-        if previous is not None and previous.is_alive():
-            return "the previous liveness probe has not returned yet"
-        outcome: dict[str, str] = {}
+            now = self.clock()
+            if self._raced(ops):
+                return None
+            probe = watch.probe
+            if probe is None or not probe.is_alive():
+                if probe is not None and watch.probe_error is not None:
+                    self._note_error("engine_probe", watch.probe_error)
+                watch.start_probe(self._probe_thread(), now, tokens)
+                return None  # the last probe returned: the server answers
+            if tokens is not None and tokens != watch.tokens:
+                watch.tokens, watch.progress_at = tokens, now
+                if watch.resumed_for == "stall":
+                    watch.resumed_for = None
+                return None
+            stalled_for = now - max(watch.probe_started_at, watch.progress_at)
+            resumed = watch.resumed_for == "stall"
+        if stalled_for < self.watchdog_stall_window_s:
+            return None
+        why = (f"the one-token probe has waited {stalled_for:g} s and the server generated no token "
+               f"(window {self.watchdog_stall_window_s:g} s)")
+        self.emit(STALLED_EVENT, engine_id=self.engine_id, kind="stall", stalled_for_s=round(stalled_for, 3),
+                  tokens=tokens, error=why[:300])
+        if resumed:
+            return "killed" if self._kill_stalled(why, ops=ops) else None
+        return self._resume(why, "stall", ops=ops)
+
+    def _probe_thread(self) -> threading.Thread:
+        watch = self._watch
 
         def probe() -> None:
             try:
                 self._liveness(self.engine, self.watchdog_timeout_s)
             except Exception as error:  # noqa: BLE001 - the probe's answer
-                outcome["error"] = f"{type(error).__name__}: {error}"
+                with self._lock:
+                    watch.probe_error = f"{type(error).__name__}: {error}"[:600]
 
-        thread = threading.Thread(target=probe, name="engine-agent-liveness", daemon=True)
+        return threading.Thread(target=probe, name="engine-agent-liveness", daemon=True)
+
+    def _resume(self, why: str, kind: str, *, ops: int) -> str | None:
+        """``/resume`` once (the watchdog's first answer); None when an operation began
+        meanwhile."""
         with self._lock:
-            self._probe_thread = thread
-        thread.start()
-        thread.join(self.watchdog_timeout_s)
-        if thread.is_alive():
-            return f"no answer within {self.watchdog_timeout_s:g} s"
-        return outcome.get("error")
+            if self._raced(ops):
+                return None
+            self._watch.resumed_for = kind
+        self._note_error("engine_stalled", f"{why}: sent /resume")
+        try:
+            self._unpause(self.engine, self.watchdog_timeout_s)
+        except Exception as failed:  # noqa: BLE001 - recorded; the kill follows if it stays stalled
+            self._note_error("engine_stalled", f"/resume failed: {type(failed).__name__}: {failed}")
+        return "resumed"
 
-    def _kill_stalled(self, error: str, failures: int) -> bool:
+    def _kill_stalled(self, error: str, *, ops: int) -> bool:
+        """Kill the stalled engine (the restart follows); False when an operation ran
+        since the watchdog looked or runs now, or the engine is down already."""
         if not self._op.acquire(blocking=False):
             return False
         try:
             with self._lock:
-                if self._busy is not None or self._exited is not None:
+                if self._raced(ops):
                     return False
             how = engine_kill(self.engine)
-            reason = (f"stalled: {failures} liveness probes failed in a row (last: {error}); "
-                      f"the agent killed it ({how})")
+            reason = f"stalled: {error}; the agent killed it ({how})"
             with self._lock:
-                self._exited, self.served, self._stall_failures = reason[:600], None, 0
+                self._exited, self.served = reason[:600], None
                 target = self._ordered
+                self._watch.forget_probe(self.clock())
+            self.loader._restart = True
             self._note_error("engine_stalled", reason)
             self.emit(EXITED_EVENT, engine_id=self.engine_id, reason=reason[:300], last_exit=None,
                       **(target.describe() if target is not None else {}))
