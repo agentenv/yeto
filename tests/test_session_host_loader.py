@@ -356,6 +356,36 @@ def test_a_readmission_never_waits_for_a_download():
     assert pool.engine_states()["e1"]["state"] == UP and engines["e1"].attaches[-1] == 1
 
 
+def test_a_readmission_uses_the_adapters_bounded_rejoin_after_the_hosts_checks():
+    pool, engines = _pool("e0", "e1")
+    loader, _ = _loader(pool)
+    rejoined: list[int] = []
+
+    def rejoin(release, version):  # the vllm-agent adapter's rejoin: one bounded attach
+        rejoined.append(int(release.seq))
+        return _AgentEngine.start(engines["e1"], release, version)
+
+    engines["e1"].rejoin = rejoin
+    loader(_release(1))
+    engines["e1"].up = False
+    pool.probe()
+    engines["e1"].up = True
+    engines["e1"].fetch_polls[1] = 1
+    pool.probe()  # not on the node's disk: the host's check fails it before the adapter is asked
+    assert rejoined == [] and pool.engine_states()["e1"]["state"] == DOWN
+    pool.probe()
+    assert rejoined == [1] and pool.engine_states()["e1"]["state"] == UP
+    engines["e0"].load_errors[2] = SamplerLoadFatal("probe answer wrong")
+    engines["e1"].load_errors[2] = SamplerLoadFatal("probe answer wrong")
+    with pytest.raises(ReleaseNotLoaded):
+        loader(_release(2))
+    engines["e1"].up = False
+    pool.probe()
+    engines["e1"].up = True
+    pool.probe()  # back on the served release r1, never on the refused r2
+    assert rejoined == [1, 1]
+
+
 # ------------------------------------------------------------------ the follower over both
 def test_the_follower_loads_through_the_agents_and_never_resolves_on_the_host(tmp_path, monkeypatch):
     store = PolicyReleaseStore(CheckpointStore(tmp_path))

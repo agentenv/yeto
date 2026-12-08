@@ -57,7 +57,8 @@ engine refused (or one this engine refused during the load being judged), and
 attaches without blocking on a download: an agent that does not have the release on
 its disk yet is asked to fetch it and the attach fails at once (the pool's next
 probe tries again), so a re-admission never holds the engine for a whole 207 GB
-download. ``rejoin`` is the same attach (an agent knows what its server serves).
+download. ``rejoin`` (the pool's readmission) runs the same checks, then the
+adapter's own bounded ``rejoin``.
 """
 
 from __future__ import annotations
@@ -221,31 +222,41 @@ class HostEngine:
     def start(self, release: Any, version: int) -> LoadReport:
         """Attach to ``release`` (None: the agent's start weights) without blocking on a
         download (module doc)."""
+        self._admit(release)
+        return self.engine.start(release, version)
+
+    def rejoin(self, release: Any, version: int) -> LoadReport:
+        """Back after a take-out (the pool's readmission): the same checks as
+        :meth:`start`, then the adapter's own bounded ``rejoin`` when it has one."""
+        self._admit(release)
+        rejoin = getattr(self.engine, "rejoin", None)
+        return rejoin(release, version) if callable(rejoin) else self.engine.start(release, version)
+
+    def _admit(self, release: Any) -> None:
+        """Refuse a release this engine may not attach (:class:`ReleaseHold`), and one
+        whose files are not on the node's disk yet: the agent starts fetching it and the
+        pool's next probe tries again."""
         key = release_key(release)
         why = self.hold.held(key, refused_by_engine=release_verdict(self.outcome(key)))
         if why is not None:
             raise SamplerEngineError(f"engine {self.engine_id}: not attached to r{key[0]}-v{key[1]}: {why}")
         agent_call = getattr(self.engine, "agent_call", None)
-        if release is not None and callable(agent_call):
-            status, ready = agent_call("POST", "/agent/prefetch", {"record": _record(release)})
-            if status not in PREFETCH_ANSWERED or not isinstance(ready, Mapping):
-                raise EngineUnavailable(f"engine {self.engine_id}: prefetch of r{key[0]}-v{key[1]} refused: "
-                                        f"HTTP {status}: {str(ready)[:300]}", status=status)
-            if not ready.get("on_disk"):
-                kind = ready.get("error_kind")
-                if kind == DIGEST:
-                    raise ReleaseDigestMismatch(f"engine {self.engine_id}: {ready.get('error')}",
-                                                file=ready.get("file"))
-                if kind == DELTA:
-                    raise ReleaseDeltaError(f"engine {self.engine_id}: {ready.get('error')}", file=ready.get("file"))
-                raise EngineUnavailable(f"engine {self.engine_id}: r{key[0]}-v{key[1]} is not on the node's disk yet "
-                                        f"({kind or 'downloading'}); the agent fetches it and the pool's next probe "
-                                        "attaches it", status=0)
-        return self.engine.start(release, version)
-
-    def rejoin(self, release: Any, version: int) -> LoadReport:
-        """Back after a take-out: the same attach (an agent knows what its server serves)."""
-        return self.start(release, version)
+        if release is None or not callable(agent_call):
+            return
+        status, ready = agent_call("POST", "/agent/prefetch", {"record": _record(release)})
+        if status not in PREFETCH_ANSWERED or not isinstance(ready, Mapping):
+            raise EngineUnavailable(f"engine {self.engine_id}: prefetch of r{key[0]}-v{key[1]} refused: "
+                                    f"HTTP {status}: {str(ready)[:300]}", status=status)
+        if not ready.get("on_disk"):
+            kind = ready.get("error_kind")
+            if kind == DIGEST:
+                raise ReleaseDigestMismatch(f"engine {self.engine_id}: {ready.get('error')}",
+                                            file=ready.get("file"))
+            if kind == DELTA:
+                raise ReleaseDeltaError(f"engine {self.engine_id}: {ready.get('error')}", file=ready.get("file"))
+            raise EngineUnavailable(f"engine {self.engine_id}: r{key[0]}-v{key[1]} is not on the node's disk yet "
+                                    f"({kind or 'downloading'}); the agent fetches it and the pool's next probe "
+                                    "attaches it", status=0)
 
     def agent_state(self) -> Mapping[str, Any] | None:
         state = getattr(self.engine, "agent_state", None)
