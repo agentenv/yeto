@@ -595,8 +595,9 @@ class _GlooNodes:
         return [rn.upload_node_share(self.node_dir(share.node, staged), share.files, prefix, objects,
                                      remove=remove, measure=measure, encode=encode) for share in shares]
 
-    def ray_settle(self, shares, staged, stamp, keep):
-        return [rb.settle(self.node_dir(share.node, staged), None if stamp is None else stamp.to_json(), keep=keep)
+    def ray_settle(self, shares, staged, stamp, keep, wait_s=0.0):
+        return [rb.settle_measured(self.node_dir(share.node, staged), None if stamp is None else stamp.to_json(),
+                                   keep=keep, wait_s=wait_s)
                 for share in shares]
 
 

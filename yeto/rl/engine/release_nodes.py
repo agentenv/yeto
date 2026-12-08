@@ -33,8 +33,11 @@ published, or discard it when it is not (:func:`.release_baseline.settle`). A wr
 drops a baseline of any release but the one the head expects (``baseline``) and
 reports the census of the MXFP4 tensors it wrote (names and dtypes, no extra pass over
 the data: :mod:`.release_flips`). Each node then measures the flips of its files against
-its baseline beside its own upload and reports them with it; a measurement still
-running when the upload ends is stopped (late), never waited for.
+its baseline beside its own upload and reports them with it. A measurement still
+running when the upload ends is never waited for there: it goes on, held in the node's
+pending copy (pending), and the node's settlement waits for it before it promotes the
+copy (``release_baseline.settle_measured``, after the release is published) and brings
+its result back (:func:`settle_node_shares`).
 
 A release of a delta chain (``--rl-release-delta-full-every``) is encoded on the
 nodes too: before its upload each node writes the delta of each of its files
@@ -346,8 +349,10 @@ def upload_node_share(staged: str | os.PathLike[str], files: Mapping[str, int], 
     An empty share (a staging directory another node's share covers) encodes nothing
     and leaves ``staged`` in place. ``measure`` (``{"baseline": stamp}``, with ``remove``
     off): measure the MXFP4 flips of these files against the node's baseline of that
-    release beside the upload; ``flips`` is ``{"status", "report"}`` (``release_flips``:
-    late when the upload ended first), None without ``measure``.
+    release beside the upload; ``flips`` is ``{"status", "report"}``, None without
+    ``measure``. Still running when the upload ended, the measurement goes on held in
+    ``staged`` and ``flips`` is pending (``release_flips.Measurement.hold``): the node's
+    settlement reports it (:func:`settle_node_shares`).
 
     ``encode`` (a release of a delta chain, ``policy_release.node_encoding``): each file
     goes as its delta (``<name>.ydelta``) or whole (:func:`encode_share`, module doc);
@@ -362,7 +367,8 @@ def upload_node_share(staged: str | os.PathLike[str], files: Mapping[str, int], 
     if measure is not None and not remove:
         try:
             found = release_baseline.check_current(staged.parent, measure.get("baseline"))
-            running = release_flips.start_measure(staged, None if found is None else found[0], list(files))
+            running = release_flips.start_measure(staged, None if found is None else found[0], list(files),
+                                                  holder=staged)
             flips = {"status": release_flips.NO_BASELINE, "report": None}
         except Exception as exc:  # noqa: BLE001 - a measurement never fails an upload
             flips = {"status": release_flips.ERROR, "report": None, "error": f"{type(exc).__name__}: {exc}"}
@@ -400,8 +406,23 @@ def upload_node_share(staged: str | os.PathLike[str], files: Mapping[str, int], 
         report["upload_s"] = round(time.perf_counter() - started, 3)
     finally:
         if running is not None:
-            status, measured, error = running.collect()  # never waits for it
-            flips = {"status": status, "report": measured, **({"error": error} if error else {})}
+            outcome = running.poll(release_flips.UPLOAD_WAIT_S)  # never waits for it
+            if outcome is None:
+                # The measurement thread outlives this task in the worker process. Ray (2.56 and
+                # 2.58, num_workers_soft_limit -1) ends idle workers only while a node has more
+                # workers idle past 1 s than free CPU slots, the oldest idle first. A trainer node
+                # keeps most of its slots free (one per GPU, three controllers), so the worker
+                # stays. On a node with every slot taken the worker ends about 1 s after the task
+                # returns. The settlement then reports error at once (join_held: process gone).
+                try:
+                    running.hold()  # the settlement waits for it before the copy is renamed
+                    flips = {"status": release_flips.PENDING, "report": None}
+                except Exception as exc:  # noqa: BLE001 - a measurement never fails an upload
+                    running.stop()
+                    flips = {"status": release_flips.ERROR, "report": None, "error": f"{type(exc).__name__}: {exc}"}
+            else:
+                status, measured, error = outcome
+                flips = {"status": status, "report": measured, **({"error": error} if error else {})}
         if out is not None:
             shutil.rmtree(out, ignore_errors=True)
         if not remove:
@@ -416,21 +437,28 @@ def upload_node_share(staged: str | os.PathLike[str], files: Mapping[str, int], 
 def settle_node_shares(shares: Sequence[NodeShare], staged: str | os.PathLike[str],
                        stamp: release_baseline.BaselineStamp | None, keep: bool,
                        run_on_node: Callable[..., list[Any]],
-                       log: Callable[[str], None] | None = None) -> dict[str, str]:
-    """Have every node settle its pending copy of a release (``release_baseline.settle``;
-    ``run_on_node(shares, staged, stamp, keep)``: each share's result, or the exception
-    its node raised, in order). Returns ``{host: what it did}``; a node that failed is
-    logged (its baseline is then gone: the next release compares nothing there)."""
+                       log: Callable[[str], None] | None = None, *, wait_s: float = 0.0) -> dict[str, Any]:
+    """Have every node settle its pending copy of a release
+    (``release_baseline.settle_measured``; ``run_on_node(shares, staged, stamp, keep,
+    wait_s=...)``: each share's result, or the exception its node raised, in order): a
+    published release's measurements still running on the nodes end first, waited for up
+    to ``wait_s``. Returns ``{"settled": {host: what it did}, "flips": the outcomes of
+    those measurements}``; a node that failed is logged (its baseline is then gone: the
+    next release compares nothing there) and brings back no outcome."""
     say = log or (lambda line: print(line, flush=True))
-    results = run_on_node(shares, str(staged), stamp, bool(keep))
+    results = run_on_node(shares, str(staged), stamp, bool(keep), wait_s=float(wait_s))
     out: dict[str, str] = {}
+    flips: list[dict[str, Any]] = []
     for share, result in zip(shares, results, strict=True):
         if isinstance(result, BaseException):
             out[share.host] = f"failed: {type(result).__name__}: {result}"
             say(f"[yeto-release] node {share.host}: baseline of {Path(staged).name} not settled: {out[share.host]}")
+        elif isinstance(result, Mapping):
+            out[share.host] = str(result.get("settled"))
+            flips.extend(dict(f) for f in result.get("flips") or () if isinstance(f, Mapping))
         else:
             out[share.host] = str(result)
-    return out
+    return {"settled": out, "flips": flips}
 
 
 def _share_entries(share: NodeShare, result: Mapping[str, Any],

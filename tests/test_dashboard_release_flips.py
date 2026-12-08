@@ -4,8 +4,11 @@ The fold keeps a release's flip fractions with its row (None: a release without 
 the async panel draws them per version under the releases table: the FP4 values line
 (the policy change) with its per-tensor p50-p99 band, the codes and E8M0 scale lines
 beside it, a 0 row under the log axis, and a version without a measurement as a break
-with a dashed column whose hover text says why (``fp4_measure``). A run whose releases
-carry no flip field, or whose measurement is off, shows no chart."""
+with a dashed column whose hover text says why (``fp4_measure``). A release whose
+measurement was still running when it went out takes its fractions from its follow-up
+``rl_policy_flips`` (by seq, whatever order the tapes are read in), and shows as pending
+until it comes. A run whose releases carry no flip field, or whose measurement is off,
+shows no chart."""
 
 from __future__ import annotations
 
@@ -101,9 +104,54 @@ def test_the_panel_draws_the_flips_with_breaks(tmp_path):
     assert any(m["text"] == "0" for m in marks)  # the 0 row under the log axis
     tips = [m["tip"] for m in marks if m["tip"]]
     assert len(tips) == len(FLIPS)  # one hover column a version
-    assert any(t.startswith("v4: not measured (the measurement was still running when the upload ended") for t in tips)
+    assert any(t.startswith("v4: not measured (the measurement did not end within its wait after the release (late)")
+               for t in tips)
     assert any(t.startswith("v1: not measured (no previous release on the nodes") for t in tips)
     assert any(t.startswith("v3: FP4 values 0.60%") and "against release r2" in t for t in tips)
+
+
+def _followed_reducer(order: str = "time") -> Reducer:
+    """v4 and v6 went out with their measurement still running (pending); v4's rl_policy_flips
+    came after it with the counts, v6's has not come yet. ``order``: the records by time, or
+    every follow-up first (tapes are not read in time order)."""
+    recs = trainer_records(0) + trainer_records(1) + sampler_records("nc-a1") + fleet_records()
+    for rec in recs:
+        if rec["event"] == "rl_policy_released":
+            version = rec["policy_version"]
+            rec.update(_fields(version), seq=version)
+            if version in (4, 6):
+                rec.update({f"{field}{tail}": None for field in FIELDS for tail in ("", "_p50", "_p99")},
+                           fp4_measure="pending")
+    follow = {"event": "rl_policy_flips", "island_id": 0, "seq": 4, "path": "r4-v4", "policy_version": 4,
+              "time_unix": next(r["time_unix"] for r in recs if r["event"] == "rl_policy_released"
+                                and r["policy_version"] == 4) + 30, **_fields(4, "measured")}
+    follow.update({field: v for field, v in zip(FIELDS, (0.005, 0.04, 0.025, 0.0015))},
+                  **{f"{field}_p50": 0.004 for field in FIELDS}, **{f"{field}_p99": 0.008 for field in FIELDS})
+    follow["mxfp4_flips"] = {"fp4_tensors": 128, "fp4_tensors_compared": 128, "baseline_seq": 3}
+    r = Reducer(run="flips")
+    rows = sorted(recs, key=lambda x: x.get("time_unix", 0))
+    for rec in ([follow, *rows] if order == "follow_first" else sorted([*rows, follow],
+                                                                         key=lambda x: x.get("time_unix", 0))):
+        r.feed(rec)
+    return r
+
+
+@pytest.mark.parametrize("order", ["time", "follow_first"])
+def test_a_pending_release_reads_its_follow_up(order):
+    rel = {r["policy_version"]: r for r in export_view(_followed_reducer(order), generated_at=T0 + 1000)["page"]
+           ["async"]["releases"]}
+    four = rel[4]["flips"]
+    assert (four["value"], four["code"], four["status"], four["baseline_seq"]) == (0.005, 0.04, "measured", 3)
+    assert rel[6]["flips"]["value"] is None and rel[6]["flips"]["status"] == "pending"
+    assert rel[3]["flips"]["value"] == 0.006  # measured with its upload: its own fields
+
+
+def test_the_panel_says_why_a_pending_release_has_no_point(tmp_path):
+    flip = _smoke(_followed_reducer(), tmp_path)
+    tips = [m["tip"] for m in flip["marks"] if m["tip"]]
+    assert any(t.startswith("v4: FP4 values 0.50%") and "against release r3" in t for t in tips)
+    assert any(t.startswith("v6: not measured (the measurement was still running when the release went out")
+               for t in tips)
 
 
 def test_a_run_without_flip_fields_shows_no_chart(tmp_path):
