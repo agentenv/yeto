@@ -38,6 +38,15 @@ SAMPLER_DONE_REASONS = frozenset({"FINISHED", "DATA_END"})
 # can land after its last ``rl_sampler_round`` (the shutdown flush), so its written groups are
 # counted from these records, not from the rounds' ``groups``
 GROUP_EVENT = "rl_agentic_group"
+# ``agentic.weight_switch: turn`` (yeto.rl.engine.turn_switch.SWITCH_EVENT / FIRST_CALLS_EVENT): one
+# record per weight switch (the gate closed between two model calls, the release loaded, the gate
+# opened: ``pause_s``), then one when the calls the opening released have returned
+TURN_SWITCH_EVENT = "rl_agentic_turn_switch"
+TURN_FIRST_CALLS_EVENT = "rl_agentic_turn_first_calls"
+TURN_KEPT = 2000  # turn switches kept for the whole run (oldest dropped first)
+TURN_RECENT = 200  # the newest switches listed per sampler in the view
+TURN_RECENT_KEYS = ("ts", "seq", "from_version", "to_version", "loaded", "pause_s", "wait_s", "load_s", "in_flight",
+                    "aborted_calls", "blocked_calls", "first_calls")
 WRITES_BUCKET_S = 60.0  # the per-sampler group-write series the time charts read: one point per minute
 TRAINER_EVENTS = frozenset({"rl_round_trained", "rl_driver_start", "rl_group_policies",
                             "rl_buffer_stale_skipped", "rl_policy_released", "rl_policy_release_skipped",
@@ -263,6 +272,10 @@ class AsyncState:
         self.releases: list[dict] = []
         self.loads: list[dict] = []
         self.drains: list[dict] = []  # rl_agentic_drain: the weight switch's wait for in-flight trials
+        # rl_agentic_turn_switch, keyed by (sampler, seq, closed_at, opened_at) so a record read twice
+        # counts once; the first calls after each opening (rl_agentic_turn_first_calls) by (sampler, seq)
+        self.turns: dict[tuple, dict] = {}
+        self.turn_first: dict[tuple, dict] = {}
         # island -> its written agentic groups (rl_agentic_group written), keyed by (incarnation,
         # rollout, prompt, time) so a record read twice counts once; used for sampler islands only
         # (an in-island agentic rollout on a trainer writes the same event)
@@ -340,6 +353,15 @@ class AsyncState:
                 d = self._s(iid).setdefault("drained", {})
                 for b, n in _reasons(r["drained_by_segments"]).items():
                     d[b] = d.get(b, 0) + n
+        elif ev == TURN_SWITCH_EVENT:
+            self._fold_turn(r, iid, ts)
+        elif ev == TURN_FIRST_CALLS_EVENT:
+            self.turn_first[(iid, _int(r.get("seq")), _int(r.get("policy_version")))] = {
+                "calls": _int(r.get("calls")), "first_call_s_p50": _f(r.get("first_call_s_p50")),
+                "first_call_s_max": _f(r.get("first_call_s_max")),
+                "prompt_tokens_max": _int(r.get("prompt_tokens_max"))}
+            if len(self.turn_first) > TURN_KEPT:
+                del self.turn_first[next(iter(self.turn_first))]
         elif ev.startswith("rl_dispense_"):
             self._fold_dispense(r, iid, ts, ev)
         elif ev == GROUP_EVENT and r.get("written") is True:
@@ -351,6 +373,73 @@ class AsyncState:
         elif ev == "rl_resource_sample" and iid in self.sampler:
             self.sampler[iid]["resource"] = {"available": r.get("available"), "reason": r.get("reason"),
                                              "source": r.get("source")}
+
+    def _fold_turn(self, r: dict, iid: str, ts: float | None) -> None:
+        """One turn weight switch of sampler ``iid``: the gate's total pause (closed to opened),
+        its wait for the running calls, the load, the calls aborted (and sent again)."""
+        closed, opened = _f(r.get("closed_at")), _f(r.get("opened_at"))
+        pause = _f(r.get("pause_s"))
+        if pause is None and closed is not None and opened is not None:
+            pause = round(opened - closed, 3)
+        seq = _int(r.get("seq"))
+        self.turns[(iid, seq, closed, opened)] = {
+            "sampler": iid, "ts": ts if ts is not None else opened, "seq": seq,
+            "from_version": _int(r.get("from_version")), "to_version": _int(r.get("to_version")),
+            "loaded": r.get("loaded") is not False, "closed_at": closed, "opened_at": opened, "pause_s": pause,
+            "wait_s": _f(r.get("wait_s")), "wait_limit_s": _f(r.get("wait_limit_s")), "load_s": _f(r.get("load_s")),
+            "in_flight": _int(r.get("in_flight_at_close")), "aborted_calls": _int(r.get("aborted_calls")),
+            "resent_prompt_tokens": _int(r.get("resent_prompt_tokens")), "blocked_calls": _int(r.get("blocked_calls"))}
+        if len(self.turns) > TURN_KEPT:
+            del self.turns[min(self.turns, key=lambda k: self.turns[k]["ts"] or 0.0)]
+
+    def turn_rows(self, iid: str | None = None) -> list[dict]:
+        """The turn switches (of sampler ``iid``, else all) in time order, each with the first
+        calls its opening released when that record was read."""
+        rows = sorted((t for t in self.turns.values() if iid is None or t["sampler"] == iid),
+                      key=lambda t: (t["ts"] is None, t["ts"] or 0.0))
+        out = []
+        for t in rows:
+            fc = self.turn_first.get((t["sampler"], t["seq"], t["to_version"]))
+            out.append({**t, **({"first_calls": fc} if fc else {})})
+        return out
+
+    def turn_summary(self, iid: str) -> dict | None:
+        """Sampler ``iid``'s turn switches: the total pause of each (newest ``TURN_RECENT``),
+        its p50 / p90 / max and sum, the wait and load p50, the calls aborted; None without any."""
+        rows = self.turn_rows(iid)
+        if not rows:
+            return None
+        pauses = [t["pause_s"] for t in rows if t["pause_s"] is not None]
+        aborted = [t["aborted_calls"] for t in rows if t["aborted_calls"] is not None]
+        return {"switches": len(rows), "failed": sum(1 for t in rows if not t["loaded"]),
+                "pause_p50_s": quantile(pauses, 0.5), "pause_p90_s": quantile(pauses, 0.9),
+                "pause_max_s": max(pauses) if pauses else None,
+                "pause_total_s": round(sum(pauses), 3) if pauses else None,
+                "wait_p50_s": quantile([t["wait_s"] for t in rows], 0.5),
+                "load_p50_s": quantile([t["load_s"] for t in rows], 0.5),
+                "aborted_calls": sum(aborted) if aborted else None,
+                "recent": [{k: t[k] for k in TURN_RECENT_KEYS if k in t} for t in rows[-TURN_RECENT:]]}
+
+    @staticmethod
+    def _turn_for(ld: dict, turns: list[dict]) -> dict | None:
+        """The turn switch a policy load ran in, among its sampler's ``turns``: the switch for
+        the same release (seq, else the version loaded) between seeing the release and the load done."""
+        if ld["loaded_at"] is None:
+            return None
+        best = None
+        for t in turns:
+            if t["ts"] is None or t["ts"] > ld["loaded_at"]:
+                continue
+            if ld["seen_at"] is not None and t["ts"] < ld["seen_at"]:
+                continue
+            if ld.get("seq") is not None and t["seq"] is not None:
+                if str(t["seq"]) != str(ld["seq"]):
+                    continue
+            elif _int(ld.get("policy_version")) is None or t["to_version"] != _int(ld.get("policy_version")):
+                continue
+            if best is None or t["ts"] > best["ts"]:
+                best = t
+        return best
 
     def _fold_dispense(self, r: dict, iid: str, ts: float | None, ev: str) -> None:
         kind = ev[len("rl_dispense_"):]
@@ -815,6 +904,9 @@ class AsyncState:
             writes = self.writes_series(iid)
             if writes is not None:  # absent for a sampler counted from its rounds (old view keys)
                 samplers[iid]["writes"] = writes
+            turns = self.turn_summary(iid)
+            if turns is not None:  # absent without turn weight switches (old view keys)
+                samplers[iid]["turn_switches"] = turns
             comp = compaction_total(rows)
             if comp is None and s.get("drained"):
                 comp = {"rounds": 0}
@@ -1031,6 +1123,9 @@ class AsyncState:
                 continue
             row = by_v.setdefault(key(v, rel["trainer"]), new(v, rel["trainer"]))
             row.update({k: rel[k] for k in ("trainer", "released_at", "upload_s", "bytes", "origin", "local_version")})
+        turns_of: dict[str, list[dict]] = {}
+        for t in self.turns.values():
+            turns_of.setdefault(t["sampler"], []).append(t)
         for ld in self.loads:
             v = ld["policy_version"]
             if island_of is not None and ld["sampler"] not in island_of:
@@ -1051,6 +1146,11 @@ class AsyncState:
                 **({"adopted": True} if ld.get("adopted") else {}),
                 "latency_s": (round(ld["loaded_at"] - rel, 3) if ld["loaded_at"] is not None and rel is not None
                               and not ld.get("at_start") else None)}
+            turn = self._turn_for(ld, turns_of.get(ld["sampler"], [])) if turns_of else None
+            if turn is not None:  # the turn switch the load ran in (absent in drain / live mode)
+                row["loads"][ld["sampler"]]["turn"] = {
+                    k: turn[k] for k in ("pause_s", "wait_s", "wait_limit_s", "load_s", "in_flight", "aborted_calls",
+                                         "blocked_calls", "resent_prompt_tokens")}
         if island_of is not None:
             return [by_v[k] for k in sorted(by_v, key=lambda iv: (iv[1] is None, iv[1] if isinstance(iv[1], int) else 0,
                                                                   iv[0] is None, iv[0] or 0))]

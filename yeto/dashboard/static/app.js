@@ -566,17 +566,30 @@ function samplerTags(ctx){var S=V.async.samplers||{},pool=poolOf(ctx),out={},cnt
   var seen={};ctx.sids.forEach(function(id){if(seen[out[id]])out[id]=id;seen[out[id]]=1});return out}
 /* a timeline lane: the tag and the id, unless the tag is made from the id */
 function laneName(tag,id){return tag===id||tag==="s"+id||id.slice(-tag.length)===tag?lbl(id):tag+" · "+id}
-function loadTag(ld,lab,id,v){var who=lbl(id);
+/* turn weight switch (agentic.weight_switch: turn) seconds: one decimal below 10 s */
+function tsec(v){return fin(v)?(v<10?f(v,1):f(v,0)):"n/a"}
+function turnTip(tr){return " · turn switch: paused "+tsec(tr.pause_s)+" s (waited "+tsec(tr.wait_s)+" s"+(fin(tr.in_flight)?" for "+tr.in_flight+" running calls":"")+
+  (fin(tr.wait_limit_s)?", limit "+tsec(tr.wait_limit_s)+" s":"")+", load "+tsec(tr.load_s)+" s)"+(tr.aborted_calls?" · "+tr.aborted_calls+" calls aborted and sent again"+
+  (fin(tr.resent_prompt_tokens)?" ("+tr.resent_prompt_tokens+" prompt tokens)":""):"")+(tr.blocked_calls?" · "+tr.blocked_calls+" calls held at the gate":"")}
+function loadTag(ld,lab,id,v){var who=lbl(id),tr=ld&&ld.turn;
   if(!ld)return '<span class="lt no" title="'+esc(who+" never loaded v"+v)+'">'+esc(lab)+'</span>';
   var t=who+" loaded v"+v+" at "+clock(ld.loaded_at)+(ld.at_start?" (started on it)":fin(ld.latency_s)?", "+f(ld.latency_s,0)+" s after the release":"")+
     [["resolve",ld.resolve_s],["drain",ld.drain_s],["load",ld.load_s],["pause",ld.pause_s]].filter(function(x){return fin(x[1])}).map(function(x){return " · "+x[0]+" "+f(x[1],1)+" s"}).join("")+
-    (fin(ld.drain_in_flight)?" · "+ld.drain_in_flight+" trials in flight at the drain":"")+(ld.drain_cut?" · "+ld.drain_cut+" cut by the drain":"");
-  return '<span class="lt'+(ld.at_start?" st":"")+'" title="'+esc(t)+'">'+esc(lab)+" "+(ld.at_start?"at start":fin(ld.latency_s)?f(ld.latency_s,0)+"s":clock(ld.loaded_at))+(fin(ld.drain_s)?" · drain "+f(ld.drain_s,0)+"s":"")+(ld.drain_cut?" · "+ld.drain_cut+" cut":"")+'</span>'}
+    (fin(ld.drain_in_flight)?" · "+ld.drain_in_flight+" trials in flight at the drain":"")+(ld.drain_cut?" · "+ld.drain_cut+" cut by the drain":"")+(tr?turnTip(tr):"");
+  return '<span class="lt'+(ld.at_start?" st":"")+'" title="'+esc(t)+'">'+esc(lab)+" "+(ld.at_start?"at start":fin(ld.latency_s)?f(ld.latency_s,0)+"s":clock(ld.loaded_at))+(fin(ld.drain_s)?" · drain "+f(ld.drain_s,0)+"s":"")+(ld.drain_cut?" · "+ld.drain_cut+" cut":"")+(tr&&fin(tr.pause_s)?" · pause "+tsec(tr.pause_s)+"s":"")+'</span>'}
+/* turn weight switches: one sparkline per sampler of the island, the total pause of each switch (oldest first) */
+function turnSpark(sids,tags){var S=V.async.samplers||{};
+  return YetoTbl.spark(sids.filter(function(id){return (S[id]||{}).turn_switches}).map(function(id){var t=S[id].turn_switches;
+    return {label:tags[id]+" turn pause",vals:t.recent.map(function(x){return x.pause_s}),fmt:function(v){return tsec(v)+"s"},
+      title:lbl(id)+": the total pause of each turn weight switch (gate closed → opened), newest "+t.recent.length+" of "+t.switches+
+        "; p90 "+tsec(t.pause_p90_s)+" s, sum "+tsec(t.pause_total_s)+" s; wait p50 "+tsec(t.wait_p50_s)+" s, load p50 "+tsec(t.load_p50_s)+" s"+
+        (t.aborted_calls?"; "+t.aborted_calls+" calls aborted and sent again":"")+(t.failed?"; "+t.failed+" loads failed":""),
+      tail:'<span class="note">p50 '+esc(tsec(t.pause_p50_s))+"s · max "+esc(tsec(t.pause_max_s))+'s</span>'}}))}
 /* releases of the picked island: version, release time, upload, then one load tag per sampler of the island */
 function relTable(rows,sids,tags,key,total){
   var c=YetoTbl.cap(key,rows.slice().reverse(),{def:10,total:total,unit:"releases"});
   var leg=sids.length?'<div class="ltk">'+sids.map(function(id){return '<span><span class="lt">'+esc(tags[id])+'</span>'+esc(lbl(id))+'</span>'}).join("")+'<span><span class="lt no">not loaded</span></span></div>':"";
-  return leg+c.bar+YetoTbl.table('<tr><th class="l">policy</th><th>released</th><th>upload</th><th class="l" title="seconds from the release to the sampler\'s load done; hover a tag for resolve / drain / load / pause">loaded by (s after release)</th></tr>',
+  return turnSpark(sids,tags)+leg+c.bar+YetoTbl.table('<tr><th class="l">policy</th><th>released</th><th>upload</th><th class="l" title="seconds from the release to the sampler\'s load done; hover a tag for resolve / drain / load / pause">loaded by (s after release)</th></tr>',
     // a sampler starting on the base weights makes a v0 row with no trainer release: "base weights"
     c.rows.map(function(r){var base=r.trainer==null&&!fin(r.released_at);
       return '<tr><td class="l num">v'+esc(r.policy_version)+'</td><td class="num">'+(base?'<span class="note">base weights</span>':clock(r.released_at))+'</td><td class="num">'+(base||!fin(r.upload_s)?"—":f(r.upload_s,1)+" s")+'</td><td class="l">'+
