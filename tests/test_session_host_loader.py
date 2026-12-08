@@ -239,7 +239,7 @@ def test_the_limit_of_condemned_releases_in_a_row_is_fatal():
             loader(_release(seq))
         pool.probe()
     assert loader.failures == 2
-    with pytest.raises(SamplerLoadFatal, match="every engine refused 3 releases in a row"):
+    with pytest.raises(SamplerLoadFatal, match="3 releases in a row condemned"):
         loader(_release(3))
     assert [f["failures"] for f in (f for n, f in events if n == LOAD_CHECK_FAILED_EVENT)] == [1, 2, 3]
     assert any(n == "rl_breaker" and f.get("name") == "sampler.load_failures" for n, f in events)
@@ -299,18 +299,83 @@ def test_an_engine_side_failure_is_no_verdict_whatever_the_reason_says():
     during the checks): the engines' error, so the release is neither condemned nor
     counted and is sent again."""
     pool, engines = _pool("e0", "e1")
-    loader, _ = _loader(pool, max_consecutive_failures=1)
+    loader, _ = _loader(pool, max_consecutive_failures=3)
     for engine in engines.values():
         engine.load_errors[1] = _engine_check_failed()
     with pytest.raises(ReleaseNotLoaded) as error:
         loader(_release(1))
-    assert error.value.reason in (ENGINES_FAILED, NO_ENGINE) and loader.failures == 0
+    assert error.value.reason == ENGINES_FAILED and loader.failures == 0
     assert not pool.hold.is_condemned(_release_key(1))
     for engine in engines.values():
         engine.load_errors.clear()
     pool.probe()
     loader(_release(1))
     assert pool.served_version() == 1
+
+
+@pytest.mark.parametrize("answer", ["check_failed", "engine_error"])
+def test_a_release_the_engines_fail_on_every_time_is_condemned_after_the_limit(answer):
+    """Every load of r1 fails on the engines' side (the agent puts it on its engine:
+    release_error false, or engine_error mapped to EngineUnavailable 503) and none loads
+    it: after max_consecutive_failures loads in a row it is condemned and counted, and
+    not sent again."""
+    pool, engines = _pool("e0", "e1")
+    loader, events = _loader(pool, max_consecutive_failures=3)
+    error = _engine_check_failed() if answer == "check_failed" else _agent_422(
+        "check_failed:checks", release_error_=False, engine_error=True)
+    if answer == "engine_error":
+        assert isinstance(error, EngineUnavailable) and error.status == 503
+    for engine in engines.values():
+        engine.load_errors[1] = error
+    reasons = []
+    for _ in range(6):
+        with pytest.raises(ReleaseNotLoaded) as raised:
+            loader(_release(1))
+        reasons.append(raised.value.reason)
+        pool.probe()
+    assert reasons == [ENGINES_FAILED, ENGINES_FAILED, REFUSED_BY_EVERY_ENGINE] + [REFUSED_BY_EVERY_ENGINE] * 3
+    assert loader.failures == 1 and pool.hold.is_condemned(_release_key(1))
+    assert [e.agent_loads for e in engines.values()] == [[1, 1, 1], [1, 1, 1]]
+    (failed,) = [f for n, f in events if n == LOAD_CHECK_FAILED_EVENT]
+    assert failed["why"] == "engines failed on this release 3 times in a row and none loaded it"
+
+
+def test_a_start_release_with_no_newer_one_within_the_wait_is_fatal():
+    """The start release is condemned and the trainer publishes nothing newer (one
+    island: no group, no release): fatal after release_wait_s, not an endless wait."""
+    pool, engines = _pool("e0", start=False, wait_limit_s=900.0)
+
+    def start(release, version):
+        raise _check_failed()
+
+    engines["e0"].start = start
+    clock = _Clock()
+    events = []
+    loader = PoolReleaseLoader(pool, lambda event, **f: events.append((event, f)), clock=clock, sleep=clock.sleep,
+                               poll_s=5.0, should_stop=lambda: clock.slept > 10_000)
+    assert loader.release_wait_s == 900.0  # the pool's wait limit by default
+    with pytest.raises(SamplerLoadFatal, match="no newer release came"):
+        loader.start(None, 4, release=_release(4), latest=lambda: _release(4))
+    assert 900.0 <= clock.now < 1000.0 and loader.failures == 1
+    assert any(n == "rl_breaker" and f.get("name") == "sampler.load_failures" for n, f in events)
+
+
+def test_the_judgment_reads_the_engines_the_pool_sent_the_load_to():
+    """e1 goes between the loader's look at the engines up and the pool's load: the load
+    is sent to e0 only, e0 judges it bad, so every engine it was sent to refused it."""
+    pool, engines = _pool("e0", "e1")
+    loader, _ = _loader(pool)
+    engines["e0"].load_errors[1] = _check_failed()
+    load = pool.load
+
+    def e1_goes_first(*args, **kwargs):
+        pool.mark_down("e1", "reclaimed")
+        return load(*args, **kwargs)
+
+    pool.load = e1_goes_first
+    with pytest.raises(ReleaseNotLoaded) as error:
+        loader(_release(1))
+    assert error.value.reason == REFUSED_BY_EVERY_ENGINE and engines["e1"].agent_loads == []
 
 
 def test_a_known_bad_answer_is_a_verdict():
@@ -448,7 +513,7 @@ def test_a_start_release_every_engine_refuses_is_condemned_and_the_start_waits_f
         engine.start = start.__get__(engine)
     loader.start(None, 4, release=_release(4), latest=lambda: newest["release"])
     assert loader.started and loader.started_on == (_release(5), 5) and pool.served_version() == 5
-    assert loader.failures == 1 and pool.hold.is_condemned(_release_key(4))
+    assert loader.failures == 0 and pool.hold.is_condemned(_release_key(4))  # the start cleared the count
     waits = [f for n, f in events if n == "rl_sampler_waiting"]
     assert [f["reason"] for f in waits] == ["release_refused"] and waits[0]["seq"] == 4
     assert [f["failures"] for n, f in events if n == LOAD_CHECK_FAILED_EVENT] == [1]

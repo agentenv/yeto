@@ -37,7 +37,14 @@ one :meth:`~.engine_pool.EnginePool.load`, inside the ``turn`` switch like any l
   :data:`NO_ENGINE`, not counted (the follower tries again at its next refresh).
 * Every engine failed, but not every engine the load was sent to judged the release
   (one did not answer, one lacked the files, one's engine failed): reason
-  :data:`ENGINES_FAILED`, not counted.
+  :data:`ENGINES_FAILED`, not counted as a condemned release. "Sent to" is what the
+  pool's load sent it to (``NoEngineToLoad.targets``), not a look before the load.
+* A release the engines answer and fail on at every load (a load that crashes the
+  server: the agent puts it on its engine) never gets a verdict; after
+  ``max_consecutive_failures`` loads of it in a row that no engine loaded (only
+  loads where some engine answered: no answer at all is :data:`NO_ENGINE`) it is
+  condemned and counted as below, with ``why`` "engines failed on this release N
+  times in a row" in the event.
 * What judges a release is the agent's own answer (:func:`release_verdict`): its 422
   ``not_loaded`` with ``release_error`` true (``vllm_agent.release_error`` keeps it in
   ``fields``; ``known_bad``: judged on that node before). A failure the agent puts on
@@ -65,8 +72,12 @@ one :meth:`~.engine_pool.EnginePool.load`, inside the ``turn`` switch like any l
   engine judged bad is condemned and counted as above, and the wait goes on with
   reason ``release_refused``: with ``latest`` (``start_on_latest``) each try starts on
   the newest release, so a newer one from the trainer is started on; never the base
-  (the policy age would drop every group of it). ``started_on`` is the release and
-  version the engines started on.
+  (the policy age would drop every group of it). With no newer release within
+  ``release_wait_s`` (default: the pool's ``wait_limit_s``) the start is fatal
+  (:class:`~.sampler_checks.SamplerLoadFatal`): one island's trainer gets no group and
+  publishes nothing newer. A start counts engines that fail on its release as a load
+  does. ``started_on`` is the release and version the engines started on; a start
+  clears the count.
 
 :class:`HostEngine` wraps each engine of the pool: it records each engine's outcome
 of a load (what the loader judges by), refuses to attach to a release that every
@@ -109,6 +120,7 @@ NO_ENGINE = "no_engine"  # ReleaseNotLoaded.reason: no engine up, nothing was se
 ENGINES_FAILED = "engines_failed"  # every engine failed, not all on the release itself
 REFUSED_BY_EVERY_ENGINE = "release_refused:every_engine"  # counted (module doc)
 DEFAULT_HEARTBEAT_S = 60.0
+DEFAULT_RELEASE_WAIT_S = 900.0  # PoolReleaseLoader.release_wait_s without a pool wait limit
 DEFAULT_START_POLL_S = 5.0
 DEFAULT_PREFETCH_POLL_S = 2.0
 PREFETCH_ANSWERED = (200, 202)  # the agent answers a prefetch 202 (started or running) with its ready state
@@ -130,6 +142,11 @@ def release_verdict(outcome: Any) -> bool:
     ``vllm_agent.release_error`` keeps in the error's ``fields``. A missing file, no
     answer, a download or a failure of the engine is none."""
     return isinstance(outcome, ReleaseNotLoaded) and (outcome.fields or {}).get("release_error") is True
+
+
+def _no_answer(outcome: Any) -> bool:
+    """The engine never answered the load (not reached, or no connection: status 0)."""
+    return outcome is None or (isinstance(outcome, EngineUnavailable) and int(getattr(outcome, "status", 0)) == 0)
 
 
 def _record(release: PolicyRelease) -> dict[str, Any]:
@@ -329,10 +346,14 @@ class PoolReleaseLoader:
     def __init__(self, pool: HostEnginePool, emit: Callable[..., None], *, max_consecutive_failures: int = 3,
                  should_stop: Callable[[], bool] = lambda: False, heartbeat_s: float = DEFAULT_HEARTBEAT_S,
                  poll_s: float = DEFAULT_START_POLL_S, clock: Callable[[], float] = time.monotonic,
-                 sleep: Callable[[float], None] = time.sleep) -> None:
+                 sleep: Callable[[float], None] = time.sleep, release_wait_s: float | None = None) -> None:
         if int(max_consecutive_failures) < 1:
             raise ValueError("max_consecutive_failures must be >= 1")
         self.pool = pool
+        # the start's wait for a newer release after every engine refused the start release
+        # (None: the pool's wait_limit_s)
+        self.release_wait_s = float(getattr(pool, "wait_limit_s", DEFAULT_RELEASE_WAIT_S)
+                                    if release_wait_s is None else release_wait_s)
         self.emit = emit
         self.max_consecutive_failures = int(max_consecutive_failures)
         self.should_stop = should_stop
@@ -341,7 +362,9 @@ class PoolReleaseLoader:
         self.clock = clock
         self.sleep = sleep
         self.started = False
-        self.failures = 0  # releases every engine refused (condemned), in a row
+        self.failures = 0  # condemned releases, in a row
+        # (release key, loads of it in a row that engines failed and none loaded): module doc
+        self._engine_failures: tuple[Any, int] | None = None
         self.unchecked_loads = 0  # never moves: a failed engine is taken out, never left serving
         self.last_load: dict[str, Any] | None = None
         self.base_fingerprint: str | None = None  # the agents' start checkpoint, when they agree
@@ -367,12 +390,14 @@ class PoolReleaseLoader:
         business, never read here."""
         began = self.clock()
         beat: tuple[float, str] | None = None
+        refused_since: float | None = None  # the start release was condemned: waiting for a newer one
         target, target_version = release, int(version)
         while True:
             if latest is not None and target is not None:
                 newest = latest()
                 if newest is not None and int(newest.seq) > int(target.seq):
                     target, target_version = newest, int(newest.version)
+                    refused_since = None
             key = release_key(target)
             report = None
             if self.pool.hold.is_condemned(key):
@@ -383,6 +408,10 @@ class PoolReleaseLoader:
             if report is not None:
                 break
             now = self.clock()
+            if reason == WAITING_FOR_RELEASE:
+                refused_since = now if refused_since is None else refused_since
+                if now - refused_since >= self.release_wait_s:
+                    self._no_newer_release(target, target_version, now - refused_since)
             if beat is None or now - beat[0] >= self.heartbeat_s or beat[1] != reason:
                 beat = (now, reason)
                 self.emit(WAITING_EVENT, reason=reason, waited_s=round(now - began, 1),
@@ -392,6 +421,8 @@ class PoolReleaseLoader:
                 return
             self.sleep(self.poll_s)
         self.started = True
+        self.failures = 0
+        self._engine_failures = None
         self.started_on = (target, target_version)
         self.waited_s = round(self.clock() - began, 3)
         self.base_fingerprint = self._base_fingerprint()
@@ -412,13 +443,35 @@ class PoolReleaseLoader:
             return "", None, self.pool.start(release, version)
         except SamplerEngineError as error:
             outcomes = {eid: member.outcome(key) for eid, member in members.items()}
-            if key is not None and outcomes and all(release_verdict(o) for o in outcomes.values()):
-                self.pool.hold.condemn(key)
-                self._condemned(release, engines={eid: _describe(o) for eid, o in outcomes.items()})
-                return WAITING_FOR_RELEASE, error, None
-            return WAITING_FOR_ENGINES, error, None
+            if key is None or not outcomes or all(_no_answer(o) for o in outcomes.values()):
+                return WAITING_FOR_ENGINES, error, None
+            engines = {eid: _describe(o) for eid, o in outcomes.items()}
+            why = None
+            if all(release_verdict(o) for o in outcomes.values()):
+                why = "every engine it was sent to refused the release"
+            else:  # engines answered and failed on it: counted like a load's (module doc)
+                tries = self._engine_failures[1] + 1 if self._engine_failures and self._engine_failures[0] == key else 1
+                self._engine_failures = (key, tries)
+                if tries >= self.max_consecutive_failures:
+                    why = f"engines failed on this release {tries} times in a row and none started on it"
+            if why is None:
+                return WAITING_FOR_ENGINES, error, None
+            self.pool.hold.condemn(key)
+            self._engine_failures = None
+            self._condemned(release, engines=engines, why=why)
+            return WAITING_FOR_RELEASE, error, None
         finally:
             self.pool.hold.judge(None)
+
+    def _no_newer_release(self, release: PolicyRelease, version: int, waited_s: float) -> None:
+        """The start release was condemned and no newer one came within
+        ``release_wait_s``: the island stops (one island's trainer gets no group and
+        publishes no newer release, so the wait would never end)."""
+        detail = (f"every engine refused the start release r{release.seq}-v{version} and no newer release came "
+                  f"in {waited_s:.0f} s (release_wait_s {self.release_wait_s:g})")
+        trip(self.emit, "sampler.load_failures", round(waited_s, 1), self.release_wait_s, detail=detail,
+             legacy_event="SamplerLoadFatal")
+        raise SamplerLoadFatal(detail)
 
     def _base_fingerprint(self) -> str | None:
         prints = set()
@@ -465,46 +518,72 @@ class PoolReleaseLoader:
                 # nothing serves it: the pool is back on the served release, under its own lock
                 report = self.pool.load(release, version, fallback=previous)
             except SamplerEngineError as error:
-                outcomes = {eid: members[eid].outcome(key) for eid in up}
-                engines = {eid: _describe(o) for eid, o in outcomes.items()}
-                if all(release_verdict(o) for o in outcomes.values()):  # every engine it was sent to
-                    self.pool.hold.condemn(key)
-                    self._condemned(release, engines=engines)
-                    raise ReleaseNotLoaded(f"{name}: every engine refused the release; the engines keep the "
-                                           "release the pool serves", reason=REFUSED_BY_EVERY_ENGINE,
-                                           fields={"release_version": version, "dispatched": True,
-                                                   "counted": True}) from error
-                if all(o is None or isinstance(o, EngineUnavailable) for o in outcomes.values()):
-                    # every engine went (no answer) before it loaded: none is up now
-                    raise ReleaseNotLoaded(f"{name}: no engine answered the load ({error}); the engines come "
-                                           "back on the release the pool serves and the load is tried again",
-                                           reason=NO_ENGINE, fields={"release_version": version}) from error
-                raise ReleaseNotLoaded(f"{name}: no engine loaded it ({error}); the engines keep the release "
-                                       "the pool serves", reason=ENGINES_FAILED,
-                                       fields={"release_version": version, "dispatched": True,
-                                               "engines_failed": len(engines)}) from error
+                self._failed_load(release, key, error, members)
+                raise  # not reached: _failed_load raises
         finally:
             self.pool.hold.judge(None)
         self.failures = 0
-        loaded = [eid for eid in up if isinstance(members[eid].outcome(key), LoadReport)]
+        self._engine_failures = None
+        sent = list((report.detail or {}).get("targets") or up)
+        members = self.pool.members()
+        loaded = [eid for eid in sent if eid in members and isinstance(members[eid].outcome(key), LoadReport)]
         self.last_load = self._summary(report, version=version, loaded=loaded,
                                        failed={eid: _describe(members[eid].outcome(key))
-                                               for eid in up if eid not in loaded})
+                                               for eid in sent if eid in members and eid not in loaded})
         self.emit(LOAD_CHECKED_EVENT, policy_version=version, **self.last_load)
 
-    def _condemned(self, release: PolicyRelease, *, engines: Mapping[str, Any]) -> None:
-        """One more release every engine refused, in a row (module doc); raises
+    def _failed_load(self, release: PolicyRelease, key: tuple[Any, ...] | None, error: SamplerEngineError,
+                     members: Mapping[str, Any]) -> None:
+        """A load no engine served (module doc): raises the follower's error, after
+        condemning and counting the release when the engines it was sent to judged it
+        bad, or when engines failed on it ``max_consecutive_failures`` times in a row."""
+        version = int(release.version)
+        name = f"r{release.seq}-v{version}"
+        sent = [eid for eid in getattr(error, "targets", ()) if eid in members]  # what the pool sent it to
+        outcomes = {eid: members[eid].outcome(key) for eid in sent}
+        engines = {eid: _describe(o) for eid, o in outcomes.items()}
+        if not outcomes or all(_no_answer(o) for o in outcomes.values()):
+            # no engine up, or every engine went (no answer) before it loaded
+            raise ReleaseNotLoaded(f"{name}: no engine answered the load ({error}); the engines come back on "
+                                   "the release the pool serves and the load is tried again", reason=NO_ENGINE,
+                                   fields={"release_version": version}) from error
+        if all(release_verdict(o) for o in outcomes.values()):  # every engine it was sent to
+            self._condemn(release, key, engines, why="every engine it was sent to refused the release", error=error)
+        tries = self._engine_failures[1] + 1 if self._engine_failures and self._engine_failures[0] == key else 1
+        self._engine_failures = (key, tries)
+        if tries >= self.max_consecutive_failures:  # a release that takes every engine it is sent to down
+            self._condemn(release, key, engines, error=error,
+                          why=f"engines failed on this release {tries} times in a row and none loaded it")
+        raise ReleaseNotLoaded(f"{name}: no engine loaded it ({error}); the engines keep the release the pool "
+                               "serves", reason=ENGINES_FAILED,
+                               fields={"release_version": version, "dispatched": True, "engines_failed": len(engines),
+                                       "engine_failed_tries": tries}) from error
+
+    def _condemn(self, release: PolicyRelease, key: tuple[Any, ...] | None, engines: Mapping[str, Any], *,
+                 why: str, error: BaseException) -> None:
+        """Condemn and count ``release`` (module doc); raises (fatal at the limit)."""
+        self.pool.hold.condemn(key)
+        self._engine_failures = None
+        self._condemned(release, engines=engines, why=why)
+        raise ReleaseNotLoaded(f"r{release.seq}-v{release.version}: {why}; it is not sent to an engine again "
+                               "and the engines keep the release the pool serves", reason=REFUSED_BY_EVERY_ENGINE,
+                               fields={"release_version": int(release.version), "dispatched": True,
+                                       "counted": True, "why": why}) from error
+
+    def _condemned(self, release: PolicyRelease, *, engines: Mapping[str, Any],
+                   why: str = "every engine it was sent to refused the release") -> None:
+        """One more condemned release, in a row (module doc); raises
         :class:`~.sampler_checks.SamplerLoadFatal` at the limit."""
         version = int(release.version)
         self.failures += 1
         self.emit(LOAD_CHECK_FAILED_EVENT, policy_version=version, step="every_engine", detail=dict(engines),
                   failures=self.failures, max_consecutive_failures=self.max_consecutive_failures,
-                  engine_touched=False, dispatched=True, seq=int(release.seq))
+                  engine_touched=False, dispatched=True, seq=int(release.seq), why=why)
         if self.failures >= self.max_consecutive_failures:
             trip(self.emit, "sampler.load_failures", self.failures, self.max_consecutive_failures,
-                 detail=f"every engine refused v{version}", legacy_event="SamplerLoadFatal")
-            raise SamplerLoadFatal(f"every engine refused {self.failures} releases in a row "
-                                   f"(last: r{release.seq}-v{version}): {dict(engines)}"[:600])
+                 detail=f"r{release.seq}-v{version}: {why}", legacy_event="SamplerLoadFatal")
+            raise SamplerLoadFatal(f"{self.failures} releases in a row condemned (last: r{release.seq}-v{version}: "
+                                   f"{why}): {dict(engines)}"[:600])
 
     @staticmethod
     def _summary(report: LoadReport, *, version: int, loaded: list[str],
