@@ -617,7 +617,9 @@ def build_engine_sampler(config: EngineSamplerConfig, *, engine: SamplerEngine,
          max_prompt_tokens=int(config.max_prompt_tokens), provenance=provenance.to_record(),
          loop_guard=None if config.loop_guard is None else vars(config.loop_guard).copy(),
          island=config.island, store=config.store,
-         **({} if config.local_store is None else {"local_store": config.local_store}))
+         **({} if config.local_store is None else {"local_store": config.local_store}),
+         # a session host: its incarnation owns the sandboxes, leases and writes (the engines are not it)
+         **({} if loader is None else {"incarnation": incarnation}))
     injected = loader is not None
     if loader is None:
         loader = PortReleaseLoader(engine, checks or PostLoadChecks(), emit,

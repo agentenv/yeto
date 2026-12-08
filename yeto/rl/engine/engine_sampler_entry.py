@@ -1552,6 +1552,7 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
         check_score_centering(spec, engine, env)  # the environment the engine server inherits, too
     else:  # the engines' agents check their own environment and cards (engine_agent_entry)
         engine = session_host_pool(spec, host)
+        engine.on_event = emit  # the pool's membership events and stats on this tape
     if resource_sampler is None:
         from .telemetry import ResourceSampler  # noqa: PLC0415
 

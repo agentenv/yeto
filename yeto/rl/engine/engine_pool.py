@@ -57,7 +57,14 @@ Each finished call says which engine served it (:class:`Route`: engine id, its
 :meth:`EnginePool.generate_tokens_routed` returns it with the completions and
 :meth:`EnginePool.last_route` keeps the last one per affinity key. Counters
 (:meth:`EnginePool.stats`): affinity hits, migrations, resends, request failures,
-waits and wait seconds, engines taken out / back. Events are the caller's.
+waits and wait seconds, engines taken out / back. With ``on_event(event, **fields)``
+set, the pool writes its membership: ``rl_engine_pool_down`` (engine id, ``by``,
+reason, the calls in flight it voided and their affinity keys, the first
+:data:`VOIDED_KEYS_SHOWN` of them and the total), ``rl_engine_pool_up`` (engine id,
+how: readmitted / marked_up / start / load, the version and release seq it serves)
+and every ``stats_interval_s`` of the probe loop ``rl_engine_pool_stats``
+(:meth:`EnginePool.stats` and the engines' states); each with ``time_unix``.
+Without it (the default) no event is written.
 
 For the ``turn`` weight switch the pool says whether every engine reloads in place
 (``reloads_in_place``) and fans ``abort_generations()`` out to its engines (None
@@ -85,7 +92,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -113,6 +120,11 @@ DEFAULT_REQUEST_RETRIES = 2
 DEFAULT_AFFINITY_CAPACITY = 100_000
 DEFAULT_ABORT_TIMEOUT_S = 30.0
 STOP_JOIN_S = 60.0
+DEFAULT_STATS_INTERVAL_S = 60.0  # the probe loop's rl_engine_pool_stats cadence (with on_event)
+VOIDED_KEYS_SHOWN = 20  # affinity keys listed in rl_engine_pool_down (the total is always given)
+DOWN_EVENT = "rl_engine_pool_down"
+UP_EVENT = "rl_engine_pool_up"
+STATS_EVENT = "rl_engine_pool_stats"
 DEFAULT_STOP_WAIT_S = 300.0  # stop waits this long in all for the starts / loads in flight
 
 UP = "up"
@@ -177,6 +189,7 @@ class _Entry:
     epoch: int = 0  # moves on every take-out: an attempt sent before it is void
     readmitting: bool = False
     workers: int = 0  # attempt threads still running on the engine (abandoned ones included)
+    keys: Counter = field(default_factory=Counter)  # affinity keys of the calls in flight on it
     # held while a start / load / readmission runs on the engine: one at a time, and the
     # health probes leave a busy engine alone (it does not serve a version while it attaches)
     op_lock: threading.Lock = field(default_factory=threading.Lock)
@@ -274,6 +287,10 @@ class EnginePool:
         self._abort_epoch = 0  # moves on every abort_generations
         self._prober: threading.Thread | None = None
         self._readmitters: set[threading.Thread] = set()
+        # on_event(event, **fields): the membership events and the periodic stats (module doc);
+        # None (default): none is written
+        self.on_event: Callable[..., None] | None = None
+        self.stats_interval_s = DEFAULT_STATS_INTERVAL_S
         self._stopping = threading.Event()
         self._stats = {"calls": 0, "affinity_hits": 0, "migrations": 0, "resends": 0, "request_failures": 0,
                        "aborted": 0, "waits": 0, "wait_s": 0.0, "marked_down": 0, "readmitted": 0}
@@ -349,9 +366,13 @@ class EnginePool:
             entry = self._entries.get(str(engine_id))
             if entry is None:
                 raise SamplerEngineError(f"engine pool: no engine {engine_id!r}")
-            if entry.state != UP:
+            came_up = entry.state != UP
+            if came_up:
                 entry.state, entry.down_by, entry.down_reason, entry.failures = UP, None, None, 0
                 self._cond.notify_all()
+            target = self._current
+        if came_up:
+            self._up_event(str(engine_id), "marked_up", target)
 
     def _down(self, engine_id: str, by: str, reason: str, *, entry: _Entry | None = None) -> None:
         with self._cond:
@@ -365,8 +386,27 @@ class EnginePool:
                 self._stats["marked_down"] += 1
             current.state, current.down_by, current.down_reason = DOWN, by, str(reason)[:300]
             current.epoch += 1
+            voided, keys = current.inflight, sorted(current.keys)
             self._cond.notify_all()
         print(f"[engine-pool] {engine_id} down ({by}): {str(reason)[:300]}", flush=True)
+        self._event(DOWN_EVENT, engine_id=engine_id, by=by, reason=str(reason)[:300], voided_calls=voided,
+                    voided_affinity=keys[:VOIDED_KEYS_SHOWN], voided_affinity_total=len(keys))
+
+    def _event(self, event: str, **fields: Any) -> None:
+        """One event to ``on_event`` (none without it); a failing writer is only logged."""
+        sink = self.on_event
+        if sink is None:
+            return
+        try:
+            sink(event, time_unix=round(time.time(), 3), **fields)
+        except Exception as error:  # noqa: BLE001 - an event never fails the pool
+            print(f"[engine-pool] event {event} not written: {error}"[:300], flush=True)
+
+    def _up_event(self, engine_id: str, how: str, target: tuple[Any, int] | None) -> None:
+        release = None if target is None else target[0]
+        seq = getattr(getattr(release, "release", release), "seq", None)
+        self._event(UP_EVENT, engine_id=engine_id, how=how, version=None if target is None else int(target[1]),
+                    seq=None if seq is None else int(seq))
 
     def engine_states(self) -> dict[str, dict[str, Any]]:
         with self._cond:
@@ -534,6 +574,7 @@ class EnginePool:
                     return
                 break
             print(f"[engine-pool] {engine_id} back up", flush=True)
+            self._up_event(engine_id, "readmitted", target)
         finally:
             entry.op_lock.release()
             with self._cond:
@@ -542,11 +583,21 @@ class EnginePool:
 
     def _probe_loop(self) -> None:
         assert self.probe_interval_s is not None
+        last_stats = time.monotonic()
         while not self._stopping.wait(self.probe_interval_s):
             try:
                 self.probe(background=True)
             except Exception as error:  # noqa: BLE001 - the probes go on
                 print(f"[engine-pool] health probe failed: {error}"[:400], flush=True)
+            if self.on_event is not None and time.monotonic() - last_stats >= self.stats_interval_s:
+                last_stats = time.monotonic()
+                self.emit_stats()
+
+    def emit_stats(self, **fields: Any) -> None:
+        """One ``rl_engine_pool_stats`` event: :meth:`stats` and the engines' states
+        (the probe loop writes one every ``stats_interval_s``; none without ``on_event``)."""
+        self._event(STATS_EVENT, **self.stats(), engine_states={eid: s["state"] for eid, s in
+                                                                self.engine_states().items()}, **fields)
 
     # ------------------------------------------------------------------ the port
     @property
@@ -749,12 +800,16 @@ class EnginePool:
             if isinstance(result, LoadReport):
                 reports.append(result)
                 detail[engine_id] = {"reload_mode": result.reload_mode, "pause_s": round(result.pause_s, 3)}
+                came_up = False
                 with self._cond:  # it serves the release: up, unless the lifecycle manager took it out
                     if self._entries.get(engine_id) is entry and entry.down_by != BY_EXTERNAL \
                             and (op == "start" or self._generation == generation) and not self._stopping.is_set():
                         if entry.state != UP:
+                            came_up = True
                             self._cond.notify_all()
                         entry.state, entry.down_by, entry.down_reason, entry.failures = UP, None, None, 0
+                if came_up:
+                    self._up_event(engine_id, op, (release, version))
             else:
                 detail[engine_id] = {"error": f"{type(result).__name__}: {result}"[:300]}
                 self._down(engine_id, BY_LOAD, f"{op} of v{version} failed: {result}", entry=entry)
@@ -833,6 +888,8 @@ class EnginePool:
         ``stop_wait_s`` in all; an engine still in one then is stopped anyway and
         logged: its server may be left paused) and stop every engine (an attached one
         detaches)."""
+        if self.on_event is not None and not self._stopping.is_set():
+            self.emit_stats(final=True)
         self._stopping.set()
         with self._cond:
             self._cond.notify_all()
@@ -920,6 +977,8 @@ class EnginePool:
                 if engine_id is not None:
                     entry = self._entries[engine_id]
                     entry.inflight += 1
+                    if key is not None:
+                        entry.keys[key] += 1
                     epoch = entry.epoch
                     if key is not None and self._forgotten.get(key) == forgotten:
                         self._affinity[key] = engine_id
@@ -951,7 +1010,14 @@ class EnginePool:
                     self._stats["wait_s"] += step
             with self._cond:  # the pool's release: no per-call engine request (an RPC for some adapters)
                 version = None if self._current is None else int(self._current[1])
-            attempt = self._run(entry, epoch, abort_epoch, call)
+            try:
+                attempt = self._run(entry, epoch, abort_epoch, call)
+            finally:
+                if key is not None:
+                    with self._cond:
+                        entry.keys[key] -= 1
+                        if entry.keys[key] <= 0:
+                            del entry.keys[key]
             attempts += 1
             with self._cond:
                 aborted = self._aborted(abort_epoch)

@@ -404,6 +404,48 @@ def test_a_turn_switch_load_with_no_engine_up_opens_the_gate_at_once(qwen):
     pool.stop()
 
 
+def test_turns_served_by_a_pool_carry_served_at_and_single_engine_records_are_unchanged(qwen):
+    from test_records_proxy import engine_for
+
+    pool, member = _member_pool(qwen)
+    proxy = RecordsProxy(TurnSwitch(pool, wait_s=30.0), qwen, model="policy", signed_sampling=SIGNED)
+    before = time.time()
+    asyncio.run(proxy.handle("responses", responses_body([user_item("go")]), trajectory_id="t"))
+    (turn,) = [t for s in proxy.records("t")["sessions"] for seg in s["samples"] for t in seg["turns"]]
+    assert before <= turn["served_at"] <= time.time() and "served_at" not in turn["provenance"]
+    pool.stop()
+    single = RecordsProxy(engine_for(ScriptedModel(qwen, copy.deepcopy(SCRIPT))), qwen, model="policy",
+                          signed_sampling=SIGNED)
+    asyncio.run(single.handle("responses", responses_body([user_item("go")]), trajectory_id="t"))
+    (turn,) = [t for s in single.records("t")["sessions"] for seg in s["samples"] for t in seg["turns"]]
+    assert "served_at" not in turn  # one engine: the records as before
+
+
+def test_rl_sampler_start_names_the_host_incarnation_only_on_a_session_host(tmp_path, qwen):
+    def start_event(**kw):
+        events: list[tuple[str, dict]] = []
+        store = CheckpointStore(tmp_path / str(len(list(tmp_path.iterdir()))))
+        build_engine_sampler(
+            EngineSamplerConfig(sampler_id="s-0", num_rollouts=1, max_backlog_groups=4,
+                                sampling=SamplingParams(max_tokens=8), max_prompt_tokens=64),
+            releases=PolicyReleaseStore(store), buffer=FileSampleBuffer(store, batch_size=1),
+            emit=lambda name, **f: events.append((name, f)), prompts=lambda rid: [], reward=lambda item, c: 0.0,
+            checks=PostLoadChecks(expected_expert_matrices=None, require_fixed_answers=False),
+            sleep=lambda s: None, incarnation="inc-7", **kw)
+        (start,) = [f for name, f in events if name == "rl_sampler_start"]
+        return start
+
+    engine = FakeEngine()
+    assert "incarnation" not in start_event(engine=engine)  # the old topology: unchanged
+    member = _Member(ScriptedModel(qwen, []))
+    pool = build_host_pool({"e0": member}, probe_interval_s=None)
+    try:
+        assert start_event(engine=pool, loader=PoolReleaseLoader(pool, lambda name, **f: None))["incarnation"] \
+            == "inc-7"
+    finally:
+        pool.stop()
+
+
 class _TolerantAgent(Agent):
     """The Codex-like harness that, like a real agent, ends its run on a refused
     request instead of asserting (the outer layer then reads the gateway)."""
@@ -594,6 +636,7 @@ def test_a_session_host_finishes_a_group_over_http_when_one_engine_dies(tmp_path
         pool.poll_s, pool.probe_interval_s = 0.05, 0.1
         events: list[tuple[str, dict]] = []
         emit = lambda name, **f: events.append((name, f))  # noqa: E731
+        pool.on_event = emit  # as engine_sampler_entry wires it
         releases = AgentResolvingReleases(host_releases, pool, quorum_s=host.prefetch_quorum_s, poll_s=0.05,
                                           emit=emit)
         loader = PoolReleaseLoader(pool, emit, poll_s=0.05)
@@ -643,6 +686,11 @@ def test_a_session_host_finishes_a_group_over_http_when_one_engine_dies(tmp_path
         assert survivor.completions == n * 3 - 1
         stats = pool.stats()
         assert stats["migrations"] >= 1 and pool.engine_states()[victim.name]["state"] == "down"
+        # an engine whose start found the release still downloading went down (load) and came back
+        downs = [f for name, f in events if name == "rl_engine_pool_down" and f["by"] != "load"]
+        assert [d["engine_id"] for d in downs] == [victim.name] and downs[0]["by"] in ("call", "health")
+        (last_stats,) = [f for name, f in events if name == "rl_engine_pool_stats"][-1:]
+        assert last_stats["final"] is True and last_stats["migrations"] == stats["migrations"]
         (round_event,) = [f for name, f in events if name == "rl_sampler_engine_round"]
         assert round_event["agentic"]["trials"] == n and round_event["agentic"]["kept"] == n
         assert round_event["agentic"]["lost_rate"] == 0.0 and round_event["groups"] == groups
@@ -654,6 +702,7 @@ def test_a_session_host_finishes_a_group_over_http_when_one_engine_dies(tmp_path
         samples = decode_group(reader.read_payload(entries[0].payload_ref))
         assert [s["reward"] for s in samples] == [1.0, 0.0]
         assert all(s["metadata"]["agent"]["yeto_agent_outcome"] == "ok" for s in samples)
+        assert "served_at" not in json.dumps(samples)  # per-turn serving times stay in the records
         assert any(name == "rl_sampler_load_checked" for name, _ in events)
     finally:
         for server in servers:

@@ -909,3 +909,61 @@ def test_the_pool_is_a_token_sampler_engine_by_its_own_attributes():
         missing = [name for name in sorted(typing._get_protocol_attrs(protocol))
                    if inspect.getattr_static(pool, name, None) is None]
         assert missing == [] and isinstance(pool, protocol)
+
+
+# ------------------------------------------------------------------ membership events and stats
+def test_membership_events_name_the_voided_calls_and_what_a_returning_engine_serves():
+    pool, engines = _pool(1, 2)
+    events: list[tuple[str, dict]] = []
+    pool.on_event = lambda event, **f: events.append((event, f))
+    engines["e1"].gate = threading.Event()
+    calls = [_in_thread(lambda k=k: pool.generate_tokens(PROMPT, SAMPLING, affinity=k)) for k in ("t1", "t2")]
+    assert engines["e1"].entered.wait(10)
+    deadline = time.monotonic() + 10
+    while pool.engine_states()["e1"]["inflight"] < 1 and time.monotonic() < deadline:
+        time.sleep(0.005)
+    pool.take_out("e1", "the node restarts its server")
+    for thread, _ in calls:
+        thread.join(10)
+    engines["e1"].gate.set()
+    (down,) = [f for e, f in events if e == "rl_engine_pool_down"]
+    assert down["engine_id"] == "e1" and down["by"] == "load" and down["reason"] == "the node restarts its server"
+    assert down["voided_calls"] >= 1 and down["voided_affinity_total"] == len(down["voided_affinity"]) >= 1
+    assert set(down["voided_affinity"]) <= {"t1", "t2"} and down["time_unix"] > 1e9
+    release = _Release()
+    release.seq = 7
+    pool.load(release, 7)
+    pool.probe()  # e1 comes back attached to r7
+    (up,) = [f for e, f in events if e == "rl_engine_pool_up"]
+    assert (up["engine_id"], up["how"], up["version"], up["seq"]) == ("e1", "readmitted", 7, 7)
+    pool.mark_down("e2", "reclaimed")
+    pool.mark_up("e2")
+    assert [(e, f["engine_id"], f.get("how", f.get("by"))) for e, f in events[-2:]] == [
+        ("rl_engine_pool_down", "e2", "external"), ("rl_engine_pool_up", "e2", "marked_up")]
+
+
+def test_the_probe_loop_writes_the_pool_stats_and_stop_a_last_one():
+    engines = {"e1": _Engine(1)}
+    pool = EnginePool(engines, probe_interval_s=0.01)
+    events: list[tuple[str, dict]] = []
+    pool.on_event = lambda event, **f: events.append((event, f))
+    pool.stats_interval_s = 0.02
+    pool.start(None, 5)
+    pool.generate_tokens(PROMPT, SAMPLING, affinity="t1")
+    deadline = time.monotonic() + 10
+    while not [e for e, _ in events if e == "rl_engine_pool_stats"] and time.monotonic() < deadline:
+        time.sleep(0.01)
+    pool.stop()
+    stats = [f for e, f in events if e == "rl_engine_pool_stats"]
+    assert len(stats) >= 2 and stats[-1].get("final") is True
+    for key in ("migrations", "resends", "marked_down", "readmitted", "waits", "wait_s", "engines_up", "calls"):
+        assert key in stats[0]
+    assert stats[0]["engine_states"] == {"e1": "up"} and stats[0]["calls"] == 1
+
+
+def test_without_on_event_the_pool_writes_nothing():
+    pool, engines = _pool(1, 2)
+    assert pool.on_event is None
+    pool.take_out("e1", "x")
+    pool.probe()
+    pool.stop()  # nothing to write to, nothing raised
