@@ -245,7 +245,8 @@ def test_prepare_reports_each_task_and_its_time(tmp_path):
     assert not any("/t0:" in ln for ln in lines)
     assert f"sandbox prepare {HK}/t1: started" in lines
     (done,) = [ln for ln in lines if ln.startswith(f"sandbox prepare {HK}/t1: prepared in ")]
-    assert re.fullmatch(rf"sandbox prepare {HK}/t1: prepared in \d+ s \(1 image\) \[\d/4\]", done)
+    assert re.fullmatch(rf"sandbox prepare {HK}/t1: prepared in \d+ s \(1 image\) "
+                        rf"\[fetch \d+\.\d s, publish \d+\.\d s\] \[\d/4\]", done)
     (bad,) = [ln for ln in lines if ln.startswith(f"sandbox prepare {HK}/t2: unqualified in ")]
     assert "[A8] main is privileged" in bad
     (infra,) = [ln for ln in lines if ln.startswith(f"sandbox prepare {HK}/t3: infra in ")]
@@ -255,6 +256,63 @@ def test_prepare_reports_each_task_and_its_time(tmp_path):
     ks = [int(re.search(r"\[(\d)/4\]", ln).group(1)) for ln in lines if "/4]" in ln]
     assert len(ks) == 3 and len(set(ks)) == 3 and set(ks) <= {1, 2, 3, 4}
     assert any(ln.startswith(f"sandbox prepare {HK}: ") and "done; running: t1 0 min" in ln for ln in lines)
+
+
+def test_prepare_times_fetch_publish_and_the_publishers_own_steps(tmp_path):
+    """12.28: each task's line and the summary's ``timings`` split its seconds into fetch,
+    publish and (from the publisher) the unpack, the import and what they queued for, so
+    a slow prepare says which step and which limit it was. Only new JSON fields."""
+    objects, calls = DirObjects(tmp_path / "store"), Calls(tmp_path, bad={"t1"})
+    inner = calls.publish
+
+    def slow(tid, d, needs, w, expected_digests=None):
+        time.sleep(0.2)
+        return inner(tid, d, needs, w, expected_digests)
+
+    calls.publish = slow
+    steps = {"t0": {"unpack_s": 7.0, "unpack_wait_s": 19.0, "import_s": 3.0, "import_wait_s": 0.01}}
+    publisher = SimpleNamespace(publish=calls.publish, took=lambda tid: steps.pop(tid, {}))
+    lines: list[str] = []
+    out = ao.prepare_gateway(_cfg(), _gw(), objects, stage_root=tmp_path / "stage", catalog=_entries("t0", "t1"),
+                             **{**calls.kw(), "publisher": publisher}, progress=lines.append)
+    (done,) = [ln for ln in lines if "/t0: prepared" in ln]
+    assert re.search(r"\[fetch \d+\.\d s, publish \d+\.\d s, unpack 7\.0 s, unpack wait 19\.0 s, "
+                     r"import 3\.0 s\] \[\d/2\]", done), done  # the 0.01 s wait is left out
+    t0 = out["timings"]["t0"]
+    assert t0["publish_s"] >= 0.2 and t0["unpack_wait_s"] == 19.0 and t0["import_wait_s"] == 0.0
+    assert t0["fetch_s"] >= 0.0 and set(out["timings"]) == {"t0", "t1"}
+    (bad,) = [ln for ln in lines if "/t1: unqualified" in ln]
+    assert re.search(r"\[fetch \d+\.\d s\] \[\d/2\]", bad), bad
+    assert "publish_s" not in out["timings"]["t1"], "an unqualified task is never published"
+    assert out["prepared"] == ["t0"] and out["unqualified"][0]["task_id"] == "t1"
+
+
+def test_prepare_hands_the_publisher_the_gateways_archive_parallel(tmp_path, monkeypatch):
+    """12.28: ``archive_parallel`` is a gateway key (default 1, raising it is the
+    operator's call) and prepare's real publisher is built with it."""
+    from yeto.sandbox import agentenv_publish
+    from yeto.sandbox.envs import parse_envs
+
+    cfg = parse_envs({"run": "r1", "agentenv_gateways": [
+        {"name": "gw1", "api_url": "https://gw.example/api", "api_key_env": "GW1_KEY",
+         "import_parallel": 2, "archive_parallel": 3}]})
+    built: list[dict] = []
+
+    class FakePublisher:
+        def __init__(self, gateway, **kw):
+            built.append(kw)
+
+        def publish(self, task_id, task_dir, needs, workdir, expected_digests=None):
+            return {}
+
+    monkeypatch.setattr(agentenv_publish, "Publisher", FakePublisher)
+    monkeypatch.setenv("GW1_KEY", "k")  # the real-publisher path checks the gateway key first
+    calls = Calls(tmp_path)
+    kw = {k: v for k, v in calls.kw().items() if k != "publisher"}
+    out = ao.prepare_gateway(cfg, cfg.gateway("gw1"), DirObjects(tmp_path / "store"),
+                             stage_root=tmp_path / "stage", catalog=_entries("t0"), **kw)
+    assert built == [{"archive_parallel": 3}]
+    assert out["prepared"] == ["t0"]
 
 
 def test_prepare_refuses_while_another_holds_the_store_lock(tmp_path):

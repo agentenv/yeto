@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import json
 import subprocess
+import tarfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -314,3 +318,113 @@ def test_lfs_covers_the_root_environment(tmp_path, repo):
 def test_mirror_is_keyed_by_url(tmp_path):
     assert mirror_path(tmp_path, "https://a/r.git") != mirror_path(tmp_path, "https://b/r.git")
     assert mirror_path(tmp_path, "https://a/r.git").suffix == ".git"
+
+
+# ------------------------------------------------------------------ concurrency
+
+
+class FakeGit:
+    """Enough of git for :func:`fetch_task`, watching what runs beside what.
+
+    Each command that writes the mirror (clone, fetch) counts itself while it runs, so
+    ``peak_writers`` says whether two of them ever overlapped. Each ``git archive`` waits
+    at ``barrier``, so two tasks of one repository finish only if they export at the same
+    time: with the export under the per-repository lock the first would hold the barrier
+    until it times out.
+    """
+
+    def __init__(self, tar: bytes, *, task_path: str, parties: int = 2) -> None:
+        self.tar, self.task_path = tar, task_path
+        self.barrier = threading.Barrier(parties)
+        self.lock = threading.Lock()
+        self.present: set[str] = set()  # the commits the mirror holds
+        self.writers = self.peak_writers = 0
+        self.calls: list[list[str]] = []
+
+    def __call__(self, argv, **kw):
+        argv = list(argv)
+        with self.lock:
+            self.calls.append(argv)
+        if "clone" in argv:
+            return self._writing(argv, lambda: Path(argv[-1]).mkdir(parents=True))
+        if "fetch" in argv:  # `fetch --prune origin` brings no commit; `fetch origin <sha>` does
+            sha = argv[-1] if len(argv[-1]) == 40 else None
+            return self._writing(argv, lambda: self.present.add(sha) if sha else None)
+        if "cat-file" in argv:
+            if "-e" in argv:
+                return self._out(argv, 0 if argv[-1].partition("^")[0] in self.present else 1)
+            return self._out(argv, 0, "tree\n") if argv[-1].endswith(f":{self.task_path}") else self._out(argv, 1)
+        if "archive" in argv:
+            self.barrier.wait(timeout=20)  # both exports of the repository, at once
+            out = next(a for a in argv if a.startswith("--output="))
+            Path(out[len("--output="):]).write_bytes(self.tar)
+            return self._out(argv, 0)
+        if "show" in argv:
+            return self._out(argv, 1)  # no .gitattributes anywhere: nothing goes through LFS
+        raise AssertionError(f"unexpected git command: {argv}")
+
+    def _writing(self, argv, do):
+        with self.lock:
+            self.writers += 1
+            self.peak_writers = max(self.peak_writers, self.writers)
+        try:
+            time.sleep(0.05)  # long enough that an unlocked second writer would be seen
+            with self.lock:
+                do()
+        finally:
+            with self.lock:
+                self.writers -= 1
+        return self._out(argv, 0)
+
+    @staticmethod
+    def _out(argv, code, stdout=""):
+        return subprocess.CompletedProcess(argv, code, stdout, "")
+
+    def ran(self, word: str) -> int:
+        return sum(1 for c in self.calls if word in c)
+
+
+def _one_file_tar(tmp_path: Path) -> bytes:
+    src = tmp_path / "export-src"
+    src.mkdir()
+    (src / "task.toml").write_text("v = 1\n")
+    out = tmp_path / "export.tar"
+    with tarfile.open(out, "w") as tf:
+        tf.add(src / "task.toml", arcname="task.toml")
+    return out.read_bytes()
+
+
+def test_two_tasks_of_one_repository_export_at_once_but_write_the_mirror_in_turn(tmp_path):
+    """The per-repository lock covers the mirror's writes only: tasks of one repository
+    clone and fetch one at a time (they share the mirror) but export at the same time --
+    an export of a task bank's GB-sized archives is most of a fetch, and used to queue."""
+    repo = "https://git.example/bank.git"
+    git = FakeGit(_one_file_tar(tmp_path), task_path="tasks/t1")
+    entries = [CatalogEntry(f"t{i}", repo, str(i) * 40, "tasks/t1") for i in (1, 2)]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(fetch_task, e, tmp_path / "stage", cache_root=tmp_path / "cache", git=git)
+                   for e in entries]
+        out = [f.result(timeout=60) for f in futures]
+    assert [p.name for p in out] == ["t1", "t2"]
+    assert all((p / "task.toml").read_text() == "v = 1\n" for p in out)
+    assert git.peak_writers == 1, "a clone or fetch of one mirror must still run alone"
+    assert git.ran("clone") == 1, "the mirror is cloned once and reused"
+    assert git.ran("archive") == 2
+    assert all("gc.auto=0" in c for c in git.calls if "clone" in c or "fetch" in c), \
+        "a write must not gc the mirror an export is reading outside the lock"
+
+
+def test_a_commit_that_vanishes_from_the_mirror_is_infra_not_the_tasks_fault(tmp_path):
+    """Nothing yeto runs deletes a mirror object, but an outside ``git gc`` could: the
+    export then fails as infra (retried), not as a B1 verdict recorded against the task."""
+    git = FakeGit(_one_file_tar(tmp_path), task_path="tasks/none", parties=1)
+    entry = CatalogEntry("t1", "https://git.example/bank.git", "1" * 40, "tasks/t1")
+
+    def forgetful(argv, **kw):
+        if "cat-file" in argv and "-t" in argv:
+            git.present.clear()  # gone by the time the export, outside the lock, looks
+        return git(argv, **kw)
+
+    with pytest.raises(WarmupInfraError, match="lost commit"):
+        fetch_task(entry, tmp_path / "stage", cache_root=tmp_path / "cache", git=forgetful)
+    assert git.ran("archive") == 0

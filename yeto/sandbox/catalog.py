@@ -25,7 +25,12 @@ exported, only it and not the rest of the repository, to
 :func:`load_catalog` reports every problem of the file at once, before anything is
 fetched. :func:`fetch_task` keeps one bare mirror per repository URL under
 ``cache_root`` and exports the task directory of the pinned commit to
-``<stage_root>/<task_id>``. Private repositories authenticate through git itself
+``<stage_root>/<task_id>``. Tasks of one repository share that mirror, so the commands
+that write it (the clone or fetch that brings the commit in, ``git lfs fetch``) hold a
+per-repository lock and run one at a time; everything that only reads it (``git
+archive``, ``cat-file``, ``show``, ``git lfs smudge``) runs outside the lock, so several
+tasks of one repository export at once instead of queueing behind each other.
+Private repositories authenticate through git itself
 (a credential helper, ``GH_TOKEN`` for the gh helper, ssh keys): yeto never holds
 or splices a token, and git is run with ``GIT_TERMINAL_PROMPT=0`` so a missing
 credential fails instead of waiting for a prompt.
@@ -175,6 +180,19 @@ def _git_env() -> dict[str, str]:
     return {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
 
 
+def _write_git(mirror: Path | None = None) -> list[str]:
+    """``git`` for a command that writes the mirror, with automatic gc off.
+
+    Exports read the mirror without the lock (:func:`fetch_task`), so no write may delete
+    an object another thread is reading: ``gc.auto=0`` keeps a clone or fetch from
+    repacking and pruning behind its back (``-c`` reaches the git processes it starts
+    itself through ``GIT_CONFIG_PARAMETERS``). A fetch only adds objects and refs, and
+    ``--prune`` drops refs, not objects, so the mirror the exports read only grows -- as
+    this cache did before, having no gc of its own either.
+    """
+    return ["git", "-c", "gc.auto=0", *(["-C", str(mirror)] if mirror is not None else [])]
+
+
 def _run(git: GitFn, argv: list[str], what: str, **kw: Any) -> subprocess.CompletedProcess:
     kw.setdefault("capture_output", True)
     try:
@@ -199,7 +217,7 @@ def _ensure_commit(entry: CatalogEntry, mirror: Path, git: GitFn) -> None:
     if not mirror.exists():
         mirror.parent.mkdir(parents=True, exist_ok=True)
         tmp = mirror.with_name(f"{mirror.name}.tmp-{uuid.uuid4().hex[:8]}")
-        r = _run(git, ["git", "clone", "--mirror", "--quiet", "--", entry.repo, str(tmp)],
+        r = _run(git, [*_write_git(), "clone", "--mirror", "--quiet", "--", entry.repo, str(tmp)],
                  f"git clone {entry.repo}")
         if r.returncode != 0:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -211,7 +229,7 @@ def _ensure_commit(entry: CatalogEntry, mirror: Path, git: GitFn) -> None:
     elif _has_commit(git, mirror, entry.commit):
         return
     else:
-        r = _run(git, ["git", "-C", str(mirror), "fetch", "--quiet", "--prune", "origin"],
+        r = _run(git, [*_write_git(mirror), "fetch", "--quiet", "--prune", "origin"],
                  f"git fetch {entry.repo}")
         if r.returncode != 0:
             raise _fail(r, f"git fetch {entry.repo}")
@@ -219,7 +237,7 @@ def _ensure_commit(entry: CatalogEntry, mirror: Path, git: GitFn) -> None:
         return
     # Not on any ref (a force-pushed branch, a PR head): servers that allow fetching a
     # reachable SHA still serve it.
-    _run(git, ["git", "-C", str(mirror), "fetch", "--quiet", "origin", entry.commit], f"git fetch {entry.commit}")
+    _run(git, [*_write_git(mirror), "fetch", "--quiet", "origin", entry.commit], f"git fetch {entry.commit}")
     if not _has_commit(git, mirror, entry.commit):
         raise TaskDefinitionError("B1", f"commit {entry.commit} of task {entry.task_id} is not in {entry.repo}")
 
@@ -271,17 +289,25 @@ def _uses_lfs(git: GitFn, mirror: Path, entry: CatalogEntry, exported: Path) -> 
     return any(re.search(r"(^|\s)filter=lfs(\s|$)", t, re.MULTILINE) for t in texts)
 
 
-def _lfs_materialize(git: GitFn, mirror: Path, entry: CatalogEntry, exported: Path,
-                     bank_env: str | None) -> None:
-    """Replace the LFS pointer files of the export by their content."""
+def _lfs_fetch(git: GitFn, mirror: Path, entry: CatalogEntry, bank_env: str | None) -> None:
+    """Bring the export's LFS objects into the mirror (it writes it: hold the lock)."""
     r = _run(git, ["git", "lfs", "version"], "git lfs version")
     if r.returncode != 0:
         raise WarmupInfraError(f"task {entry.task_id} uses Git LFS but git-lfs is not available on this machine "
                                "(install git-lfs and run `git lfs install`)")
     include = ["--include", f"{entry.path}/**,{bank_env or 'environment'}/**"] if entry.path else []
-    r = _run(git, ["git", "-C", str(mirror), "lfs", "fetch", "origin", entry.commit, *include], "git lfs fetch")
+    r = _run(git, [*_write_git(mirror), "lfs", "fetch", "origin", entry.commit, *include], "git lfs fetch")
     if r.returncode != 0:
         raise _fail(r, f"git lfs fetch {entry.repo}")
+
+
+def _lfs_smudge(git: GitFn, mirror: Path, entry: CatalogEntry, exported: Path,
+                bank_env: str | None) -> None:
+    """Replace the LFS pointer files of the export by their content.
+
+    Only reads the mirror: :func:`_lfs_fetch` put every object this export needs in its
+    LFS store first, so this runs outside the lock, beside another task's export.
+    """
     for f in sorted(exported.rglob("*")):
         if not f.is_file() or f.is_symlink():
             continue
@@ -304,7 +330,9 @@ def fetch_task(entry: CatalogEntry, stage_root: Path, *, cache_root: Path, git: 
 
     The repository's bare mirror under ``cache_root`` is cloned once, fetched only when
     the commit is missing from it, and the export replaces an older copy atomically
-    (a temporary directory renamed into place). When ``path`` is not the root, the
+    (a temporary directory renamed into place). Only the commands that write the mirror
+    hold the per-repository lock, so tasks of one repository clone or fetch one at a time
+    but export (and smudge) at once (module doc). When ``path`` is not the root, the
     bank's ``environment/`` (shared image archives, manifests and checksum lists) is
     exported too, to ``<stage_root>/<task_id>/.repo-environment/`` (module doc). LFS
     files of both are fetched when a ``.gitattributes`` routes files to LFS. ``git`` is called like
@@ -314,31 +342,39 @@ def fetch_task(entry: CatalogEntry, stage_root: Path, *, cache_root: Path, git: 
     """
     stage_root, cache_root = Path(stage_root), Path(cache_root)
     mirror = mirror_path(cache_root, entry.repo)
-    with _cache_lock(mirror):
+    with _cache_lock(mirror):  # the commands that write the mirror, one at a time per repository
         _ensure_commit(entry, mirror, git)
-        tree = f"{entry.commit}:{entry.path}" if entry.path else f"{entry.commit}^{{tree}}"
-        if not _is_tree(git, mirror, tree):
-            raise TaskDefinitionError("B1", f"task {entry.task_id}: no directory {entry.path!r} at commit "
-                                            f"{entry.commit} of {entry.repo}")
-        stage_root.mkdir(parents=True, exist_ok=True)
-        tag = uuid.uuid4().hex[:8]
-        tmp = stage_root / f".{entry.task_id}.tmp-{tag}"
-        tar = stage_root / f".{entry.task_id}.tmp-{tag}.tar"
-        try:
-            _export(git, mirror, tree, tmp, tar, entry.commit)
-            bank_env = _bank_environment(git, mirror, entry)
-            if bank_env:
-                if (tmp / REPO_ENVIRONMENT).exists():
-                    raise TaskDefinitionError("B1", f"task {entry.task_id}: {entry.path}/{REPO_ENVIRONMENT} is "
-                                                    "reserved for the bank's environment/")
-                _export(git, mirror, f"{entry.commit}:{bank_env}", tmp / REPO_ENVIRONMENT, tar,
-                        f"{entry.commit}:{bank_env}")
-            if _uses_lfs(git, mirror, entry, tmp):
-                _lfs_materialize(git, mirror, entry, tmp, bank_env)
-        except BaseException:
-            shutil.rmtree(tmp, ignore_errors=True)
-            tar.unlink(missing_ok=True)
-            raise
+    tree = f"{entry.commit}:{entry.path}" if entry.path else f"{entry.commit}^{{tree}}"
+    if not _is_tree(git, mirror, tree):
+        if not _has_commit(git, mirror, entry.commit):
+            # The commit was in the mirror a moment ago (``_ensure_commit``) and nothing yeto
+            # runs deletes an object (``_write_git``): something outside it did. Infra, not a
+            # verdict on the task -- the next run fetches or clones the mirror again.
+            raise WarmupInfraError(f"catalog cache {mirror} lost commit {entry.commit} of task "
+                                   f"{entry.task_id} after fetching it (an outside `git gc`?)")
+        raise TaskDefinitionError("B1", f"task {entry.task_id}: no directory {entry.path!r} at commit "
+                                        f"{entry.commit} of {entry.repo}")
+    stage_root.mkdir(parents=True, exist_ok=True)
+    tag = uuid.uuid4().hex[:8]
+    tmp = stage_root / f".{entry.task_id}.tmp-{tag}"
+    tar = stage_root / f".{entry.task_id}.tmp-{tag}.tar"
+    try:
+        _export(git, mirror, tree, tmp, tar, entry.commit)
+        bank_env = _bank_environment(git, mirror, entry)
+        if bank_env:
+            if (tmp / REPO_ENVIRONMENT).exists():
+                raise TaskDefinitionError("B1", f"task {entry.task_id}: {entry.path}/{REPO_ENVIRONMENT} is "
+                                                "reserved for the bank's environment/")
+            _export(git, mirror, f"{entry.commit}:{bank_env}", tmp / REPO_ENVIRONMENT, tar,
+                    f"{entry.commit}:{bank_env}")
+        if _uses_lfs(git, mirror, entry, tmp):
+            with _cache_lock(mirror):  # git lfs fetch writes the mirror's LFS store
+                _lfs_fetch(git, mirror, entry, bank_env)
+            _lfs_smudge(git, mirror, entry, tmp, bank_env)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        tar.unlink(missing_ok=True)
+        raise
     target = stage_root / entry.task_id
     old = stage_root / f".{entry.task_id}.old-{tag}"
     if target.exists() or target.is_symlink():
