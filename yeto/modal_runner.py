@@ -1203,6 +1203,10 @@ def island_main(cfg_json: str) -> int:
         with harbor_relay_tunnel(cfg, rank, env):
             return _island_body(cfg, rank, ips, all_ips, env, tape, peers=peers)
     except Exception as exc:
+        # the launcher watches this line: Modal may re-run the input (function retries)
+        # in this same container, and the call's log stream may not carry that run
+        print(f"[modal-island {cfg.learner_id}] rank {rank} attempt failed: {type(exc).__name__}: {exc}",
+              flush=True)
         if cfg.num_nodes > 1 and rank > 0 and ips:
             # rank 0 holds the island's Modal call: without this it keeps starting
             # (Ray head, placement group, model load) until an outside timeout
@@ -2088,6 +2092,7 @@ def _pending_start(row: dict) -> bool:
 
 
 CONTAINER_LINE_RE = re.compile(r"\[modal-island (\d+)\] rank (\d+) container (\S+)")
+ATTEMPT_FAILED_RE = re.compile(r"\[modal-island (\d+)\] rank (\d+) attempt failed")
 
 
 class ContainerIdGuard:
@@ -2339,6 +2344,75 @@ class ContainerLogFollower:
 
     def stop(self) -> None:
         self._stop.set()
+
+
+class RerunLogFollow:
+    """One island's call log stream, plus its re-run in the same container.
+
+    With the function's ``retries`` Modal re-runs a failed input, often in the same
+    container. The call's stream did not carry that run on 12-08 (the client stops it once
+    FunctionCallGetInfo counts every input terminal; the re-run trained to the end and
+    SUCCEEDED, the launcher saw none of it and failed the run with exit 3), and no new
+    container appears for :class:`ContainerLogFollower`. The island's ``attempt failed``
+    line, or the stream's end while ``status(call)`` reads RUNNING, makes ``emit`` /
+    ``stream_ended`` follow the containers the island printed (``stream_container_logs``)
+    into the same label, collector and guard; ``stream_ended`` returns when their logs end."""
+
+    def __init__(self, ops, call_id: str, prefix: str, collector=None, guard=None) -> None:
+        self.ops, self.call_id, self.prefix = ops, call_id, prefix
+        self.collector, self.guard = collector, guard
+        self.containers: dict[str, str] = {}  # rank -> the container id it printed last
+        self.followed: set[str] = set()
+        self.threads: list[threading.Thread] = []
+        self._lock = threading.RLock()
+
+    def emit(self, line) -> None:
+        text = str(line)
+        with self._lock:
+            for part in text.rstrip("\n").split("\n"):
+                print(f"[{self.prefix}] {part.rstrip()}", flush=True)
+            for sink in (self.collector, self.guard):
+                if sink is not None:
+                    sink.feed(line)
+            for part in text.split("\n"):
+                if m := CONTAINER_LINE_RE.search(part):
+                    self.containers[m.group(2)] = m.group(3)
+                if m := ATTEMPT_FAILED_RE.search(part):
+                    self.follow([self.containers.get(m.group(2))], f"rank {m.group(2)} attempt failed")
+
+    def follow(self, cids, why: str) -> None:
+        stream = getattr(self.ops, "stream_container_logs", None)
+        with self._lock:
+            for cid in cids:
+                if not callable(stream) or not cid or cid in self.followed:
+                    continue
+                self.followed.add(cid)
+                print(f"[launcher] WARNING: {self.prefix}: {why}; Modal may re-run call {self.call_id} "
+                      f"in container {cid} (function retries): following its log", flush=True)
+                thread = threading.Thread(target=self._follow_one, args=(stream, cid), daemon=True,
+                                          name=f"modal-rerun-log-{cid}")
+                thread.start()
+                self.threads.append(thread)
+
+    def _follow_one(self, stream, cid: str) -> None:
+        end = "no more lines from it"
+        try:
+            for line in stream(cid):
+                self.emit(line)
+        except Exception as exc:  # noqa: BLE001 - the run goes on without this log
+            end = str(exc)
+        print(f"[launcher] {self.prefix}: log of container {cid} ended ({end})", flush=True)
+
+    def stream_ended(self) -> None:
+        status = getattr(self.ops, "status", None)
+        try:
+            running = callable(status) and status(self.call_id) == "RUNNING"
+        except Exception:  # noqa: BLE001 - unknown: the stream's end stands
+            running = False
+        if running:
+            self.follow(sorted(set(self.containers.values())), "the call's log stream ended while the call runs")
+        for thread in list(self.threads):
+            thread.join()
 
 
 class _JobStatus:
