@@ -867,7 +867,10 @@ keeps the deltas on one writer (node 0 encodes and uploads the whole release);
 `--island-env YETO_RL_RELEASE_EXPORT=miles` uses one writer for every release.
 The dry-run plan's `k31_release_lag` lists a full release and, under
 `delta_release`, a delta release at `--rl-release-delta-ratio` of its size
-(default 0.15; measured on K3.1 releases 1-2 steps apart). Bare-metal details:
+(default 0.15; measured on K3.1 releases 1-2 steps apart), whose upload each
+node starts after it has encoded its share (`encode_s`, at
+`--rl-release-encode-mbps`, default 1770 MB/s measured on CPU; `encode_upload_s`
+is the sum). Bare-metal details:
 [K31_BARE_METAL_B300.md](K31_BARE_METAL_B300.md) section 10.3.
 
 **MXFP4 flips advisory.** A K3.1 launch with `--rl-routed-expert-qat mxfp4` and

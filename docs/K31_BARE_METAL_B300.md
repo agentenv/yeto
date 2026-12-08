@@ -681,9 +681,13 @@ step. Set your measured values with `--rl-release-upload-mbps`,
 top-level numbers are those of a full release, and `delta_release` adds the
 same estimate for a delta release at `--rl-release-delta-ratio` of the full size
 (default 0.15, or 0.05 with `YETO_RL_DELTA_FORMAT=v2`; measured on K3.1 releases
-1-2 steps apart; the sampler's rebuild is not counted): with 128 experts on 6
-nodes about 31 GB, 19 s to upload and 22 s to download. The launch is refused
-when the lag of a full release is above `--rl-max-policy-age` (or above 16, the
+1-2 steps apart; the sampler's rebuild is not counted). Each node first reads
+and encodes its whole share at `--rl-release-encode-mbps` (default 1770 MB/s, or
+520 with v2; measured on CPU with 8 threads) and then uploads its delta, so the
+release reaches the store after `encode_upload_s`: with 128 experts on 6 nodes
+about 31 GB, 19 s to encode and 19 s to upload on each node, and 22 s to
+download. The launch is refused when the lag of a full release, or of a delta
+release when that is longer, is above `--rl-max-policy-age` (or above 16, the
 buffer trainer's limit). `--preflight-memory warn` launches anyway;
 `--preflight-memory off` only records the estimate.
 

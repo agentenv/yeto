@@ -2035,6 +2035,10 @@
       "source": "a MI355X sampler's download of the 128-expert release",
       "value": 1430.0
      },
+     "encode_mbps": {
+      "source": "delta format v1: 2026-12-08 CPU measurement on a K3.1 release's 34.7 GB node share, 8 threads, lr 3e-4",
+      "value": 1770.0
+     },
      "step_s": {
       "source": "a 262k Kimi-K3.1 step on 6 x 8 B300",
       "value": 200.0
@@ -2049,6 +2053,8 @@
     "delta": true,
     "delta_release": {
      "download_s": 21.7,
+     "encode_s": 19.5,
+     "encode_upload_s": 38.6,
      "format": "v1",
      "full_every": 2,
      "lag_versions": 7,

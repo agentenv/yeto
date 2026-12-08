@@ -923,6 +923,12 @@ _RESUME = (
              "release's bytes over the full release's, for the release lag estimate of a delta "
              "release (default 0.15 with delta format v1, 0.05 with YETO_RL_DELTA_FORMAT=v2; measured "
              "2026-12 on K3.1 releases, 1-2 steps apart)"),
+    cli_flag("--rl-release-encode-mbps", type=float, default=None, metavar="MB/S",
+             help="Kimi-K3.1 full-parameter trainer with --rl-release-delta-full-every: the rate in MB/s "
+             "at which one writing node reads and delta-encodes its share of a release before it "
+             "uploads it, for the release lag estimate of a delta release (default 1770 with delta "
+             "format v1, 520 with YETO_RL_DELTA_FORMAT=v2; measured 2026-12 on CPU with 8 threads on "
+             "one node's share of a K3.1 release)"),
     cli_flag("--rl-expected-step-s", type=float, default=None, metavar="S",
              help="Kimi-K3.1 full-parameter trainer: the expected seconds per training step for the "
              "release lag estimate (default 200); a lag above --rl-max-policy-age (or 16) is refused "

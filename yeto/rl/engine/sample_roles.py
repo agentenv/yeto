@@ -1555,6 +1555,14 @@ RELEASE_LAG_SOURCES = {
 # 0.023-0.08 (v2) over lr 1e-6 to 3e-4; the defaults sit at the top of those ranges.
 RELEASE_DELTA_RATIO = {1: 0.15, 2: 0.05}
 RELEASE_DELTA_RATIO_SOURCE = "delta format v{fmt}: measured 2026-12 on K3.1 releases, 1-2 steps apart"
+# Each writing node reads its whole share of a delta release and encodes it against its
+# baseline before it uploads the deltas (release_nodes.encode_share; node 0 the whole release
+# with one writer), per delta format: one node's 34.7 GB share of a K3.1 release on 8 CPU
+# threads encoded at 1774 MB/s (v1) and 527 MB/s (v2, held back by the GIL) at lr 3e-4, the
+# slower of the two learning rates measured; the defaults round those down.
+RELEASE_ENCODE_MBPS = {1: 1770.0, 2: 520.0}
+RELEASE_ENCODE_MBPS_SOURCE = ("delta format v{fmt}: 2026-12-08 CPU measurement on a K3.1 release's 34.7 GB "
+                              "node share, 8 threads, lr 3e-4")
 
 
 def release_bytes(num_trainable: int, moe_layers: int, expert_params: int) -> float:
@@ -1568,21 +1576,29 @@ def release_bytes(num_trainable: int, moe_layers: int, expert_params: int) -> fl
 
 def release_lag(*, num_trainable: int, moe_layers: int, expert_params: int, upload_nodes: int,
                 upload_mbps: float, download_mbps: float, step_s: float, release_every: int,
-                ratio: float = 1.0) -> dict[str, Any]:
+                ratio: float = 1.0, encode_mbps: float | None = None) -> dict[str, Any]:
     """A sample's policy-age lag behind a full-parameter trainer whose releases hold
     the trained experts only (``_check_release_cadence`` docstring): the release
     (:func:`release_bytes`) takes ``ceil(upload_s / step_s)`` versions to reach the store,
     the samplers ``ceil(download_s / step_s)`` more to load it, and a release every N
     versions adds N - 1. ``upload_nodes`` push their shares at once (release_nodes).
     ``ratio``: the bytes of the release over the full release's (a delta release; its
-    rebuild on the sampler is not counted)."""
+    rebuild on the sampler is not counted). ``encode_mbps`` (a delta release): each
+    uploading node first reads and encodes its whole share of the full release at that
+    rate, so the store gets the release after ``encode_upload_s`` = ``encode_s`` +
+    ``upload_s``, which then decides the upload's versions."""
     import math
 
-    size = release_bytes(num_trainable, moe_layers, expert_params) * float(ratio)
-    upload_s = size / (float(upload_mbps) * 1e6 * max(1, int(upload_nodes)))
+    full = release_bytes(num_trainable, moe_layers, expert_params)
+    size = full * float(ratio)
+    nodes = max(1, int(upload_nodes))
+    upload_s = size / (float(upload_mbps) * 1e6 * nodes)
     download_s = size / (float(download_mbps) * 1e6)
-    lag = math.ceil(upload_s / float(step_s)) + math.ceil(download_s / float(step_s)) + (int(release_every) - 1)
-    return {"release_gb": round(size / 1e9, 1), "upload_s": round(upload_s, 1),
+    encode_s = None if encode_mbps is None else full / (float(encode_mbps) * 1e6 * nodes)
+    publish_s = upload_s + (encode_s or 0.0)
+    lag = math.ceil(publish_s / float(step_s)) + math.ceil(download_s / float(step_s)) + (int(release_every) - 1)
+    timing = {} if encode_s is None else {"encode_s": round(encode_s, 1), "encode_upload_s": round(publish_s, 1)}
+    return {"release_gb": round(size / 1e9, 1), **timing, "upload_s": round(upload_s, 1),
             "download_s": round(download_s, 1), "lag_versions": int(lag)}
 
 
@@ -1626,9 +1642,11 @@ def k31_release_lag(args: Any, k31_full: Mapping[str, Any] | None, specs: Any) -
     ``miles``, and with a delta chain no ``--rl-release-no-node-delta``), else one.
     With a delta chain (``--rl-release-delta-full-every``) the plan also carries
     ``delta_release``: the same estimate for a delta release, ``--rl-release-delta-ratio``
-    (default :data:`RELEASE_DELTA_RATIO` of the delta format) of the full release's bytes.
-    The top-level numbers stay the full release's (every N-th release is one, and it
-    decides ``over``)."""
+    (default :data:`RELEASE_DELTA_RATIO` of the delta format) of the full release's bytes,
+    each uploading node first encoding its share at ``--rl-release-encode-mbps`` (default
+    :data:`RELEASE_ENCODE_MBPS` of the delta format; a full release is not encoded).
+    The top-level numbers stay the full release's (every N-th release is one); ``over``
+    takes the longer of the two lags."""
     import sys
 
     if (getattr(args, "rl_model_recipe", None) != "kimi_k31" or getattr(args, "tuning", None) != "full"
@@ -1673,27 +1691,37 @@ def k31_release_lag(args: Any, k31_full: Mapping[str, Any] | None, specs: Any) -
         ratio = float(flag) if flag is not None else RELEASE_DELTA_RATIO[fmt]
         if not 0 < ratio <= 1:
             raise ValueError(f"--rl-release-delta-ratio {ratio:g}: must be > 0 and <= 1")
-        delta_release = {**release_lag(**shape, **used, ratio=ratio), "ratio": ratio, "format": f"v{fmt}",
-                         "full_every": full_every}
+        encode_flag = getattr(args, "rl_release_encode_mbps", None)
+        encode_mbps = float(encode_flag) if encode_flag is not None else RELEASE_ENCODE_MBPS[fmt]
+        if not encode_mbps > 0:
+            raise ValueError(f"--rl-release-encode-mbps {encode_mbps:g}: must be > 0")
+        delta_release = {**release_lag(**shape, **used, ratio=ratio, encode_mbps=encode_mbps), "ratio": ratio,
+                         "format": f"v{fmt}", "full_every": full_every}
         sources["delta_ratio"] = "launch flag" if flag is not None else RELEASE_DELTA_RATIO_SOURCE.format(fmt=fmt)
+        sources["encode_mbps"] = ("launch flag" if encode_flag is not None
+                                  else RELEASE_ENCODE_MBPS_SOURCE.format(fmt=fmt))
         used["delta_ratio"] = ratio
+        used["encode_mbps"] = encode_mbps
     age = int(getattr(args, "rl_max_policy_age", 0) or 0)
     cap = int(SUPPORT.buffer_trainer_max_policy_age)
     limit = min(age, cap) if age else cap
     mode = memory_config(args)[0]
+    # with fast uploads a delta release (encoded, then uploaded) can trail longer than a full one
+    lag = max(estimate["lag_versions"], delta_release["lag_versions"] if delta_release else 0)
     record = {**estimate, "num_trainable": int(selection["num_trainable"]),
               "moe_layers": int(selection["moe_layers"]), "trainer_nodes": nodes, "upload_nodes": upload_nodes,
               "delta": delta, "by_node": reason is None, "by_node_reason": reason, "release_every": every,
-              "max_policy_age": age, "age_limit": limit, "over": estimate["lag_versions"] > limit,
+              "max_policy_age": age, "age_limit": limit, "over": lag > limit,
               "mode": mode,
               "assumptions": {name: {"value": used[name], "source": sources[name]} for name in used}}
     if delta_release is not None:
         record["delta_release"] = delta_release
     if record["over"] and mode != "off":
-        delta_note = "" if delta_release is None else (
+        lag_tail = f", above the limit {limit}" if delta_release is None else (
             f" after a full release (one in {full_every}); a delta release ({delta_release['ratio']:g} of it) is "
-            f"{delta_release['release_gb']} GB, {delta_release['upload_s']:.0f} s up and "
-            f"{delta_release['download_s']:.0f} s down, about {delta_release['lag_versions']} versions")
+            f"{delta_release['release_gb']} GB, {delta_release['encode_s']:.0f} s to encode and "
+            f"{delta_release['upload_s']:.0f} s up on each node and {delta_release['download_s']:.0f} s down, "
+            f"about {delta_release['lag_versions']} versions; {lag} versions is above the limit {limit}")
         message = (f"Kimi-K3.1 release lag: {estimate['release_gb']} GB per {'full ' if delta else ''}release "
                    f"({selection['num_trainable']} trainable experts x {selection['moe_layers']} MoE layers, MXFP4) "
                    f"uploads in {estimate['upload_s']:.0f} s from {upload_nodes} node(s) at "
@@ -1701,11 +1729,13 @@ def k31_release_lag(args: Any, k31_full: Mapping[str, Any] | None, specs: Any) -
                    + ("" if reason is None else f" ({reason})")
                    + f" and downloads in {estimate['download_s']:.0f} s at {used['download_mbps']:g} MB/s; with "
                    f"{used['step_s']:g} s steps and --rl-release-every {every} a sample trails the trainer by "
-                   f"about {estimate['lag_versions']} versions{delta_note}, above the limit {limit} "
+                   f"about {estimate['lag_versions']} versions{lag_tail} "
                    f"(--rl-max-policy-age {age}, buffer trainer limit {cap}): most samples would be dropped as "
                    "stale. Lower the trainable experts, raise --rl-max-policy-age (<= "
                    f"{cap}), lower --rl-release-every, or set the measured --rl-release-upload-mbps / "
-                   "--rl-release-download-mbps / --rl-expected-step-s; --preflight-memory warn launches anyway")
+                   "--rl-release-download-mbps / --rl-expected-step-s"
+                   + ("" if delta_release is None else " / --rl-release-encode-mbps / --rl-release-delta-ratio")
+                   + "; --preflight-memory warn launches anyway")
         if mode == "error":
             raise PreflightError(message)
         print(f"[launcher] warning: {message}", file=sys.stderr)
