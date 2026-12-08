@@ -162,6 +162,10 @@ class SampleBufferConfig:
     version / skip a release while the previous upload is in flight
     (``--rl-release-every``, ``--rl-release-skip-busy``; ``sampler_island``
     ``ReleasingPublisher``);
+    ``release_flip_baseline``: trainer with staged releases, each writing node keeps
+    its files of the last published MXFP4 release to count the next one's flips
+    (``release_baseline``; off with ``--rl-release-no-flip-baseline``; a delta chain
+    keeps them whatever this says);
     ``release_keep``: trainer or convertible node, the releases its store keeps
     (``policy_release.release_keep`` of ``--rl-max-policy-age`` and
     ``--rl-release-every``);
@@ -183,6 +187,7 @@ class SampleBufferConfig:
     release_delta_full_every: int = 0
     release_every: int = 1
     release_skip_busy: bool = False
+    release_flip_baseline: bool = True
     release_keep: int = 2
     until_trainers_end: int = 0
     feeds_learner: int | None = None
@@ -1056,6 +1061,7 @@ def island_args(args: Any, island: int, num_islands: int) -> Any:
         out.rl_release_delta_full_every = 0
         out.rl_release_every = 1
         out.rl_release_skip_busy = False
+        out.rl_release_no_flip_baseline = False
     return out
 
 
@@ -1100,6 +1106,7 @@ def _synced_group_island_args(args: Any, island: int, num_islands: int, roles: d
     out.rl_release_delta_full_every = 0
     out.rl_release_every = 1
     out.rl_release_skip_busy = False
+    out.rl_release_no_flip_baseline = False
     out.rl_sampler_until_trainers_end = sampler_stop_trainers(args, num_islands).get(island, 0)
     if out.rl_sample_substore is not None:
         out.rl_checkpoint_store = substore_uri(args.rl_checkpoint_store, out.rl_sample_substore)
@@ -1418,6 +1425,8 @@ def check_launch(args: Any) -> None:
             raise ValueError("--rl-release-delta-full-every needs --rl-sample-role trainer")
         if _release_every(args) != 1 or getattr(args, "rl_release_skip_busy", False):
             raise ValueError("--rl-release-every / --rl-release-skip-busy need --rl-sample-role trainer")
+        if getattr(args, "rl_release_no_flip_baseline", False):
+            raise ValueError("--rl-release-no-flip-baseline needs --rl-sample-role trainer")
         return
     if not getattr(args, "rl_single_island_no_sync", False) and role != TRAINER:
         raise ValueError(f"--rl-sample-role {role} needs --rl-single-island-no-sync: a sampler "
@@ -1824,6 +1833,8 @@ def resolve(args: Any, *, groups_per_round: int) -> SampleBufferConfig | None:
                                   if role == TRAINER else 0),
         release_every=_release_every(args) if role == TRAINER else 1,
         release_skip_busy=role == TRAINER and bool(getattr(args, "rl_release_skip_busy", False)),
+        release_flip_baseline=not (role == TRAINER
+                                   and bool(getattr(args, "rl_release_no_flip_baseline", False))),
         release_keep=(release_keep(getattr(args, "rl_max_policy_age", 0), _release_every(args))
                       if role in (TRAINER, CONVERTIBLE) else DEFAULT_KEEP),
         until_trainers_end=(int(getattr(args, "rl_sampler_until_trainers_end", 0) or 0)
@@ -1872,6 +1883,8 @@ def island_flags(args: Any) -> str:
         flags += f" --rl-release-every {_release_every(args)}"
     if role == TRAINER and getattr(args, "rl_release_skip_busy", False):
         flags += " --rl-release-skip-busy"
+    if role == TRAINER and getattr(args, "rl_release_no_flip_baseline", False):
+        flags += " --rl-release-no-flip-baseline"
     if getattr(args, "rl_sampler_node", None):
         flags += f" --rl-sampler-node {args.rl_sampler_node}"
     if getattr(args, "rl_buffer_shards", None):

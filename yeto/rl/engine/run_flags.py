@@ -893,6 +893,15 @@ _RESUME = (
                 "(latest wins; rl_policy_release_skipped reason=upload_in_flight). Needs "
                 "--rl-max-policy-age >= 3; size it as ceil(upload_s / step_s) + "
                 "ceil(download_s / step_s) + backlog_groups / groups_per_step"),
+    shared_flag("--rl-release-no-flip-baseline", action="store_true", default=False,
+                help="--rl-sample-role trainer with staged full-weight releases: do not keep each "
+                "writing node's copy of its files of the last published release (about one node's "
+                "share of a release on its local disk; a single writer holds the whole release). "
+                "Without it the MXFP4 flips of a release (rl_policy_released "
+                "fp4_value_changed_frac, fp4_code_changed_frac, e8m0_scale_up_frac, "
+                "e8m0_scale_down_frac) are not measured. Ignored with "
+                "--rl-release-delta-full-every, whose encoding needs that copy. Default: keep it "
+                "when the release has MXFP4 weights"),
     cli_flag("--rl-release-upload-mbps", type=float, default=None, metavar="MB/S",
              help="Kimi-K3.1 full-parameter trainer: the release upload rate of one trainer node in "
              "MB/s for the launch's release lag estimate (default 270, measured; every node uploads "

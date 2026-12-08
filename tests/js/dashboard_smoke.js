@@ -36,7 +36,7 @@ global.localStorage = { getItem() { return null; }, setItem() {} };
 global.setInterval = () => 0;
 global.setTimeout = () => 0;
 eval(appM[1]);
-const out = { title: els.title.innerHTML, kpis: els.kpis.innerHTML, islands: els.islands.innerHTML,
+const out = { title: els.title.innerHTML, kpis: els.kpis.innerHTML, islands: mk("islands").innerHTML,
   cost: els.costBox.innerHTML, events: els.evs.innerHTML, folds: els.foldBox.innerHTML,
   metric: els.cMetric.innerHTML, svg_nodes: svgNodes.length, wall_hidden: mk("islSw").hidden,
   nodes_note: (els.rNodesNote || {}).textContent };
@@ -45,6 +45,11 @@ out.util = { panel_hidden: mk("util").hidden, folds: mk("foldBox").innerHTML, em
   cut: mk("uCut").innerHTML, carry_hidden: mk("uCarryBox").hidden, carry: mk("uCarry").innerHTML,
   done_svg: svgNodes.filter((n) => n.attrs["class"] === "udone").length,
   cut_lines: svgNodes.filter((n) => n.attrs["class"] === "ucut").length };
+// the MXFP4 flips chart of the async panel (the last one drawn): its marks' attributes, text and tooltip
+const flipSvg = svgNodes.filter((n) => n.attrs["aria-label"] === "MXFP4 flips per release").pop();
+out.flip = { hidden: mk("aFlipBox").hidden, legend: mk("legFlip").innerHTML,
+  marks: flipSvg ? flipSvg.children.map((c) => Object.assign({ text: c.textContent,
+    tip: c.children.length ? c.children[0].textContent : "" }, c.attrs)) : null };
 // hover a timeline/duration segment with a mousemove handler -> tooltip
 const hov = svgNodes.find((n) => n.listeners.mousemove && n.attrs["class"] === "tseg");
 if (hov) { hov.listeners.mousemove[0]({ clientX: 10, clientY: 10 }); out.tip = mk("tip").innerHTML; }

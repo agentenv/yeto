@@ -577,7 +577,8 @@ class AsyncState:
                                   "local_version": r.get("local_version"), "seq": r.get("seq"),
                                   "released_at": _f(r.get("released_at")) or ts, "ts": ts,
                                   "bytes": r.get("release_bytes"), "upload_s": _f(timings.get("upload_s")),
-                                  "origin": origin.get("kind"), "buffer_selected": r.get("buffer_selected")})
+                                  "origin": origin.get("kind"), "buffer_selected": r.get("buffer_selected"),
+                                  "flips": flip_row(r)})
             return
         if ev in ("rl_round_phases", "rl_round_wall"):
             w = _f(r.get("wall_seconds")) if ev == "rl_round_phases" else _f(r.get("round_seconds"))
@@ -1031,6 +1032,8 @@ class AsyncState:
                 continue
             row = by_v.setdefault(key(v, rel["trainer"]), new(v, rel["trainer"]))
             row.update({k: rel[k] for k in ("trainer", "released_at", "upload_s", "bytes", "origin", "local_version")})
+            if rel.get("flips") is not None:
+                row["flips"] = rel["flips"]
         for ld in self.loads:
             v = ld["policy_version"]
             if island_of is not None and ld["sampler"] not in island_of:
@@ -1055,6 +1058,27 @@ class AsyncState:
             return [by_v[k] for k in sorted(by_v, key=lambda iv: (iv[1] is None, iv[1] if isinstance(iv[1], int) else 0,
                                                                   iv[0] is None, iv[0] or 0))]
         return [by_v[k] for k in sorted(by_v, key=lambda v: (v is None, v if isinstance(v, int) else 0))]
+
+
+# MXFP4 flips of a release (yeto.rl.engine.release_flips.FLIP_FIELDS; the dashboard does not import
+# the engine): (row key, event field). None = not measured (the first release, no baseline)
+FLIP_KEYS = tuple((f"{key}{tail}", f"{field}{tail}")
+                  for key, field in (("value", "fp4_value_changed_frac"), ("code", "fp4_code_changed_frac"),
+                                     ("up", "e8m0_scale_up_frac"), ("down", "e8m0_scale_down_frac"))
+                  for tail in ("", "_p50", "_p99"))
+
+
+def flip_row(r: dict) -> dict | None:
+    """The flip fractions of a release event; None for a release that carries none (no MXFP4
+    weights, or a tape from before the measurement)."""
+    if not any(field in r for _key, field in FLIP_KEYS):
+        return None
+    out: dict[str, Any] = {key: _f(r.get(field)) for key, field in FLIP_KEYS}
+    counts = r.get("mxfp4_flips") if isinstance(r.get("mxfp4_flips"), dict) else {}
+    out["compared"] = _int(counts.get("fp4_tensors_compared"))
+    out["tensors"] = _int(counts.get("fp4_tensors"))
+    out["baseline_seq"] = _int(counts.get("baseline_seq"))
+    return out
 
 
 def exit_reason(p: dict) -> str:

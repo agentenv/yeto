@@ -423,7 +423,8 @@ DEFAULT_INFLIGHT_GIB = 64.0
 # image_smoke reaches this module back through modal_islands; a test keeps the two equal)
 NODE0_BASE_GIB = 8.0
 # the node scratch floor: what an inventory without scratch_min_free_gib gets, at least the
-# preflight's old fixed floor; a cut stage is the node's optimizer state, a release is staged twice
+# preflight's old fixed floor; a cut stage is the node's optimizer state, a release is staged twice,
+# and each node keeps its share of the last published release as its baseline (release_baseline)
 SCRATCH_FLOOR_GIB = 2000.0
 SCRATCH_RELEASE_COPIES = 2
 SCRATCH_SLACK = 1.1
@@ -634,19 +635,33 @@ def host_estimate(args, *, num_trainable: int, moe_layers: int, num_nodes: int,
     return record
 
 
-def scratch_need(host: dict[str, Any], *, num_trainable: int, moe_layers: int) -> dict[str, Any]:
+def node_baseline_copy(args) -> bool:
+    """Whether each trainer node keeps its share of the last published release on its
+    scratch (``yeto.rl.engine.release_baseline``): with a delta chain, or unless
+    ``--rl-release-no-flip-baseline`` turns the flip measurement's copy off."""
+    return bool(int(getattr(args, "rl_release_delta_full_every", 0) or 0)) or \
+        not getattr(args, "rl_release_no_flip_baseline", False)
+
+
+def scratch_need(host: dict[str, Any], *, num_trainable: int, moe_layers: int,
+                 node_copy: bool = True) -> dict[str, Any]:
     """The node scratch floor of an inventory without ``scratch_min_free_gib``: one cut
-    stage (the node's whole optimizer state, ``host["optimizer_state_gib_per_node"]``) and
-    SCRATCH_RELEASE_COPIES staged releases (:func:`release_bytes`) with SCRATCH_SLACK, at least
-    SCRATCH_FLOOR_GIB."""
+    stage (the node's whole optimizer state, ``host["optimizer_state_gib_per_node"]``),
+    SCRATCH_RELEASE_COPIES staged releases (:func:`release_bytes`) and, with ``node_copy``
+    (:func:`node_baseline_copy`), the node's baseline copy of its share of a release (the
+    release over the trainer nodes), with SCRATCH_SLACK, at least SCRATCH_FLOOR_GIB."""
     release = release_bytes(num_trainable, moe_layers) / 1024 ** 3
     cut = max(host["optimizer_state_gib_per_node"])
-    derived = cut + SCRATCH_RELEASE_COPIES * release * SCRATCH_SLACK
+    nodes = max(1, len(host.get("nodes_gib") or host["optimizer_state_gib_per_node"]))
+    copy = release / nodes if node_copy else 0.0
+    derived = cut + (SCRATCH_RELEASE_COPIES * release + copy) * SCRATCH_SLACK
     need = max(SCRATCH_FLOOR_GIB, derived)
+    releases = (f"({SCRATCH_RELEASE_COPIES} releases x {release:.0f} GiB + node baseline {copy:.0f} GiB)"
+                if node_copy else f"{SCRATCH_RELEASE_COPIES} releases x {release:.0f} GiB")
     return {"need_gib": round(need, 1), "release_gib": round(release, 1), "cut_stage_gib": round(cut, 1),
-            "basis": (f"max({SCRATCH_FLOOR_GIB:g}, one cut stage {cut:.0f} GiB + {SCRATCH_RELEASE_COPIES} "
-                      f"releases x {release:.0f} GiB x {SCRATCH_SLACK:g} = {derived:.0f}) GiB "
-                      f"({num_trainable} trainable experts x {moe_layers} MoE layers)")}
+            "node_copy_gib": round(copy, 1),
+            "basis": (f"max({SCRATCH_FLOOR_GIB:g}, one cut stage {cut:.0f} GiB + {releases} x {SCRATCH_SLACK:g} "
+                      f"= {derived:.0f}) GiB ({num_trainable} trainable experts x {moe_layers} MoE layers)")}
 
 
 def _launch_selection(args) -> dict[str, Any] | None:
@@ -678,7 +693,8 @@ def scratch_need_for_launch(args, spec) -> dict[str, Any] | None:
     host = host_estimate_for_launch(args, spec) if summary is not None else None
     if host is None:
         return None
-    return scratch_need(host, num_trainable=summary["num_trainable"], moe_layers=summary["moe_layers"])
+    return scratch_need(host, num_trainable=summary["num_trainable"], moe_layers=summary["moe_layers"],
+                        node_copy=node_baseline_copy(args))
 
 
 def _refusal(estimate: dict[str, Any], gpu: str | None) -> str:
@@ -734,7 +750,8 @@ def check_full_form(args, specs) -> dict[str, Any] | None:
         host = host_estimate(args, num_trainable=summary["num_trainable"], moe_layers=summary["moe_layers"],
                              num_nodes=int(getattr(specs[0], "num_nodes", 1) or 1),
                              cards_per_node=int(getattr(specs[0], "gpus_per_node", 1) or 1))
-        scratch = scratch_need(host, num_trainable=summary["num_trainable"], moe_layers=summary["moe_layers"])
+        scratch = scratch_need(host, num_trainable=summary["num_trainable"], moe_layers=summary["moe_layers"],
+                               node_copy=node_baseline_copy(args))
         estimate.update(host_need_gib_per_node=host["need_gib_per_node"], host=host,
                         scratch_need_gib=scratch["need_gib"], scratch=scratch)
         host_warnings = host["warnings"]
@@ -756,5 +773,6 @@ def check_full_form(args, specs) -> dict[str, Any] | None:
 
 
 __all__ = ["SYNCED_ANCHOR_PLACEMENT", "SYNCED_ANCHOR_PLACEMENTS", "check_expert_selection", "check_full_form",
-           "host_estimate", "host_estimate_for_launch", "memory_estimate", "release_bytes", "scratch_need",
+           "host_estimate", "host_estimate_for_launch", "memory_estimate", "node_baseline_copy", "release_bytes",
+           "scratch_need",
            "scratch_need_for_launch", "synced_full_parameter_island"]

@@ -90,9 +90,15 @@ class _TwoNodes:
                 {"rank": 2, "host": "h1", "writer": True, "node": "n1", "files": rn.local_files(other)},
                 {"rank": 3, "host": "h1", "writer": False, "node": "n1", "files": {}}]
 
-    def ray_upload(self, shares, staged, prefix, store_path):
+    def ray_upload(self, shares, staged, prefix, store_path, remove=True):
         objects = _object_store(store_path).objects
-        return [rn.upload_node_share(self.node_dir(share.node, staged), share.files, prefix, objects)
+        return [rn.upload_node_share(self.node_dir(share.node, staged), share.files, prefix, objects, remove=remove)
+                for share in shares]
+
+    def ray_settle(self, shares, staged, stamp, keep):
+        from yeto.rl.engine.release_baseline import settle
+
+        return [settle(self.node_dir(share.node, staged), None if stamp is None else stamp.to_json(), keep=keep)
                 for share in shares]
 
 
@@ -139,8 +145,8 @@ def test_a_two_node_trainer_releases_every_node_s_share(tmp_path, monkeypatch):
 def test_a_failed_node_upload_stops_the_trainer_and_keeps_latest(tmp_path, monkeypatch):
     nodes, events = _TwoNodes(tmp_path), []
 
-    def flaky(shares, staged, prefix, store_path):
-        results = nodes.ray_upload(shares, staged, prefix, store_path)
+    def flaky(shares, staged, prefix, store_path, remove=True):
+        results = nodes.ray_upload(shares, staged, prefix, store_path, remove=remove)
         if "r2-" in prefix:  # the second release: node 1 cannot reach the store
             results[1] = ConnectionError("store unreachable")
         return results
