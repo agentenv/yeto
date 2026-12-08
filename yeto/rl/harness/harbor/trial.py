@@ -113,6 +113,19 @@ def provider_import_path(provider: str, environ: Mapping[str, str] | None = None
 # server, which does not authenticate the agent.
 AGENT_API_KEY = "dummy"
 
+# Claude Code behind the records proxy's Anthropic Messages route (agent_env).
+CLAUDE_CODE_ENV: Mapping[str, str] = {
+    # x-claude-code-request-class on every call: the gateway keeps sidecar calls
+    # (compaction, auxiliary, subagent) out of the records
+    "CLAUDE_CODE_GATEWAY_HINT_HEADERS": "1",
+    # no attribution block in front of the system prompt (the gateway joins the system blocks)
+    "CLAUDE_CODE_ATTRIBUTION_HEADER": "0",
+    # no tool search, context management or structured-output fields: the gateway refuses or ignores them
+    "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
+    # the gateway streams a reply once it is complete; pings alone keep a stream up ~10 min by default
+    "CLAUDE_STREAM_IDLE_TIMEOUT_MS": "1800000",
+}
+
 # Harbor codex CLI flags: the gateway serves no reasoning summaries (it refuses
 # ``reasoning.summary`` other than none) and no hosted web search.
 CODEX_KWARGS: Mapping[str, str] = {"reasoning_summary": "none", "web_search": "disabled"}
@@ -370,17 +383,32 @@ def _compose_interpolation_env(env_kwargs: dict[str, Any], flag: str) -> None:
     env_kwargs[COMPOSE_INTERPOLATION_ENV] = slot
 
 
-def agent_env(agent: str, endpoint: str) -> dict[str, str]:
+def anthropic_base_url(endpoint: str) -> str:
+    """The Anthropic base URL of an OpenAI base URL (``<base>/v1``): an Anthropic
+    client appends ``/v1/messages`` itself."""
+    base = endpoint.rstrip("/")
+    if not base.endswith("/v1"):
+        raise HarnessConfigError(f"model endpoint {endpoint!r} does not end in /v1")
+    return base[:-len("/v1")]
+
+
+def agent_env(agent: str, endpoint: str, *, max_tokens: int | None = None) -> dict[str, str]:
     """Environment that points an installed agent at ``endpoint`` (OpenAI base URL).
 
     yeto's codex agent (:mod:`.codex_agent`) writes ``OPENAI_BASE_URL`` into the
     ``yeto`` model provider in ``$CODEX_HOME/config.toml``.  Other OpenAI-protocol agents read one of the two
     names; yeto's pi agent (:mod:`.pi_agent`) writes it into pi's ``models.json``
-    and runs pi offline (:data:`.pi_config.PI_PROCESS_ENV`).  Agents with another
-    protocol (claude-code) are not wired here yet.
+    and runs pi offline (:data:`.pi_config.PI_PROCESS_ENV`).  Harbor's claude-code
+    agent gets the records proxy's Anthropic Messages route (:func:`anthropic_base_url`),
+    :data:`CLAUDE_CODE_ENV`, and ``max_tokens`` (the signed per-turn value, which
+    Claude Code sends on every call) as ``CLAUDE_CODE_MAX_OUTPUT_TOKENS``.
     """
     if agent == "claude-code":
-        raise HarnessConfigError("claude-code needs an Anthropic endpoint; not wired on the yeto path")
+        env = {"ANTHROPIC_BASE_URL": anthropic_base_url(endpoint), "ANTHROPIC_API_KEY": AGENT_API_KEY,
+               **CLAUDE_CODE_ENV}
+        if max_tokens is not None:
+            env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(max_tokens)
+        return check_agent_env(env)
     env = {"OPENAI_BASE_URL": endpoint, "OPENAI_API_BASE": endpoint, "OPENAI_API_KEY": AGENT_API_KEY}
     if agent == "pi":
         env.update(PI_PROCESS_ENV)
@@ -433,13 +461,16 @@ def build_trial_config(task: AgentTask, endpoint: str, settings: HarborSettings)
         kwargs["max_seq_len"] = task.budget.max_seq_len
     # pi: Harbor's ``--provider`` is the model-name prefix; ``yeto`` is the
     # provider pi_config writes (and Harbor copies no host key for it).
+    # claude-code: Harbor passes the whole name as ANTHROPIC_MODEL behind a base
+    # URL, and the gateway accepts its own model name only.
     model_provider = PI_PROVIDER_ID if task.agent == "pi" else "openai"
+    model_name = task.model_name if task.agent == "claude-code" else f"{model_provider}/{task.model_name}"
     agent = AgentConfig(
         name=task.agent,
-        model_name=f"{model_provider}/{task.model_name}",
+        model_name=model_name,
         override_timeout_sec=task.budget.agent_timeout_s,
         extra_allowed_hosts=model_allowed_hosts(endpoint),
-        env=agent_env(task.agent, endpoint),
+        env=agent_env(task.agent, endpoint, max_tokens=settings.turn_max_tokens),
         kwargs=kwargs,
     )
     if task.agent == "codex":

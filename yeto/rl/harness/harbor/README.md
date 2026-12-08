@@ -134,7 +134,8 @@ Code: `boat_client.py` (official `boat-sdk`, quota guard), `boat_sandbox.py`
   `HarborSettings.from_env()`); Harbor's built-in providers keep the
   example's builder. The example's harness bindings (terminus-2 TITO
   kwargs, claude-code, opencode) do not apply on boat: only agents that
-  `agent_env` wires (OpenAI base URL: codex, oracle, nop) run there.
+  `agent_env` wires (OpenAI base URL: codex, oracle, nop; Anthropic
+  Messages: claude-code) run there.
 
 `scripts/harbor_boat_trial.py` runs Harbor trials on boat without a model
 endpoint (`oracle` scores 1, `nop` scores 0 on a solvable task).
@@ -269,3 +270,85 @@ command runs:
 
 pi's tools are `read`, `bash`, `edit`, `write` as OpenAI function tools; the
 Qwen3 templates render them as `<tool_call>` JSON.
+
+## Claude Code + records proxy (Anthropic Messages)
+
+`agent: claude-code` runs Harbor's built-in claude-code agent against the
+records proxy's Anthropic Messages route, `POST <base>/t/<tid>/<token>/v1/messages`
+(`yeto/rl/harness/gateway/proxy.py`). Claude Code posts to
+`/v1/messages?beta=true`; the route ignores the query. Claude Code is wired
+for the gateway (route, environment, sidecar calls) but is not a verified
+training harness: no Claude Code build is pinned (Harbor installs the latest;
+the hint headers below need 2.1.273 or later) and no task adaptation exists.
+
+What the yeto side sets (`trial.agent_env`, `trial.CLAUDE_CODE_ENV`):
+
+- `ANTHROPIC_BASE_URL` = the trajectory's base URL without `/v1` (Claude Code
+  appends `/v1/messages` itself) and a dummy `ANTHROPIC_API_KEY` (the token in
+  the path is the credential). The model name is the bare served name: Harbor
+  passes it as `ANTHROPIC_MODEL` and points the Opus/Sonnet/Haiku and
+  subagent aliases at it, and the gateway refuses any other `model`.
+- `CLAUDE_CODE_MAX_OUTPUT_TOKENS` = the signed per-turn `max_tokens`
+  (`HarborSettings.turn_max_tokens`): Claude Code sends `max_tokens` on every
+  call and a policy turn may not change it.
+- `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1`: every request carries
+  `x-claude-code-request-class` (`main`, `subagent`, `workflow`, `compaction`,
+  `auxiliary`). The gateway samples and answers a request marked
+  `compaction`, `auxiliary` or `subagent` (or `x-yeto-call-class: sidecar`),
+  but writes no record for it and leaves the trajectory's chain alone; it is
+  counted per class in the round event, and its `max_tokens` may be below the
+  signed value (never above). `main`, `workflow`, any other value or no header
+  is a policy turn. Every model route reads these headers the same way
+  (`yeto/rl/harness/gateway/core.py`, sidecar calls).
+- `CLAUDE_CODE_ATTRIBUTION_HEADER=0`: no attribution block in front of the
+  system prompt. The gateway joins the `system` blocks into one system
+  message, so the block would otherwise reach the model.
+- `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1`: no tool search (`defer_loading`
+  tools and `tool_reference` blocks, which the route refuses), context
+  management or structured-output fields (which it ignores).
+- `CLAUDE_STREAM_IDLE_TIMEOUT_MS=1800000`: the route writes a reply's events
+  only once the whole reply is sampled; until then a call gets a `ping` event
+  every 15 s (`proxy.PING_S`), and pings alone keep Claude Code's stream
+  watchdog quiet for about 10 minutes by default.
+
+The route:
+
+- Tools: client tools (`name`, `description`, `input_schema`) become Chat
+  functions and render exactly as the same functions on the Chat entry.
+  Anthropic-defined and server tools (a `type` other than `custom`, such as
+  `web_search_20250305` or `advisor_20260301`) are refused with the Messages
+  API's `Input tag ...` wording, so Claude Code retries without the advisor.
+- Replies: a Messages API message (`thinking`, `text` and `tool_use` blocks;
+  a thinking block's `signature` is a digest of its text). A streamed reply is
+  `message_start`, per block `content_block_start` / one
+  `content_block_delta` (`text_delta`; `thinking_delta` then
+  `signature_delta`; `input_json_delta` with the whole input) /
+  `content_block_stop`, then `message_delta` (stop reason, output tokens) and
+  `message_stop`.
+- Errors: the Anthropic error body (`{"type": "error", "error": {"type",
+  "message"}}`) with the route's status (400 bad request, 403 token, 409
+  invalid trajectory, 502 engine failure, 503 draining member). A streamed
+  call still running after 15 s has its 200 already: an error after that
+  point is an `error` event.
+- `count_tokens` and `/v1/models` are not served (Claude Code estimates the
+  context; model discovery is off unless enabled).
+
+Known limitation: a `role: "system"` entry inside `messages` is refused (400,
+`Unexpected role "system"`). Claude Code sends reminders as such entries for a
+model name it does not recognize; on that 400 it moves their text into user
+messages and retries once, and keeps the text there for the rest of the
+conversation (until it compacts). The refused request records nothing, but
+the reminders reach the model as user text, not as system text.
+
+Local smoke against a records proxy (`<base>` is the proxy's URL, with the
+`/k/<secret>` prefix when the recorder serves one):
+
+```bash
+ANTHROPIC_BASE_URL=<base>/t/<tid>/<token> ANTHROPIC_API_KEY=dummy \
+ANTHROPIC_MODEL=<served model> ANTHROPIC_DEFAULT_HAIKU_MODEL=<served model> \
+ANTHROPIC_DEFAULT_SONNET_MODEL=<served model> ANTHROPIC_DEFAULT_OPUS_MODEL=<served model> \
+CLAUDE_CODE_SUBAGENT_MODEL=<served model> CLAUDE_CODE_MAX_OUTPUT_TOKENS=<signed max_tokens> \
+CLAUDE_CODE_GATEWAY_HINT_HEADERS=1 CLAUDE_CODE_ATTRIBUTION_HEADER=0 \
+CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
+claude --print --output-format=stream-json --verbose "<task>"
+```
