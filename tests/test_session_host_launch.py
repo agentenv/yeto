@@ -42,7 +42,7 @@ def _full_spec(tmp_path, *, engines=None, **over):
 def test_the_host_runs_the_checked_spec_without_setup_and_with_its_run_prefix(tmp_path):
     spec = _full_spec(tmp_path)
     assert "__RUN_PREFIX__" in json.dumps(spec)
-    out, notes = launch.prepare(spec, environ={}, run_prefix="runs-a/", sshd_gateway_ports=lambda: "no")
+    out, notes = launch.prepare(spec, environ={}, run_prefix="runs-a/", sshd_gateway_ports=lambda user: "no")
     assert "setup" not in out["agentic"] and "__RUN_PREFIX__" not in json.dumps(out)
     assert out["store"].endswith("/runs/runs-a") and out["session_host"] == spec["session_host"]
     assert notes == [f"session host 'setup': records proxy 192.0.2.1:18080, docker "
@@ -53,10 +53,10 @@ def test_the_host_runs_the_checked_spec_without_setup_and_with_its_run_prefix(tm
 def test_an_sshd_that_forces_forwards_onto_every_interface_is_refused(tmp_path):
     spec = _full_spec(tmp_path)
     with pytest.raises(sh.SessionHostError, match="GatewayPorts yes"):
-        launch.prepare(spec, environ={}, run_prefix="r", sshd_gateway_ports=lambda: "yes")
-    _out, notes = launch.prepare(spec, environ={}, run_prefix="r", sshd_gateway_ports=lambda: None)
+        launch.prepare(spec, environ={}, run_prefix="r", sshd_gateway_ports=lambda user: "yes")
+    _out, notes = launch.prepare(spec, environ={}, run_prefix="r", sshd_gateway_ports=lambda user: None)
     assert "sshd -T could not be read" in notes[0]
-    assert launch.prepare(spec, environ={}, run_prefix="r", sshd_gateway_ports=lambda: "clientspecified")
+    assert launch.prepare(spec, environ={}, run_prefix="r", sshd_gateway_ports=lambda user: "clientspecified")
 
 
 @pytest.mark.parametrize("change, match", [
@@ -68,30 +68,45 @@ def test_the_full_spec_is_checked_on_the_host(tmp_path, change, match):
     spec = _full_spec(tmp_path)
     change(spec)
     with pytest.raises(sh.SessionHostError, match=match):
-        launch.prepare(spec, environ={}, run_prefix="r", sshd_gateway_ports=lambda: "no")
+        launch.prepare(spec, environ={}, run_prefix="r", sshd_gateway_ports=lambda user: "no")
 
 
 def test_a_reclaim_marker_or_a_missing_run_prefix_is_refused(tmp_path):
     spec = _full_spec(tmp_path)
     with pytest.raises(sh.SessionHostError, match="spot reclaim marker"):
         launch.prepare(spec, environ={"YETO_SPOT_RECLAIM_MARKER": "/tmp/m"}, run_prefix="r",
-                       sshd_gateway_ports=lambda: "no")
+                       sshd_gateway_ports=lambda user: "no")
     with pytest.raises(sh.SessionHostError, match="pass --run-prefix"):
-        launch.prepare(spec, environ={}, sshd_gateway_ports=lambda: "no")
+        launch.prepare(spec, environ={}, sshd_gateway_ports=lambda user: "no")
 
 
 def test_gateway_ports_reads_sshd_t_and_gives_up_quietly():
+    seen = []
+
     def run(argv, **kw):
+        seen.append(argv)
         return SimpleNamespace(returncode=0, stdout="port 22\ngatewayports clientspecified\n")
 
-    assert launch.gateway_ports(run=run, which=lambda name: "/usr/sbin/sshd") == "clientspecified"
+    assert launch.gateway_ports("yeto-tunnel", run=run, which=lambda name: "/usr/sbin/sshd") == "clientspecified"
+    # the tunnel user's effective settings (a Match block may set GatewayPorts for it alone), without a prompt
+    assert seen[-1] == ["sudo", "-n", "/usr/sbin/sshd", "-T", "-C", "user=yeto-tunnel,host=,addr="]
     denied = lambda argv, **kw: SimpleNamespace(returncode=1, stdout="")  # noqa: E731 - no permission
-    assert launch.gateway_ports(run=denied, which=lambda name: "/usr/sbin/sshd") is None
-    assert launch.gateway_ports(run=run, which=lambda name: None) in (None, "clientspecified")
+    assert launch.gateway_ports("yeto-tunnel", run=denied, which=lambda name: "/usr/sbin/sshd") is None
+    assert launch.gateway_ports("yeto-tunnel", run=run, which=lambda name: None) in (None, "clientspecified")
+    assert launch.gateway_ports(None, run=run, which=lambda name: "/usr/sbin/sshd") is None  # no user: no match
+
+
+def test_an_unread_sshd_leaves_the_check_to_the_hosts_listener_check(tmp_path):
+    spec = _full_spec(tmp_path)
+    users = []
+    _out, notes = launch.prepare(spec, environ={}, run_prefix="r", tunnel_user="yeto-tunnel",
+                                 sshd_gateway_ports=lambda user: users.append(user))
+    assert users == ["yeto-tunnel"]
+    assert any("ss -ltn" in note and "127.0.0.1" in note for note in notes)
 
 
 def test_main_writes_the_run_spec_or_exits_two(tmp_path, monkeypatch):
-    monkeypatch.setattr(launch, "gateway_ports", lambda: "no")
+    monkeypatch.setattr(launch, "gateway_ports", lambda user: "no")
     monkeypatch.delenv("YETO_SPOT_RECLAIM_MARKER", raising=False)
     full = tmp_path / "full.json"
     full.write_text(json.dumps(_full_spec(tmp_path)))
@@ -151,9 +166,53 @@ def test_the_script_checks_its_credentials_files(tmp_path):
     spec.write_text("{}")
     out = subprocess.run(["bash", str(SCRIPT), "--spec", str(spec), "--env-file", str(env_file)],
                          capture_output=True, text=True, timeout=60)
-    assert out.returncode == 77 and "must be mode 600" in out.stderr and "SECRET=x" not in out.stderr + out.stdout
+    assert out.returncode == 77 and "group or other" in out.stderr and "SECRET=x" not in out.stderr + out.stdout
     out = subprocess.run(["bash", str(SCRIPT), "--bogus"], capture_output=True, text=True, timeout=60)
     assert out.returncode == 64
     out = subprocess.run(["bash", str(SCRIPT), "--spec", str(tmp_path / "missing.json")], capture_output=True,
                          text=True, timeout=60)
     assert out.returncode == 66
+
+
+def test_the_script_takes_any_owner_only_mode_and_refuses_group_or_other_bits(tmp_path):
+    spec = tmp_path / "spec.json"
+    spec.write_text("{}")
+    env_file = tmp_path / "host.env"
+    env_file.write_text("SECRET=x\n")
+    for mode, code in ((0o640, 77), (0o604, 77), (0o400, None), (0o600, None)):
+        env_file.chmod(mode)
+        out = subprocess.run(["bash", str(SCRIPT), "--spec", str(spec), "--env-file", str(env_file),
+                              "--python", "/nonexistent/python"], capture_output=True, text=True, timeout=60)
+        if code is not None:
+            assert out.returncode == code and "group or other" in out.stderr, (oct(mode), out)
+        else:
+            assert out.returncode != 77, (oct(mode), out)
+        assert "SECRET=x" not in out.stderr + out.stdout
+
+
+@pytest.mark.parametrize("option", ["--spec", "--run-prefix", "--env-file", "--tunnel-user", "--python"])
+def test_an_option_without_its_value_exits_64(tmp_path, option):
+    out = subprocess.run(["bash", str(SCRIPT), option], capture_output=True, text=True, timeout=60)
+    assert out.returncode == 64 and "needs a value" in out.stderr, out
+
+
+def test_the_env_files_are_parsed_not_sourced(tmp_path):
+    marker = tmp_path / "pwned"
+    env_file = tmp_path / "host.env"
+    env_file.write_text(f"# a comment\nexport PLAIN=one\nQUOTED=\"two words\"\nSINGLE='3 $HOME'\n"
+                        f"EVIL=$(touch {marker})\n`touch {marker}`\nnot a line\n")
+    env_file.chmod(0o600)
+    probe = tmp_path / "python"
+    dump = tmp_path / "env.json"
+    probe.write_text("#!/usr/bin/env bash\n"
+                     f'"{sys.executable}" -c "import json, os; json.dump({{k: os.environ.get(k) for k in '
+                     f"('PLAIN', 'QUOTED', 'SINGLE', 'EVIL')}}, open('{dump}', 'w'))\"\nexit 69\n")
+    probe.chmod(0o755)
+    spec = tmp_path / "spec.json"
+    spec.write_text("{}")
+    out = subprocess.run(["bash", str(SCRIPT), "--spec", str(spec), "--env-file", str(env_file), "--python",
+                          str(probe)], capture_output=True, text=True, timeout=60)
+    assert out.returncode == 69, out
+    assert not marker.exists()  # nothing of the file ran
+    assert json.loads(dump.read_text()) == {"PLAIN": "one", "QUOTED": "two words", "SINGLE": "3 $HOME",
+                                            "EVIL": f"$(touch {marker})"}

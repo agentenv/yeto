@@ -19,28 +19,36 @@ is this one:
 * the session host polls the records (:class:`EngineRegistry`): a live record of an
   engine it does not have is built (``build(record)``: the ``vllm-agent`` adapter of
   :func:`~.session_host.agent_engine_spec` for ``record.entry``) and admitted with
-  ``pool.add`` (which attaches it to the release the pool serves); a record that says
-  ``left``, that is gone, or whose ``beat`` has not moved for ``stale_s`` (by the host's
-  own clock: no clock skew between machines counts) takes its engine out with
-  ``pool.mark_down`` (an engine marked down comes back only through a new ``pool.add``:
-  a beat that moves again, or a new incarnation). A record first seen is fresh when its
-  ``heartbeat_at`` is within ``stale_s`` of the host's wall clock, else it waits for its
-  next beat.
+  ``pool.add`` (which attaches it to the release the pool serves); a record whose
+  ``beat`` has not moved for ``stale_s`` (by the host's own clock: no clock skew between
+  machines counts) takes its engine out with ``pool.mark_down`` (it comes back only
+  through a new ``pool.add``: a beat that moves again, or a new incarnation); a record
+  that says ``left`` or that is gone is final: ``pool.remove``. A record first seen is
+  fresh when its ``heartbeat_at`` is within ``stale_s`` of the host's wall clock, else it
+  waits for its next beat. A left record is not read again; a record nobody uses (left,
+  or not moving) is deleted ``expire_s`` after it stopped moving.
 
 A record is refused (an event, never admitted) unless both endpoints are
-``http://127.0.0.1:<port>`` and, with the host's ``engines.pool`` port ranges, the
-vLLM port lies in ``vllm_ports`` and the agent port is the agent port of the same
-shard: the host sends the agents' shared secret to these endpoints, and the vLLM
-dev-mode routes have no authentication, so nothing in the store may point the host
-elsewhere.
+``http://127.0.0.1:<port>`` (no path, query or fragment), the two ports are the same
+slot of the host's ``engines.pool`` ranges (``vllm_ports[0] + k`` and
+``agent_ports[0] + k``), no other engine id holds that slot (the later claim is
+refused), and its ``heartbeat_s`` is at most a third of the host's ``stale_s``: the host
+sends the agents' shared secret to these endpoints, and the vLLM dev-mode routes have
+no authentication, so nothing in the store may point the host elsewhere. Each poll
+also lists the host's TCP listeners (``ss -Hltn``): an engine whose port listens on
+anything but ``127.0.0.1`` (an sshd that forces reverse forwards onto every interface)
+is taken out and not admitted until that is gone (an event per address).
 
 Engines are admitted on their own threads (an attach may wait for a release download);
-one admission per engine at a time, a failed one is tried again after ``retry_s``.
+one admission per engine at a time, a failed one is tried again after ``retry_s``. An
+engine id whose admission is in flight is never taken out by that poll: the add then
+decides which incarnation the pool has.
 """
 
 from __future__ import annotations
 
 import re
+import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -55,6 +63,8 @@ DEFAULT_HEARTBEAT_S = 30.0
 DEFAULT_POLL_S = 15.0
 DEFAULT_STALE_S = 180.0  # six missed beats: a node that is gone, not a slow store write
 DEFAULT_RETRY_S = 30.0
+DEFAULT_EXPIRE_S = 3600.0
+MAX_HEARTBEAT_S = DEFAULT_STALE_S / 3  # a beat at least three times within the host's stale_s
 STOP_JOIN_S = 10.0
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}")
 _INCARNATION = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -68,6 +78,9 @@ HOST_ADD_FAILED_EVENT = "rl_session_host_engine_add_failed"
 HOST_DOWN_EVENT = "rl_session_host_engine_down"
 HOST_REFUSED_EVENT = "rl_session_host_engine_record_refused"
 HOST_READ_FAILED_EVENT = "rl_session_host_engine_records_unread"
+HOST_EXPIRED_EVENT = "rl_session_host_engine_record_expired"
+HOST_PORT_EXPOSED_EVENT = "rl_session_host_engine_port_exposed"
+HOST_LISTEN_UNREAD_EVENT = "rl_session_host_listeners_unread"
 
 
 class RegistrationError(ValueError):
@@ -87,7 +100,7 @@ def loopback_url(value: Any, what: str) -> tuple[str, int]:
     except ValueError:
         url, port = None, None
     if url is None or url.scheme != "http" or url.hostname != LOOPBACK or port is None or url.path \
-            or url.query or url.username or url.password:
+            or url.query or url.fragment or "?" in text or "#" in text or url.username or url.password:
         raise RegistrationError(f"{what} must be http://{LOOPBACK}:<port> (the host end of the engine node's "
                                 f"reverse tunnel), got {value!r}")
     return text, int(port)
@@ -105,6 +118,7 @@ class EngineRecord:
     joined_at: float
     heartbeat_at: float
     beat: int
+    heartbeat_s: float = DEFAULT_HEARTBEAT_S
     left_at: float | None = None
     leave_reason: str | None = None
 
@@ -123,8 +137,15 @@ class EngineRecord:
     def as_dict(self) -> dict[str, Any]:
         return {"engine_id": self.engine_id, "incarnation": self.incarnation, "vllm": self.vllm,
                 "agent": self.agent, "state": self.state, "joined_at": self.joined_at,
-                "heartbeat_at": self.heartbeat_at, "beat": self.beat, "left_at": self.left_at,
-                "leave_reason": self.leave_reason}
+                "heartbeat_at": self.heartbeat_at, "beat": self.beat, "heartbeat_s": self.heartbeat_s,
+                "left_at": self.left_at, "leave_reason": self.leave_reason}
+
+    def ports(self) -> tuple[int, int]:
+        return int(urlsplit(self.vllm).port or 0), int(urlsplit(self.agent).port or 0)
+
+    def slot(self, ports: Any) -> int:
+        """The slot ``k`` of the host's ``engines.pool`` ranges this record's ports are."""
+        return self.ports()[0] - ports.vllm_ports[0]
 
     @classmethod
     def parse(cls, doc: Any, *, ports: Any = None) -> EngineRecord:
@@ -144,24 +165,31 @@ class EngineRecord:
             raise RegistrationError(f"vllm and agent are the same port {vllm_port}")
         if ports is not None:
             lo, hi = ports.vllm_ports
+            alo, ahi = ports.agent_ports
             if not lo <= vllm_port <= hi:
                 raise RegistrationError(f"vllm port {vllm_port} is outside session_host.engines.pool.vllm_ports "
                                         f"{lo}-{hi}")
-            want = ports.agent_ports[0] + (vllm_port - lo)
-            if agent_port != want:
-                raise RegistrationError(f"agent port {agent_port} is not the agent port of vllm port {vllm_port} "
-                                        f"(session_host.engines.pool: {want})")
+            if not alo <= agent_port <= ahi:
+                raise RegistrationError(f"agent port {agent_port} is outside session_host.engines.pool.agent_ports "
+                                        f"{alo}-{ahi}")
+            if agent_port - alo != vllm_port - lo:
+                raise RegistrationError(f"agent port {agent_port} is not the agent port of the same slot as vllm port "
+                                        f"{vllm_port} (session_host.engines.pool slot {vllm_port - lo}: agent port "
+                                        f"{alo + vllm_port - lo})")
         state = doc.get("state")
         if state not in (UP, LEFT):
             raise RegistrationError(f"state must be {UP!r} or {LEFT!r}, got {state!r}")
         try:
             joined_at, heartbeat_at, beat = float(doc["joined_at"]), float(doc["heartbeat_at"]), int(doc["beat"])
+            heartbeat_s = float(doc["heartbeat_s"])
         except (KeyError, TypeError, ValueError):
-            raise RegistrationError("joined_at, heartbeat_at and beat are required numbers") from None
+            raise RegistrationError("joined_at, heartbeat_at, beat and heartbeat_s are required numbers") from None
+        if not heartbeat_s > 0:
+            raise RegistrationError(f"heartbeat_s must be > 0, got {heartbeat_s!r}")
         left_at = doc.get("left_at")
         reason = doc.get("leave_reason")
         return cls(engine_id=engine_id, incarnation=incarnation, vllm=vllm, agent=agent, state=state,
-                   joined_at=joined_at, heartbeat_at=heartbeat_at, beat=beat,
+                   joined_at=joined_at, heartbeat_at=heartbeat_at, beat=beat, heartbeat_s=heartbeat_s,
                    left_at=None if left_at is None else float(left_at),
                    leave_reason=None if reason is None else str(reason)[:300])
 
@@ -174,19 +202,52 @@ def write_record(store: Any, record: EngineRecord) -> None:
     _put_record(store, record.key, record.as_dict())
 
 
-def read_records(store: Any) -> list[tuple[str, Any]]:
-    """``(key, document or the error)`` of every engine record in ``store``."""
+def read_records(store: Any, *, known: Mapping[str, Any] | None = None) -> list[tuple[str, Any]]:
+    """``(key, document or the error)`` of every engine record in ``store``; a key in
+    ``known`` is listed, not read (its value is returned as it is)."""
     import json  # noqa: PLC0415
 
     from .sampler_resume import _list_records, _read_record  # noqa: PLC0415
 
     out: list[tuple[str, Any]] = []
     for key in _list_records(store, ENGINE_MEMBERS_DIR):
+        if known is not None and key in known:
+            out.append((key, known[key]))
+            continue
         try:
             out.append((key, _read_record(store, key)))
         except (ValueError, json.JSONDecodeError) as error:
             out.append((key, error))
     return out
+
+
+def delete_record(store: Any, key: str) -> None:
+    from .sampler_resume import _delete_record  # noqa: PLC0415
+
+    _delete_record(store, key)
+    if getattr(store, "objects", None) is None and callable(getattr(store, "commit", None)):
+        store.commit()
+
+
+def local_listeners(*, run: Callable[..., Any] = subprocess.run) -> list[tuple[str, int]] | None:
+    """``(address, port)`` of every TCP listener of this machine (``ss -Hltn``); None
+    when ``ss`` cannot be run here."""
+    try:
+        out = run(["ss", "-Hltn"], capture_output=True, text=True, timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if getattr(out, "returncode", 1) != 0:
+        return None
+    found: list[tuple[str, int]] = []
+    for line in (out.stdout or "").splitlines():
+        fields = line.split()
+        if len(fields) < 4:
+            continue
+        address, _, port = fields[3].rpartition(":")
+        if not port.isdigit():
+            continue
+        found.append((address.strip("[]").partition("%")[0], int(port)))
+    return found
 
 
 # -- the agent's side --------------------------------------------------------------------
@@ -220,23 +281,35 @@ def register_settings(section: Any) -> RegisterSettings | None:
     beat = section.get("heartbeat_s", DEFAULT_HEARTBEAT_S)
     if isinstance(beat, bool) or not isinstance(beat, (int, float)) or beat <= 0:
         raise RegistrationError(f"engine_agent.register.heartbeat_s must be > 0, got {beat!r}")
+    if beat > MAX_HEARTBEAT_S:
+        raise RegistrationError(f"engine_agent.register.heartbeat_s {beat:g} is more than a third of the session "
+                                f"host's stale_s {DEFAULT_STALE_S:g}: the host would take a live engine out between "
+                                f"two beats (at most {MAX_HEARTBEAT_S:g})")
     return RegisterSettings(vllm=vllm, agent=agent, heartbeat_s=float(beat))
 
 
 class EngineRegistration:
     """One agent incarnation's record (module doc). Every write is best effort: a
     failure is an event (:data:`AGENT_REGISTER_FAILED_EVENT`) and the next beat writes
-    the whole record again; registration never stops the agent."""
+    the whole record again; registration never stops the agent. The record is built
+    under ``_lock`` and written outside it; ``_write_lock`` keeps the writes in order
+    (a beat never lands after the leave)."""
 
     def __init__(self, store: Any, settings: RegisterSettings, *, engine_id: str, incarnation: str,
                  emit: Callable[..., None], wall: Callable[[], float] = time.time) -> None:
         self.store, self.settings, self.emit, self.wall = store, settings, emit, wall
         self.engine_id, self.incarnation = str(engine_id), str(incarnation)
         self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._record: EngineRecord | None = None
         self._failures = 0
+
+    @property
+    def record(self) -> EngineRecord | None:
+        with self._lock:
+            return self._record
 
     def _write(self, record: EngineRecord) -> bool:
         try:
@@ -253,27 +326,31 @@ class EngineRegistration:
     def join(self, *, beat_thread: bool = True) -> bool:
         """Write the record ``up`` and start the beat (``beat_thread`` False: call
         :meth:`beat` yourself)."""
-        now = self.wall()
-        with self._lock:
-            self._record = EngineRecord(engine_id=self.engine_id, incarnation=self.incarnation,
-                                        vllm=self.settings.vllm, agent=self.settings.agent, state=UP,
-                                        joined_at=now, heartbeat_at=now, beat=0)
-            ok = self._write(self._record)
+        with self._write_lock:
+            now = self.wall()
+            with self._lock:
+                record = self._record = EngineRecord(
+                    engine_id=self.engine_id, incarnation=self.incarnation, vllm=self.settings.vllm,
+                    agent=self.settings.agent, state=UP, joined_at=now, heartbeat_at=now, beat=0,
+                    heartbeat_s=self.settings.heartbeat_s)
+            ok = self._write(record)
         if ok:
             self.emit(AGENT_REGISTERED_EVENT, engine_id=self.engine_id, incarnation=self.incarnation,
-                      vllm=self.settings.vllm, agent=self.settings.agent, key=self._record.key)
+                      vllm=self.settings.vllm, agent=self.settings.agent, key=record.key)
         if beat_thread and self._thread is None:
             self._thread = threading.Thread(target=self._loop, name="engine-registration", daemon=True)
             self._thread.start()
         return ok
 
     def beat(self) -> bool:
-        with self._lock:
-            if self._record is None or self._record.state != UP:
-                return False
-            prev = self._record
-            self._record = EngineRecord(**{**prev.as_dict(), "heartbeat_at": self.wall(), "beat": prev.beat + 1})
-            return self._write(self._record)
+        with self._write_lock:
+            with self._lock:
+                if self._record is None or self._record.state != UP:
+                    return False
+                prev = self._record
+                record = self._record = EngineRecord(**{**prev.as_dict(), "heartbeat_at": self.wall(),
+                                                        "beat": prev.beat + 1})
+            return self._write(record)
 
     def leave(self, reason: str) -> bool:
         """Stop the beat and write the record ``left`` (once; False when it never joined)."""
@@ -281,14 +358,15 @@ class EngineRegistration:
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(STOP_JOIN_S)
-        with self._lock:
-            if self._record is None or self._record.state != UP:
-                return False
-            now = self.wall()
-            self._record = EngineRecord(**{**self._record.as_dict(), "state": LEFT, "heartbeat_at": now,
-                                           "beat": self._record.beat + 1, "left_at": now,
-                                           "leave_reason": str(reason)[:300]})
-            ok = self._write(self._record)
+        with self._write_lock:
+            with self._lock:
+                if self._record is None or self._record.state != UP:
+                    return False
+                now = self.wall()
+                record = self._record = EngineRecord(**{**self._record.as_dict(), "state": LEFT, "heartbeat_at": now,
+                                                        "beat": self._record.beat + 1, "left_at": now,
+                                                        "leave_reason": str(reason)[:300]})
+            ok = self._write(record)
         self.emit(AGENT_DEREGISTERED_EVENT, engine_id=self.engine_id, incarnation=self.incarnation,
                   reason=str(reason)[:300], written=ok)
         return ok
@@ -326,32 +404,46 @@ class EngineRegistry:
 
     ``build(record) -> engine``: the pool member of a record (an engine that is not
     started: ``pool.add`` attaches it). ``ports``: the host's ``engines.pool``
-    (:class:`~.session_host.EnginePorts`; None: no range check, tests). ``clock``:
-    the host's monotonic clock (staleness); ``wall``: its wall clock (the freshness
-    of a record first seen). ``threaded=False`` admits on the polling thread (tests).
+    (:class:`~.session_host.EnginePorts`; required: every record is checked against
+    it). ``clock``: the host's monotonic clock (staleness, expiry); ``wall``: its wall
+    clock (the freshness of a record first seen). ``listeners() -> [(address, port)]
+    | None``: this machine's TCP listeners (:func:`local_listeners`; None from it: not
+    readable here, an event; ``listeners=None``: no check). ``threaded=False`` admits
+    on the polling thread (tests).
 
     Use: :meth:`first_engines` (a pool needs one engine to be built) or
     :meth:`attach` an existing pool, then :meth:`start` (a background poll every
     ``poll_s``) or :meth:`poll` yourself; :meth:`stop` at the end."""
 
-    def __init__(self, store: Any, build: Callable[[EngineRecord], Any], *, ports: Any = None,
+    def __init__(self, store: Any, build: Callable[[EngineRecord], Any], *, ports: Any,
                  emit: Callable[..., None] | None = None, poll_s: float = DEFAULT_POLL_S,
                  stale_s: float = DEFAULT_STALE_S, retry_s: float = DEFAULT_RETRY_S,
+                 expire_s: float = DEFAULT_EXPIRE_S,
+                 listeners: Callable[[], list[tuple[str, int]] | None] | None = local_listeners,
                  clock: Callable[[], float] = time.monotonic, wall: Callable[[], float] = time.time,
                  threaded: bool = True) -> None:
-        if float(poll_s) <= 0 or float(stale_s) <= 0 or float(retry_s) < 0:
-            raise ValueError("engine registry: poll_s > 0, stale_s > 0 and retry_s >= 0")
+        if ports is None:
+            raise ValueError("engine registry: ports (the host's session_host.engines.pool) are required")
+        if float(poll_s) <= 0 or float(stale_s) <= 0 or float(retry_s) < 0 or float(expire_s) < float(stale_s):
+            raise ValueError("engine registry: poll_s > 0, stale_s > 0, retry_s >= 0 and expire_s >= stale_s")
         self.store, self.build, self.ports = store, build, ports
         self.emit = emit or (lambda event, **fields: None)
         self.poll_s, self.stale_s, self.retry_s = float(poll_s), float(stale_s), float(retry_s)
+        self.expire_s = float(expire_s)
+        self.listeners = listeners
         self.clock, self.wall, self.threaded = clock, wall, threaded
         self.pool: Any = None
         self._lock = threading.Lock()
-        self._seen: dict[str, _Seen] = {}  # record key -> its beat
+        self._seen: dict[str, _Seen] = {}  # record key -> its beat (only keys still listed)
+        self._left: dict[str, EngineRecord] = {}  # record key -> its left record: final, not read again
+        self._left_at: dict[str, float] = {}  # record key -> host clock when it was first seen left
         self._admitted: dict[str, str] = {}  # engine id -> the incarnation the pool has
         self._adding: set[str] = set()
-        self._retry_at: dict[str, float] = {}
-        self._refused: set[tuple[str, str]] = set()  # (key, reason) already reported
+        self._retry_at: dict[str, float] = {}  # engine id -> host clock (only ids with a record)
+        self._refused: dict[str, str] = {}  # record key -> why it does not parse (only keys still listed)
+        self._claims: dict[str, str] = {}  # record key -> why its port slot is refused (only keys still listed)
+        self._exposed: set[tuple[str, int]] = set()  # (address, port) reported, while it lasts
+        self._listen_unread = False
         self._read_failures = 0
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -372,7 +464,8 @@ class EngineRegistry:
         deadline = self.clock() + float(wait_s)
         pause = sleep or (lambda s: self._stop.wait(s))
         while True:
-            live = self._live(self._read())
+            records = self._read()
+            live = self._admissible(self._live(records), self._exposed_ports())
             out: list[tuple[str, Any]] = []
             for record in live.values():
                 try:
@@ -411,9 +504,15 @@ class EngineRegistry:
                 self.emit(HOST_READ_FAILED_EVENT, error=f"{type(error).__name__}: {error}"[:300])
             self._stop.wait(self.poll_s)
 
+    def _refuse(self, key: str, reason: str, memory: dict[str, str] | None = None) -> None:
+        memory = self._refused if memory is None else memory
+        if memory.get(key) != reason:
+            memory[key] = reason
+            self.emit(HOST_REFUSED_EVENT, key=key, reason=reason[:300])
+
     def _read(self) -> list[EngineRecord] | None:
         try:
-            raw = read_records(self.store)
+            raw = read_records(self.store, known=self._left)
         except Exception as error:  # noqa: BLE001 - nothing known this time: nothing changes
             self._read_failures += 1
             if self._read_failures == 1 or self._read_failures % 10 == 0:
@@ -421,8 +520,15 @@ class EngineRegistry:
                           error=f"{type(error).__name__}: {error}"[:300])
             return None
         self._read_failures = 0
+        listed = {key for key, _ in raw}
+        for memory in (self._refused, self._claims, self._left, self._left_at):  # bounded: only keys still listed
+            for key in set(memory) - listed:
+                del memory[key]
         out: list[EngineRecord] = []
         for key, doc in raw:
+            if isinstance(doc, EngineRecord):  # a left record: final
+                out.append(doc)
+                continue
             try:
                 if isinstance(doc, BaseException):
                     raise RegistrationError(f"not JSON: {doc}")
@@ -431,12 +537,22 @@ class EngineRegistry:
                 record = EngineRecord.parse(doc, ports=self.ports)
                 if record.key != key:
                     raise RegistrationError(f"stored under {key}, names {record.key}")
+                if record.heartbeat_s * 3 > self.stale_s:
+                    raise RegistrationError(f"heartbeat_s {record.heartbeat_s:g} is more than a third of this "
+                                            f"host's stale_s {self.stale_s:g}: a live engine would go stale between "
+                                            "two beats")
             except RegistrationError as error:
-                if (key, str(error)) not in self._refused:
-                    self._refused.add((key, str(error)))
-                    self.emit(HOST_REFUSED_EVENT, key=key, reason=str(error)[:300])
+                self._refuse(key, str(error))
                 continue
+            self._refused.pop(key, None)
+            if record.state == LEFT:
+                self._left[key] = record
+                self._left_at.setdefault(key, self.clock())
             out.append(record)
+        with self._lock:
+            ids = {r.engine_id for r in out} | self._adding
+            for engine_id in set(self._retry_at) - ids:
+                del self._retry_at[engine_id]
         return out
 
     def _observe(self, records: Iterable[EngineRecord]) -> None:
@@ -471,6 +587,50 @@ class EngineRegistry:
                 live[record.engine_id] = record
         return live
 
+    def _exposed_ports(self) -> dict[int, str]:
+        """``{port: address}`` of this machine's listeners on an engine port range that
+        are not ``127.0.0.1`` (an event per address while it lasts)."""
+        if self.listeners is None:
+            return {}
+        found = self.listeners()
+        if found is None:
+            if not self._listen_unread:
+                self._listen_unread = True
+                self.emit(HOST_LISTEN_UNREAD_EVENT, why="ss -Hltn could not be run here: the engine ports are not "
+                                                        "checked for a listener off 127.0.0.1")
+            return {}
+        self._listen_unread = False
+        (vlo, vhi), (alo, ahi) = self.ports.vllm_ports, self.ports.agent_ports
+        exposed = {(address, port) for address, port in found
+                   if (vlo <= port <= vhi or alo <= port <= ahi) and address != LOOPBACK}
+        for address, port in sorted(exposed - self._exposed):
+            self.emit(HOST_PORT_EXPOSED_EVENT, address=address, port=port,
+                      why="an engine port listens off 127.0.0.1 (sshd GatewayPorts forces the reverse forwards "
+                          "onto every interface?): its engine is taken out and not admitted")
+        self._exposed = exposed
+        return {port: address for address, port in exposed}
+
+    def _admissible(self, live: dict[str, EngineRecord], exposed: dict[int, str],
+                    holders: dict[int, str] | None = None) -> dict[str, EngineRecord]:
+        """The live records that may be admitted: none on an exposed port, one engine
+        id per slot (an id holding it already, else the earliest record; the others
+        are refused)."""
+        holders = dict(holders or {})
+        out: dict[str, EngineRecord] = {}
+        for record in sorted(live.values(), key=lambda r: (r.joined_at, r.incarnation)):
+            if any(port in exposed for port in record.ports()):
+                continue
+            slot = record.slot(self.ports)
+            holder = holders.get(slot)
+            if holder is not None and holder != record.engine_id:
+                self._refuse(record.key, f"port slot {slot} ({record.vllm} / {record.agent}) is held by engine "
+                                         f"{holder}: one engine id per slot, the later claim is refused", self._claims)
+                continue
+            self._claims.pop(record.key, None)
+            holders[slot] = record.engine_id
+            out[record.engine_id] = record
+        return out
+
     def poll(self) -> dict[str, str]:
         """One look at the records: ``{engine_id: action}`` (``add`` / ``down:<why>``)."""
         if self.pool is None:
@@ -479,27 +639,38 @@ class EngineRegistry:
         if records is None:
             return {}
         live = self._live(records)
+        exposed = self._exposed_ports()
         by_key = {r.key: r for r in records}
         actions: dict[str, str] = {}
         with self._lock:
             admitted = dict(self._admitted)
+            adding = set(self._adding)
+        holders: dict[int, str] = {}
         for engine_id, incarnation in admitted.items():
             record = by_key.get(record_key(engine_id, incarnation))
             newer = live.get(engine_id)
+            if engine_id in adding:
+                continue  # an admission in flight decides (class doc)
             if newer is not None and newer.incarnation != incarnation:
+                holders[newer.slot(self.ports)] = engine_id
                 continue  # a new incarnation replaces it below (pool.add under the same id)
+            final = False
             if record is None:
-                why, reason = "gone", "its registration record is gone"
+                why, reason, final = "gone", "its registration record is gone", True
             elif record.state == LEFT:
-                why, reason = "left", f"its agent left: {record.leave_reason or 'no reason given'}"
+                why, reason, final = "left", f"its agent left: {record.leave_reason or 'no reason given'}", True
+            elif any(port in exposed for port in record.ports()):
+                port = next(port for port in record.ports() if port in exposed)
+                why, reason, final = "exposed", f"its port {port} listens on {exposed[port]}, not {LOOPBACK}", True
             elif not self._fresh(record):
                 why, reason = "stale", f"its registration has not moved for more than {self.stale_s:g} s"
             else:
+                holders[record.slot(self.ports)] = engine_id
                 continue
-            self._take_out(engine_id, incarnation, why, reason)
+            self._take_out(engine_id, incarnation, why, reason, final=final)
             actions[engine_id] = f"down:{why}"
         now = self.clock()
-        for engine_id, record in live.items():
+        for engine_id, record in self._admissible(live, exposed, holders).items():
             with self._lock:
                 if self._admitted.get(engine_id) == record.incarnation or engine_id in self._adding \
                         or now < self._retry_at.get(engine_id, float("-inf")):
@@ -511,18 +682,47 @@ class EngineRegistry:
                                  daemon=True).start()
             else:
                 self._add(record)
+        self._expire(records, admitted)
         return actions
 
-    def _take_out(self, engine_id: str, incarnation: str, why: str, reason: str) -> None:
+    def _expire(self, records: list[EngineRecord], admitted: Mapping[str, str]) -> None:
+        """Delete the records nobody uses ``expire_s`` after they stopped moving (left, or
+        no beat); an admitted one stays."""
+        now = self.clock()
+        for record in records:
+            if admitted.get(record.engine_id) == record.incarnation and record.state != LEFT:
+                continue
+            seen = self._seen.get(record.key)
+            since = self._left_at.get(record.key) if record.state == LEFT else (None if seen is None else seen.changed)
+            if since is None or now - since < self.expire_s:
+                continue
+            try:
+                delete_record(self.store, record.key)
+            except Exception as error:  # noqa: BLE001 - tried again at the next poll
+                self.emit(HOST_READ_FAILED_EVENT, error=f"delete {record.key}: {type(error).__name__}: {error}"[:300])
+                continue
+            for memory in (self._seen, self._left, self._left_at, self._refused, self._claims):
+                memory.pop(record.key, None)
+            self.emit(HOST_EXPIRED_EVENT, key=record.key, engine_id=record.engine_id, state=record.state,
+                      idle_s=round(now - since))
+
+    def _take_out(self, engine_id: str, incarnation: str, why: str, reason: str, *, final: bool) -> None:
+        """``pool.remove`` (``final``: the record left, is gone, or its port is exposed)
+        or ``pool.mark_down`` (a stale beat), only while the pool has this incarnation
+        and no admission of the id is in flight."""
         with self._lock:
-            if self._admitted.get(engine_id) != incarnation:
+            if self._admitted.get(engine_id) != incarnation or engine_id in self._adding:
                 return
             del self._admitted[engine_id]
         try:
-            self.pool.mark_down(engine_id, f"engine registry: {reason}")
+            if final:
+                self.pool.remove(engine_id)
+            else:
+                self.pool.mark_down(engine_id, f"engine registry: {reason}")
         except Exception as error:  # noqa: BLE001 - an id the pool no longer has
-            reason = f"{reason} (mark_down: {type(error).__name__}: {error})"
-        self.emit(HOST_DOWN_EVENT, engine_id=engine_id, incarnation=incarnation, why=why, reason=reason[:300])
+            reason = f"{reason} ({'remove' if final else 'mark_down'}: {type(error).__name__}: {error})"
+        self.emit(HOST_DOWN_EVENT, engine_id=engine_id, incarnation=incarnation, why=why, reason=reason[:300],
+                  removed=final)
 
     def _add(self, record: EngineRecord) -> None:
         engine_id = record.engine_id

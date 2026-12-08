@@ -116,17 +116,21 @@ def _local_holder(port: int, run: Callable[..., Any]) -> str:
 
 
 def forward_port_holders(ssh_argv: Sequence[str], *, run: Callable[..., Any] = subprocess.run,
-                         can_bind: Callable[[str | None, int], bool] | None = None) -> list[dict[str, Any]]:
+                         can_bind: Callable[[str | None, int], bool] | None = None,
+                         remote: bool = True) -> list[dict[str, Any]]:
     """The forwarded ports of ``ssh_argv`` that are held already, each ``{"side", "port",
     "holder"}``: a ``-L`` port this host cannot bind (holder from ``lsof`` / ``ss``), a
     ``-R`` port the far side lists as listening (``ss`` there, through the same ssh
     options; an sshd session of an earlier forward that was killed holds it). A probe
-    that cannot run says nothing (the forward's own ExitOnForwardFailure still refuses)."""
+    that cannot run says nothing (the forward's own ExitOnForwardFailure still refuses).
+    ``remote`` False: no ``-R`` probe (a key that runs no command on the far side)."""
     held: list[dict[str, Any]] = []
     for side, bind, port in forward_specs(ssh_argv):
         if side == "local":
             if not (can_bind or _can_bind)(bind, port):
                 held.append({"side": side, "port": port, "holder": _local_holder(port, run)})
+            continue
+        if not remote:
             continue
         command = (f"ss -Hltnp 'sport = :{port}' 2>/dev/null || netstat -ltnp 2>/dev/null | "
                    f"grep -E '[:.]{port}[[:space:]]'")
@@ -261,6 +265,9 @@ def main(argv: list[str] | None = None) -> int:
     t.add_argument("--settle-s", type=float, default=5.0)
     t.add_argument("--retry-s", type=float, default=2.0)
     t.add_argument("--max-backoff-s", type=float, default=60.0)
+    t.add_argument("--remote-port-probe", choices=("ssh", "off"), default="ssh",
+                   help="probe the -R ports on the far side with ss over ssh (default), or not (off: a key "
+                        "restricted to forwards runs no command there; ExitOnForwardFailure still refuses)")
     t.add_argument("ssh", nargs=argparse.REMAINDER)
     args = p.parse_args(argv)
     argv_ssh = args.ssh[1:] if args.ssh[:1] == ["--"] else args.ssh
@@ -268,8 +275,10 @@ def main(argv: list[str] | None = None) -> int:
         p.error("tunnel needs the ssh command after --")
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(signum, _terminate)
+    holders = forward_port_holders if args.remote_port_probe == "ssh" else (
+        lambda argv: forward_port_holders(argv, remote=False))
     return tunnel_loop(argv_ssh, args.events, settle_s=args.settle_s, retry_s=args.retry_s,
-                       max_backoff_s=args.max_backoff_s)
+                       max_backoff_s=args.max_backoff_s, holders=holders)
 
 
 if __name__ == "__main__":

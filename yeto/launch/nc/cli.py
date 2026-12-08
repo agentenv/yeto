@@ -1287,10 +1287,6 @@ def pool_shard_limit(cfg: dict[str, Any]) -> int | None:
     (``agentic.setup.tunnel.listen`` ``<ip>:<lo>-<hi>``: one port per shard index), the
     smaller one; None when neither bounds it. An order past it is refused before it is placed."""
     limits = [int(cfg["shard_limit"])] if cfg.get("shard_limit") is not None else []
-    if cfg.get("role") == "engine":  # an engine pool: one port pair of session_host.engines.pool per index
-        from .engine_role import shard_limit  # noqa: PLC0415
-
-        limits += [n for n in (shard_limit(cfg),) if n is not None]
     try:
         spec = json.loads(Path(os.path.expanduser(str(cfg["spec"]))).read_text()) if cfg.get("spec") else {}
         listen = str((((spec.get("agentic") or {}).get("setup") or {}).get("tunnel") or {}).get("listen") or "")

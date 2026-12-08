@@ -226,6 +226,8 @@ class PoolOps(Protocol):
     # pool_ended(why) -> the pool is stopped (nothing is started or replaced any more):
     # free what outlives its members (a Modal pool's deployed app); called after the
     # stop's drains, again by drain_all until it succeeds; it must be idempotent
+    # run_ended() -> None, or why the run this pool serves is over (an engine pool:
+    # yeto.launch.nc.engine_role.RunEndWatch); read every tick, the pool then stops
 
 
 @dataclass
@@ -2083,6 +2085,16 @@ class IslandPool(PoolMoves):
         if balance is not None and balance < self.config.stop_below_ucr:
             self.stop(f"balance {balance} < {self.config.stop_below_ucr}")
             return
+        ended = getattr(self.ops, "run_ended", None)
+        if ended is not None:
+            try:
+                why = ended()
+            except Exception as error:  # noqa: BLE001 - not known to be over: the pool goes on
+                why = None
+                self._event("run_end_unread", error=repr(error)[:300])
+            if why:
+                self.stop(f"run ended: {why}")
+                return
 
         for m in [m for m in self.members if m.state == DRAINING]:
             self._charge(m, now)  # a machine not confirmed released is billed: counted until it is

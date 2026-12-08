@@ -42,7 +42,7 @@ def _store(tmp_path):
 def _record(engine_id="nc-0", incarnation="aa11", *, k=0, state=reg.UP, beat=0, at=1_000_000.0, **over):
     doc = {"engine_id": engine_id, "incarnation": incarnation, "vllm": f"http://127.0.0.1:{31000 + k}",
            "agent": f"http://127.0.0.1:{32000 + k}", "state": state, "joined_at": at, "heartbeat_at": at,
-           "beat": beat, "left_at": None, "leave_reason": None}
+           "beat": beat, "left_at": None, "leave_reason": None, "heartbeat_s": 10.0}
     doc.update(over)
     return doc
 
@@ -69,6 +69,9 @@ class FakePool:
     def mark_down(self, engine_id, reason):
         self.calls.append(("down", engine_id, reason))
 
+    def remove(self, engine_id):
+        self.calls.append(("remove", engine_id))
+
 
 class Built:
     def __init__(self, record):
@@ -81,7 +84,7 @@ def _registry(store, pool=None, *, clock=None, wall=None, events=None, **kw):
     events = [] if events is None else events
     registry = reg.EngineRegistry(store, Built, ports=PORTS, clock=clock, wall=wall, threaded=False,
                                   emit=lambda event, **fields: events.append({"event": event, **fields}),
-                                  stale_s=60, retry_s=30, poll_s=5, **kw)
+                                  stale_s=60, retry_s=30, poll_s=5, **{"listeners": None, **kw})
     if pool is not None:
         registry.attach(pool)
     return registry, clock, wall, events
@@ -188,7 +191,7 @@ def test_the_host_adds_a_live_engine_and_takes_it_out_when_its_agent_leaves(tmp_
     assert registry.poll() == {} and len(pool.calls) == 1  # one beat more: nothing to do
     _put(store, _record(k=3, engine_id="nc-3", beat=2, state=reg.LEFT, leave_reason="stopped"))
     assert registry.poll() == {"nc-3": "down:left"}
-    assert pool.calls[-1] == ("down", "nc-3", "engine registry: its agent left: stopped")
+    assert pool.calls[-1] == ("remove", "nc-3")  # a leave is final: the engine leaves the pool
     assert registry.admitted() == {} and registry.poll() == {}
     assert [e["event"] for e in events] == [reg.HOST_ADDED_EVENT, reg.HOST_DOWN_EVENT]
 
@@ -213,7 +216,7 @@ def test_a_record_that_disappears_takes_its_engine_out(tmp_path):
     _put(store, _record())
     registry.poll()
     (Path(store.root) / reg.record_key("nc-0", "aa11")).unlink()
-    assert registry.poll() == {"nc-0": "down:gone"}
+    assert registry.poll() == {"nc-0": "down:gone"} and pool.calls[-1] == ("remove", "nc-0")
 
 
 def test_a_new_incarnation_replaces_the_old_one_under_the_same_id(tmp_path):
@@ -306,8 +309,9 @@ def test_first_engines_waits_for_a_record_and_hands_back_engines_for_the_pool(tm
 
 
 def test_the_registry_drives_a_real_engine_pool(tmp_path):
-    """add / mark_down as EnginePool takes them: the engine attaches to the release
-    the pool serves, a leave takes it out for good (no readmission by the probes)."""
+    """add / mark_down / remove as EnginePool takes them: the engine attaches to the
+    release the pool serves, a stale beat marks it down (no readmission by the probes),
+    a leave removes it."""
     store = _store(tmp_path)
     clock = _Clock()
     built: dict[str, _Engine] = {}
@@ -318,17 +322,22 @@ def test_the_registry_drives_a_real_engine_pool(tmp_path):
 
     pool = EnginePool({"nc-0": _Engine(0)}, clock=clock, sleep=clock.sleep, probe_interval_s=None)
     pool.start(None, 5)
-    registry = reg.EngineRegistry(store, build, ports=PORTS, clock=clock, wall=Wall(), threaded=False, stale_s=60)
+    registry = reg.EngineRegistry(store, build, ports=PORTS, clock=clock, wall=Wall(), threaded=False, stale_s=60,
+                                  listeners=None)
     registry.attach(pool)
     _put(store, _record(k=1, engine_id="nc-1"))
     assert registry.poll() == {"nc-1": "add"}
     assert built["nc-1"].starts == [(None, 5)] and pool.engine_states()["nc-1"]["state"] == UP
-    _put(store, _record(k=1, engine_id="nc-1", beat=1, state=reg.LEFT, leave_reason="fatal: heal failures"))
-    assert registry.poll() == {"nc-1": "down:left"}
+    clock.now += 61  # its beat stopped
+    assert registry.poll() == {"nc-1": "down:stale"}
     state = pool.engine_states()["nc-1"]
-    assert state["state"] == DOWN and state["down_by"] == BY_EXTERNAL and "fatal: heal failures" in state["down_reason"]
+    assert state["state"] == DOWN and state["down_by"] == BY_EXTERNAL and "has not moved" in state["down_reason"]
     pool.probe()
     assert pool.engine_states()["nc-1"]["state"] == DOWN  # an external take-out is not readmitted by probes
+    _put(store, _record(k=1, engine_id="nc-1", beat=1))
+    assert registry.poll() == {"nc-1": "add"} and pool.engine_states()["nc-1"]["state"] == UP
+    _put(store, _record(k=1, engine_id="nc-1", beat=2, state=reg.LEFT, leave_reason="fatal: heal failures"))
+    assert registry.poll() == {"nc-1": "down:left"} and "nc-1" not in pool.engine_states()
     pool.stop()
 
 
@@ -337,3 +346,265 @@ def test_the_record_round_trips_and_names_its_static_entry():
     assert reg.EngineRecord.parse(record.as_dict(), ports=PORTS) == record
     assert record.entry == EngineEntry("nc-2", "http://127.0.0.1:31002", "http://127.0.0.1:32002")
     assert record.key == "sample-buffer/engine-members/nc-2.aa11.json"
+
+
+# ------------------------------------------------------------------ review regressions
+def test_the_registry_needs_the_hosts_port_ranges(tmp_path):
+    with pytest.raises(TypeError):
+        reg.EngineRegistry(_store(tmp_path), Built)  # no ports: no record could be checked
+
+
+@pytest.mark.parametrize("url", ["http://127.0.0.1:31000#frag", "http://127.0.0.1:31000?", "http://127.0.0.1:31000?a=1",
+                                 "http://127.0.0.1:31000#"])
+def test_an_endpoint_with_a_query_or_fragment_is_refused(url):
+    with pytest.raises(reg.RegistrationError, match="http://127.0.0.1:<port>"):
+        reg.loopback_url(url, "vllm")
+    with pytest.raises(reg.RegistrationError):
+        reg.EngineRecord.parse(_record(vllm=url), ports=PORTS)
+
+
+def test_vllm_and_agent_ports_must_be_the_same_slot(tmp_path):
+    with pytest.raises(reg.RegistrationError, match="same slot"):
+        reg.EngineRecord.parse(_record(vllm="http://127.0.0.1:31001", agent="http://127.0.0.1:32002"), ports=PORTS)
+    assert reg.EngineRecord.parse(_record(k=15, engine_id="nc-9"), ports=PORTS).slot(PORTS) == 15
+
+
+def test_one_port_slot_serves_one_engine_id_and_a_later_claim_is_refused(tmp_path):
+    store, pool = _store(tmp_path), FakePool()
+    registry, clock, wall, events = _registry(store, pool)
+    _put(store, _record(engine_id="nc-0", k=0))
+    assert registry.poll() == {"nc-0": "add"}
+    _put(store, _record(engine_id="nc-7", incarnation="cc33", k=0, at=wall.t + 1))  # the same ports, later
+    assert registry.poll() == {} and registry.poll() == {}
+    refused = [e for e in events if e["event"] == reg.HOST_REFUSED_EVENT]
+    assert len(refused) == 1 and "slot 0" in refused[0]["reason"] and "nc-0" in refused[0]["reason"]
+    _put(store, _record(engine_id="nc-0", k=0, beat=1, state=reg.LEFT, leave_reason="stopped"))
+    assert registry.poll() == {"nc-0": "down:left", "nc-7": "add"}  # the slot is free again
+
+
+def test_two_new_records_on_one_slot_admit_the_earlier_one_only(tmp_path):
+    store, pool = _store(tmp_path), FakePool()
+    registry, clock, wall, events = _registry(store, pool)
+    _put(store, _record(engine_id="nc-1", incarnation="bb", k=2, at=wall.t))
+    _put(store, _record(engine_id="nc-2", incarnation="cc", k=2, at=wall.t + 5))
+    assert registry.poll() == {"nc-1": "add"}
+    assert [e["key"] for e in events if e["event"] == reg.HOST_REFUSED_EVENT] == [reg.record_key("nc-2", "cc")]
+
+
+def test_a_take_out_waits_while_the_same_engine_is_being_added(tmp_path):
+    """Regression: a stale / left record of the admitted incarnation while a newer one
+    is being attached must not mark the id down under the new engine."""
+    store = _store(tmp_path)
+    gate, entered = threading.Event(), threading.Event()
+
+    class SlowPool(FakePool):
+        def add(self, engine_id, engine, *, start=True):
+            if engine.entry.vllm.endswith("31000") and len(self.calls) >= 1:
+                entered.set()
+                assert gate.wait(10)
+            super().add(engine_id, engine, start=start)
+
+    pool = SlowPool()
+    clock, wall, events = _Clock(), Wall(), []
+    registry = reg.EngineRegistry(store, Built, ports=PORTS, clock=clock, wall=wall, threaded=True, stale_s=60,
+                                  retry_s=30, poll_s=5, listeners=None,
+                                  emit=lambda event, **fields: events.append({"event": event, **fields}))
+    registry.attach(pool)
+    _put(store, _record(incarnation="aa11"))
+    registry.poll()
+    deadline = time.monotonic() + 5
+    while registry.admitted() != {"nc-0": "aa11"} and time.monotonic() < deadline:
+        time.sleep(0.01)
+    _put(store, _record(incarnation="bb22", at=wall.t + 1))
+    assert registry.poll() == {"nc-0": "add"}
+    assert entered.wait(5)
+    clock.now += 61  # both go stale while the attach of bb22 is still running
+    assert registry.poll() == {}  # no take-out under an add in flight
+    gate.set()
+    deadline = time.monotonic() + 5
+    while registry.admitted() != {"nc-0": "bb22"} and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert [c[0] for c in pool.calls] == ["add", "add"]
+    assert registry.poll() == {"nc-0": "down:stale"} and pool.calls[-1][0] == "down"
+
+
+class CountingObjects:
+    def __init__(self):
+        self.data, self.reads, self.deleted = {}, [], []
+
+    def write(self, key, data):
+        self.data[key] = data if isinstance(data, bytes) else data.encode()
+
+    def read(self, key):
+        self.reads.append(key)
+        return self.data.get(key)
+
+    def list(self, prefix):
+        return sorted(k for k in self.data if k.startswith(prefix))
+
+    def delete(self, key):
+        self.deleted.append(key)
+        self.data.pop(key, None)
+
+
+def test_left_records_are_not_read_again_and_old_records_are_cleaned_up():
+    from types import SimpleNamespace
+
+    from yeto.rl.engine.sampler_resume import _put_record
+
+    objects = CountingObjects()
+    store = SimpleNamespace(objects=objects)
+    pool = FakePool()
+    registry, clock, wall, events = _registry(store, pool, expire_s=600)
+    _put_record(store, reg.record_key("nc-0", "aa11"), _record())
+    _put_record(store, reg.record_key("nc-1", "dead"), _record(engine_id="nc-1", incarnation="dead", k=1,
+                                                               at=wall.t - 7200))
+    registry.poll()
+    _put_record(store, reg.record_key("nc-0", "aa11"), _record(beat=1, state=reg.LEFT, leave_reason="stopped"))
+    registry.poll()
+    objects.reads.clear()
+    for _ in range(3):
+        clock.now += 5
+        registry.poll()
+    assert reg.record_key("nc-0", "aa11") not in objects.reads  # a left record is final: not read again
+    clock.now += 600
+    wall.t += 600
+    registry.poll()
+    assert sorted(objects.deleted) == [reg.record_key("nc-0", "aa11"), reg.record_key("nc-1", "dead")]
+    assert {e["key"] for e in events if e["event"] == reg.HOST_EXPIRED_EVENT} == set(objects.deleted)
+    assert registry.poll() == {} and not registry._seen and not registry._left
+
+
+def test_the_registrys_memory_of_refusals_and_retries_is_bounded(tmp_path):
+    store, pool = _store(tmp_path), FakePool()
+    registry, clock, wall, _ = _registry(store, pool)
+    from yeto.rl.engine.sampler_resume import _put_record
+
+    for i in range(20):
+        _put_record(store, reg.record_key(f"nc-{i}", "aa11"), _record(engine_id=f"nc-{i}", state="booting"))
+    registry.poll()
+    assert len(registry._refused) == 20
+    for i in range(20):
+        (Path(store.root) / reg.record_key(f"nc-{i}", "aa11")).unlink()
+    registry.poll()
+    assert registry._refused == {}
+    pool.fail_adds = 1
+    _put(store, _record())
+    registry.poll()
+    assert "nc-0" in registry._retry_at
+    (Path(store.root) / reg.record_key("nc-0", "aa11")).unlink()
+    registry.poll()
+    assert registry._retry_at == {}
+
+
+def test_a_beat_slower_than_a_third_of_stale_s_is_refused_on_both_sides(tmp_path):
+    spec = _spec(tmp_path)
+    spec["engine_agent"]["register"] = {"vllm": "http://127.0.0.1:31000", "agent": "http://127.0.0.1:32000",
+                                        "heartbeat_s": reg.DEFAULT_STALE_S / 3 + 1}
+    with pytest.raises(entry.AgentSpecError, match="a third of"):
+        entry.check_agent_spec(spec)
+    store, pool = _store(tmp_path), FakePool()
+    registry, _, _, events = _registry(store, pool)  # stale_s 60
+    _put(store, _record(heartbeat_s=30.0))
+    assert registry.poll() == {} and pool.calls == []
+    assert "heartbeat_s 30" in events[-1]["reason"]
+
+
+def test_a_beat_writes_the_store_without_holding_the_registrations_lock():
+    held = []
+
+    class Watch:
+        def __init__(self):
+            self.objects = self
+            self.registration = None
+
+        def write(self, key, data):
+            if self.registration is not None:
+                held.append(self.registration._lock.locked())
+
+    store = Watch()
+    registration = reg.EngineRegistration(
+        store, reg.RegisterSettings("http://127.0.0.1:31000", "http://127.0.0.1:32000", 30.0), engine_id="nc-0",
+        incarnation="aa11", emit=lambda event, **fields: None)
+    store.registration = registration
+    registration.join(beat_thread=False)
+    registration.beat()
+    registration.leave("stopped")
+    assert held == [False, False, False]
+
+
+def test_an_agent_whose_registration_cannot_be_built_exits_non_zero(tmp_path, monkeypatch):
+    spec = _spec(tmp_path)
+    spec["engine_agent"]["register"] = {"vllm": "http://127.0.0.1:31000", "agent": "http://127.0.0.1:32000"}
+
+    def broken(*a, **k):
+        raise OSError("no store credentials")
+
+    monkeypatch.setattr(reg, "registration_of", broken)
+    code = entry.run(spec, environ={}, incarnation="inc5", stop=threading.Event(), resource_sampler=lambda emit: None)
+    assert code == entry.FATAL_EXIT_CODE
+    tape = tmp_path / "tapes" / "agent.inc5.jsonl"
+    events = [json.loads(line) for line in tape.read_text().splitlines()]
+    failed = [e for e in events if e.get("event") == reg.AGENT_REGISTER_FAILED_EVENT]
+    assert failed and "no store credentials" in failed[0]["error"]
+    assert "rl_engine_agent_start" not in [e.get("event") for e in events]  # refused before the engine starts
+
+
+def test_a_fatal_agent_writes_its_leave_before_the_grace_sleep(tmp_path, monkeypatch):
+    spec = _spec(tmp_path)
+    spec["engine_agent"]["register"] = {"vllm": "http://127.0.0.1:31000", "agent": "http://127.0.0.1:32000",
+                                        "heartbeat_s": 30}
+    path = Path(spec["store"]) / reg.record_key("e0", "inc6")
+    states_at_sleep = []
+    real_sleep = time.sleep
+
+    def sleep(seconds):
+        if seconds == entry.FATAL_GRACE_S:
+            states_at_sleep.append(json.loads(path.read_text())["state"] if path.exists() else None)
+        real_sleep(min(seconds, 0.01))
+
+    monkeypatch.setattr(entry.time, "sleep", sleep)
+    stop, bound, codes = threading.Event(), {}, []
+    thread = threading.Thread(target=lambda: codes.append(entry.run(
+        spec, environ={}, incarnation="inc6", stop=stop, resource_sampler=lambda emit: None,
+        on_server=lambda server, agent: bound.update(agent=agent))), daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not path.exists() and time.monotonic() < deadline:
+        real_sleep(0.02)
+    agent = bound["agent"]
+    agent.fatal = "heal failures"
+    stop.set()
+    thread.join(10)
+    assert codes == [entry.FATAL_EXIT_CODE] and states_at_sleep == [reg.LEFT]
+
+
+def test_a_loopback_listener_passes_and_an_exposed_engine_port_is_refused(tmp_path):
+    store, pool = _store(tmp_path), FakePool()
+    listen = [[("127.0.0.1", 31000), ("127.0.0.1", 32000)]]
+    registry, clock, wall, events = _registry(store, pool, listeners=lambda: listen[0])
+    _put(store, _record())
+    assert registry.poll() == {"nc-0": "add"}
+    listen[0] = [("0.0.0.0", 31000), ("127.0.0.1", 32000)]  # GatewayPorts forced the forward onto every interface
+    clock.now += 5
+    _put(store, _record(beat=1))
+    assert registry.poll() == {"nc-0": "down:exposed"} and pool.calls[-1][0] == "remove"
+    exposed = [e for e in events if e["event"] == reg.HOST_PORT_EXPOSED_EVENT]
+    assert exposed and exposed[0]["port"] == 31000 and exposed[0]["address"] == "0.0.0.0"
+    clock.now += 5
+    _put(store, _record(beat=2))
+    assert registry.poll() == {} and len([e for e in events if e["event"] == reg.HOST_PORT_EXPOSED_EVENT]) == 1
+    unread, _, _, unread_events = _registry(_store(tmp_path / "u"), FakePool(), listeners=lambda: None)
+    _put(unread.store, _record())
+    assert unread.poll() == {"nc-0": "add"}  # no ss here: an event, the check is skipped
+    assert [e["event"] for e in unread_events].count(reg.HOST_LISTEN_UNREAD_EVENT) == 1
+
+
+def test_local_listeners_parses_ss():
+    from types import SimpleNamespace
+
+    out = ("LISTEN 0 128 127.0.0.1:31000 0.0.0.0:*\nLISTEN 0 128 0.0.0.0:31001 0.0.0.0:*\n"
+           "LISTEN 0 128 [::]:32001 [::]:*\nLISTEN 0 128 *:32002 *:*\n")
+    got = reg.local_listeners(run=lambda argv, **kw: SimpleNamespace(returncode=0, stdout=out))
+    assert got == [("127.0.0.1", 31000), ("0.0.0.0", 31001), ("::", 32001), ("*", 32002)]
+    assert reg.local_listeners(run=lambda argv, **kw: (_ for _ in ()).throw(OSError("no ss"))) is None

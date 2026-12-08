@@ -10,14 +10,18 @@ The script takes the full sampler spec, the one the launcher holds (with
 * the host's sshd must not force reverse forwards onto every interface
   (``GatewayPorts yes``): the engine nodes forward vLLM (whose dev-mode routes have no
   authentication) and the engine agent to ``127.0.0.1`` of this host, which only the
-  host's own process may reach, never a sandbox. ``sshd -T`` is read when it can be
-  (``yes`` refuses; ``no`` and ``clientspecified`` keep the loopback bind); when it
-  cannot (no permission), a note says so;
+  host's own process may reach, never a sandbox. The tunnel user's effective setting
+  is read with ``sudo -n sshd -T -C user=<tunnel user>,host=,addr=`` (a ``Match``
+  block may set it for that user alone; ``yes`` refuses, ``no`` and
+  ``clientspecified`` keep the loopback bind); when it cannot be read (no
+  ``--tunnel-user``, no passwordless sudo), a note says so and the host's engine
+  registry checks at run time instead (``ss -ltn``: an engine whose port listens off
+  ``127.0.0.1`` is taken out, ``rl_session_host_engine_port_exposed``);
 * the spec the host process runs: ``__RUN_PREFIX__`` replaced (``--run-prefix``, as a
   pool renders it) and ``agentic.setup`` removed (local paths of the launcher).
 
 ``python -m yeto.rl.engine.session_host_launch check --spec FULL --out RUN_SPEC
-[--run-prefix P]``: exit 0 (``RUN_SPEC`` written), 2 refused (the reason on stderr),
+[--run-prefix P] [--tunnel-user U]``: exit 0 (``RUN_SPEC`` written), 2 refused (the reason on stderr),
 64 unknown arguments. Nothing secret is printed.
 """
 
@@ -40,16 +44,20 @@ RUN_PREFIX_PLACEHOLDER = "__RUN_PREFIX__"
 SSHD_CANDIDATES = ("sshd", "/usr/sbin/sshd")
 
 
-def gateway_ports(*, run: Callable[..., Any] = subprocess.run,
+def gateway_ports(user: str | None, *, run: Callable[..., Any] = subprocess.run,
                   which: Callable[[str], str | None] = shutil.which) -> str | None:
-    """sshd's effective ``GatewayPorts`` (``sshd -T``), lower case; None when it cannot
-    be read here (no sshd, no permission to read its host keys)."""
+    """sshd's effective ``GatewayPorts`` for a login of ``user`` (``sudo -n sshd -T -C
+    user=<user>,host=,addr=``), lower case; None when it cannot be read here (no user,
+    no sshd, no passwordless sudo)."""
+    if not user:
+        return None
     for name in SSHD_CANDIDATES:
         path = which(name) if "/" not in name else (name if os.path.exists(name) else None)
         if not path:
             continue
         try:
-            out = run([path, "-T"], capture_output=True, text=True, timeout=30, check=False)
+            out = run(["sudo", "-n", path, "-T", "-C", f"user={user},host=,addr="], capture_output=True, text=True,
+                      timeout=30, check=False)
         except (OSError, subprocess.TimeoutExpired):
             continue
         if out.returncode != 0:
@@ -62,8 +70,8 @@ def gateway_ports(*, run: Callable[..., Any] = subprocess.run,
 
 
 def prepare(spec: Mapping[str, Any], *, environ: Mapping[str, str], run_prefix: str | None = None,
-            exists: Callable[[str], bool] = os.path.exists,
-            sshd_gateway_ports: Callable[[], str | None] = gateway_ports) -> tuple[dict[str, Any], list[str]]:
+            tunnel_user: str | None = None, exists: Callable[[str], bool] = os.path.exists,
+            sshd_gateway_ports: Callable[[str | None], str | None] = gateway_ports) -> tuple[dict[str, Any], list[str]]:
     """``(the spec the host runs, notes)`` of the full spec ``spec``; raises
     :class:`~.session_host.SessionHostError` with the reason (module doc)."""
     from yeto.launch.agentic_setup import strip  # noqa: PLC0415
@@ -87,15 +95,19 @@ def prepare(spec: Mapping[str, Any], *, environ: Mapping[str, str], run_prefix: 
     parsed = check_session_host_static(spec)
     check_session_host_runtime(spec, environ, exists=exists)
     notes: list[str] = []
-    gateway = sshd_gateway_ports()
+    gateway = sshd_gateway_ports(tunnel_user)
     if gateway == "yes":
-        raise SessionHostError("this host's sshd runs with GatewayPorts yes: the engine nodes' reverse forwards "
-                               "(vLLM, whose dev-mode routes have no authentication, and the engine agent) would "
-                               "listen on every interface, reachable from the sandboxes. Set GatewayPorts no (or "
-                               "clientspecified) in sshd_config and reload sshd")
+        raise SessionHostError(f"this host's sshd runs with GatewayPorts yes for the tunnel user {tunnel_user!r}: the "
+                               "engine nodes' reverse forwards (vLLM, whose dev-mode routes have no authentication, "
+                               "and the engine agent) would listen on every interface, reachable from the sandboxes. "
+                               "Set GatewayPorts no (or clientspecified) in sshd_config (and in any Match block of "
+                               "that user) and reload sshd")
     if gateway is None:
-        notes.append("sshd -T could not be read here: make sure sshd's GatewayPorts is not yes (the engine "
-                     "forwards must stay on 127.0.0.1)")
+        why = "no --tunnel-user given" if not tunnel_user else "sudo -n sshd -T -C did not answer"
+        notes.append(f"sshd -T could not be read for the tunnel user ({why}): make sure sshd's GatewayPorts is not "
+                     "yes; the session host checks at run time with ss -ltn that the engine port ranges listen on "
+                     "127.0.0.1 only (an engine whose port listens elsewhere is taken out: "
+                     "rl_session_host_engine_port_exposed)")
     engines = ([f"{e.id} {e.vllm} / {e.agent}" for e in parsed.static] if parsed.static else
                [f"pool: vllm ports {parsed.pool.vllm_ports[0]}-{parsed.pool.vllm_ports[1]}, agent ports "
                 f"{parsed.pool.agent_ports[0]}-{parsed.pool.agent_ports[1]}"])
@@ -112,6 +124,8 @@ def main(argv: list[str] | None = None) -> int:
     check.add_argument("--spec", required=True, help="the full sampler spec (with agentic.setup)")
     check.add_argument("--out", required=True, help="where to write the spec the host process runs")
     check.add_argument("--run-prefix", default=None, help="replaces __RUN_PREFIX__ in the spec")
+    check.add_argument("--tunnel-user", default=None,
+                       help="the engine pool's engine_tunnel.user: its sshd GatewayPorts is read (sudo -n sshd -T -C)")
     try:
         args = parser.parse_args(argv)
     except SystemExit as exit_:
@@ -122,7 +136,7 @@ def main(argv: list[str] | None = None) -> int:
         spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
         if not isinstance(spec, dict):
             raise SessionHostError(f"{args.spec}: the spec must be a JSON object")
-        out, notes = prepare(spec, environ=os.environ, run_prefix=args.run_prefix)
+        out, notes = prepare(spec, environ=os.environ, run_prefix=args.run_prefix, tunnel_user=args.tunnel_user)
     except (OSError, ValueError) as error:  # SessionHostError is a ValueError, as a bad JSON
         print(f"[session-host] refused: {error}", file=sys.stderr, flush=True)
         return REFUSED_EXIT_CODE

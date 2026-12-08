@@ -111,6 +111,7 @@ def resolve(cfg: dict[str, Any], state_dir: Path) -> list[PoolRef]:
         if "config" not in pool:
             raise ValueError("run config: pool.config (the pool config file) is required")
         ref = PoolRef("pool", os.path.expanduser(str(pool["config"])), _number(pool, "pool", "interval_s", 30))
+        _refuse_engine_role(ref, "pool")
         return with_boat_shares(cfg, [with_breakers(cfg, ref, state_dir)], state_dir)
     entries = cfg.get("samplers")
     if not isinstance(entries, list) or not entries:
@@ -120,6 +121,7 @@ def resolve(cfg: dict[str, Any], state_dir: Path) -> list[PoolRef]:
         if not isinstance(entry, dict):
             raise ValueError(f"samplers[{i}] must be an object")
         refs.append(_entry(cfg, entry, i, state_dir))
+        _refuse_engine_role(refs[-1], f"samplers[{i}]")
     names = [r.name for r in refs]
     if len(set(names)) != len(names):
         raise ValueError(f"samplers: pool names repeat {names}; set 'name' on each")
@@ -140,6 +142,18 @@ def resolve(cfg: dict[str, Any], state_dir: Path) -> list[PoolRef]:
                              "(each pool keeps its state and shards under its own shard_base)")
         bases[base] = ref.name
     return refs
+
+
+def _refuse_engine_role(ref: PoolRef, where: str) -> None:
+    """``yeto run up`` does not run an engine pool (``role: engine``, the engines of a
+    session host: no buffer shard, no member table) yet."""
+    try:
+        doc = ref.load()
+    except (OSError, ValueError):
+        return  # the pool's own load names it
+    if isinstance(doc, dict) and doc.get("role") == "engine":
+        raise ValueError(f"{where}: role 'engine' (the engine nodes of a session host): use the pool CLI for engine "
+                         "pools until run up supports them (python -m yeto.launch.nc.cli pool --config <pool.json>)")
 
 
 def entry_doc(entry: dict[str, Any], where: str) -> tuple[dict[str, Any], dict[str, Any], str | None]:
