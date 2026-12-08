@@ -24,12 +24,14 @@ class _Http:
     """Routes ``(method, path) -> body | (status, body) | callable(body)``; unknown -> 404."""
 
     def __init__(self, routes, url=URL):
-        self.routes, self.calls, self.url = dict(routes), [], url
+        self.routes, self.calls, self.url, self.timeouts, self.headers = dict(routes), [], url, {}, {}
 
-    def __call__(self, method, url, body, timeout):
+    def __call__(self, method, url, body, timeout, **kw):
         assert url.startswith(self.url), url
         path = url[len(self.url):]
         self.calls.append((method, path, body))
+        self.timeouts[path] = timeout
+        self.headers[path] = kw.get("headers")
         handler = self.routes.get((method, path))
         if handler is None:
             return 404, {"error": "not found"}
@@ -86,9 +88,10 @@ class _Metrics:
     def __init__(self, text=None):
         self.text, self.calls = text, 0
 
-    def __call__(self, url, timeout):
+    def __call__(self, url, timeout, **kw):
         assert url.endswith("/metrics"), url
         self.calls += 1
+        self.headers = kw.get("headers")
         return (404, "not found") if self.text is None else (200, self.text)
 
 
@@ -300,7 +303,8 @@ def test_a_server_restarted_behind_the_adapter_is_caught_by_the_health_check(bef
     metrics = _Metrics(before)
     engine, _ = _engine(metrics=metrics)
     report = engine.start(REMOTE_RELEASE, 4)
-    assert report.detail["restart_detection"] in (["counter", "start_time"], ["counter"])
+    assert report.detail["restart_detection"] == ("process_start_time" if "process_start" in before.split("\n", 1)[1]
+                                                  else "counter-weak")
     assert engine.healthy() and engine.served_version() == 4
     metrics.text = after  # the lifecycle manager (or an OOM restart) brought up a fresh server on its base
     assert not engine.healthy()
@@ -316,6 +320,97 @@ def test_without_metrics_restart_detection_is_reported_unavailable():
     engine, _ = _engine()
     assert engine.start(None, 0).detail["restart_detection"] == "unavailable"
     assert engine.healthy()
+
+
+def test_metrics_unreadable_at_attach_are_read_again_and_then_catch_a_restart():
+    metrics = _Metrics(None)  # /metrics failed while attaching
+    engine, _ = _engine(metrics=metrics)
+    assert engine.start(REMOTE_RELEASE, 4).detail["restart_detection"] == "unavailable"
+    metrics.text = _metrics(start=100.0, prompt_tokens=50.0)
+    assert engine.healthy() and engine.served_version() == 4  # the first reading becomes the baseline
+    metrics.text = _metrics(start=200.0, prompt_tokens=0.0)
+    assert not engine.healthy() and "restarted" in engine.detached["reason"]
+
+
+def test_the_abort_and_resume_control_calls_time_out_quickly():
+    engine, http = _engine({("POST", "/pause?mode=abort"): {"status": "paused"}}, control_timeout_s=5.0)
+    engine.start(None, 0)
+    engine.load(REMOTE_RELEASE, 1)
+    engine.call("POST", "/pause?mode=abort")
+    assert http.timeouts["/resume"] == 5.0 and http.timeouts["/pause?mode=abort"] == 5.0
+    assert http.timeouts["/collective_rpc"] == 3600.0  # a reload may take long
+    with pytest.raises(SamplerEngineError, match="control_timeout_s"):
+        _engine(control_timeout_s=0)
+
+
+# ------------------------------------------------------------------ attaching again: what the server serves
+def _detach(engine):
+    engine._kill()  # what a transient failure does (e.g. a /resume that kept failing)
+    assert engine.served_version() is None
+
+
+def test_attaching_again_to_the_same_process_plans_from_the_release_it_serves(tmp_path):
+    metrics = _Metrics(_metrics(start=100.0, prompt_tokens=10.0))
+    engine, http = _engine(metrics=metrics)
+    engine.start(None, 0)
+    engine.load(REMOTE_RELEASE, 1)
+    _detach(engine)
+    metrics.text = _metrics(start=100.0, prompt_tokens=90.0)  # same process, still serving the release
+    http.calls.clear()
+    report = engine.start(REMOTE_RELEASE, 1)
+    assert "/collective_rpc" not in http.paths() and engine.served_version() == 1
+    assert report.detail["attached_serves"] == f"same process: still serves {REMOTE_RELEASE}"
+    assert engine._served_dir == Path(REMOTE_RELEASE)  # the next overlay plans from it, not from base_dir
+
+
+def test_attaching_again_to_a_restarted_server_plans_from_base_dir():
+    metrics = _Metrics(_metrics(start=100.0, prompt_tokens=10.0))
+    engine, http = _engine(metrics=metrics)
+    engine.start(REMOTE_RELEASE, 1)
+    _detach(engine)
+    metrics.text = _metrics(start=300.0, prompt_tokens=0.0)
+    http.calls.clear()
+    report = engine.start(REMOTE_RELEASE, 1)
+    assert report.detail["attached_serves"] == "restarted: base_dir"
+    assert [b for m, p, b in http.calls if p == "/collective_rpc"] == [
+        {"method": "reload_weights", "kwargs": {"weights_path": REMOTE_RELEASE}}]
+
+
+@pytest.mark.parametrize("metrics_text", [None, _metrics(prompt_tokens=10.0)])
+def test_attaching_again_when_it_cannot_tell_does_a_full_reload_or_refuses_a_partial_one(metrics_text):
+    engine, http = _engine(metrics=_Metrics(metrics_text))
+    engine.start(REMOTE_RELEASE, 1)
+    _detach(engine)
+    http.calls.clear()
+    report = engine.start(REMOTE_RELEASE, 1)  # same release: reloaded in full anyway
+    assert report.detail["attached_serves"].startswith("cannot tell")
+    assert [b["method"] for m, p, b in http.calls if p == "/collective_rpc"] == ["reload_weights"]
+
+    overlay, _ = _engine(metrics=_Metrics(metrics_text), expert_reload=True)
+    overlay.start(None, 0)
+    overlay._serving = Path(REMOTE_RELEASE)  # it had served a release before the detach
+    _detach(overlay)
+    with pytest.raises(SamplerEngineError, match="cannot tell which weights the server serves"):
+        overlay.start(REMOTE_RELEASE, 1)
+
+
+def test_a_reload_that_failed_part_way_makes_the_next_one_full():
+    state = {"rpc": (500, {"error": "boom"})}
+    engine, http = _engine({("POST", "/collective_rpc"): lambda b: state["rpc"]},
+                           metrics=_Metrics(_metrics(start=100.0)), expert_reload=True)
+    engine.start(None, 0)
+    engine._served_dir = Path(REMOTE_BASE)
+    engine.options.expert_reload = False  # a plain reload fails after it was sent
+    with pytest.raises(EngineUnavailable):
+        engine.load(REMOTE_RELEASE, 1)
+    assert engine._serving == "unknown" and engine.attached_serves() is None
+    engine.options.expert_reload = True
+    with pytest.raises(SamplerEngineError, match="cannot tell which weights"):
+        engine.load(REMOTE_RELEASE, 1)
+    engine.options.expert_reload = False
+    state["rpc"] = {"results": [None]}
+    engine.load(REMOTE_RELEASE, 1)  # a full reload settles it
+    assert engine._serving == Path(REMOTE_RELEASE) and engine.attached_serves() == Path(REMOTE_RELEASE)
 
 
 def test_the_pool_takes_a_restarted_server_down_and_attaches_it_again_on_the_release():
@@ -350,6 +445,84 @@ def test_a_tied_model_starts_on_a_release_with_the_tied_reload(tmp_path):
     assert torch.equal(server.head, _weights(1)) and engine._served_dir == release
     rpc = [b["method"] for m, p, b in http.calls if p == "/collective_rpc"]
     assert rpc[0] == "yeto_tied_state" and "reload_weights" in rpc
+
+
+def test_a_tied_release_with_the_base_config_unreadable_here_says_so(tmp_path):
+    from test_rl_vllm_tied_reload import _write  # noqa: PLC0415 - needs torch
+
+    release = _write(tmp_path / "r1", head="absent", seed=1)  # readable here; base_dir is remote only
+    engine, http = _engine(tp=1)
+    engine.start(None, 0)
+    with pytest.raises(SamplerEngineError, match="config.json is not readable on this host"):
+        engine.load(release, 1)
+    assert "/pause?mode=wait" not in http.paths()
+
+
+# ------------------------------------------------------------------ interface for adapters built on it
+def test_request_headers_go_with_every_request_and_httpx_call_sends_them(monkeypatch):
+    class _Keyed(VllmRemoteEngine):
+        def request_headers(self):
+            return {"Authorization": "Bearer test-key"}
+
+    http, metrics = _Http(_routes({})), _Metrics(_metrics(start=1.0))
+    engine = _Keyed(ServerConfig(**_server()), VllmRemoteOptions(platform="rocm", tp=8), http=http,
+                    http_text=metrics)
+    engine.start(REMOTE_RELEASE, 1)
+    engine.generate_tokens([[1]], SamplingParams(max_tokens=2))
+    assert set(http.headers) >= {"/health", "/v1/models", "/collective_rpc", "/v1/completions"}
+    assert all(h == {"Authorization": "Bearer test-key"} for h in http.headers.values())
+    assert metrics.headers == {"Authorization": "Bearer test-key"}
+    plain, plain_http = _engine()
+    plain.start(None, 0)
+    assert set(plain_http.headers.values()) == {None}  # no headers: the 4-argument http as before
+
+    httpx = pytest.importorskip("httpx")
+    from yeto.rl.adapters.sampler_engines import server  # noqa: PLC0415
+
+    sent = {}
+
+    class _Response:
+        status_code, content = 200, b"{}"
+
+        def json(self):
+            return {}
+
+    monkeypatch.setattr(httpx, "request", lambda method, url, **kw: sent.update(kw) or _Response())
+    assert server.httpx_call("GET", f"{URL}/health", None, 1.0, headers={"X-Key": "test"}) == (200, {})
+    assert sent["headers"] == {"X-Key": "test"} and sent["trust_env"] is False
+    server.httpx_call("GET", f"{URL}/health", None, 1.0)
+    assert sent["headers"] is None
+
+
+def test_attach_checked_attaches_and_checks_without_reloading_for_an_adapter_with_its_own_start():
+    class _OwnStart(VllmRemoteEngine):
+        def start(self, release_dir, version):
+            self.own_side = "up"  # e.g. an agent brought up first
+            detail = self.attach_checked()
+            self._version = int(version)
+            return detail
+
+    http = _Http(_routes({}))
+    engine = _OwnStart(ServerConfig(**_server()), VllmRemoteOptions(platform="rocm", tp=8), http=http,
+                       http_text=_Metrics(_metrics(start=1.0)))
+    detail = engine.start(REMOTE_RELEASE, 2)
+    assert detail["attached"] == URL and detail["attached_model"]["model"] == "yeto-policy"
+    assert detail["restart_detection"] == "process_start_time" and "/collective_rpc" not in http.paths()
+    assert engine.served_version() == 2 and engine.healthy()
+
+
+def test_the_remote_adapter_is_a_token_sampler_engine_by_its_own_attributes():
+    """Python 3.12's runtime-checkable isinstance uses inspect.getattr_static."""
+    import inspect  # noqa: PLC0415
+    import typing  # noqa: PLC0415
+
+    from yeto.rl.engine.sampler_engine import SamplerEngine, TokenSamplerEngine  # noqa: PLC0415
+
+    engine, _ = _engine()
+    for protocol in (SamplerEngine, TokenSamplerEngine):
+        missing = [name for name in sorted(typing._get_protocol_attrs(protocol))
+                   if inspect.getattr_static(engine, name, None) is None]
+        assert missing == [] and isinstance(engine, protocol)
 
 
 # ------------------------------------------------------------------ spec + the old adapter

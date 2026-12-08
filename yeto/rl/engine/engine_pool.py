@@ -35,7 +35,13 @@ same call again elsewhere:
   :meth:`add`;
 * no engine up: the call waits for one and raises :class:`NoHealthyEngine` after
   ``wait_limit_s`` (default 900 s: one node replacement, measured at 9-12 minutes)
-  of waiting in that call.
+  of waiting in that call. ``served_version()`` is the version of the release the
+  pool serves (the last start / load) even then: an engine is put back only once it
+  serves that release, so it is the version of whatever a waiting call returns;
+* one operation at a time per engine: a start, load or readmission holds the
+  engine's operation lock, and the health probes skip an engine that holds it;
+* :meth:`EnginePool.stop` ends the probes and the readmissions, takes every engine
+  out (calls in flight or waiting end with :class:`PoolStopped`) and detaches them.
 
 Each finished call says which engine served it (:class:`Route`: engine id, its
 :class:`~.sampler_engine.EngineIdentity`, the policy version it served):
@@ -48,7 +54,13 @@ For the ``turn`` weight switch the pool says whether every engine reloads in pla
 (``reloads_in_place``) and fans ``abort_generations()`` out to its engines (None
 when none can abort). Every call in flight or waiting for an engine when the pool
 aborts ends with :class:`CallAborted`, whatever its engine answers: the caller that
-aborted sends it again; the pool does not.
+aborted sends it again; the pool does not. The engines' aborts run against one
+deadline (``abort_timeout_s``); an engine that does not finish its abort by then is
+taken out (it does not answer). A request of a call begun before the abort may still
+be on its way to its server when the server aborts: an engine that still has such
+attempt threads running gets a second abort at once. A request that reaches its
+server after that runs to its end (and a later ``/pause?mode=wait`` drains it); its
+answer is dropped.
 
 Only engines that declare ``pool_member = True`` are taken: an adapter whose
 failures the pool can tell apart (:class:`EngineUnavailable` for no answer / 5xx)
@@ -66,7 +78,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from .sampler_engine import (
@@ -90,12 +102,13 @@ DEFAULT_HEALTH_FAILURES = 3
 DEFAULT_MAX_RESENDS = 8
 DEFAULT_REQUEST_RETRIES = 2
 DEFAULT_AFFINITY_CAPACITY = 100_000
+DEFAULT_ABORT_TIMEOUT_S = 30.0
 STOP_JOIN_S = 60.0
 
 UP = "up"
 DOWN = "down"
 # why an engine is down; all but "external" come back through the health probes
-BY_CALL, BY_HEALTH, BY_LOAD, BY_EXTERNAL = "call", "health", "load", "external"
+BY_CALL, BY_HEALTH, BY_LOAD, BY_EXTERNAL, BY_STOP = "call", "health", "load", "external", "stopped"
 AUTO_READMIT = (BY_CALL, BY_HEALTH, BY_LOAD)
 
 
@@ -109,11 +122,16 @@ class CallAborted(SamplerEngineError):
     an engine; nothing of it is returned and the pool does not send it again."""
 
 
+class PoolStopped(SamplerEngineError):
+    """The pool was stopped while the call ran or waited for an engine."""
+
+
 @dataclass(frozen=True)
 class Route:
     """Which engine served one call: ``engine_id``, its ``identity``, the policy
-    ``version`` it served when the call was sent, ``attempts`` (1: no resend),
-    whether the trajectory moved to another engine for this call (``migrated``) and
+    ``version`` the pool served when the call was sent (an engine is up only on the
+    pool's release; one being loaded serves the new release once the load is done),
+    ``attempts`` (1: no resend), whether the trajectory moved to another engine for this call (``migrated``) and
     the seconds the call waited for an engine (``waited_s``)."""
 
     engine_id: str
@@ -141,6 +159,13 @@ class _Entry:
     inflight: int = 0
     epoch: int = 0  # moves on every take-out: an attempt sent before it is void
     readmitting: bool = False
+    workers: int = 0  # attempt threads still running on the engine (abandoned ones included)
+    # held while a start / load / readmission runs on the engine: one at a time, and the
+    # health probes leave a busy engine alone (it does not serve a version while it attaches)
+    op_lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def busy(self) -> bool:
+        return self.op_lock.locked()
 
 
 @dataclass
@@ -189,6 +214,7 @@ class EnginePool:
                  probe_interval_s: float | None = DEFAULT_PROBE_INTERVAL_S,
                  health_failures: int = DEFAULT_HEALTH_FAILURES, max_resends: int = DEFAULT_MAX_RESENDS,
                  request_retries: int = DEFAULT_REQUEST_RETRIES,
+                 abort_timeout_s: float = DEFAULT_ABORT_TIMEOUT_S,
                  affinity_capacity: int = DEFAULT_AFFINITY_CAPACITY,
                  clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] | None = None,
                  threaded: bool = True) -> None:
@@ -197,15 +223,17 @@ class EnginePool:
             raise SamplerEngineError("engine pool: at least one engine")
         if (int(health_failures) < 1 or int(max_resends) < 0 or int(request_retries) < 0
                 or float(wait_limit_s) < 0 or float(poll_s) <= 0
-                or (probe_interval_s is not None and float(probe_interval_s) <= 0)):
+                or (probe_interval_s is not None and float(probe_interval_s) <= 0) or float(abort_timeout_s) <= 0):
             raise SamplerEngineError("engine pool: health_failures >= 1, max_resends >= 0, request_retries >= 0, "
-                                     "wait_limit_s >= 0, poll_s > 0 and probe_interval_s > 0 or None")
+                                     "wait_limit_s >= 0, poll_s > 0, abort_timeout_s > 0 and probe_interval_s > 0 "
+                                     "or None")
         self.wait_limit_s = float(wait_limit_s)
         self.poll_s = float(poll_s)
         self.probe_interval_s = None if probe_interval_s is None else float(probe_interval_s)
         self.health_failures = int(health_failures)
         self.max_resends = int(max_resends)
         self.request_retries = int(request_retries)
+        self.abort_timeout_s = float(abort_timeout_s)
         self._clock = clock
         self._sleep = sleep
         self._threaded = threaded
@@ -221,6 +249,7 @@ class EnginePool:
         self._generation = 0  # moves on every start / load: a start begun before it is stale
         self._abort_epoch = 0  # moves on every abort_generations
         self._prober: threading.Thread | None = None
+        self._readmitters: set[threading.Thread] = set()
         self._stopping = threading.Event()
         self._stats = {"calls": 0, "affinity_hits": 0, "migrations": 0, "resends": 0, "request_failures": 0,
                        "aborted": 0, "waits": 0, "wait_s": 0.0, "marked_down": 0, "readmitted": 0}
@@ -371,6 +400,10 @@ class EnginePool:
         with self._cond:
             entries = list(self._entries.items())
         for engine_id, entry in entries:
+            if self._stopping.is_set():
+                break
+            if entry.busy():
+                continue  # a start / load / readmission runs on it
             if entry.state == UP:
                 ok = self._health_ok(entry.engine)
                 if entry.engine.served_version() is None:
@@ -385,8 +418,12 @@ class EnginePool:
             elif entry.down_by in AUTO_READMIT:
                 if background and self._threaded:
                     if not entry.readmitting:
-                        threading.Thread(target=self._readmit, args=(engine_id, entry), daemon=True,
-                                         name=f"engine-pool-readmit-{engine_id}").start()
+                        thread = threading.Thread(target=self._readmit, args=(engine_id, entry), daemon=True,
+                                                  name=f"engine-pool-readmit-{engine_id}")
+                        with self._cond:
+                            self._readmitters = {t for t in self._readmitters if t.is_alive()}
+                            self._readmitters.add(thread)
+                        thread.start()
                 else:
                     self._readmit(engine_id, entry)
         with self._cond:
@@ -394,15 +431,22 @@ class EnginePool:
 
     def _readmit(self, engine_id: str, entry: _Entry) -> None:
         with self._cond:
-            if entry.readmitting or entry.state == UP or self._entries.get(engine_id) is not entry:
+            if entry.readmitting or entry.state == UP or self._entries.get(engine_id) is not entry \
+                    or self._stopping.is_set():
                 return
             entry.readmitting = True
+        if not entry.op_lock.acquire(blocking=False):  # a start / load runs on it
+            with self._cond:
+                entry.readmitting = False
+            return
         try:
             if not self._health_ok(entry.engine):
                 return
             while True:
                 with self._cond:
                     target, generation = self._current, self._generation
+                if self._stopping.is_set():
+                    return
                 if target is not None:
                     try:
                         entry.engine.start(*target)
@@ -411,17 +455,25 @@ class EnginePool:
                               flush=True)
                         return
                 with self._cond:
-                    if self._entries.get(engine_id) is not entry or entry.state != DOWN \
+                    if self._stopping.is_set():
+                        stale = True  # the pool stopped while it attached: leave it detached
+                    elif self._entries.get(engine_id) is not entry or entry.state != DOWN \
                             or entry.down_by not in AUTO_READMIT:
                         return
-                    if self._generation != generation:
+                    elif self._generation != generation:
                         continue  # a load came while it attached: serve that release first
-                    entry.state, entry.down_by, entry.down_reason, entry.failures = UP, None, None, 0
-                    self._stats["readmitted"] += 1
-                    self._cond.notify_all()
-                    break
+                    else:
+                        stale = False
+                        entry.state, entry.down_by, entry.down_reason, entry.failures = UP, None, None, 0
+                        self._stats["readmitted"] += 1
+                        self._cond.notify_all()
+                if stale:
+                    self._stop_engine(engine_id, entry.engine)
+                    return
+                break
             print(f"[engine-pool] {engine_id} back up", flush=True)
         finally:
+            entry.op_lock.release()
             with self._cond:
                 entry.readmitting = False
                 self._cond.notify_all()
@@ -485,21 +537,35 @@ class EnginePool:
         """End every call in flight or waiting for an engine with :class:`CallAborted`
         (the caller sends it again; the pool does not) and call
         ``abort_generations()`` on every engine up that has it, so the servers stop
-        computing them. Returns ``{engine_id: "aborted" | "skipped" | "failed: ..."}``.
-        An engine whose abort fails is only logged: the calls end either way and
-        nothing is taken out on an abort."""
+        computing them (module doc: the deadline and the second abort). Returns
+        ``{engine_id: "aborted" | "skipped" | "failed: ..." | "timed out"}``. An
+        engine whose abort fails is only logged; one that does not finish it within
+        ``abort_timeout_s`` is taken out."""
         with self._cond:
             self._abort_epoch += 1
             self._cond.notify_all()
             targets = [(eid, e) for eid, e in sorted(self._entries.items(), key=lambda kv: kv[1].order)
                        if e.state == UP]
+        deadline = time.monotonic() + self.abort_timeout_s
+        out = self._abort_pass(targets, deadline)
+        with self._cond:
+            again = [(eid, e) for eid, e in targets if out.get(eid) == "aborted" and e.workers > 0]
+        if again:  # requests that may have reached their server after its abort
+            self._abort_pass(again, deadline)
+        for engine_id, entry in targets:
+            if out[engine_id] == "timed out":
+                self._down(engine_id, BY_CALL, f"abort_generations did not finish within {self.abort_timeout_s:g} s",
+                           entry=entry)
+        return {eid: out[eid] for eid, _ in targets}
+
+    def _abort_pass(self, targets: list[tuple[str, _Entry]], deadline: float) -> dict[str, str]:
+        """One ``abort_generations()`` per engine, each on its own thread, waited for up
+        to ``deadline`` (``time.monotonic``); an engine still running then is "timed out"."""
         out: dict[str, str] = {}
+        threads = []
 
         def run(engine_id: str, entry: _Entry) -> None:
             abort = getattr(entry.engine, "abort_generations", None)
-            if not callable(abort):
-                out[engine_id] = "skipped"
-                return
             try:
                 abort()
             except Exception as error:  # noqa: BLE001 - one engine never fails the whole abort
@@ -508,8 +574,19 @@ class EnginePool:
                 return
             out[engine_id] = "aborted"
 
-        self._each(targets, run, "abort")
-        return {eid: out[eid] for eid, _ in targets}
+        for engine_id, entry in targets:
+            if not callable(getattr(entry.engine, "abort_generations", None)):
+                out[engine_id] = "skipped"
+                continue
+            thread = threading.Thread(target=run, args=(engine_id, entry), daemon=True,
+                                      name=f"engine-pool-abort-{engine_id}")
+            thread.start()
+            threads.append((engine_id, thread))
+        for engine_id, thread in threads:
+            thread.join(max(deadline - time.monotonic(), 0.0))
+            if thread.is_alive():
+                out.setdefault(engine_id, "timed out")
+        return {eid: out.get(eid, "timed out") for eid, _ in targets}
 
     def _each(self, targets: list[tuple[str, _Entry]], run: Callable[[str, _Entry], None], name: str) -> None:
         if self._threaded and len(targets) > 1:
@@ -528,11 +605,11 @@ class EnginePool:
         given); an engine that fails is taken out. Raises when none started. Starts
         the background health probes."""
         with self._cond:
+            self._stopping.clear()  # a pool stopped before starts again
             self._current, self._generation = (release, int(version)), self._generation + 1
             targets = sorted(self._entries.items(), key=lambda kv: kv[1].order)
         report = self._fan_out("start", release, int(version), targets)
         if self.probe_interval_s is not None and self._prober is None:
-            self._stopping.clear()
             self._prober = threading.Thread(target=self._probe_loop, daemon=True, name="engine-pool-probe")
             self._prober.start()
         return report
@@ -570,11 +647,15 @@ class EnginePool:
         began = self._clock()
         results: dict[str, Any] = {}
 
+        with self._cond:
+            generation = self._generation
+
         def run(engine_id: str, entry: _Entry) -> None:
-            try:
-                results[engine_id] = getattr(entry.engine, op)(release, version)
-            except Exception as error:  # noqa: BLE001 - recorded per engine below
-                results[engine_id] = error
+            with entry.op_lock:  # after a readmission that runs on it (that one serves this release too)
+                try:
+                    results[engine_id] = getattr(entry.engine, op)(release, version)
+                except Exception as error:  # noqa: BLE001 - recorded per engine below
+                    results[engine_id] = error
 
         self._each(targets, run, op)
         detail: dict[str, Any] = {}
@@ -584,10 +665,12 @@ class EnginePool:
             if isinstance(result, LoadReport):
                 reports.append(result)
                 detail[engine_id] = {"reload_mode": result.reload_mode, "pause_s": round(result.pause_s, 3)}
-                if op == "start":
-                    with self._cond:
-                        if self._entries.get(engine_id) is entry and entry.down_by != BY_EXTERNAL:
-                            entry.state, entry.down_by, entry.down_reason, entry.failures = UP, None, None, 0
+                with self._cond:  # it serves the release: up, unless the lifecycle manager took it out
+                    if self._entries.get(engine_id) is entry and entry.down_by != BY_EXTERNAL \
+                            and (op == "start" or self._generation == generation) and not self._stopping.is_set():
+                        if entry.state != UP:
+                            self._cond.notify_all()
+                        entry.state, entry.down_by, entry.down_reason, entry.failures = UP, None, None, 0
             else:
                 detail[engine_id] = {"error": f"{type(result).__name__}: {result}"[:300]}
                 self._down(engine_id, BY_LOAD, f"{op} of v{version} failed: {result}", entry=entry)
@@ -598,13 +681,15 @@ class EnginePool:
                           detail={"engines": detail, "pool_s": round(self._clock() - began, 3)})
 
     def served_version(self) -> int | None:
-        """The version the engines up serve; the lowest when they differ (an engine
-        that failed a load is taken out, so they differ only while a load runs), None
-        when no engine up serves one."""
+        """The version of the release the pool serves: the last start / load (None
+        before the first start). An engine serves calls only once it serves that
+        release (a readmission or an addition attaches it to the current release
+        first; an engine that fails a load is taken out), so it is the version of every
+        answer, also while every engine is out and the calls wait for one. While a load
+        runs, the engines still on the previous release answer at that version: the
+        ``turn`` switch holds the calls during a load."""
         with self._cond:
-            engines = [e.engine for e in self._entries.values() if e.state == UP]
-        versions = [v for v in (engine.served_version() for engine in engines) if v is not None]
-        return min(versions) if versions else None
+            return None if self._current is None else int(self._current[1])
 
     def generate(self, prompts: Sequence[str], sampling: SamplingParams) -> list[list[Completion]]:
         return self._dispatch(lambda engine: engine.generate(prompts, sampling), None).completions
@@ -652,20 +737,34 @@ class EnginePool:
         return self._common("weight_gib_per_card")
 
     def stop(self) -> None:
-        """End the health probes (joined) and stop every engine (an attached one detaches)."""
+        """End the health probes and the readmissions (joined), take every engine out
+        (calls in flight or waiting end with :class:`PoolStopped`) and stop every
+        engine (an attached one detaches)."""
         self._stopping.set()
-        prober, self._prober = self._prober, None
-        if prober is not None:
-            prober.join(STOP_JOIN_S)
-            if prober.is_alive():
-                print(f"[engine-pool] the health probe thread did not end within {STOP_JOIN_S:g} s", flush=True)
         with self._cond:
-            engines = [(eid, e.engine) for eid, e in self._entries.items()]
-        for engine_id, engine in engines:
-            try:
-                engine.stop()
-            except Exception as error:  # noqa: BLE001 - stop the others
-                print(f"[engine-pool] stop of {engine_id} failed: {error}", flush=True)
+            self._cond.notify_all()
+        prober, self._prober = self._prober, None
+        with self._cond:
+            readmitters, self._readmitters = list(self._readmitters), set()
+        for thread in ([prober] if prober is not None else []) + readmitters:
+            thread.join(STOP_JOIN_S)
+            if thread.is_alive():
+                print(f"[engine-pool] {thread.name} did not end within {STOP_JOIN_S:g} s", flush=True)
+        with self._cond:
+            entries = list(self._entries.items())
+            for _, entry in entries:
+                entry.state, entry.down_by, entry.down_reason = DOWN, BY_STOP, "the pool stopped"
+                entry.epoch += 1
+            self._cond.notify_all()
+        for engine_id, entry in entries:
+            self._stop_engine(engine_id, entry.engine)
+
+    @staticmethod
+    def _stop_engine(engine_id: str, engine: Any) -> None:
+        try:
+            engine.stop()
+        except Exception as error:  # noqa: BLE001 - stop the others
+            print(f"[engine-pool] stop of {engine_id} failed: {error}", flush=True)
 
     # ------------------------------------------------------------------ routing
     def _pick(self, affinity: str | None, avoid: set[str]) -> str | None:
@@ -687,8 +786,11 @@ class EnginePool:
         with self._cond:
             self._cond.wait(seconds)
 
-    def _aborted(self, abort_epoch: int) -> CallAborted | None:
-        """Under the lock: the error of a call begun before an abort (None: no abort since)."""
+    def _aborted(self, abort_epoch: int) -> SamplerEngineError | None:
+        """Under the lock: the error of a call begun before an abort or a stop (None:
+        neither since)."""
+        if self._stopping.is_set():
+            return PoolStopped("engine pool: stopped")
         if self._abort_epoch == abort_epoch:
             return None
         self._stats["aborted"] += 1
@@ -736,6 +838,9 @@ class EnginePool:
                     waited += now - waiting_since
                     with self._cond:
                         self._stats["wait_s"] += now - waiting_since
+                        aborted = self._aborted(abort_epoch)
+                    if aborted is not None:
+                        raise aborted
                     raise NoHealthyEngine(f"engine pool: no engine up after waiting {waited:.0f} s "
                                           f"(wait_limit_s {self.wait_limit_s:g}); engines: {self.engine_states()}")
                 self._pause(max(min(self.poll_s, self.wait_limit_s - waited - (now - waiting_since)), 0.0))
@@ -746,7 +851,8 @@ class EnginePool:
                 waiting_since = None
                 with self._cond:
                     self._stats["wait_s"] += step
-            version = entry.engine.served_version()
+            with self._cond:  # the pool's release: no per-call engine request (an RPC for some adapters)
+                version = None if self._current is None else int(self._current[1])
             attempt = self._run(entry, epoch, abort_epoch, call)
             attempts += 1
             with self._cond:
@@ -765,7 +871,7 @@ class EnginePool:
                 return RoutedCompletions(completions=attempt.value, route=route)
             if attempt.done and not isinstance(attempt.error, EngineUnavailable):
                 assert attempt.error is not None
-                raise attempt.error  # the request, not the engine: any engine would refuse it
+                self._raise_unless_aborted(abort_epoch, attempt.error)  # the request: any engine would refuse it
             avoid.add(engine_id)
             if attempt.done:
                 error: BaseException = attempt.error  # type: ignore[assignment]
@@ -776,16 +882,29 @@ class EnginePool:
                     with self._cond:
                         self._stats["request_failures"] += 1
                     if request_failures > self.request_retries:
-                        raise error
+                        self._raise_unless_aborted(abort_epoch, error)
                     continue
             else:
                 last = EngineUnavailable(f"engine {engine_id} was taken out while the call ran")
             resends += 1
             if resends > self.max_resends:
-                raise EngineUnavailable(f"engine pool: the call failed on {attempts} attempts "
-                                        f"(max_resends {self.max_resends}); last: {last}") from last
+                self._raise_unless_aborted(abort_epoch, EngineUnavailable(
+                    f"engine pool: the call failed on {attempts} attempts (max_resends {self.max_resends}); "
+                    f"last: {last}"), cause=last)
             with self._cond:
                 self._stats["resends"] += 1
+
+    def _raise_unless_aborted(self, abort_epoch: int, error: BaseException, *,
+                              cause: BaseException | None = None) -> None:
+        """Raise ``error`` (from ``cause``), or :class:`CallAborted` / :class:`PoolStopped`
+        when the pool aborted / stopped meanwhile (e.g. during the health check)."""
+        with self._cond:
+            aborted = self._aborted(abort_epoch)
+        if aborted is not None:
+            raise aborted from error
+        if cause is not None:
+            raise error from cause
+        raise error
 
     def _engine_at_fault(self, engine_id: str, entry: _Entry, epoch: int, error: BaseException) -> bool:
         """After a call failed with ``error`` (EngineUnavailable): whether the engine is
@@ -796,6 +915,8 @@ class EnginePool:
         with self._cond:
             if entry.epoch != epoch or self._entries.get(engine_id) is not entry:
                 return True
+        if entry.busy():
+            return True  # a start / load runs on it: send the call elsewhere, take nothing out
         if self._health_ok(entry.engine) and entry.engine.served_version() is not None:
             return False
         if getattr(error, "status", 0) == 0 or entry.engine.served_version() is None:
@@ -814,6 +935,8 @@ class EnginePool:
         pool aborted (then ``done`` is False and its answer, whenever it comes, is
         dropped)."""
         attempt = _Attempt()
+        with self._cond:
+            entry.workers += 1
 
         def work() -> None:
             try:
@@ -821,10 +944,12 @@ class EnginePool:
             except BaseException as error:  # noqa: BLE001 - handed to the caller
                 with self._cond:
                     attempt.error, attempt.done = error, True
+                    entry.workers -= 1
                     self._cond.notify_all()
                 return
             with self._cond:
                 attempt.value, attempt.done = value, True
+                entry.workers -= 1
                 self._cond.notify_all()
 
         if self._threaded:
@@ -832,7 +957,8 @@ class EnginePool:
         else:
             work()
         with self._cond:
-            self._cond.wait_for(lambda: attempt.done or entry.epoch != epoch or self._abort_epoch != abort_epoch)
+            self._cond.wait_for(lambda: attempt.done or entry.epoch != epoch or self._abort_epoch != abort_epoch
+                                or self._stopping.is_set())
             entry.inflight -= 1
             if not attempt.done:
                 return _Attempt()  # a snapshot: the answer that may still come is not looked at

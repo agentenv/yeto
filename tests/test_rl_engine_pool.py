@@ -10,7 +10,7 @@ import threading
 import pytest
 
 from yeto.rl.adapters.sampler_engines.fake import FakeEngine, fake_identity
-from yeto.rl.engine.engine_pool import CallAborted, EnginePool, NoHealthyEngine, Route
+from yeto.rl.engine.engine_pool import CallAborted, EnginePool, NoHealthyEngine, PoolStopped, Route
 from yeto.rl.engine.sampler_engine import EngineUnavailable, SamplerEngineError, SamplingParams
 
 SAMPLING = SamplingParams(max_tokens=4)
@@ -447,14 +447,130 @@ def test_counters_under_concurrent_calls():
 
 
 # ------------------------------------------------------------------ the port
-def test_served_version_is_the_lowest_of_the_engines_up():
-    pool, engines = _pool(1, 2)
-    engines["e2"].load("/remote/releases/v6", 6)
+def test_served_version_is_the_pools_release_also_while_every_engine_is_out():
+    pool, engines = _pool(1, 2, start=False)
+    assert pool.served_version() is None  # never started
+    pool.start(None, 5)
     assert pool.served_version() == 5
-    pool.mark_down("e1", "reclaimed")
+    pool.load("/remote/releases/v6", 6)
     assert pool.served_version() == 6
+    pool.mark_down("e1", "reclaimed")
     pool.mark_down("e2", "reclaimed")
-    assert pool.served_version() is None
+    assert pool.served_version() == 6  # what a waiting call will be answered at
+
+
+def test_a_call_that_waits_through_a_readmission_is_answered_at_the_served_version():
+    clock = _Clock()
+    pool, engines = _pool(1, clock=clock, poll_s=5.0)
+    pool.load("/remote/releases/v3", 3)
+    pool.mark_down("e1", "x")
+    pool._entries["e1"].down_by = "health"
+    versions = []
+
+    def tick(now):
+        versions.append(pool.served_version())
+        pool.probe()
+
+    clock.on_sleep = tick
+    before = pool.served_version()
+    result = pool.generate_tokens_routed(PROMPT, SAMPLING)
+    assert before == 3 and versions == [3] and result.route.version == 3 == pool.served_version()
+
+
+# ------------------------------------------------------------------ one operation per engine (review item 2)
+def test_a_load_on_an_engine_that_reattaches_is_not_taken_out_by_the_probe_and_ends_up():
+    pool, engines = _pool(1, health_failures=1)
+    seen = {}
+
+    def reattaching_load(release, version):  # AttachedServer.load of a detached adapter: start, no version meanwhile
+        engines["e1"]._version = None
+        seen["probe"] = pool.probe()  # the probe thread runs meanwhile
+        seen["starts"] = len(engines["e1"].starts)
+        return FakeEngine.load(engines["e1"], release, version)
+
+    engines["e1"].load = reattaching_load
+    pool.load("/remote/releases/v6", 6)
+    assert seen["probe"] == {"e1": "up"} and seen["starts"] == 1  # skipped: busy, no readmission started
+    assert pool.engine_states()["e1"]["state"] == "up" and engines["e1"].served_version() == 6
+
+
+def test_a_successful_load_puts_an_engine_back_up():
+    pool, engines = _pool(1, 2)
+
+    def taken_out_meanwhile(release, version):
+        pool._down("e1", "health", "a probe from before the busy check")
+        return FakeEngine.load(engines["e1"], release, version)
+
+    engines["e1"].load = taken_out_meanwhile
+    pool.load("/remote/releases/v6", 6)
+    assert pool.engine_states()["e1"]["state"] == "up"
+
+
+def test_a_readmission_skips_an_engine_a_load_holds():
+    pool, engines = _pool(1, 2)
+    pool.mark_down("e2", "x")
+    pool._entries["e2"].down_by = "health"
+    with pool._entries["e2"].op_lock:
+        assert pool.probe()["e2"] == "down"
+    assert engines["e2"].starts == [(None, 5)]
+    assert pool.probe()["e2"] == "up"
+
+
+# ------------------------------------------------------------------ stop (review items 3 and 5)
+def test_stop_waits_for_a_readmission_and_leaves_the_engine_detached():
+    engines = {"e1": _Engine(1), "e2": _Engine(2)}
+    pool = EnginePool(engines, probe_interval_s=None)
+    pool.start(None, 5)
+    pool.mark_down("e2", "x")
+    pool._entries["e2"].down_by = "health"
+    gate, attaching = threading.Event(), threading.Event()
+
+    def slow(release, version):
+        attaching.set()
+        assert gate.wait(10)
+
+    engines["e2"].on_start = slow
+    pool.probe(background=True)
+    assert attaching.wait(10)
+    stopper, _ = _in_thread(pool.stop)
+    stopper.join(0.05)
+    assert stopper.is_alive()  # stop waits for the readmission
+    gate.set()
+    stopper.join(10)
+    assert not stopper.is_alive()
+    assert engines["e2"].stopped and engines["e1"].stopped
+    assert all(s["state"] == "down" and s["down_by"] == "stopped" for s in pool.engine_states().values())
+    assert pool.stats()["readmitted"] == 0
+
+
+def test_stop_ends_calls_in_flight_and_waiting_at_once():
+    pool, engines = _pool(1, 2, wait_limit_s=900.0, poll_s=0.01)
+    pool._sleep = None
+    engines["e1"].gate = threading.Event()
+    running, running_out = _in_thread(lambda: pool.generate_tokens(PROMPT, SAMPLING, affinity="t1"))
+    assert engines["e1"].entered.wait(10)
+    pool.mark_down("e2", "x")
+    pool2, _ = _pool(3, wait_limit_s=900.0, poll_s=0.01)
+    pool2._sleep = None
+    pool2.mark_down("e3", "x")
+    waiting, waiting_out = _in_thread(lambda: pool2.generate_tokens(PROMPT, SAMPLING))
+    waiting.join(0.05)
+    assert waiting.is_alive()
+    pool.stop()
+    pool2.stop()
+    running.join(10)
+    waiting.join(10)
+    engines["e1"].gate.set()
+    assert isinstance(running_out["error"], PoolStopped) and isinstance(waiting_out["error"], PoolStopped)
+
+
+def test_a_stopped_pool_starts_again():
+    pool, engines = _pool(1, 2)
+    pool.stop()
+    assert {s["state"] for s in pool.engine_states().values()} == {"down"}
+    pool.start(None, 6)
+    assert {s["state"] for s in pool.engine_states().values()} == {"up"}
+    assert pool.generate_tokens_routed(PROMPT, SAMPLING).route.version == 6
 
 
 # ------------------------------------------------------------------ turn weight switch
@@ -549,3 +665,97 @@ def test_a_call_waiting_for_an_engine_is_aborted_too():
     busy.join(10)
     engines["e2"].gate.set()
     assert isinstance(busy_out["error"], CallAborted)
+
+
+# ------------------------------------------------------------------ abort deadline (review item 4)
+class _HungAbort(_Abortable):
+    def __init__(self, mark, **kw):
+        super().__init__(mark, **kw)
+        self.release = threading.Event()
+
+    def abort_generations(self):
+        self.aborts += 1
+        assert self.release.wait(10)  # a server that does not answer /pause?mode=abort
+
+
+def test_an_engine_that_hangs_in_its_abort_is_given_up_on_and_taken_out():
+    engines = {"e1": _HungAbort(1), "e2": _Abortable(2)}
+    pool = EnginePool(engines, probe_interval_s=None, abort_timeout_s=0.05)
+    pool.start(None, 5)
+    result = pool.abort_generations()
+    engines["e1"].release.set()
+    assert result == {"e1": "timed out", "e2": "aborted"}
+    states = pool.engine_states()
+    assert states["e1"]["down_by"] == "call" and "did not finish" in states["e1"]["down_reason"]
+    assert states["e2"]["state"] == "up"
+
+
+# ------------------------------------------------------------------ abort during the health check (review item 7)
+def test_an_abort_during_the_last_retrys_health_check_ends_the_call_as_aborted():
+    pool, engines = _pool(1, engine_cls=_Abortable, request_retries=0)
+    engines["e1"].faults = [EngineUnavailable("HTTP 500", status=500)]
+    real_check = engines["e1"].check_health
+
+    def abort_meanwhile():
+        pool._abort_generations()
+        return real_check()
+
+    engines["e1"].check_health = abort_meanwhile
+    with pytest.raises(CallAborted):
+        pool.generate_tokens(PROMPT, SAMPLING)
+
+
+# ------------------------------------------------------------------ requests arriving after the abort (review item 8)
+def test_an_engine_with_attempts_still_running_after_its_abort_is_aborted_again():
+    engines = {"e1": _Abortable(1), "e2": _Abortable(2)}
+    pool = EnginePool(engines, probe_interval_s=None)
+    pool.start(None, 5)
+    late = threading.Event()
+    engines["e1"].gate = late  # a request still on its way: the first abort does not end it
+    engines["e1"].abort_generations = lambda: setattr(engines["e1"], "aborts", engines["e1"].aborts + 1)
+    caller, out = _in_thread(lambda: pool.generate_tokens(PROMPT, SAMPLING, affinity="t1"))
+    assert engines["e1"].entered.wait(10)
+    pool.abort_generations()
+    caller.join(10)
+    late.set()
+    assert isinstance(out["error"], CallAborted)
+    assert engines["e1"].aborts == 2 and engines["e2"].aborts == 1
+
+
+# ------------------------------------------------------------------ interface
+class _CountingVersion(_Engine):
+    """``served_version()`` is one request for some adapters (an agent RPC): counted."""
+
+    def __init__(self, mark, **kw):
+        super().__init__(mark, **kw)
+        self.version_reads = 0
+
+    def served_version(self):
+        self.version_reads += 1
+        return super().served_version()
+
+
+def test_a_call_does_not_ask_the_engine_for_its_version():
+    pool, engines = _pool(1, 2, engine_cls=_CountingVersion)
+    for engine in engines.values():
+        engine.version_reads = 0
+    routed = pool.generate_tokens_routed(PROMPT, SAMPLING, affinity="t1")
+    pool.generate_tokens(PROMPT, SAMPLING)
+    assert routed.route.version == 5 and pool.served_version() == 5
+    assert sum(engine.version_reads for engine in engines.values()) == 0
+
+
+def test_the_pool_is_a_token_sampler_engine_by_its_own_attributes():
+    """Python 3.12's runtime-checkable isinstance looks members up with
+    inspect.getattr_static (no __getattr__ delegation): every protocol member must be
+    found that way, so the pool passes a 3.12 RecordingBackend check too."""
+    import inspect  # noqa: PLC0415
+    import typing  # noqa: PLC0415
+
+    from yeto.rl.engine.sampler_engine import SamplerEngine, TokenSamplerEngine  # noqa: PLC0415
+
+    pool, _ = _pool(1)
+    for protocol in (SamplerEngine, TokenSamplerEngine):
+        missing = [name for name in sorted(typing._get_protocol_attrs(protocol))
+                   if inspect.getattr_static(pool, name, None) is None]
+        assert missing == [] and isinstance(pool, protocol)

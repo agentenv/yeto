@@ -37,8 +37,20 @@ What differs from ``vllm-server``:
   ``process_start_time_seconds`` of the Prometheus process collector when the
   server exports it (vLLM's multiprocess metrics mode may not), else the sum of
   ``vllm:prompt_tokens_total``, a counter that only grows while one server process
-  lives (a restarted server starts it again from 0). Between the restart and the
-  next health check the server answers with its start weights;
+  lives (a restarted server starts it again from 0). The start report says which
+  (``restart_detection``): ``process_start_time``; ``counter-weak`` (a restart is
+  missed when the new process counts more prompt tokens before the next health
+  check than the old one had, likely right after an attach); ``unavailable`` (read
+  again at every health check). Between the restart and the next health check the
+  server answers with its start weights;
+* attaching again (after a detach, e.g. a transient failure the pool took the
+  engine out for): when the server is the same process as when the adapter last
+  loaded a release into it (same ``process_start_time``), the update is planned from
+  that release; when it restarted (another start time, or the counter went down),
+  from ``base_dir``; when it cannot tell (no start time, or a reload failed part
+  way), from ``base_dir`` with a full reload: ``reload_weights`` (and the tied
+  reload) reload every tensor, the expert overlay and linear reloads patch only some
+  and are refused then (restart the server);
 * the adapter is a pool member (``pool_member``): an
   :class:`~yeto.rl.engine.engine_pool.EnginePool` can route around it.
 """
@@ -54,6 +66,7 @@ from yeto.rl.engine.sampler_engine import SamplerEngineError
 
 from .server import AttachedServer, ServerConfig
 from .sglang_server import dense_layer_count, moe_layer_count
+from . import vllm_tied_reload
 from .vllm_server import VllmOptions, VllmServerEngine
 
 
@@ -62,8 +75,11 @@ class VllmRemoteOptions(VllmOptions):
     # the leading dense layers of the served model (the all-zero rows of the R3 array);
     # None: read first_k_dense_replace from config.json when it is readable here, else 0
     dense_layers: int | None = None
+    # timeout of the abort / resume control calls (AttachedServer.CONTROL_TIMEOUT_S)
+    control_timeout_s: float = 30.0
 
 
+UNKNOWN = "unknown"  # VllmRemoteEngine._serving after a reload that failed part way
 START_TIME_METRIC = "process_start_time_seconds"
 COUNTER_METRIC = "vllm:prompt_tokens_total"
 _SAMPLE = re.compile(r"^([A-Za-z_:][A-Za-z0-9_:]*)(\{[^}]*\})?\s+([-+0-9.eEinfNa]+)")
@@ -109,9 +125,18 @@ class VllmRemoteEngine(AttachedServer, VllmServerEngine):
                                                  or options.dense_layers < 0):
             raise SamplerEngineError(f"vllm-remote: options.dense_layers must be an integer >= 0 or None, "
                                      f"got {options.dense_layers!r}")
+        if not float(options.control_timeout_s) > 0:
+            raise SamplerEngineError(f"vllm-remote: options.control_timeout_s must be > 0, "
+                                     f"got {options.control_timeout_s!r}")
         super().__init__(config, options, **kw)
         if options.dense_layers is not None:
             self._dense_layers = int(options.dense_layers)
+        self.CONTROL_TIMEOUT_S = float(options.control_timeout_s)
+        # what the server is known to serve beyond base_dir: None (base_dir), a release
+        # directory, or UNKNOWN (a reload failed part way); and the server identity then
+        self._serving: Path | str | None = None
+        self._serving_identity: dict[str, float | None] | None = None
+        self._full_reload = False  # the next reload must reload every tensor (module doc)
 
     # ------------------------------------------------------------------ start
     def preflight(self, model_dir: Path) -> None:
@@ -153,31 +178,82 @@ class VllmRemoteEngine(AttachedServer, VllmServerEngine):
 
     def server_identity(self) -> dict[str, float | None] | None:
         """From ``GET /metrics`` (module doc); None when the server does not answer it."""
-        status, text = self._http_text(f"{self.config.url}/metrics", self.HEALTH_TIMEOUT_S)
+        headers = self.request_headers()
+        url = f"{self.config.url}/metrics"
+        status, text = (self._http_text(url, self.HEALTH_TIMEOUT_S, headers=headers) if headers
+                        else self._http_text(url, self.HEALTH_TIMEOUT_S))
         if status != 200:
             return None
         return metrics_identity(text)
 
     def after_attach(self) -> dict[str, Any]:
-        """The served word-embedding layout (the tied extension) of the base the server
-        started on, read before a release is reloaded onto it."""
-        self._served_dir = Path(self.config.base_dir)
-        self._log_tie(self._served_dir)
-        return {}
+        """What the server serves now (module doc: attaching again) and the served
+        word-embedding layout (the tied extension) of its base, read before a release
+        is reloaded onto it."""
+        base = Path(self.config.base_dir)
+        known, now = self._serving_identity, self._server_identity
+        served: Path | None = base
+        self._full_reload = False
+        if self._serving is None:
+            basis = "base_dir"
+        elif known and now and known.get("start_time") is not None and known.get("start_time") == now.get("start_time"):
+            if self._serving == UNKNOWN:
+                basis, self._full_reload = "same process, unknown weights after a failed reload: full reload", True
+            else:
+                served = Path(self._serving)
+                basis = f"same process: still serves {served}"
+        elif known and now and self.restarted(known, now):
+            basis = "restarted: base_dir"
+            self._serving = None
+        else:
+            basis, self._full_reload = "cannot tell whether the server restarted: base_dir, full reload", True
+        self._served_dir = served
+        self._log_tie(base)
+        return {"attached_serves": basis}
+
+    def attached_serves(self) -> Path | None:
+        return None if self._full_reload else self._served_dir
+
+    def reload_failed(self) -> None:
+        self._serving, self._served_dir, self._full_reload = UNKNOWN, None, True
+
+    def _remember(self, model_dir: Path) -> None:
+        base = Path(self.config.base_dir)
+        self._serving = None if Path(model_dir) == base else Path(model_dir)
+        self._serving_identity = dict(self._server_identity) if self._server_identity else None
+        self._served_dir = Path(model_dir)
+        self._full_reload = False
 
     def start(self, release_dir: Path | None, version: int):
         if self._loading:  # a reload path asked for a restart: refused before any state changes
             return AttachedServer.start(self, release_dir, version)
         self._tied_layout = None
-        self._served_dir = None  # an attached server serves base_dir until reloaded
         report = AttachedServer.start(self, release_dir, version)
-        self._served_dir = Path(release_dir) if release_dir is not None else Path(self.config.base_dir)
+        self._remember(Path(release_dir) if release_dir is not None else Path(self.config.base_dir))
+        return report
+
+    def load(self, release_dir: Path, version: int):
+        report = AttachedServer.load(self, release_dir, version)
+        self._remember(Path(release_dir))
         return report
 
     # ------------------------------------------------------------------ reload
     def reload_in_place(self, model_dir: Path, version: int) -> dict[str, Any]:
         """The adapter's in-place reload; the variants that plan from the release
-        files need ``model_dir`` readable on this host too (module doc)."""
+        files need ``model_dir`` readable on this host too, and a full reload is
+        refused for the variants that patch only some tensors (module doc)."""
+        if self._full_reload and (self.options.expert_reload or self._linear_reload()):
+            variant = "options.expert_reload" if self.options.expert_reload else "the model preset's linear reload"
+            raise SamplerEngineError(f"vllm-remote at {self.config.url}: cannot tell which weights the server serves "
+                                     f"(it may have restarted, or a reload failed part way), and {variant} only "
+                                     "patches the tensors a release changes; restart the server so it serves "
+                                     "base_dir, then attach again")
+        if self._tied_layout is None and vllm_tied_reload.config_ties(model_dir) \
+                and not _visible(Path(self.config.base_dir)):
+            raise SamplerEngineError(f"vllm-remote: {model_dir} ties its word embeddings, but "
+                                     f"{self.config.base_dir}/config.json is not readable on this host, so the "
+                                     "served embedding layout was not read at attach; mount the base checkpoint "
+                                     "here under the same path")
         if not _visible(model_dir):
             variant = ("options.expert_reload" if self.options.expert_reload
                        else "the model preset's linear reload" if self._linear_reload()
