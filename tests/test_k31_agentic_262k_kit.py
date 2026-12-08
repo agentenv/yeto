@@ -132,6 +132,31 @@ def test_up_consistency_and_the_drain_check_are_clean(kit):
     assert "above reload_max_defer_s" not in warning
 
 
+def test_pool_dry_run_notes_a_long_probe_on_a_turn_spec(kit, tmp_path, monkeypatch, capsys):
+    from yeto.launch.nc import node_pool, pool_run
+
+    monkeypatch.setattr(pool_run, "model_problems", lambda uri, env_file: [])  # the model is in the bucket
+    monkeypatch.setattr(node_pool, "SSH_CONFIG", tmp_path / "home-ssh" / "config")
+    monkeypatch.setenv("YETO_NC_ACCOUNTS", ",".join(str(a) for a in kit.pool["accounts"]))
+    for key, value in (("YETO_RL_STORE_S3_ACCESS_KEY_ID", "test"), ("YETO_RL_STORE_S3_SECRET_ACCESS_KEY", "test")):
+        monkeypatch.setenv(key, value)
+    spec_file = Path(kit.pool["spec"])
+
+    def dry_run(spec: dict) -> str:
+        spec_file.write_text(json.dumps(spec))
+        nc_cli.main(["pool", "--config", str(tmp_path / "pool.json"), "--dry-run"])  # store env files: placeholders
+        out = capsys.readouterr().out
+        assert "passes the sampler's checks" in out, out  # the spec part of the dry run ran
+        return out
+
+    assert "weight_switch turn: every switch runs the post-load checks" not in dry_run(kit.spec)  # drain
+    turn = json.loads(json.dumps(kit.spec))
+    turn["agentic"]["weight_switch"] = "turn"
+    assert "checks.fixed_max_tokens 2048 tokens per prompt" in dry_run(turn)
+    turn["checks"]["fixed_max_tokens"] = 96
+    assert "weight_switch turn: every switch runs the post-load checks" not in dry_run(turn)
+
+
 # ------------------------------------------------------------------ trainer / pool / spec agree
 def test_sampling_and_rollout_fields_match_the_trainer(kit):
     assert kit.spec["sampling"]["n"] == int(_flag(kit.argv, "--n-samples-per-prompt"))

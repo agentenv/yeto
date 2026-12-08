@@ -1846,6 +1846,40 @@ def turn_settings(spec: Mapping[str, Any]) -> float | None:
     return wait
 
 
+# turn_checks_warning: a post-load probe estimated longer than this (s) is warned about
+TURN_CHECKS_WARN_S = 30.0
+
+
+def turn_checks_warning(spec: Mapping[str, Any]) -> str | None:
+    """A warning for a ``turn`` spec whose post-load probe adds a long pause to every
+    switch. The loader runs the post-load checks inside the load, and in ``turn`` mode
+    the load runs with the gate closed: every fixed prompt is answered greedily up to
+    ``checks.fixed_max_tokens`` output tokens (default 2048) before the gate opens. At
+    :data:`~.turn_switch.DEFAULT_TURN_S_PER_TOKEN` s per token an estimate above
+    :data:`TURN_CHECKS_WARN_S` is warned (a small model in the GPU rehearsal kept
+    writing to the limit: 73 s of a 76 s load at 2048, 4 s at 96). None: not ``turn``,
+    no fixed prompt, or a short probe."""
+    from .sampler_checks import PostLoadChecks
+
+    section = spec.get("agentic") if isinstance(spec.get("agentic"), Mapping) else {}
+    if str(section.get("weight_switch", "auto")) != "turn":
+        return None
+    checks = spec.get("checks") if isinstance(spec.get("checks"), Mapping) else {}
+    if "fixed_prompts" in checks and not checks["fixed_prompts"]:
+        return None
+    try:
+        tokens = int(checks.get("fixed_max_tokens", PostLoadChecks.fixed_max_tokens))
+    except (TypeError, ValueError):
+        return None  # a bad value is the checks' own error
+    seconds = tokens * DEFAULT_TURN_S_PER_TOKEN
+    if seconds <= TURN_CHECKS_WARN_S:
+        return None
+    return (f"weight_switch turn: every switch runs the post-load checks with the gate closed, and the fixed-prompt "
+            f"probe may generate up to checks.fixed_max_tokens {tokens} tokens per prompt (about {seconds:g} s at "
+            f"{DEFAULT_TURN_S_PER_TOKEN:g} s/token), all of it added to every pause (load_s of "
+            f"rl_agentic_turn_switch); set checks.fixed_max_tokens to the answer length the model needs")
+
+
 # drain_timeout_warning: the smallest drain cut suggested with agentic.compaction (not measured):
 # the uncompacted K3.1 trial p90 (about 980 s) + 3 compactions x about 380 s (a summary of
 # turn_max_tokens 8192 at 40 ms ITL, an uncached 262k prefill at about 5.8k tok/s, the next
@@ -2129,6 +2163,10 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
     print(startup_line(InfraStreak.of(limits)), flush=True)
     if switch == "drain":
         warning = drain_timeout_warning(spec, live_engine=False)
+        if warning is not None:
+            logger.warning(warning)
+    if switch == "turn":
+        warning = turn_checks_warning(spec)
         if warning is not None:
             logger.warning(warning)
     loop = LoopThread(workers=max_in_flight + 8)

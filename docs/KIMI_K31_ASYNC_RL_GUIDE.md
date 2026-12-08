@@ -770,8 +770,8 @@ about 160 s behind and the cut was issued at about 404 s instead of 300 s);
 and a release published during a drain no longer cancels that drain's load. **Each release costs a sampler about 9-12
 minutes of useful time**, and concurrency falls off during the drain.
 
-**Turn weight switch** (`agentic.weight_switch: turn`; *covered by CPU tests,
-not measured on hardware yet*). The engine loads each release between two
+**Turn weight switch** (`agentic.weight_switch: turn`; *covered by CPU tests
+and a small-model GPU run, not measured on K3.1 hardware yet*). The engine loads each release between two
 model calls of every trial instead of waiting for the trials:
 
 1. Once the release is on local disk, the sampler closes a gate in front of the
@@ -782,7 +782,13 @@ model calls of every trial instead of waiting for the trials:
    /pause?mode=abort`, then `/resume`); nothing of it is recorded, and it is
    sent again, unchanged, once the gate opens.
 3. The release loads in place (the same `/pause?mode=wait`, `/collective_rpc`,
-   `/resume` path as a drain-mode load), then the gate opens.
+   `/resume` path as a drain-mode load) and passes the post-load checks, then
+   the gate opens. The checks run with the gate closed: the fixed-prompt probe
+   answers every prompt greedily up to `checks.fixed_max_tokens` (default 2048)
+   output tokens, and a model that keeps writing after its answer spends all of
+   them, on every switch. Set `checks.fixed_max_tokens` to the answer length the
+   model needs; `pool --dry-run` and the sampler start warn when the probe may
+   take more than 30 s at 0.05 s/token.
 
 Every model call is served by one version; a trial's turns may be served by
 several. Such a trial stays in its group and trains, with its versions counted
@@ -800,6 +806,19 @@ Each switch writes `rl_agentic_turn_switch`: `closed_at`, `opened_at`,
 call the gate released has returned, `rl_agentic_turn_first_calls` gives their
 `first_call_s_p50` / `first_call_s_max` (prefill on the cleared cache plus
 decode) and `prompt_tokens_max`.
+
+The dashboard's Releases panel draws each sampler's turn pauses, and
+each version's load tag reads `pause Ns`. The topology view shows no loading
+state during a turn switch: the switch writes its one event when the gate
+opens, not when it closes.
+
+Measured on one L4 with Qwen3-4B-Instruct (`checks.fixed_max_tokens` 96,
+`turn_wait_s` 120, a release every 30 s): 19 switches, median pause 6.7 s
+(load 5.5 s), longest 80.6 s (75 s waiting for a running call), no trial lost,
+14 of 20 groups held trials whose turns spanned a switch. With `turn_wait_s`
+0.5: 22 calls aborted and resent across 9 of 12 switches, no trial lost,
+median pause 6.0 s. A drain on the same setup waited a median 22.9 s
+(longest 80.9 s) for its running trials before each load.
 
 | | `drain` | `live` | `turn` |
 |---|---|---|---|
