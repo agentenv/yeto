@@ -67,8 +67,11 @@ Each finished call says which engine served it (:class:`Route`: engine id, its
 waits and wait seconds, engines taken out / back. With ``on_event(event, **fields)``
 set, the pool writes its membership: ``rl_engine_pool_down`` (engine id, ``by``,
 reason, the calls in flight it voided and their affinity keys, the first
-:data:`VOIDED_KEYS_SHOWN` of them and the total), ``rl_engine_pool_up`` (engine id,
-how: readmitted / marked_up / start / load, the version and release seq it serves)
+:data:`VOIDED_KEYS_SHOWN` of them and the total; a down a call found counts that call
+among them and names its key, None without one, in ``call_affinity``: the call the
+pool sends again on another engine), ``rl_engine_pool_up`` (engine id, how:
+readmitted / marked_up / start / load, the version and release seq it serves; a start
+or an addition writes one for every engine it attached)
 and every ``stats_interval_s`` of the probe loop ``rl_engine_pool_stats``
 (:meth:`EnginePool.stats` and the engines' states); each with ``time_unix``.
 Without it (the default) no event is written.
@@ -148,6 +151,7 @@ class NoHealthyEngine(SamplerEngineError):
 
 
 _NO_FALLBACK = object()  # EnginePool.load: no fallback target
+_NO_CALL = object()  # EnginePool._down: no call found the engine down
 
 
 class NoEngineToLoad(SamplerEngineError):
@@ -362,9 +366,15 @@ class EnginePool:
                     return report
             report = engine.start(*target)
             with self._cond:
-                if self._generation == generation:
+                inserted = self._generation == generation
+                # a stopped pool writes nothing (a session host's pool takes the engine back out)
+                announce = inserted and not self._stopping.is_set()
+                if inserted:
                     self._insert(engine_id, engine)
-                    return report
+            if inserted:
+                if announce:
+                    self._up_event(engine_id, "start", target)
+                return report
 
     def remove(self, engine_id: str) -> None:
         """Drop an engine from the pool (its calls in flight are sent again)."""
@@ -394,7 +404,11 @@ class EnginePool:
         if came_up:
             self._up_event(str(engine_id), "marked_up", target)
 
-    def _down(self, engine_id: str, by: str, reason: str, *, entry: _Entry | None = None) -> None:
+    def _down(self, engine_id: str, by: str, reason: str, *, entry: _Entry | None = None,
+              call: Any = _NO_CALL) -> None:
+        """Take an engine out. ``call``: the affinity key (None: none) of the call that
+        found the engine down; that call no longer counts in flight on it, so it is
+        added to the voided calls here (once) and named in the event."""
         with self._cond:
             current = self._entries.get(engine_id)
             if current is None or (entry is not None and current is not entry):
@@ -406,11 +420,18 @@ class EnginePool:
                 self._stats["marked_down"] += 1
             current.state, current.down_by, current.down_reason = DOWN, by, str(reason)[:300]
             current.epoch += 1
-            voided, keys = current.inflight, sorted(current.keys)
+            voided, voided_keys = current.inflight, set(current.keys)
             self._cond.notify_all()
+        found_by: dict[str, Any] = {}
+        if call is not _NO_CALL:
+            voided += 1
+            if call is not None:
+                voided_keys.add(call)
+            found_by["call_affinity"] = call
+        keys = sorted(voided_keys)
         print(f"[engine-pool] {engine_id} down ({by}): {str(reason)[:300]}", flush=True)
         self._event(DOWN_EVENT, engine_id=engine_id, by=by, reason=str(reason)[:300], voided_calls=voided,
-                    voided_affinity=keys[:VOIDED_KEYS_SHOWN], voided_affinity_total=len(keys))
+                    voided_affinity=keys[:VOIDED_KEYS_SHOWN], voided_affinity_total=len(keys), **found_by)
 
     def _event(self, event: str, **fields: Any) -> None:
         """One event to ``on_event`` (none without it); a failing writer is only logged."""
@@ -842,8 +863,9 @@ class EnginePool:
                     if self._entries.get(engine_id) is entry and entry.down_by != BY_EXTERNAL \
                             and (op == "start" or self._generation == generation) and not self._stopping.is_set():
                         if entry.state != UP:
-                            came_up = True
                             self._cond.notify_all()
+                        # a start attaches every engine (an engine admitted before it is up already)
+                        came_up = op == "start" or entry.state != UP
                         entry.state, entry.down_by, entry.down_reason, entry.failures = UP, None, None, 0
                 if came_up:
                     self._up_event(engine_id, op, (release, version))
@@ -1087,7 +1109,7 @@ class EnginePool:
             avoid.add(engine_id)
             if attempt.done:
                 error: BaseException = attempt.error  # type: ignore[assignment]
-                if self._engine_at_fault(engine_id, entry, epoch, error):
+                if self._engine_at_fault(engine_id, entry, epoch, error, key):
                     last = error
                 else:  # the engine is healthy: this request failed, not the engine
                     request_failures += 1
@@ -1118,12 +1140,14 @@ class EnginePool:
             raise error from cause
         raise error
 
-    def _engine_at_fault(self, engine_id: str, entry: _Entry, epoch: int, error: BaseException) -> bool:
+    def _engine_at_fault(self, engine_id: str, entry: _Entry, epoch: int, error: BaseException,
+                         key: str | None = None) -> bool:
         """After a call failed with ``error`` (EngineUnavailable): whether the engine is
         at fault. An engine taken out meanwhile is; else one health check decides:
         healthy -> the request's fault (nothing changes); unhealthy -> taken out at
         once without any answer (status 0), else one more failure towards
-        ``health_failures``."""
+        ``health_failures``. A take-out here counts the call (affinity ``key``) among
+        the voided ones."""
         with self._cond:
             if entry.epoch != epoch or self._entries.get(engine_id) is not entry:
                 return True
@@ -1132,14 +1156,14 @@ class EnginePool:
         if self._health_ok(entry.engine) and entry.engine.served_version() is not None:
             return False
         if getattr(error, "status", 0) == 0 or entry.engine.served_version() is None:
-            self._down(engine_id, BY_CALL, f"no answer and a failed health check: {error}", entry=entry)
+            self._down(engine_id, BY_CALL, f"no answer and a failed health check: {error}", entry=entry, call=key)
             return True
         with self._cond:
             entry.failures += 1
             out = entry.failures >= self.health_failures
         if out:
             self._down(engine_id, BY_CALL, f"{entry.failures} failed health checks in a row (last call: {error})",
-                       entry=entry)
+                       entry=entry, call=key)
         return True
 
     def _run(self, entry: _Entry, epoch: int, abort_epoch: int, call: Callable[[Any], Any]) -> _Attempt:

@@ -1043,3 +1043,115 @@ def test_without_on_event_the_pool_writes_nothing():
     pool.take_out("e1", "x")
     pool.probe()
     pool.stop()  # nothing to write to, nothing raised
+
+
+class _FailsOnBadPrompt(_Engine):
+    """A member whose server (engine ``e1`` only) dies on the prompt ``BAD`` (no
+    answer, then a failed health check); any other prompt runs as usual (``gate``
+    included)."""
+
+    def generate_tokens(self, prompts, sampling, *, stop_token_ids=()):
+        if self.mark == 1 and list(prompts[0]) == BAD[0]:
+            self.up = False
+            raise EngineUnavailable("no answer")
+        return super().generate_tokens(prompts, sampling, stop_token_ids=stop_token_ids)
+
+
+BAD = [[9, 9, 9]]
+
+
+def test_a_down_found_by_a_call_voids_that_call_and_names_its_affinity_once():
+    pool, engines = _pool(1, 2, engine_cls=_FailsOnBadPrompt)
+    events: list[tuple[str, dict]] = []
+    pool.on_event = lambda event, **f: events.append((event, f))
+    for key in ("t1", "t2"):  # both trajectories on e1 (idle engines: e1 first)
+        assert pool.generate_tokens_routed(PROMPT, SAMPLING, affinity=key).route.engine_id == "e1"
+    engines["e1"].gate = threading.Event()
+    # in flight on e1: another call of t1 and one of t2
+    calls = [_in_thread(lambda k=k: pool.generate_tokens(PROMPT, SAMPLING, affinity=k)) for k in ("t1", "t2")]
+    deadline = time.monotonic() + 10
+    while pool.engine_states()["e1"]["inflight"] < 2 and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert pool.engine_states()["e1"]["inflight"] == 2
+    # a call of t1 finds e1 dead: e1 goes down by that call, which is sent again to e2
+    found = pool.generate_tokens_routed(BAD, SAMPLING, affinity="t1")
+    assert found.route.engine_id == "e2" and found.route.attempts == 2
+    engines["e1"].gate.set()
+    for thread, out in calls:
+        thread.join(10)
+        assert "error" not in out
+    (down,) = [f for e, f in events if e == "rl_engine_pool_down"]
+    assert down["engine_id"] == "e1" and down["by"] == "call"
+    # the two calls in flight and the one that found it; t1 listed once
+    assert down["voided_calls"] == 3
+    assert down["voided_affinity"] == ["t1", "t2"] and down["voided_affinity_total"] == 2
+    assert down["call_affinity"] == "t1"  # the call the pool sends again elsewhere
+
+
+def test_a_down_found_by_a_call_without_affinity_still_counts_that_call():
+    pool, _ = _pool(1, 2, engine_cls=_FailsOnBadPrompt)
+    events: list[tuple[str, dict]] = []
+    pool.on_event = lambda event, **f: events.append((event, f))
+    assert pool.generate_tokens_routed(BAD, SAMPLING).route.engine_id == "e2"
+    (down,) = [f for e, f in events if e == "rl_engine_pool_down"]
+    assert (down["by"], down["voided_calls"], down["voided_affinity"], down["voided_affinity_total"]) == (
+        "call", 1, [], 0)
+    assert down["call_affinity"] is None
+
+
+def test_a_down_after_failed_health_checks_on_a_call_counts_that_call():
+    pool, engines = _pool(1, 2, health_failures=1)
+    events: list[tuple[str, dict]] = []
+    pool.on_event = lambda event, **f: events.append((event, f))
+    engines["e1"].faults = [EngineUnavailable("HTTP 503", status=503)]
+    engines["e1"].up = False
+    assert pool.generate_tokens_routed(PROMPT, SAMPLING, affinity="t7").route.engine_id == "e2"
+    (down,) = [f for e, f in events if e == "rl_engine_pool_down"]
+    assert (down["by"], down["voided_calls"], down["voided_affinity"], down["call_affinity"]) == (
+        "call", 1, ["t7"], "t7")
+
+
+def test_a_down_not_found_by_a_call_has_no_call_affinity():
+    pool, _ = _pool(1, 2)
+    events: list[tuple[str, dict]] = []
+    pool.on_event = lambda event, **f: events.append((event, f))
+    pool.take_out("e1", "x")
+    pool.mark_down("e2", "reclaimed")
+    downs = [f for e, f in events if e == "rl_engine_pool_down"]
+    assert [d["by"] for d in downs] == ["load", "external"]
+    assert all("call_affinity" not in d and d["voided_calls"] == 0 for d in downs)
+
+
+def test_the_start_writes_one_up_event_per_engine_it_started():
+    pool, engines = _pool(1, 2, 3, start=False)
+    events: list[tuple[str, dict]] = []
+    pool.on_event = lambda event, **f: events.append((event, f))
+    engines["e3"].on_start = lambda *a: (_ for _ in ()).throw(SamplerEngineError("no weights"))
+    release = _Release()
+    release.seq = 4
+    pool.start(release, 4)
+    ups = [f for e, f in events if e == "rl_engine_pool_up"]
+    assert [(u["engine_id"], u["how"], u["version"], u["seq"]) for u in ups] == [
+        ("e1", "start", 4, 4), ("e2", "start", 4, 4)]
+    assert set(ups[0]) == {"engine_id", "how", "version", "seq", "time_unix"}
+    (down,) = [f for e, f in events if e == "rl_engine_pool_down"]
+    assert (down["engine_id"], down["by"]) == ("e3", "load")
+    # a stopped pool that starts again: one up per engine again (not two)
+    pool.stop()
+    events.clear()
+    engines["e3"].on_start = None
+    pool.start(release, 4)
+    assert sorted((f["engine_id"], f["how"]) for e, f in events if e == "rl_engine_pool_up") == [
+        ("e1", "start"), ("e2", "start"), ("e3", "start")]
+
+
+def test_an_engine_added_to_a_started_pool_writes_its_start():
+    pool, _ = _pool(1)
+    events: list[tuple[str, dict]] = []
+    pool.on_event = lambda event, **f: events.append((event, f))
+    pool.add("e9", _Engine(9))
+    assert [(e, f["engine_id"], f["how"], f["version"]) for e, f in events] == [
+        ("rl_engine_pool_up", "e9", "start", 5)]
+    events.clear()
+    pool.add("e8", _Engine(8), start=False)  # not attached by the pool: nothing to write
+    assert events == []
