@@ -52,6 +52,19 @@ signed sampling. This backend replaces the session server behind it:
   returns; the joined rows are the same. A compaction segment is a sample of
   its own: its window starts at its own first prompt.
 
+Engine pools (a session host's :class:`~yeto.rl.engine.engine_pool.EnginePool`, also
+behind a turn switch): besides the session's affinity key above, each recorded turn
+carries ``served_at`` (unix seconds the call returned; turns of any other engine
+have no such key, and samples never read it). A
+call the pool could not place on any engine within its wait limit
+(:class:`~yeto.rl.engine.engine_pool.NoHealthyEngine`) ends the trajectory as an
+infrastructure failure (:class:`EngineOutage`: the gateway invalidates it, so the
+agent is not answered 502 and does not send it again into the same outage). With
+``executor`` the blocking engine calls run on that executor instead of the event
+loop's default one: a call waiting for an engine holds its thread for minutes, and
+with every engine down those waits would take every default thread the trials'
+other blocking work needs.
+
 The chat completion carries SGLang's ``meta_info.output_token_logprobs``, so a
 Miles session server can also sit behind this backend.
 """
@@ -60,7 +73,9 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import functools
 import itertools
+import time
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -79,6 +94,7 @@ from yeto.rl.engine.sampler_engine import (
     FINISH_LENGTH,
     Completion,
     Provenance,
+    SamplerEngineError,
     SamplingParams,
     TokenSamplerEngine,
     completion_version,
@@ -89,7 +105,7 @@ from yeto.rl.engine.engine_provenance import TURN_ENGINE_ID, TURN_MIGRATED
 from yeto.rl.engine.turn_switch import turn_switched
 from yeto.rl.harness.chat_templates import ChatTemplate, TemplateError, first_difference
 
-from .core import GatewayError
+from .core import GatewayError, TrajectoryEnded
 
 Message = dict[str, Any]
 
@@ -107,6 +123,24 @@ class RecordsMismatch(GatewayError):
 
 class ContextFull(GatewayError):
     """The prompt leaves no room for a reply within ``max_model_len``."""
+
+
+class EngineOutage(TrajectoryEnded):
+    """No engine took the call within the engine pool's wait limit: the trajectory
+    ends as an infrastructure failure (module doc)."""
+
+
+def _no_healthy_engine(error: BaseException) -> bool:
+    from yeto.rl.engine.engine_pool import NoHealthyEngine  # noqa: PLC0415 - only an engine pool raises it
+
+    return isinstance(error, NoHealthyEngine)
+
+
+def _turn_record(turn: TurnRecord) -> dict[str, Any]:
+    record = vars(turn).copy()
+    if record.get("served_at") is None:  # an engine without routing: the records as before
+        record.pop("served_at", None)
+    return record
 
 
 def sampling_params(signed: Mapping[str, Any]) -> SamplingParams:
@@ -158,6 +192,9 @@ class TurnRecord:
     top_logprobs: Any = None
     routed_experts: Any = None
     routed_experts_cut: bool = False  # only the training window's rows (RecordingBackend.r3_response_len)
+    # unix seconds the engine call returned; an engine pool's calls only (None: not recorded,
+    # and left out of the records)
+    served_at: float | None = None
 
 
 @dataclass
@@ -194,7 +231,7 @@ class Segment:
                 "logprobs": list(self.logprobs), "kept_steps": self.kept_steps, "summary_ok": self.summary_ok,
                 "summary_truncated": self.summary_truncated,
                 "task_truncated": self.task_truncated, "last_step_truncated": self.last_step_truncated,
-                "turns": [vars(t).copy() for t in self.turns]}
+                "turns": [_turn_record(t) for t in self.turns]}
 
 
 @dataclass(frozen=True)
@@ -311,9 +348,11 @@ def _atomic_step_starts(messages: Sequence[Message]) -> list[int]:
 class RecordingBackend:
     """``SessionBackend`` over a :class:`TokenSamplerEngine` (module doc)."""
 
+    executor: Any = None  # the engine calls' executor (None: the event loop's default one)
+
     def __init__(self, engine: TokenSamplerEngine, template: ChatTemplate, *, sampler_id: str = "records-proxy",
                  compaction: CompactionConfig | None = None, check_render: bool = True,
-                 r3_response_len: int | None = None) -> None:
+                 r3_response_len: int | None = None, executor: Any = None) -> None:
         if r3_response_len is not None and int(r3_response_len) <= 0:
             raise ValueError("r3_response_len must be positive")
         if not isinstance(engine, TokenSamplerEngine):
@@ -324,6 +363,7 @@ class RecordingBackend:
         self.compaction = compaction
         self.check_render = check_render
         self.r3_response_len = None if r3_response_len is None else int(r3_response_len)
+        self.executor = executor  # None: the event loop's default executor (module doc)
         self.sessions: dict[str, _Session] = {}
         self.tools: dict[str, list[Message]] = {}
         self.counters: dict[str, Counter[str]] = {}
@@ -383,11 +423,36 @@ class RecordingBackend:
         if room < 1:
             raise ContextFull(f"sidecar prompt has {len(prompt)} tokens; max_model_len is {self.engine.max_model_len}")
         params = params.replace(max_tokens=min(params.max_tokens, room))
-        (group,) = await asyncio.to_thread(self.engine.generate_tokens, [prompt], params,
-                                           stop_token_ids=self.template.stop_token_ids)
+        (group,), _ = await self._generate(prompt, params)
         completion = group[0]
         return self._chat_response(f"sidecar-{trajectory_id}", self._parse(completion), completion,
                                    prompt_tokens=len(prompt))
+
+    async def _generate(self, prompt: list[int], params: SamplingParams, *,
+                        affinity: str | None = None) -> tuple[Any, Any]:
+        """``(completions, route)`` of one blocking engine call off the event loop (module
+        doc: executor, an engine outage). An engine that routes calls
+        (:func:`~yeto.rl.engine.sampler_engine.routes_calls`) gets ``affinity`` (None: a
+        sidecar call, the least busy engine) and gives the call's route; any other engine
+        is called as before and gives route None."""
+        if routes_calls(self.engine):  # several engines: the session's calls stay on one (prefix cache)
+            call = functools.partial(self.engine.generate_tokens_routed, [prompt], params,
+                                     stop_token_ids=self.template.stop_token_ids, affinity=affinity)
+        else:
+            call = functools.partial(self.engine.generate_tokens, [prompt], params,
+                                     stop_token_ids=self.template.stop_token_ids)
+        try:
+            if self.executor is None:
+                result = await asyncio.to_thread(call)
+            else:
+                result = await asyncio.get_running_loop().run_in_executor(self.executor, call)
+        except SamplerEngineError as error:
+            if _no_healthy_engine(error):
+                raise EngineOutage(f"engine_unavailable: {error}"[:600]) from error
+            raise
+        if routes_calls(self.engine):
+            return result.completions, result.route
+        return result, None
 
     # -------------------------------------------------------------- records
     def records(self, trajectory_id: str) -> dict[str, Any]:
@@ -679,15 +744,8 @@ class RecordingBackend:
             raise ContextFull(message)
         params = params.replace(max_tokens=min(params.max_tokens, room))
         version = self.engine.served_version()
-        route = None
-        if routes_calls(self.engine):  # several engines: the session's calls stay on one (prefix cache)
-            routed = await asyncio.to_thread(self.engine.generate_tokens_routed, [prompt], params,
-                                             stop_token_ids=self.template.stop_token_ids,
-                                             affinity=session.affinity)
-            (group,), route = routed.completions, routed.route
-        else:
-            (group,) = await asyncio.to_thread(self.engine.generate_tokens, [prompt], params,
-                                               stop_token_ids=self.template.stop_token_ids)
+        (group,), route = await self._generate(prompt, params, affinity=session.affinity)
+        served_at = None if route is None else round(time.time(), 3)  # a pool's call: when it returned
         completion = group[0]
         if updates_during_generation(self.engine):  # a live reload may fall inside the call
             version = completion_version(completion, version, live=True)  # its first token's version
@@ -726,7 +784,8 @@ class RecordingBackend:
             routed_experts=completion.routed_experts,
             turn=session.turns, kind=kind, prompt_added=pending.tail, completion=tuple(completion.token_ids),
             logprobs=tuple(completion.logprobs), finish_reason=completion.finish_reason,
-            policy_version=version, provenance=provenance, render_diff=pending.render_diff))
+            policy_version=version, provenance=provenance, render_diff=pending.render_diff,
+            served_at=served_at))
         self._cut_routed_experts(session, segment, segment.turns[-1])
         session.turns += 1
         return completion

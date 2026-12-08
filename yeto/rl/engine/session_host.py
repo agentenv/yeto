@@ -8,11 +8,13 @@ is long-lived and not preemptible, the trial containers are local to it, and the
 sandboxes reach the records proxy on its docker bridge address instead of through
 a reverse tunnel to a sampler node.
 
-This module holds the section's shape and every refusal that can be decided
-before the host runs. The host runtime itself is not part of this module: a
-spec that declares ``session_host`` passes these checks and is then refused at
-start (:func:`refuse_session_host_start`) until the runtime lands. A spec without
-``session_host`` is untouched by every function here.
+This module holds the section's shape, every refusal that can be decided
+before the host runs, and the engine section of each engine the host drives
+(:func:`agent_engine_spec`). The host runtime is the engine sampler itself in its
+host mode (:mod:`.engine_sampler_entry`, :mod:`.host_loader`); a host whose engines
+an engine pool registers (``engines.pool``) is refused at start
+(:func:`refuse_session_host_start`) until the pool's engine role lands. A spec
+without ``session_host`` is untouched by every function here.
 
 Spec section (top level of the sampler spec)::
 
@@ -58,6 +60,7 @@ paths (docker socket, tokenizer, agent secret), are checked at start
 
 from __future__ import annotations
 
+import copy
 import os
 import re
 from collections.abc import Callable, Mapping
@@ -75,9 +78,9 @@ DEFAULT_WAIT_LIMIT_S = 900.0  # one engine node replacement (9-12 min measured) 
 DEFAULT_HEALTH_FAILURES = 3
 DEFAULT_PREFETCH_QUORUM_S = 600.0
 RECLAIM_MARKER_ENV = "YETO_SPOT_RECLAIM_MARKER"  # yeto.rl.engine.sampler_resume.RECLAIM_MARKER_ENV
-RUNTIME_PENDING = ("session_host is validated but the host runtime lands in a later change: this yeto "
-                   "cannot run a session host yet. Drop session_host to run the sampler with its engine "
-                   "in-process (the current topology)")
+AGENT_ADAPTER = "vllm-agent"  # the adapter of each engine the host drives (an engine node's agent)
+POOL_PENDING = ("session_host.engines.pool: engines registered by an engine pool land with the pool's engine "
+                "role, which this yeto does not have yet; list the engines in engines.static")
 
 SECTION_KEYS = frozenset({"host", "docker_host", "proxy_listen", "tokenizer", "engines"})
 ENGINES_KEYS = frozenset({"static", "pool", "agent_secret", "wait_limit_s", "health_failures",
@@ -362,11 +365,45 @@ def check_session_host_runtime(spec: Mapping[str, Any], environ: Mapping[str, st
 
 
 def refuse_session_host_start(spec: Mapping[str, Any], environ: Mapping[str, str], *,
-                              exists: Callable[[str], bool] = os.path.exists) -> None:
-    """The sampler's start with ``session_host``: the runtime refusals first, then
-    :data:`RUNTIME_PENDING` (no host runtime in this yeto). Nothing without ``session_host``."""
-    if check_session_host_runtime(spec, environ, exists=exists) is not None:
-        raise SessionHostError(RUNTIME_PENDING)
+                              exists: Callable[[str], bool] = os.path.exists) -> SessionHostSpec | None:
+    """The sampler's start with ``session_host``: the runtime refusals
+    (:func:`check_session_host_runtime`), then what this host runtime cannot run:
+    ``engines.pool`` (:data:`POOL_PENDING`) and an engine whose vLLM server is
+    reached over https (the adapter speaks http). Returns the section; None (and
+    nothing checked) without ``session_host``."""
+    parsed = check_session_host_runtime(spec, environ, exists=exists)
+    if parsed is None:
+        return None
+    if parsed.pool is not None:
+        raise SessionHostError(POOL_PENDING)
+    for entry in parsed.static:
+        if urlsplit(entry.vllm).scheme != "http":
+            raise SessionHostError(f"session_host.engines.static {entry.id}: vllm {entry.vllm} must be http:// (the "
+                                   "vLLM server's end of the engine node's reverse tunnel on this host)")
+    return parsed
+
+
+def agent_engine_spec(spec: Mapping[str, Any], parsed: SessionHostSpec, entry: EngineEntry) -> dict[str, Any]:
+    """``spec`` with the engine section of one engine of ``engines.static``: the
+    spec's ``engine`` section (how the engine nodes run vLLM) with adapter
+    :data:`AGENT_ADAPTER`, the server at ``entry.vllm`` and the agent at
+    ``entry.agent`` with the section's shared secret (``agent_secret``: a file, or
+    the variable that holds it)."""
+    engine = copy.deepcopy(dict(spec.get("engine") or {}))
+    url = urlsplit(entry.vllm)
+    server = dict(engine.get("server") or {})
+    server.update(host=url.hostname, port=url.port)
+    options = dict(engine.get("options") or {})
+    options.pop("agent_secret_file", None)
+    options.pop("agent_secret_env", None)
+    how, ref = parsed.agent_secret
+    if how == "path":
+        options["agent_secret_file"] = os.path.expanduser(ref)
+    else:
+        options["agent_secret_env"] = ref
+    options["agent_url"] = entry.agent
+    engine.update(adapter=AGENT_ADAPTER, server=server, options=options)
+    return {**dict(spec), "engine": engine}
 
 
 # -- the section's pieces -----------------------------------------------------------------

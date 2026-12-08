@@ -109,6 +109,12 @@ class TrajectoryInvalid(GatewayError):
     """Fail closed: the trajectory must be aborted (never a 0 reward)."""
 
 
+class TrajectoryEnded(GatewayError):
+    """The backend ended the trajectory (an infrastructure failure under it, e.g. no
+    engine within an engine pool's wait limit): the gateway invalidates it with this
+    message, so this call and every later one answer :class:`TrajectoryInvalid`."""
+
+
 class AdmissionClosed(GatewayError):
     """IR-2: the member is draining; no new session may open (re-target / wait)."""
 
@@ -289,7 +295,7 @@ class Gateway:
                 self._board("record_chain_break", located.reason.value)
         provided = self.config.context_provider.provide(trajectory_id, chain.chain_id, list(chain.messages))
         if not self.config.replay_retries:
-            completion = await self.backend.chat(chain.session_id, provided, sampling)
+            completion = await self._ended(trajectory_id, self.backend.chat(chain.session_id, provided, sampling))
             registry.record_generation(chain, dict(completion["choices"][0]["message"]))
             return self._reply(entry, completion)
         key = (trajectory_id, chain.chain_id)
@@ -297,7 +303,7 @@ class Gateway:
         generation.add_done_callback(lambda f: f.cancelled() or f.exception())  # retrieved, never logged
         self._generations[key] = (len(chain.messages), generation)
         try:
-            completion = await self.backend.chat(chain.session_id, provided, sampling)
+            completion = await self._ended(trajectory_id, self.backend.chat(chain.session_id, provided, sampling))
             registry.record_generation(chain, dict(completion["choices"][0]["message"]))
         except BaseException as exc:
             if self._generations.get(key, (0, None))[1] is generation:
@@ -320,10 +326,19 @@ class Gateway:
         if not messages:
             raise UnsupportedShape("empty message history")
         tally = self.sidecars.setdefault(trajectory_id, SidecarTally())
-        completion = await sample(trajectory_id, messages, sampling, list(tools or []))
+        completion = await self._ended(trajectory_id, sample(trajectory_id, messages, sampling, list(tools or [])))
         if self.sidecars.get(trajectory_id) is tally:  # not forgotten while it ran
             tally.add(call_class, completion.get("usage"))
         return self._reply(entry, completion)
+
+    async def _ended(self, trajectory_id: str, call: Any) -> Any:
+        """``await call``; a :class:`TrajectoryEnded` from the backend invalidates the
+        trajectory and is answered as :class:`TrajectoryInvalid`."""
+        try:
+            return await call
+        except TrajectoryEnded as exc:
+            self.invalidated.setdefault(trajectory_id, str(exc))
+            raise TrajectoryInvalid(self.invalidated[trajectory_id]) from exc
 
     def _replayable(self, trajectory_id: str, messages: list[dict[str, Any]],
                     located: Locate) -> "asyncio.Future[dict[str, Any]] | None":
