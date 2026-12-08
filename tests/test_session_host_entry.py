@@ -639,7 +639,7 @@ def test_a_session_host_finishes_a_group_over_http_when_one_engine_dies(tmp_path
         victim = shared.victim
         assert victim is not None and victim.dead and victim.refused >= 1 and victim.completions == 1
         survivor = next(v for _, _, v in agents if v is not victim)
-        assert victim.resumes >= 1 and survivor.resumes >= 1  # every attach resumed its server
+        assert victim.resumes >= 1 and survivor.resumes >= 1  # the adapter resumes its server after every attach
         assert survivor.completions == n * 3 - 1
         stats = pool.stats()
         assert stats["migrations"] >= 1 and pool.engine_states()[victim.name]["state"] == "down"

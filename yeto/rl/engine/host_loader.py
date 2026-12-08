@@ -58,9 +58,8 @@ attaches without blocking on a download: an agent that does not have the release
 its disk yet is asked to fetch it and the attach fails at once (the pool's next
 probe tries again), so a re-admission never holds the engine for a whole 207 GB
 download. ``rejoin`` (the pool's readmission) runs the same checks, then the
-adapter's own bounded ``rejoin``. After every attach the vLLM server gets one
-``/resume`` (idempotent): a server left paused by an abort whose resume failed, or
-by a host that died inside a turn switch, answers ``/health`` but never generates.
+adapter's own bounded ``rejoin`` (the ``vllm-agent`` adapter resumes its server
+after every attach).
 """
 
 from __future__ import annotations
@@ -225,31 +224,14 @@ class HostEngine:
         """Attach to ``release`` (None: the agent's start weights) without blocking on a
         download (module doc)."""
         self._admit(release)
-        return self._resumed(self.engine.start(release, version))
+        return self.engine.start(release, version)
 
     def rejoin(self, release: Any, version: int) -> LoadReport:
         """Back after a take-out (the pool's readmission): the same checks as
         :meth:`start`, then the adapter's own bounded ``rejoin`` when it has one."""
         self._admit(release)
         rejoin = getattr(self.engine, "rejoin", None)
-        return self._resumed(rejoin(release, version) if callable(rejoin) else self.engine.start(release, version))
-
-    def _resumed(self, report: LoadReport) -> LoadReport:
-        """One ``POST /resume`` to the vLLM server after an attach (idempotent). An
-        attach-only adapter whose ``/resume`` kept failing after an abort only
-        detaches, and a host that died between a turn switch's abort and its resume
-        leaves the server paused: ``/health`` answers, the agent reports it checked,
-        and every generation would hang. A resume that fails keeps the engine out
-        (the pool's next probe tries again)."""
-        call = getattr(self.engine, "call", None)
-        if not callable(call) or not callable(getattr(self.engine, "agent_call", None)):
-            return report
-        try:
-            call("POST", "/resume")
-        except SamplerEngineError as error:
-            raise EngineUnavailable(f"engine {self.engine_id}: attached, but its server did not resume: {error}",
-                                    status=int(getattr(error, "status", 0) or 0)) from error
-        return report
+        return rejoin(release, version) if callable(rejoin) else self.engine.start(release, version)
 
     def _admit(self, release: Any) -> None:
         """Refuse a release this engine may not attach (:class:`ReleaseHold`), and one
