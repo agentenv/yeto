@@ -611,6 +611,9 @@ def build_metadata(
     harness = harness_counters(all_samples)
     if harness:  # IR-3/IR-4: absent when no sample reported any (old key set kept)
         payload.update(harness)
+    calls = call_accounting(all_samples)
+    if calls is not None:  # records_generate trials only: absent otherwise (old key set kept)
+        payload[CALL_ACCOUNTING_PAYLOAD_KEY] = calls
     if trained_samples:
         # context compaction: the trained batch's segment / trial metrics (after the
         # segment counts were refreshed by record_trained_groups); absent when no
@@ -960,6 +963,28 @@ def harness_counters(all_samples: Iterable[Sequence[Any]]) -> dict[str, Any]:
     if breaks:
         out[TITO_CHAIN_BREAKS_KEY] = breaks
     return out
+
+
+# The round's gateway call accounting (call_accounting), taped as ``rl_round_trained.agentic``
+CALL_ACCOUNTING_PAYLOAD_KEY = "agentic"
+
+
+def call_accounting(all_samples: Iterable[Sequence[Any]]) -> dict[str, Any] | None:
+    """The gateway call accounting of the round's trials: the per-sample records of
+    ``records_generate`` (``metadata["gateway_calls"]``) summed over every generated
+    sample, kept, filtered or ABORTED, as the engine sampler's round event counts every
+    trial it settled (``timeline.CallTally`` fields, the same keys). None when no
+    sample carries one."""
+    from yeto.rl.engine.timeline import CALL_ACCOUNTING_KEY, CallTally
+
+    tally, seen = CallTally(), False
+    for group in all_samples:
+        for s in _flat(group):
+            record = _metadata(s).get(CALL_ACCOUNTING_KEY)
+            if isinstance(record, Mapping):
+                tally.add_fields(record)
+                seen = True
+    return tally.fields() if seen else None
 
 
 # --------------------------------------------------------------------------

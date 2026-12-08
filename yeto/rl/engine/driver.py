@@ -1836,6 +1836,9 @@ class IslandDriver:
         compaction = getattr(batch, "compaction", None)
         if compaction:  # context compaction (W&B train/compaction/*); absent = old field set
             fields["compaction"] = dict(compaction)
+        agentic = getattr(batch, "agentic", None)
+        if agentic:  # gateway call accounting (Miles records_generate); absent = old field set
+            fields["agentic"] = dict(agentic)
         # A buffer trainer (its batch came from the sample buffer) has no
         # rollout-side batch summary: add the trained batch's pooled reward and
         # the step's grad norm, which the dashboard's per-round charts read

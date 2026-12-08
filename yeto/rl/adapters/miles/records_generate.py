@@ -9,8 +9,10 @@ on verl:
   one Harbor trial per sample under the yeto outer layer; the agent calls the
   records proxy, the proxy sends token ids to Miles' SGLang router
   (:class:`SGLangRouterEngine`), and the recorded calls become the Miles
-  sample (``join_turns``: tokens, loss mask, rollout log-probs).  The reward
-  is the Harbor verifier's and is set here, so Miles' reward hook is not called.
+  sample (:func:`~yeto.rl.agentic.finish.finish_sample`, as on verl and the
+  engine sampler: tokens, loss mask, rollout log-probs; a call that re-rendered
+  the history restarts the stream).  The reward is the Harbor verifier's and is
+  set here, so Miles' reward hook is not called.
 * ``--custom-reward-post-process-path yeto.rl.adapters.miles.records_generate.reward_post_process``:
   GRPO normalisation over each prompt group without its ABORTED members; an
   ABORTED sample has advantage 0 and ``remove_sample`` (loss mask 0).  Groups
@@ -20,6 +22,13 @@ on verl:
 A malformed model reply that ends the agent is trained as POLICY_LIMIT, not
 ABORTED (:func:`~yeto.rl.agentic.outcome.policy_output_failure`: the verifier's
 reward if it ran, else 0).
+
+Gateway call accounting: each sample's metadata carries its trial's
+(``metadata["gateway_calls"]``, :class:`~yeto.rl.engine.timeline.CallTally`
+fields of one trial, an ABORTED trial's too: chain breaks by reason, sidecar
+calls and their tokens per class, the rebase of its joined stream); the
+rollout metadata hook sums them over the round's samples into
+``rl_round_trained.agentic``, the fields of the engine sampler's round event.
 
 Rollout-process environment (besides the Harbor/boat variables of
 ``harbor_agent``):
@@ -51,12 +60,10 @@ from yeto.rl.agentic import (
     AgentTrajectory,
     HarnessConfigError,
     Outcome,
-    TokenAlignmentError,
-    join_turns,
     run_agent_task,
 )
+from yeto.rl.agentic.finish import finish_sample
 from yeto.rl.agentic.loop_local import LoopLocal
-from yeto.rl.agentic.outcome import policy_output_failure
 from yeto.rl.engine.sampler_engine import (
     FINISH_LENGTH,
     FINISH_STOP,
@@ -67,6 +74,7 @@ from yeto.rl.engine.sampler_engine import (
     SamplerEngineError,
     SamplingParams,
 )
+from yeto.rl.engine.timeline import CALL_ACCOUNTING_KEY, CallTally
 from yeto.rl.harness.harbor import HarborHarness, HarborSettings, build_trial_config
 from yeto.rl.harness.harbor.trial import provider_import_path, registered_providers
 
@@ -240,31 +248,9 @@ async def run_sample(sample: Any, sampling_params: dict[str, Any], args: Any, *,
         with contextlib.suppress(Exception):  # the trial's error is the one to report
             await recorder.close(session)
         raise
-    turns: Sequence[Any] = ()
-    try:
-        turns = await recorder.close(session)
-    except TokenAlignmentError as exc:
-        trajectory = _reclassify(trajectory, Outcome.ABORTED, f"token_alignment: {exc}")
-    else:
-        updated = policy_output_failure(trajectory, [t.policy_error for t in turns if t.policy_error])
-        if updated.outcome is not trajectory.outcome:
-            gate().metrics.reclassify(trajectory.outcome, updated.outcome)
-        trajectory = updated
-    segments = None
-    if trajectory.outcome is not Outcome.ABORTED:
-        try:
-            segments = join_turns(turns, max_response_len=int(args.rollout_max_response_len))
-        except TokenAlignmentError as exc:
-            trajectory = _reclassify(trajectory, Outcome.ABORTED, f"token_alignment: {exc}")
-    return fill_sample(sample, trajectory, segments, turns)
-
-
-def _reclassify(trajectory: AgentTrajectory, outcome: Outcome, reason: str) -> AgentTrajectory:
-    if trajectory.outcome is not outcome:
-        gate().metrics.reclassify(trajectory.outcome, outcome)
-    return AgentTrajectory(task=trajectory.task, outcome=outcome, reward=0.0 if outcome is Outcome.ABORTED
-                           else trajectory.reward, reason=reason, verdict=trajectory.verdict,
-                           policy_version=trajectory.policy_version, extra_metrics=trajectory.extra_metrics)
+    finished = await finish_sample(trajectory, recorder, session, gate().metrics,
+                                   max_response_len=int(args.rollout_max_response_len))
+    return fill_sample(sample, finished.trajectory, finished.segments, finished.turns, calls=finished.calls)
 
 
 def _verl_style_sampling(sampling_params: dict[str, Any]) -> dict[str, Any]:
@@ -273,11 +259,17 @@ def _verl_style_sampling(sampling_params: dict[str, Any]) -> dict[str, Any]:
             if k in sampling_params}
 
 
-def fill_sample(sample: Any, trajectory: AgentTrajectory, segments: Any, turns: Sequence[Any]) -> Any:
+def fill_sample(sample: Any, trajectory: AgentTrajectory, segments: Any, turns: Sequence[Any], *,
+                calls: Any = None) -> Any:
+    """``calls``: the gateway's call accounting of the trial (``FinishedSample.calls``)."""
     status = _status()
+    tally = CallTally()  # this trial's gateway call accounting (module doc)
+    tally.add_calls(calls)
+    if segments is not None:
+        tally.add_rebases([segments])
     metadata = {**(sample.metadata or {}), **trajectory.to_metadata(),
                 "length_capped_turns": sum(t.finish_reason == FINISH_LENGTH for t in turns),
-                "model_calls": len(turns)}
+                "model_calls": len(turns), CALL_ACCOUNTING_KEY: tally.fields()}
     if segments is None:  # ABORTED: one masked placeholder token, never trained
         sample.tokens, sample.response_length = [0, 0], 1
         sample.loss_mask, sample.rollout_log_probs = [0], [0.0]
