@@ -167,8 +167,11 @@ def test_a_release_restart_reads_the_buffer_on_from_the_trained_position(monkeyp
     driver = _Driver()
     calls = []
     driver.buffer_start_without_cuts = lambda position: calls.append(position) or position
-    assert sampler_island._resume_single_trainer(driver, releases=None, init_release=INIT_V5,
-                                                 round_cuts_off=True) == {"resumed_base": 5}
+    synced = sampler_island._resume_single_trainer(driver, releases=None, init_release=INIT_V5,
+                                                   round_cuts_off=True)
+    assert synced.pop("resumed_base") == 5
+    # the first publication checks the loaded weights against the release (LoadedReleaseCheck)
+    assert isinstance(synced.pop("loaded_release"), sampler_island.LoadedReleaseCheck) and synced == {}
     assert calls == []  # the reader exists only once the sync starts
     driver.sync.start(driver)
     assert calls == [640] and driver.sync.resumed_at == 5

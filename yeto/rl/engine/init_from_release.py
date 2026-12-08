@@ -48,6 +48,13 @@ rebuilt whole (its chain needs every file), and a store mount has every file alr
 Not restored: the optimizer state (fp32 master rebuilt from the loaded bf16
 weights, Adam moments and step from zero), the LR schedule position and the RNG.
 The reference model (``--ref-load``) is the release as well.
+
+The loaded weights are checked at the trainer's first publication, before it trains
+(:func:`check_loaded_release`, event ``rl_trainer_init_from_release``): their policy
+hash must equal the release's when both were hashed the same way and the release
+loads back bit-exactly (a bf16 export); otherwise the trainer refuses to start. A
+lossy release (Kimi-K3.1's MXFP4 experts) or one of an earlier yeto is not compared:
+the event carries both hashes and the reason.
 """
 
 from __future__ import annotations
@@ -60,6 +67,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
 from yeto.exact_argparse import ExactArgumentParser
+from .full_parameter_identity import LOSSLESS_EXPORT, POLICY_DIGEST_KEY, POLICY_HASH_SCHEME
 from .policy_release import (
     FULL,
     LORA,
@@ -265,7 +273,9 @@ def prepare(releases: PolicyReleaseStore, selector: str, base_dir: str | os.Path
               "policy_hash": release.policy_hash, "model_dir": str(directory),
               "weights": str(release.weights or FULL),
               "base_dir": str(Path(base_dir)), "partial": is_partial_release(release.manifest),
-              "expert_selection_sha256": (release.manifest or {}).get("expert_selection_sha256")}
+              "expert_selection_sha256": (release.manifest or {}).get("expert_selection_sha256"),
+              # how the trainer that released it hashed it (check_loaded_release); None: undeclared
+              POLICY_DIGEST_KEY: (release.manifest or {}).get(POLICY_DIGEST_KEY)}
     if only is not None:
         record["files"] = sorted(only)
     (out / RECORD).write_text(json.dumps(record, indent=1, sort_keys=True))
@@ -487,6 +497,66 @@ def check_resumed(record: Mapping[str, Any], base_version: int | None, history: 
         raise InitFromReleaseError(f"the store names v{record['version']} with policy hash "
                                    f"{hashes.get(int(record['version']))}, the loaded release has "
                                    f"{record['policy_hash']}")
+
+
+# why the loaded weights' hash is not compared with the release's (check_loaded_release)
+NOT_COMPARED_CUT = "round_cut_restored"  # the trainer holds a round cut's weights, not the release's
+NOT_COMPARED_UNVERIFIED = "unverified_publication"  # the first publication hashed no weights
+NOT_COMPARED_UNDECLARED = "release_declares_no_hash_scheme"  # an earlier yeto's release, or LoRA
+NOT_COMPARED_LEGACY_TRAINER = "trainer_hashes_with_the_legacy_identity"  # full_parameter_identity
+NOT_COMPARED_LOSSY = "lossy_export"  # MXFP4 experts (Kimi-K3.1), FP8, a raw converter: not bit-exact
+NOT_COMPARED_LAYOUT = "parallel_layout_changed"  # each rank hashes its shard
+
+
+def check_loaded_release(record: Mapping[str, Any], loaded_hash: str, *, version: int,
+                         trainer_digest: Mapping[str, Any] | None, verified: bool = True,
+                         cut_restored: bool = False) -> tuple[dict[str, Any], InitFromReleaseError | None]:
+    """The weights a trainer loaded from release ``record`` (:func:`prepare`) against the
+    policy hash the release records, at its first publication (``loaded_hash``, policy
+    ``version``), before it trains.
+
+    Returns ``(fields of rl_trainer_init_from_release, error)``. ``error`` (raise it) when
+    the hashes differ although they must be equal: the release and this trainer both hash
+    with :data:`~.full_parameter_identity.POLICY_HASH_SCHEME` in the same parallel layout
+    and the release is a lossless export (``export`` ==
+    :data:`~.full_parameter_identity.LOSSLESS_EXPORT`, declared by the trainer that wrote
+    it). Otherwise both hashes are reported and ``not_compared_reason`` says why they
+    are not compared: the weights are a round cut's (``cut_restored``, or a first
+    publication of another version), the publication was not hashed (``verified``), the
+    release declares no hash scheme (an earlier yeto, LoRA), this trainer hashes with the
+    legacy identity (``trainer_digest`` None), the export is lossy (MXFP4, FP8 or another
+    format that does not load back bit-exactly), or the parallel layout changed."""
+    declared = record.get(POLICY_DIGEST_KEY) or None
+    export = None if declared is None else declared.get("export")
+    reason = None
+    if cut_restored or int(version) != int(record["version"]):
+        reason = NOT_COMPARED_CUT
+    elif not verified:
+        reason = NOT_COMPARED_UNVERIFIED
+    elif declared is None or declared.get("scheme") != POLICY_HASH_SCHEME:
+        reason = NOT_COMPARED_UNDECLARED
+    elif not trainer_digest or trainer_digest.get("scheme") != POLICY_HASH_SCHEME:
+        reason = NOT_COMPARED_LEGACY_TRAINER
+    elif export != LOSSLESS_EXPORT:
+        reason = NOT_COMPARED_LOSSY
+    elif declared.get("layout") != trainer_digest.get("layout"):
+        reason = NOT_COMPARED_LAYOUT
+    recorded = str(record["policy_hash"])
+    match = None if reason is not None else str(loaded_hash) == recorded
+    seq = record.get("seq")
+    fields = {"release": record["path"], "seq": None if seq is None else int(seq),
+              "version": int(record["version"]),
+              "policy_hash": recorded, "loaded_policy_hash": str(loaded_hash),
+              "hash_compared": reason is None, "hash_match": match, "not_compared_reason": reason,
+              "release_export": export}
+    if match is False:
+        return fields, InitFromReleaseError(
+            f"release {record['path']} (seq {seq}, v{record['version']}, loaded from "
+            f"{record.get('model_dir')}): the trainer's weights hash to {loaded_hash}, the release "
+            f"records {recorded}. It is a lossless {export} export hashed the same way in the same "
+            "layout, so the two must be equal: the trainer loaded other weights than the "
+            "release's and does not train from them")
+    return fields, None
 
 
 def selection_sha256(path: str | None) -> str | None:

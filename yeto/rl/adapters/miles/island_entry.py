@@ -2528,14 +2528,7 @@ def run_miles(
     if full_parameter and not yeto_policy_sync:
         # A no-sync buffer island trains every parameter without the sync
         # block above: bind the same full-parameter identity for _run_ports.
-        from yeto.provenance import file_sha256
-
-        model_config_path = Path(model_path) / "config.json"
-        if not model_config_path.is_file():
-            raise ValueError("full-parameter model has no config.json")
-        miles_args.yeto_rl_parameter_mode = parameter_mode
-        miles_args.yeto_rl_layout_hash, miles_args.yeto_rl_lora_config_hash = (
-            _full_parameter_identity(file_sha256(model_config_path)))
+        _bind_no_sync_full_parameter_identity(args, miles_args, model_path, parameter_mode)
     miles_args.yeto_rl_code_pack_digest = code_pack_digest
     if getattr(args, "code_pack_digest", None):
         from yeto.codepack import CODE_PACK_MODE_GIT_PATCH
@@ -2555,6 +2548,99 @@ def run_miles(
     # Last tape record: a rebuilt (no-sync) tape without it is incomplete.
     _append_ports_event(args, miles_args, {"event": "rl_learner_finalized"})
     print(f"[rl] learner {args.learner_id} finalized")
+
+
+def _bind_no_sync_full_parameter_identity(args, miles_args, model_path, parameter_mode) -> None:
+    """The full-parameter identity of a no-sync island (its policy hash binds it,
+    ``state.MilesFullParameterLocalPolicyState``): the base checkpoint's config.json
+    (``full_parameter_identity.island_config_identity``; the base is the directory the
+    island loads unless ``--rl-init-from-release`` swapped it for a release). An island
+    that hashes with that identity declares it in every release's manifest
+    (``policy_digest``: scheme, export format, parallel layout), so a trainer that later
+    loads the release can check the weights it loaded against the release's hash."""
+    from yeto.rl.engine.cut_interval import round_cuts_off
+    from yeto.rl.engine.full_parameter_identity import (
+        POLICY_DIGEST_KEY,
+        island_config_identity,
+        policy_digest_block,
+    )
+
+    base = getattr(args, "rl_init_base_model_path", None)
+    # the rule of the resume wiring (apply_ports_infra_switches): a cut store is wired and
+    # read; an elastic controller restores the cuts its journal names, also of an earlier process
+    round_cuts_read = not round_cuts_off(args) and bool(
+        getattr(args, "rl_resume_store", None) or getattr(args, "rl_island_cut_store", None)
+        or getattr(args, "rl_elastic", False))
+    identity = island_config_identity(model_path, base, round_cuts_read=round_cuts_read)
+    if identity.note:
+        print(f"[rl] full-parameter identity: {identity.note}", flush=True)
+    miles_args.yeto_rl_parameter_mode = parameter_mode
+    miles_args.yeto_rl_layout_hash, miles_args.yeto_rl_lora_config_hash = (
+        _full_parameter_identity(identity.sha256))
+    if identity.scheme is None:
+        return  # the legacy identity: its releases declare nothing (never compared)
+    block = policy_digest_block(export=release_export_format(args, miles_args, base or model_path),
+                                layout=policy_digest_layout(miles_args))
+    miles_args.yeto_rl_release_manifest = {**(miles_args.yeto_rl_release_manifest or {}),
+                                           POLICY_DIGEST_KEY: block}
+
+
+def release_export_format(args, miles_args, base_path) -> str:
+    """The weight format of this island's full releases (``policy_digest.export``):
+    ``bf16`` (``full_parameter_identity.LOSSLESS_EXPORT``) only for an export that loads
+    back bit-exactly -- Megatron-Bridge (``--megatron-to-hf-mode bridge``) writing a
+    ``--bf16`` trainer's parameters into a checkpoint whose config dtype is bfloat16.
+    Kimi-K3.1 releases carry their trainable experts in MXFP4 (``mxfp4``); the other raw
+    converters (GLM-5, DeepSeek V4.1, ...) may write FP8 or MXFP4 experts (their mode
+    name); a bridge export of another dtype is named by it."""
+    if getattr(args, "rl_model_recipe", "generic") == "kimi_k31":
+        return "mxfp4"
+    mode = getattr(miles_args, "megatron_to_hf_mode", None)
+    if mode != "bridge":
+        return str(mode or "unknown")
+    if not getattr(miles_args, "bf16", False):
+        return "bridge-not-bf16"
+    dtype = _checkpoint_dtype(Path(base_path) / "config.json")
+    return "bf16" if dtype == "bfloat16" else f"bridge-{dtype}"
+
+
+def _checkpoint_dtype(config_path: Path) -> str | None:
+    """``torch_dtype`` / ``dtype`` of an HF config (or of its ``text_config``); None
+    when it names none or cannot be read."""
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    for part in (config, config.get("text_config") if isinstance(config, dict) else None):
+        if isinstance(part, dict):
+            for key in ("torch_dtype", "dtype"):
+                if isinstance(part.get(key), str):
+                    return part[key].replace("torch.", "")
+    return None
+
+
+# Miles args of the parallel layout a policy hash is taken in: every rank hashes its own
+# shard and the hash combines them in rank order (state._full_digest)
+_DIGEST_LAYOUT_ARGS = (("tp", "tensor_model_parallel_size"), ("pp", "pipeline_model_parallel_size"),
+                       ("cp", "context_parallel_size"), ("ep", "expert_model_parallel_size"),
+                       ("etp", "expert_tensor_parallel_size"),
+                       ("vpp", "num_layers_per_virtual_pipeline_stage"),
+                       ("pp_first", "decoder_first_pipeline_num_layers"),
+                       ("pp_last", "decoder_last_pipeline_num_layers"),
+                       ("nodes", "actor_num_nodes"), ("gpus_per_node", "actor_num_gpus_per_node"))
+
+
+def policy_digest_layout(miles_args) -> dict:
+    """``policy_digest.layout``: the trainer's parallel layout (:data:`_DIGEST_LAYOUT_ARGS`);
+    two processes hash the same weights alike only in the same layout."""
+    out = {}
+    for key, name in _DIGEST_LAYOUT_ARGS:
+        value = getattr(miles_args, name, None)
+        try:
+            out[key] = None if value is None else int(value)
+        except (TypeError, ValueError):
+            out[key] = str(value)
+    return out
 
 
 def _configure_grad_audit(args, miles_args) -> bool:
@@ -2867,7 +2953,9 @@ def main(argv=None) -> None:
         from yeto.rl.engine.init_from_release import check_parameter_mode, init_adapter_dir, island_model_path
 
         # the trainer loads the release laid over the base (its node prepared it);
-        # the release wiring checks the resumed numbering starts at it
+        # the release wiring checks the resumed numbering starts at it. The base stays
+        # the policy hash's config identity (full_parameter_identity.island_config_identity).
+        args.rl_init_base_model_path = model_path
         model_path, args.rl_init_release = island_model_path(args.rl_init_from_release_dir, model_path)
         check_parameter_mode(args.rl_init_release, getattr(args, "parameter_mode", None))
         if args.rl_init_release is None:
