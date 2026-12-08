@@ -30,7 +30,8 @@ function click(b){var key=b.getAttribute("data-k"),def=+b.getAttribute("data-d")
   save();if(onChange)onChange()}
 /* a cut table in its own horizontally scrolling box; td cells stay on one line (class cpt) */
 function table(head,rowsHtml,cls){return '<div class="tw"><table class="c cpt'+(cls?" "+cls:"")+'">'+head+rowsHtml+'</table></div>'}
-/* sparklines: [{label, vals (oldest first), fmt, title}] -> one compact row, each over every value */
+/* sparklines: [{label, vals (oldest first), fmt, title, tail}] -> one compact row, each over every value;
+   tail: html after the last value */
 function spark(items){
   var out=(items||[]).map(function(it){var v=(it.vals||[]).map(function(x){return fin(x)?x:null}),pts=[];v.forEach(function(x,i){if(x!=null)pts.push([i,x])});
     if(pts.length<2)return "";
@@ -40,7 +41,7 @@ function spark(items){
     var d=pts.map(function(p,i){return (i?"L":"M")+X(p[0])+","+Y(p[1])}).join("");
     return '<span class="si" title="'+esc((it.title||it.label)+": "+pts.length+" points, min "+fmt(lo)+", max "+fmt(hi)+", last "+fmt(last[1]))+'"><span>'+esc(it.label)+'</span>'+
       '<svg class="sp" viewBox="0 0 '+W+' '+H+'" preserveAspectRatio="none" aria-hidden="true"><path d="'+d+'" fill="none" stroke="var(--accent)" stroke-width="1.3" vector-effect="non-scaling-stroke"/>'+
-      '<circle cx="'+X(last[0])+'" cy="'+Y(last[1])+'" r="1.8" fill="var(--accent)"/></svg><b class="num">'+esc(fmt(last[1]))+'</b></span>'}).filter(Boolean);
+      '<circle cx="'+X(last[0])+'" cy="'+Y(last[1])+'" r="1.8" fill="var(--accent)"/></svg><b class="num">'+esc(fmt(last[1]))+'</b>'+(it.tail||"")+'</span>'}).filter(Boolean);
   return out.length?'<div class="spk">'+out.join("")+'</div>':""}
 /* a table wider than its box scrolls inside it (.tw); while more columns sit to the right, the box's right
    edge fades (class "more") so a narrow screen shows the table goes on. A box that fits is left untouched */
