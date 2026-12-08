@@ -228,6 +228,8 @@ class PoolOps(Protocol):
     # stop's drains, again by drain_all until it succeeds; it must be idempotent
     # run_ended() -> None, or why the run this pool serves is over (an engine pool:
     # yeto.launch.nc.engine_role.RunEndWatch); read every tick, the pool then stops
+    # ops_state() -> a JSON object the pool saves with its state (``ops_state``), handed back
+    # to restore_ops_state(doc) when the state is loaded (an engine pool's port slots)
 
 
 @dataclass
@@ -3346,7 +3348,17 @@ class IslandPool(PoolMoves):
                 **({"free_shards": list(self.free_shards)} if self.free_shards else {}),
                 **({"removing": True} if self.removing else {}),
                 **({"roll_tickets": list(self.roll_tickets)} if self.roll_tickets else {}),
-                **({"owner": dict(self.owner)} if self.owner is not None else {}), **self.moves_doc()}
+                **({"owner": dict(self.owner)} if self.owner is not None else {}), **self.moves_doc(),
+                **({"ops_state": state} if (state := self._ops_state()) else {})}
+
+    def _ops_state(self) -> dict[str, Any] | None:
+        """``ops.ops_state()``: what the ops keep in the pool's state (an engine pool's port
+        slots); None without the hook (every other pool: its state file is unchanged)."""
+        try:
+            hook = getattr(self.ops, "ops_state", None)
+        except Exception:  # noqa: BLE001 - a read-only view's ops answer nothing
+            return None
+        return hook() if callable(hook) else None
 
     def save(self, path: Path) -> None:
         tmp = path.with_suffix(path.suffix + ".tmp")
@@ -3395,6 +3407,10 @@ class IslandPool(PoolMoves):
         if pool.owner is None and isinstance(doc.get("owner"), dict):
             pool.owner = dict(doc["owner"])
         pool.load_moves(doc)
+        if doc.get("ops_state") is not None:  # the ops' own part of the state (``_ops_state``)
+            restore = getattr(ops, "restore_ops_state", None)
+            if callable(restore):
+                restore(doc["ops_state"])
         for m in pool.members:  # a start cut off by the restart: probed first (``_watch``)
             if m.state == STARTING and not m.joined:
                 if getattr(ops, "probe", None) is not None:

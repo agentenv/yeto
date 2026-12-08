@@ -82,7 +82,8 @@ def _registry(store, pool=None, *, clock=None, wall=None, events=None, **kw):
     clock = clock or _Clock()
     wall = wall or Wall()
     events = [] if events is None else events
-    registry = reg.EngineRegistry(store, Built, ports=PORTS, clock=clock, wall=wall, threaded=False,
+    registry = reg.EngineRegistry(store, Built, ports=PORTS, verify=kw.pop("verify", None), clock=clock, wall=wall,
+                                  threaded=False,
                                   emit=lambda event, **fields: events.append({"event": event, **fields}),
                                   stale_s=60, retry_s=30, poll_s=5, **{"listeners": None, **kw})
     if pool is not None:
@@ -322,8 +323,8 @@ def test_the_registry_drives_a_real_engine_pool(tmp_path):
 
     pool = EnginePool({"nc-0": _Engine(0)}, clock=clock, sleep=clock.sleep, probe_interval_s=None)
     pool.start(None, 5)
-    registry = reg.EngineRegistry(store, build, ports=PORTS, clock=clock, wall=Wall(), threaded=False, stale_s=60,
-                                  listeners=None)
+    registry = reg.EngineRegistry(store, build, ports=PORTS, verify=None, clock=clock, wall=Wall(), threaded=False,
+                                  stale_s=60, listeners=None)
     registry.attach(pool)
     _put(store, _record(k=1, engine_id="nc-1"))
     assert registry.poll() == {"nc-1": "add"}
@@ -351,7 +352,9 @@ def test_the_record_round_trips_and_names_its_static_entry():
 # ------------------------------------------------------------------ review regressions
 def test_the_registry_needs_the_hosts_port_ranges(tmp_path):
     with pytest.raises(TypeError):
-        reg.EngineRegistry(_store(tmp_path), Built)  # no ports: no record could be checked
+        reg.EngineRegistry(_store(tmp_path), Built, verify=None)  # no ports: no record could be checked
+    with pytest.raises(TypeError):
+        reg.EngineRegistry(_store(tmp_path), Built, ports=PORTS)  # no verify: say so explicitly
 
 
 @pytest.mark.parametrize("url", ["http://127.0.0.1:31000#frag", "http://127.0.0.1:31000?", "http://127.0.0.1:31000?a=1",
@@ -406,8 +409,8 @@ def test_a_take_out_waits_while_the_same_engine_is_being_added(tmp_path):
 
     pool = SlowPool()
     clock, wall, events = _Clock(), Wall(), []
-    registry = reg.EngineRegistry(store, Built, ports=PORTS, clock=clock, wall=wall, threaded=True, stale_s=60,
-                                  retry_s=30, poll_s=5, listeners=None,
+    registry = reg.EngineRegistry(store, Built, ports=PORTS, verify=None, clock=clock, wall=wall, threaded=True,
+                                  stale_s=60, retry_s=30, poll_s=5, listeners=None,
                                   emit=lambda event, **fields: events.append({"event": event, **fields}))
     registry.attach(pool)
     _put(store, _record(incarnation="aa11"))
@@ -608,3 +611,49 @@ def test_local_listeners_parses_ss():
     got = reg.local_listeners(run=lambda argv, **kw: SimpleNamespace(returncode=0, stdout=out))
     assert got == [("127.0.0.1", 31000), ("0.0.0.0", 31001), ("::", 32001), ("*", 32002)]
     assert reg.local_listeners(run=lambda argv, **kw: (_ for _ in ()).throw(OSError("no ss"))) is None
+
+
+# ------------------------------------------------------------------ second review (59314fe0d)
+def test_an_agent_that_is_another_engine_or_incarnation_is_refused(tmp_path):
+    store, pool = _store(tmp_path), FakePool()
+    answers = {"nc-0": ("nc-0", "old1")}
+    registry, clock, wall, events = _registry(store, pool, verify=lambda r: None if answers[r.engine_id] == (
+        r.engine_id, r.incarnation) else f"agent is {answers[r.engine_id]}")
+    _put(store, _record(incarnation="aa11"))
+    assert registry.poll() == {"nc-0": "add"} and pool.calls == []  # the port answers another incarnation
+    refused = [e for e in events if e["event"] == reg.HOST_REFUSED_EVENT]
+    assert len(refused) == 1 and "identity" in refused[0]["reason"]
+    answers["nc-0"] = ("nc-0", "aa11")
+    clock.now += 31
+    _put(store, _record(incarnation="aa11", beat=1))
+    assert registry.poll() == {"nc-0": "add"} and pool.calls[-1][0] == "add"
+
+
+def test_agent_identity_check_reads_the_agents_state_with_the_secret():
+    import io
+
+    seen = {}
+
+    class Response(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def opener(request, timeout):
+        seen.update(url=request.full_url, secret=request.get_header("X-yeto-agent-secret"))
+        return Response(json.dumps({"engine_id": "nc-0", "incarnation": "aa11"}).encode())
+
+    verify = reg.agent_identity_check("s3cret", opener=opener)
+    record = reg.EngineRecord.parse(_record(), ports=PORTS)
+    assert verify(record) is None and seen == {"url": "http://127.0.0.1:32000/agent/state", "secret": "s3cret"}
+    other = reg.EngineRecord.parse(_record(incarnation="bb22"), ports=PORTS)
+    assert "not the record's" in verify(other)
+
+
+@pytest.mark.parametrize("address, exposed", [("127.0.0.1", False), ("127.0.0.2", False), ("::1", False),
+                                              ("::ffff:127.0.0.1", False), ("0.0.0.0", True), ("::", True),
+                                              ("*", True), ("192.0.2.5", True)])
+def test_every_loopback_address_counts_as_loopback(address, exposed):
+    assert reg.is_loopback(address) is not exposed

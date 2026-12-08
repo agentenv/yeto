@@ -47,6 +47,8 @@ decides which incarnation the pool has.
 
 from __future__ import annotations
 
+import ipaddress
+import json
 import re
 import subprocess
 import threading
@@ -81,6 +83,7 @@ HOST_READ_FAILED_EVENT = "rl_session_host_engine_records_unread"
 HOST_EXPIRED_EVENT = "rl_session_host_engine_record_expired"
 HOST_PORT_EXPOSED_EVENT = "rl_session_host_engine_port_exposed"
 HOST_LISTEN_UNREAD_EVENT = "rl_session_host_listeners_unread"
+AGENT_STATE_PATH = "/agent/state"
 
 
 class RegistrationError(ValueError):
@@ -227,6 +230,41 @@ def delete_record(store: Any, key: str) -> None:
     _delete_record(store, key)
     if getattr(store, "objects", None) is None and callable(getattr(store, "commit", None)):
         store.commit()
+
+
+def is_loopback(address: str) -> bool:
+    """``127.0.0.0/8`` and ``::1`` (and an IPv4-mapped loopback); a wildcard or a name is not."""
+    try:
+        ip = ipaddress.ip_address(str(address).strip("[]").partition("%")[0])
+    except ValueError:
+        return False
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return ip.is_loopback or (mapped is not None and mapped.is_loopback)
+
+
+def agent_identity_check(secret: str, *, timeout_s: float = 10.0,
+                         opener: Callable[..., Any] | None = None) -> Callable[[EngineRecord], str | None]:
+    """``verify`` of :class:`EngineRegistry`: ``GET <record.agent>/agent/state`` with the
+    agents' secret; a reason when the agent there is another engine id or incarnation
+    than the record names (a port slot reused under a stale record), None when it is
+    the record's. A call that fails raises (the admission is tried again)."""
+    from urllib.request import Request, urlopen  # noqa: PLC0415
+
+    from .engine_agent import SECRET_HEADER  # noqa: PLC0415
+
+    open_ = opener or urlopen
+
+    def verify(record: EngineRecord) -> str | None:
+        request = Request(record.agent + AGENT_STATE_PATH, headers={SECRET_HEADER: secret})
+        with open_(request, timeout=timeout_s) as response:
+            state = json.loads(response.read() or b"{}")
+        got = (state.get("engine_id"), state.get("incarnation")) if isinstance(state, Mapping) else (None, None)
+        if got != (record.engine_id, record.incarnation):
+            return (f"the agent at {record.agent} is engine {got[0]!r} incarnation {got[1]!r}, not the record's "
+                    f"{record.engine_id!r} / {record.incarnation!r}")
+        return None
+
+    return verify
 
 
 def local_listeners(*, run: Callable[..., Any] = subprocess.run) -> list[tuple[str, int]] | None:
@@ -408,14 +446,18 @@ class EngineRegistry:
     it). ``clock``: the host's monotonic clock (staleness, expiry); ``wall``: its wall
     clock (the freshness of a record first seen). ``listeners() -> [(address, port)]
     | None``: this machine's TCP listeners (:func:`local_listeners`; None from it: not
-    readable here, an event; ``listeners=None``: no check). ``threaded=False`` admits
-    on the polling thread (tests).
+    readable here, an event; ``listeners=None``: no check). ``verify(record) -> reason |
+    None``: asked before every admission (:func:`agent_identity_check`: the agent behind
+    the record's port must be the record's engine id and incarnation; a reason refuses
+    the record, an error retries after ``retry_s``; ``None``: no check, tests).
+    ``threaded=False`` admits on the polling thread (tests).
 
     Use: :meth:`first_engines` (a pool needs one engine to be built) or
     :meth:`attach` an existing pool, then :meth:`start` (a background poll every
     ``poll_s``) or :meth:`poll` yourself; :meth:`stop` at the end."""
 
     def __init__(self, store: Any, build: Callable[[EngineRecord], Any], *, ports: Any,
+                 verify: Callable[[EngineRecord], str | None] | None,
                  emit: Callable[..., None] | None = None, poll_s: float = DEFAULT_POLL_S,
                  stale_s: float = DEFAULT_STALE_S, retry_s: float = DEFAULT_RETRY_S,
                  expire_s: float = DEFAULT_EXPIRE_S,
@@ -426,7 +468,7 @@ class EngineRegistry:
             raise ValueError("engine registry: ports (the host's session_host.engines.pool) are required")
         if float(poll_s) <= 0 or float(stale_s) <= 0 or float(retry_s) < 0 or float(expire_s) < float(stale_s):
             raise ValueError("engine registry: poll_s > 0, stale_s > 0, retry_s >= 0 and expire_s >= stale_s")
-        self.store, self.build, self.ports = store, build, ports
+        self.store, self.build, self.ports, self.verify = store, build, ports, verify
         self.emit = emit or (lambda event, **fields: None)
         self.poll_s, self.stale_s, self.retry_s = float(poll_s), float(stale_s), float(retry_s)
         self.expire_s = float(expire_s)
@@ -442,6 +484,7 @@ class EngineRegistry:
         self._retry_at: dict[str, float] = {}  # engine id -> host clock (only ids with a record)
         self._refused: dict[str, str] = {}  # record key -> why it does not parse (only keys still listed)
         self._claims: dict[str, str] = {}  # record key -> why its port slot is refused (only keys still listed)
+        self._identity: dict[str, str] = {}  # record key -> why verify refused it (only keys still listed)
         self._exposed: set[tuple[str, int]] = set()  # (address, port) reported, while it lasts
         self._listen_unread = False
         self._read_failures = 0
@@ -469,6 +512,8 @@ class EngineRegistry:
             out: list[tuple[str, Any]] = []
             for record in live.values():
                 try:
+                    if self._identity_refused(record):
+                        continue
                     engine = self.build(record)
                 except Exception as error:  # noqa: BLE001 - reported; tried again at the next look
                     self.emit(HOST_ADD_FAILED_EVENT, engine_id=record.engine_id, incarnation=record.incarnation,
@@ -521,7 +566,7 @@ class EngineRegistry:
             return None
         self._read_failures = 0
         listed = {key for key, _ in raw}
-        for memory in (self._refused, self._claims, self._left, self._left_at):  # bounded: only keys still listed
+        for memory in (self._refused, self._claims, self._identity, self._left, self._left_at):  # bounded
             for key in set(memory) - listed:
                 del memory[key]
         out: list[EngineRecord] = []
@@ -602,7 +647,7 @@ class EngineRegistry:
         self._listen_unread = False
         (vlo, vhi), (alo, ahi) = self.ports.vllm_ports, self.ports.agent_ports
         exposed = {(address, port) for address, port in found
-                   if (vlo <= port <= vhi or alo <= port <= ahi) and address != LOOPBACK}
+                   if (vlo <= port <= vhi or alo <= port <= ahi) and not is_loopback(address)}
         for address, port in sorted(exposed - self._exposed):
             self.emit(HOST_PORT_EXPOSED_EVENT, address=address, port=port,
                       why="an engine port listens off 127.0.0.1 (sshd GatewayPorts forces the reverse forwards "
@@ -701,7 +746,7 @@ class EngineRegistry:
             except Exception as error:  # noqa: BLE001 - tried again at the next poll
                 self.emit(HOST_READ_FAILED_EVENT, error=f"delete {record.key}: {type(error).__name__}: {error}"[:300])
                 continue
-            for memory in (self._seen, self._left, self._left_at, self._refused, self._claims):
+            for memory in (self._seen, self._left, self._left_at, self._refused, self._claims, self._identity):
                 memory.pop(record.key, None)
             self.emit(HOST_EXPIRED_EVENT, key=record.key, engine_id=record.engine_id, state=record.state,
                       idle_s=round(now - since))
@@ -724,9 +769,25 @@ class EngineRegistry:
         self.emit(HOST_DOWN_EVENT, engine_id=engine_id, incarnation=incarnation, why=why, reason=reason[:300],
                   removed=final)
 
+    def _identity_refused(self, record: EngineRecord) -> bool:
+        """``verify`` says the agent behind the record is another engine: refused (an
+        event per reason). Its errors propagate (the caller retries)."""
+        if self.verify is None:
+            return False
+        reason = self.verify(record)
+        if reason is None:
+            return False
+        self._refuse(record.key, f"identity: {reason}", self._identity)
+        return True
+
     def _add(self, record: EngineRecord) -> None:
         engine_id = record.engine_id
         try:
+            if self._identity_refused(record):
+                with self._lock:
+                    self._adding.discard(engine_id)
+                    self._retry_at[engine_id] = self.clock() + self.retry_s
+                return
             engine = self.build(record)
             self.pool.add(engine_id, engine, start=True)
         except Exception as error:  # noqa: BLE001 - tried again after retry_s

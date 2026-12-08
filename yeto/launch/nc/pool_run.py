@@ -1218,6 +1218,12 @@ def scale_refusal(cfg: dict[str, Any], doc: dict[str, Any], target: int, retire:
     ecfg = pc.elastic
     if target < 0:
         return f"target {target} < 0"
+    if cfg.get("role") == "engine":  # its port slots (yeto.launch.nc.engine_role)
+        from .engine_role import scale_refusal as engine_scale_refusal  # noqa: PLC0415
+
+        why = engine_scale_refusal(cfg, target)
+        if why is not None:
+            return why
     if is_national_compute(cfg):
         allowed = cli.allowed_accounts()
         usable = [a for a in pc.accounts if a in allowed]
@@ -1230,7 +1236,7 @@ def scale_refusal(cfg: dict[str, Any], doc: dict[str, Any], target: int, retire:
         return (f"target {target} > {len(pc.accounts)} slots (one {w['unit']} per slot: the pool config's "
                 f"'slots'; add slots and restart the pool)")
     before = current_target(cfg, doc)
-    if target != before and not cli.pool_has_dispenser(cfg):
+    if target != before and not cli.pool_has_dispenser(cfg) and cfg.get("role") != "engine":  # engines: no data
         if pc.data_slots is None and target > before:  # removing one repeats nothing: allowed
             return ("the samplers have no dispenser (prompts.dispense.backend store, or the syncer's "
                     "dispenser on data_path syncer): every sampler reads every prompt, so another node "

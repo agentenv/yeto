@@ -39,7 +39,7 @@ def _keys(tmp_path):
 
 
 def _engine_spec(**engines):
-    return _spec(_section(engines={**copy.deepcopy(ENGINES), **engines}))
+    return _spec(_section(engines={**copy.deepcopy(ENGINES), **engines}), sampler_id="host-a")
 
 
 def _engine_cfg(tmp_path, spec_doc=None, **extra):
@@ -189,7 +189,7 @@ def test_a_session_host_spec_on_a_sampler_pool_is_still_refused(tmp_path):
     (None, {"engine_tunnel": {}}, "needs engine_tunnel.key"),
 ])
 def test_an_engine_pool_it_cannot_run_is_refused(tmp_path, spec_over, cfg_over, match):
-    doc = _spec(_section(**(spec_over or {"engines": copy.deepcopy(ENGINES)})))
+    doc = _spec(_section(**(spec_over or {"engines": copy.deepcopy(ENGINES)})), sampler_id="host-a")
     cfg, _ = _engine_cfg(tmp_path, spec_doc=doc, **cfg_over)
     if match is None:
         assert pool_run.check_sampler_spec(cfg)["session_host"]["engines"]["pool"]
@@ -282,7 +282,7 @@ class FakeNode:
         if "cat > " in command and kw.get("input") is not None:
             self.files[re.search(r"cat > (\S+)\.tmp", command).group(1).strip("'")] = kw["input"]
         elif "docker run -d --name yeto-engine-tunnel" in command:
-            self.events = json.dumps({"event": "rl_agentic_tunnel", "state": "up"}) + "\n"
+            self.events += json.dumps({"event": "rl_agentic_tunnel", "state": "up"}) + "\n"  # the helper appends
         elif command.startswith("sudo cat ") and "tunnel.jsonl" in command:
             out = self.events
         elif "wc -l" in command:
@@ -319,13 +319,13 @@ def test_an_engine_node_starts_its_tunnel_then_its_agent_and_no_secret_rides_an_
     assert "User yeto-tunnel" in node.files["/mnt/nvme/engine-tunnel/config"]
     every_argv = " ".join(" ".join(argv) for argv, _ in node.calls)
     assert "the-agent-secret-value" not in every_argv and "fake-tunnel-key-material" not in every_argv  # stdin only
-    # a second start with nothing changed keeps the running tunnel
+    # a second start with nothing changed keeps the running tunnel (its digest label matches, its forward is up)
     node.calls.clear()
-    node.events = ""
+    digest = engine_role.tunnel_digest(run_tunnel)
 
     def running(argv, **kw):
         if argv[0] == "ssh" and "docker inspect" in argv[-1] and engine_role.TUNNEL_CONTAINER in argv[-1]:
-            return SimpleNamespace(returncode=0, stdout="true nc-1\n", stderr="")
+            return SimpleNamespace(returncode=0, stdout=f"true nc-1 {digest}\n", stderr="")
         if argv[0] == "ssh" and "sha256sum" in argv[-1]:
             path = shlex.split(argv[-1])[2]
             import hashlib
@@ -348,8 +348,10 @@ def test_pool_ops_of_an_engine_pool_hide_the_fence(tmp_path):
     assert isinstance(ops, engine_role.EngineRoleOps)
     assert getattr(ops, "fence", None) is None and getattr(ops, "clear_stale_handoff", None) is None
     assert callable(ops.probe) and callable(ops.drain) and ops.start_in_background
-    assert ops.slots.count == 2 and ops.slots.path.name == "engine-slots-nc.json"  # 2 x target, in the state dir
-    assert ops.__dict__["_ops"].engine_slots is ops.slots and isinstance(ops.__dict__["_run_end"], engine_role.RunEndWatch)
+    assert ops.slots.count == 2 and ops.slots.cooldown_s == engine_role.DEFAULT_SLOT_COOLDOWN_S  # 2 x target
+    watch = ops.__dict__["_run_end"]
+    assert ops.__dict__["_ops"].engine_slots is ops.slots and isinstance(watch, engine_role.RunEndWatch)
+    assert watch.background and watch.host_sampler == "host-a" and watch.emit is not None
     cfg, _ = _engine_cfg(tmp_path, provider={"kind": "modal"})
     with pytest.raises(engine_role.EngineRoleError, match="National Compute"):
         cli.pool_ops(cfg)
@@ -403,9 +405,8 @@ def test_an_engine_pool_runs_a_day_of_lease_replacements_without_running_out_of_
     assert len({m.shard for m in pool.members}) > 4  # far more shard numbers than port pairs
 
 
-def test_port_slots_are_taken_from_the_free_ones_kept_per_shard_and_survive_a_restart(tmp_path):
-    path = tmp_path / "slots.json"
-    slots = engine_role.EngineSlots(3, path)
+def test_port_slots_are_taken_from_the_free_ones_kept_per_shard_and_survive_a_restart():
+    slots = engine_role.EngineSlots(3)
     assert slots.assign("nc-0", ["nc-0"]) == 0
     assert slots.assign("nc-1", ["nc-0", "nc-1"]) == 1
     assert slots.assign("nc-0", ["nc-0", "nc-1"]) == 0  # a restart keeps its slot
@@ -413,7 +414,8 @@ def test_port_slots_are_taken_from_the_free_ones_kept_per_shard_and_survive_a_re
     with pytest.raises(engine_role.EngineRoleError, match="no free port slot"):
         slots.assign("nc-3", ["nc-0", "nc-1", "nc-2", "nc-3"])
     assert slots.assign("nc-3", ["nc-1", "nc-2", "nc-3"]) == 0  # nc-0 is gone: its slot is free again
-    again = engine_role.EngineSlots(3, path)  # the pool process restarted
+    again = engine_role.EngineSlots(3)  # the pool process restarted: the map comes from the pool's state
+    assert again.load(slots.doc()) == []
     assert again.slot_of("nc-3") == 0 and again.slot_of("nc-1") == 1 and again.slot_of("nc-0") is None
 
 
@@ -504,7 +506,8 @@ def test_an_engine_pool_stops_when_the_run_ended(record, why):
     clock = Clock()
     cloud = Cloud(clock)
     store = EndStore()
-    watch = engine_role.RunEndWatch(lambda: store, trainers=1, poll_s=300, clock=clock)
+    watch = engine_role.RunEndWatch(lambda: store, host_sampler="host-a", trainers=1, poll_s=300, clock=clock,
+                                    started_at=1.0)
     pool = _pool(clock, cloud, target=2, accounts=(1, 4, 5))
     pool.ops = engine_role.EngineRoleOps(cloud, run_end=watch)
     _run(pool, clock, 2 * H)
@@ -517,7 +520,8 @@ def test_an_engine_pool_stops_when_the_run_ended(record, why):
     store2 = EndStore()
     store2.put("sample-buffer/members/host-a/i2.json", {"sampler": "host-a", "incarnation": "i2", "joined_at": 1.0,
                                                          "resume": {}, "left_at": 2.0, "leave_reason": "STOPPED"})
-    assert engine_role.RunEndWatch(lambda: store2, trainers=2, poll_s=0, clock=clock)() is None
+    assert engine_role.RunEndWatch(lambda: store2, host_sampler="host-a", trainers=2, poll_s=0, clock=clock,
+                                   started_at=1.0)() is None
 
 
 def test_the_run_end_watch_reads_the_store_at_most_every_poll_s_and_survives_a_failed_read():
@@ -530,7 +534,7 @@ def test_the_run_end_watch_reads_the_store_at_most_every_poll_s_and_survives_a_f
             raise OSError("store down")
         return EndStore()
 
-    watch = engine_role.RunEndWatch(store, trainers=1, poll_s=60, clock=clock)
+    watch = engine_role.RunEndWatch(store, host_sampler="host-a", trainers=1, poll_s=60, clock=clock)
     assert watch() is None and watch() is None and len(reads) == 1
     clock.t += 61
     assert watch() is None and len(reads) == 2
@@ -644,10 +648,318 @@ def test_without_until_trainers_end_only_the_session_hosts_finished_ends_the_run
     for t in range(3):
         store.put(f"sample-buffer/trainers-ended/{t}.json", {"trainer": str(t), "ended_at": 2.0})
     assert engine_role.run_end_trainers({}) is None and engine_role.run_end_trainers({"until_trainers_end": 4}) == 4
-    watch = engine_role.RunEndWatch(lambda: store, trainers=engine_role.run_end_trainers({}), poll_s=0, clock=clock)
+    kw = {"host_sampler": "host-a", "poll_s": 0, "clock": clock, "started_at": 1.0}
+    watch = engine_role.RunEndWatch(lambda: store, trainers=engine_role.run_end_trainers({}), **kw)
     assert watch() is None
-    assert engine_role.RunEndWatch(lambda: store, trainers=4, poll_s=0, clock=clock)() is None
-    assert "3 trainer(s) ended" in engine_role.RunEndWatch(lambda: store, trainers=3, poll_s=0, clock=clock)()
+    assert engine_role.RunEndWatch(lambda: store, trainers=4, **kw)() is None
+    assert "3 trainer(s) ended" in engine_role.RunEndWatch(lambda: store, trainers=3, **kw)()
     store.put("sample-buffer/members/host-a/i1.json", {"sampler": "host-a", "incarnation": "i1", "joined_at": 1.0,
                                                        "resume": {}, "left_at": 2.0, "leave_reason": "FINISHED"})
     assert "session host host-a finished" in watch()
+
+
+# ------------------------------------------------------------------ second review (59314fe0d)
+def _member_record(sampler, inc, *, reason="FINISHED", left_at=100.0, **detail):
+    return (f"sample-buffer/members/{sampler}/{inc}.json",
+            {"sampler": sampler, "incarnation": inc, "joined_at": 1.0, "resume": {}, "left_at": left_at,
+             "leave_reason": reason, "detail": detail})
+
+
+@pytest.mark.parametrize("record", [
+    _member_record("nc-7", "i1"),  # another sampler of a store the fleet shares
+    _member_record("host-a", "i2", not_run="shard_handed_off", successor="host-b"),  # did not run
+    _member_record("host-a", "i3", not_run="shard_ended"),
+    _member_record("host-a", "i4", left_at=10.0),  # an earlier run under the same prefix
+])
+def test_only_the_session_hosts_own_finish_after_the_pool_started_ends_the_run(record):
+    clock = Clock()
+    store = EndStore()
+    store.put(*record)
+    watch = engine_role.RunEndWatch(lambda: store, host_sampler="host-a", poll_s=0, clock=clock, started_at=50.0)
+    assert watch() is None
+    store.put(*_member_record("host-a", "i9", left_at=60.0))
+    assert "session host host-a finished" in watch()
+
+
+def test_a_handed_off_session_host_ends_nothing():
+    from yeto.rl.engine.sampler_resume import request_handoff
+
+    store = EndStore()
+    store.put(*_member_record("host-a", "i1", left_at=60.0))
+    request_handoff(store, "host-a", "host-b")
+    watch = engine_role.RunEndWatch(lambda: store, host_sampler="host-a", poll_s=0, clock=Clock(), started_at=50.0)
+    assert watch() is None
+
+
+def test_a_torn_record_is_skipped_and_reported_once():
+    store = EndStore()
+    store.objects.write("sample-buffer/members/host-a/aaa.json", b"{torn")
+    store.put(*_member_record("host-a", "zzz", left_at=60.0))
+    events = []
+    watch = engine_role.RunEndWatch(lambda: store, host_sampler="host-a", poll_s=0, clock=Clock(), started_at=50.0,
+                                    emit=lambda event, **kw: events.append((event, kw)))
+    assert "finished" in watch()
+    assert [e for e, _ in events] == ["engine_run_end_record_unread"]
+
+
+def test_the_run_end_read_runs_off_the_pools_tick():
+    import threading as th
+
+    gate = th.Event()
+    store = EndStore()
+    store.put(*_member_record("host-a", "i1", left_at=60.0))
+
+    def slow():
+        gate.wait(5)
+        return store
+
+    watch = engine_role.RunEndWatch(slow, host_sampler="host-a", poll_s=0, clock=Clock(), started_at=50.0,
+                                    background=True)
+    assert watch() is None  # the tick goes on while the store answers
+    gate.set()
+    for _ in range(200):
+        if watch():
+            break
+        th.Event().wait(0.01)
+    assert "finished" in watch()
+
+
+def test_nc_engine_ops_reports_an_unread_run_end_in_the_pools_event_file(tmp_path):
+    cfg, _ = _engine_cfg(tmp_path)
+    ops = cli.pool_ops(cfg)
+    watch = ops.__dict__["_run_end"]
+    watch.store = lambda: (_ for _ in ()).throw(OSError("store down"))
+    watch.background = False
+    assert ops.run_ended() is None
+    text = cli.pool_events_path(cfg).read_text()
+    assert "engine_run_end_unread" in text and "store down" in text
+
+
+def test_the_dry_run_refuses_a_session_host_spec_without_its_own_sampler_id(tmp_path, capsys):
+    doc = _engine_spec()
+    doc["sampler_id"] = "<nc-node-id>"
+    cfg, path = _engine_cfg(tmp_path, spec_doc=doc)
+    assert pool_run.dry_run(cfg, path) != 0
+    assert "must name its own sampler_id" in capsys.readouterr().out
+
+
+class TunnelNode(FakeNode):
+    """FakeNode whose tunnel container runs with a given label and whose events file
+    holds given tunnel states."""
+
+    def __init__(self, inspect, states):
+        super().__init__()
+        self.inspect = inspect
+        self.events = "".join(json.dumps({"event": "rl_agentic_tunnel", "state": st}) + "\n" for st in states)
+
+    def __call__(self, argv, **kw):
+        from types import SimpleNamespace
+
+        if argv[0] == "ssh" and "docker inspect" in argv[-1] and engine_role.TUNNEL_CONTAINER in argv[-1]:
+            self.calls.append((list(argv), None))
+            return SimpleNamespace(returncode=0, stdout=self.inspect, stderr="")
+        return super().__call__(argv, **kw)
+
+
+def _start(tmp_path, monkeypatch, node, *, slot=1, clock=None):
+    from types import SimpleNamespace
+
+    from yeto.launch.nc import ssh_sampler
+    from yeto.launch.pool.island_pool import Member
+
+    cfg, _ = _engine_cfg(tmp_path)
+    monkeypatch.setattr(ssh_sampler, "upload_code", lambda alias, run: "/mnt/nvme/yeto/abc")
+    lease = SimpleNamespace(ticket="t9", user="ubuntu", ip="192.0.2.50", gpus=8)
+    kw = {} if clock is None else {"clock": clock}
+    return engine_role.start_engine_node(cfg, lease, Member(1, "t9", "nc-1"), ["nc-1"], run=node,
+                                         sleep=lambda s: None, slot=slot, **kw)
+
+
+def _tunnel_runs(node):
+    return [argv[-1] for argv, _ in node.calls if argv[0] == "ssh" and "docker run -d --name yeto-engine-tunnel"
+            in argv[-1]]
+
+
+def test_a_running_tunnel_with_other_forwards_is_replaced(tmp_path, monkeypatch):
+    """Regression: the tunnel of slot 0 kept running when the member restarted on slot 1
+    (its agent registered the slot-1 ports while the forwards stayed on slot 0)."""
+    first = TunnelNode("", ["up"])
+    _start(tmp_path, monkeypatch, first, slot=0)
+    old = engine_role.tunnel_digest(shlex.split(_tunnel_runs(first)[0].split("; ", 1)[1]))
+    node = TunnelNode(f"true nc-1 {old}\n", ["up"])
+    node.files = dict(first.files)  # nothing else changed on the node
+
+    def same_files(argv, **kw):
+        from types import SimpleNamespace
+        import hashlib
+
+        if argv[0] == "ssh" and "sha256sum" in argv[-1]:
+            path = shlex.split(argv[-1])[2]
+            text = node.files.get(path, "")
+            mode = "644" if path.endswith((".json", "known_hosts")) else "600"
+            return SimpleNamespace(returncode=0, stdout=f"{hashlib.sha256(text.encode()).hexdigest()}\n{mode}\n",
+                                   stderr="")
+        return node(argv, **kw)
+
+    from types import SimpleNamespace
+
+    from yeto.launch.nc import ssh_sampler
+    from yeto.launch.pool.island_pool import Member
+
+    cfg, _ = _engine_cfg(tmp_path)
+    monkeypatch.setattr(ssh_sampler, "upload_code", lambda alias, run: "/mnt/nvme/yeto/abc")
+    engine_role.start_engine_node(cfg, SimpleNamespace(ticket="t9", user="ubuntu", ip="192.0.2.50", gpus=8),
+                                  Member(1, "t9", "nc-1"), ["nc-1"], run=same_files, sleep=lambda s: None, slot=1)
+    runs = _tunnel_runs(node)
+    assert len(runs) == 1 and "127.0.0.1:31001:127.0.0.1:30000" in runs[0]
+
+
+def test_a_kept_tunnel_must_have_its_forward_up(tmp_path, monkeypatch):
+    first = TunnelNode("", ["up"])
+    _start(tmp_path, monkeypatch, first, slot=1)
+    digest = engine_role.tunnel_digest(shlex.split(_tunnel_runs(first)[0].split("; ", 1)[1]))
+    # running with the right label, but its last event says the forward is down
+    node = TunnelNode(f"true nc-1 {digest}\n", ["up", "down", "port_busy", "down"])
+    node.files = dict(first.files)
+    t = [0.0]
+
+    def clock():
+        t[0] += 10.0
+        return t[0]
+
+    from yeto.launch.nc import engine_role as er
+
+    shard = er.EngineShard("nc-1", 1, 31001, 32001, 30000, 18200)
+    tunnel = er.EngineTunnel(user="yeto-tunnel", host="192.0.2.11", port=22, key=None, known_hosts=None, settle_s=5,
+                             retry_s=2, max_backoff_s=60, ready_timeout_s=90)
+
+    class Node:
+        nvme, yeto_dir = "/mnt/nvme", "/mnt/nvme/yeto/abc"
+
+        def put(self, text, path, mode="600"):
+            return False
+
+        def sh(self, command, timeout=None):
+            return node(["ssh", "-T", "alias", command])
+
+    argv = er.tunnel_run_argv(tunnel, shard, nvme="/mnt/nvme", yeto_dir="/mnt/nvme/yeto/abc", image="img",
+                              python="python3")
+    node.inspect = f"true nc-1 {er.tunnel_digest(argv)}\n"
+
+    class Ref:
+        def read(self, env):
+            return "k"
+
+    tunnel = dataclasses_replace(tunnel, key=Ref())
+    with pytest.raises(RuntimeError, match="did not come up"):
+        er._start_tunnel(Node(), tunnel, shard, image="img", python="python3", clock=clock, sleep=lambda s: None)
+    assert not _tunnel_runs(node)  # kept (same digest), but not taken for ready
+    node.events += json.dumps({"event": "rl_agentic_tunnel", "state": "up"}) + "\n"
+    er._start_tunnel(Node(), tunnel, shard, image="img", python="python3", clock=clock, sleep=lambda s: None)
+
+
+def dataclasses_replace(obj, **kw):
+    import dataclasses
+
+    return dataclasses.replace(obj, **kw)
+
+
+def test_a_freed_slot_cools_down_and_the_one_freed_longest_ago_goes_first():
+    wall = [1000.0]
+    slots = engine_role.EngineSlots(4, cooldown_s=600, wall=lambda: wall[0])
+    for i in range(4):
+        slots.assign(f"nc-{i}", [f"nc-{j}" for j in range(i + 1)])
+    slots.release("nc-2")  # slot 2 freed at 1000
+    wall[0] = 1300.0
+    slots.release("nc-0")  # slot 0 freed at 1300
+    live = ["nc-1", "nc-3", "nc-4"]
+    with pytest.raises(engine_role.SlotUnavailable) as raised:
+        slots.assign("nc-4", live)  # both still cooling
+    assert raised.value.wait_s == pytest.approx(300.0)
+    wall[0] = 2000.0
+    assert slots.assign("nc-4", live) == 2  # freed longest ago, not the lowest index
+    assert slots.assign("nc-5", live + ["nc-5"]) == 0
+
+
+def test_a_start_waits_for_a_slot_instead_of_failing():
+    wall = [0.0]
+    slots = engine_role.EngineSlots(2, cooldown_s=60, wall=lambda: wall[0])
+    started = []
+
+    class Inner:
+        def start(self, m, shards):
+            started.append(m.shard)
+
+    from types import SimpleNamespace
+
+    slots.assign("nc-0", ["nc-0"])
+    slots.assign("nc-1", ["nc-0", "nc-1"])
+    slots.release("nc-0")
+    t = [0.0]
+
+    def sleep(seconds):
+        t[0] += seconds
+        wall[0] += seconds
+
+    ops = engine_role.EngineRoleOps(Inner(), slots=slots, slot_wait_s=300, sleep=sleep, clock=lambda: t[0])
+    ops.start(SimpleNamespace(shard="nc-2", replaces_shard=None), ["nc-1", "nc-2"])
+    assert started == ["nc-2"] and slots.slot_of("nc-2") == 0 and t[0] >= 60
+    quick = engine_role.EngineRoleOps(Inner(), slots=engine_role.EngineSlots(1), slot_wait_s=0)
+    quick.slots.assign("nc-0", ["nc-0"])
+    with pytest.raises(engine_role.SlotUnavailable):
+        quick.start(SimpleNamespace(shard="nc-1"), ["nc-0", "nc-1"])
+
+
+def test_the_slot_map_rides_in_the_pool_state_and_a_doubled_slot_is_repaired(tmp_path):
+    from yeto.launch.pool.island_pool import IslandPool
+
+    clock = Clock()
+    cloud = Cloud(clock)
+    pool = _pool(clock, cloud, target=2, accounts=(1, 4, 5))
+    pool.ops = engine_role.EngineRoleOps(cloud, slots=engine_role.EngineSlots(4))
+    _run(pool, clock, 1800)
+    state = tmp_path / "pool-nc.json"
+    pool.save(state)
+    doc = json.loads(state.read_text())
+    held = doc["ops_state"]["engine_slots"]["slots"]
+    assert sorted(held.values()) == [0, 1] and set(held) == {m.shard for m in pool.members}
+    events = []
+    again = engine_role.EngineRoleOps(cloud, slots=engine_role.EngineSlots(
+        4, emit=lambda event, **kw: events.append((event, kw))))
+    restored = IslandPool.restore(state, pool.config, again)
+    assert again.slots.held() == held and restored.members
+    doc["ops_state"]["engine_slots"]["slots"] = {"nc-0": 1, "nc-1": 1}  # torn by hand: one slot twice
+    state.write_text(json.dumps(doc))
+    third = engine_role.EngineRoleOps(cloud, slots=engine_role.EngineSlots(
+        4, emit=lambda event, **kw: events.append((event, kw))))
+    IslandPool.restore(state, pool.config, third)
+    assert third.slots.held() == {"nc-0": 1} and events and events[-1][0] == "engine_slot_state_repaired"
+    plain = _pool(clock, Cloud(clock))  # a pool without the hook keeps its state file as it was
+    plain.save(tmp_path / "plain.json")
+    assert "ops_state" not in json.loads((tmp_path / "plain.json").read_text())
+
+
+def test_port_slots_must_leave_one_for_a_replacement_and_a_scale_past_them_is_refused(tmp_path):
+    keys = _keys(tmp_path)
+    keys["engine_tunnel"]["port_slots"] = 2
+    cfg, _ = _engine_cfg(tmp_path, target=2, accounts=[1, 4, 5], **keys)
+    with pytest.raises(pool_run.ConfigError, match="at least target \\+ 1"):
+        pool_run.check_sampler_spec(cfg)
+    cfg, _ = _engine_cfg(tmp_path, target=1, accounts=[1, 4, 5, 6])  # 2 slots: at most 1 engine
+    assert engine_role.scale_refusal(cfg, 1) is None
+    assert "runs at most 1 engines" in engine_role.scale_refusal(cfg, 2)
+    assert "runs at most 1 engines" in pool_run.scale_refusal(cfg, {}, 2, [])
+
+
+def test_the_dry_run_explains_an_explicit_shard_limit_and_the_sshd_keepalive(tmp_path, capsys):
+    cfg, path = _engine_cfg(tmp_path, shard_limit=50)
+    assert pool_run.dry_run(cfg, path) == 0
+    out = capsys.readouterr().out
+    assert "shard_limit 50 caps the shard numbers this engine pool ever orders" in out
+    assert "ClientAliveInterval 15 and ClientAliveCountMax 4" in out and "slot_cooldown_s" in out
+
+
+def test_a_shard_base_too_long_for_an_engine_id_is_refused(tmp_path):
+    cfg, _ = _engine_cfg(tmp_path, shard_base="e" * 60)
+    with pytest.raises(pool_run.ConfigError, match="at most 63 characters"):
+        pool_run.check_sampler_spec(cfg)

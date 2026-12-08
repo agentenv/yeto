@@ -54,7 +54,8 @@ Pool config keys of the role (only with ``"role": "engine"``)::
                       "user": "<tunnel user>",                 # required: a dedicated user, not the docker host's
                       "known_hosts": {"path": ...} | {"env": ...},
                       "host": ..., "port": 22,   # default: the session host's ssh:// docker_host
-                      "port_slots": 2 * target,
+                      "port_slots": 2 * target,           # at least target + 1
+                      "slot_cooldown_s": 600,             # a freed slot waits this long before reuse
                       "settle_s": 5, "retry_s": 2, "max_backoff_s": 60, "ready_timeout_s": 90},
     "engine_agent": {"secret": {"path": ...} | {"env": ...},               # required: the agents' shared key
                      "port": 18200,          # the agent's port on the node (127.0.0.1)
@@ -79,6 +80,7 @@ providers and routes are refused for now.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import shlex
 import subprocess
@@ -97,8 +99,8 @@ ROLES = (SAMPLER_ROLE, ENGINE_ROLE)
 TUNNEL_SECTION = "engine_tunnel"
 AGENT_SECTION = "engine_agent"
 ROLE_KEYS = frozenset({ROLE_KEY, TUNNEL_SECTION, AGENT_SECTION})  # pool config keys this module adds
-TUNNEL_KEYS = frozenset({"key", "known_hosts", "user", "host", "port", "port_slots", "settle_s", "retry_s",
-                         "max_backoff_s", "ready_timeout_s"})
+TUNNEL_KEYS = frozenset({"key", "known_hosts", "user", "host", "port", "port_slots", "slot_cooldown_s", "settle_s",
+                         "retry_s", "max_backoff_s", "ready_timeout_s"})
 AGENT_KEYS = frozenset({"secret", "port", "heartbeat_s", "settings"})
 # settings the launcher writes itself (engine_agent_entry.agent_settings)
 AGENT_OWN_SETTINGS = frozenset({"engine_id", "port", "secret", "host", "register"})
@@ -117,6 +119,10 @@ HIDDEN_OPS = frozenset({"fence", "fence_incarnation", "clear_stale_handoff", "wr
                         "data_path"})
 STOPPED_EXIT = 143  # an agent that exited 0 (stopped) is restarted, never "the data ended"
 RUN_END_POLL_S = 60.0
+DEFAULT_SLOT_COOLDOWN_S = 600.0  # a freed slot waits this long: an sshd may hold a lost node's forwards a while
+SLOT_WAIT_S = 1800.0  # a start waits this long for a free port slot before it counts as failed
+TUNNEL_LABEL = "yeto.engine-tunnel"  # the tunnel container's label: a digest of its command
+RECOMMENDED_CLIENT_ALIVE = (15, 4)  # sshd ClientAliveInterval / ClientAliveCountMax of the tunnel user
 FINISHED = "FINISHED"  # yeto.rl.leave_code.LeaveReason.FINISHED.name: the session host ended its run
 
 
@@ -292,9 +298,10 @@ def _offset(spec: Mapping[str, Any]) -> int:
 def check_port_slots(spec: Mapping[str, Any], host: Any, slots: int, target: int) -> None:
     """``slots`` port slots for ``target`` engines fit ``session_host.engines.pool``
     after the spec's ``shard_offset``."""
-    if slots < target:
-        raise EngineRoleError(f"{TUNNEL_SECTION}.port_slots {slots} must be at least target {target} (one slot per "
-                              "engine; 2 x target lets a lease-end replacement start before its predecessor goes)")
+    if slots < target + 1:
+        raise EngineRoleError(f"{TUNNEL_SECTION}.port_slots {slots} must be at least target + 1 = {target + 1} (one "
+                              "slot per engine and one for a lease-end replacement that starts before its "
+                              "predecessor goes; default 2 x target)")
     offset = _offset(spec)
     if host is None or host.pool is None:
         return
@@ -303,7 +310,48 @@ def check_port_slots(spec: Mapping[str, Any], host: Any, slots: int, target: int
         raise EngineRoleError(f"{slots} port slots ({TUNNEL_SECTION}.port_slots, default 2 x target: a lease-end "
                               f"replacement overlaps its predecessor) after shard_offset {offset} need {offset + slots} "
                               f"ports, but session_host.engines.pool has {host.pool.size} (vllm_ports {lo}-{hi}): widen "
-                              f"both ranges, or set {TUNNEL_SECTION}.port_slots (at least target {target})")
+                              f"both ranges, or set {TUNNEL_SECTION}.port_slots (at least target + 1 = {target + 1})")
+
+
+def slot_cooldown_s(cfg: Mapping[str, Any]) -> float:
+    section = cfg.get(TUNNEL_SECTION) or {}
+    return _number(section if isinstance(section, Mapping) else {}, "slot_cooldown_s", DEFAULT_SLOT_COOLDOWN_S,
+                   TUNNEL_SECTION)
+
+
+def host_sampler_id(spec: Mapping[str, Any]) -> str:
+    """The session host's own ``sampler_id`` (its member records are the run end the
+    engine pool reads); EngineRoleError for a placeholder or a missing one."""
+    from yeto.rl.engine.engine_registry import _ID  # noqa: PLC0415
+
+    value = spec.get("sampler_id")
+    if not isinstance(value, str) or not _ID.fullmatch(value):
+        raise EngineRoleError(f"the session host's spec must name its own sampler_id (a label of [A-Za-z0-9_.-], got "
+                              f"{value!r}): the engine pool ends when that sampler leaves {FINISHED}")
+    return value
+
+
+def check_engine_ids(shard_base: str) -> None:
+    """Every engine id the pool can give (``<shard_base>-<n>``) is a registry label."""
+    from yeto.rl.engine.engine_registry import _ID  # noqa: PLC0415
+
+    sample = f"{shard_base}-999999"
+    if not _ID.fullmatch(sample):
+        raise EngineRoleError(f"shard_base {shard_base!r} makes engine ids like {sample!r} that the session host's "
+                              "registry refuses (a label of [A-Za-z0-9_.-], at most 63 characters)")
+
+
+def scale_refusal(cfg: Mapping[str, Any], target: int) -> str | None:
+    """Why ``pool-scale`` to ``target`` is refused for an engine pool (None: allowed):
+    the port slots the running pool has (``engine_tunnel.port_slots``, default 2 x the
+    config's target) must keep one free slot for a lease-end replacement."""
+    base = cfg.get("target", 1)
+    slots = port_slots(cfg, base if isinstance(base, int) and not isinstance(base, bool) else 1)
+    if target + 1 > slots:
+        return (f"an engine pool with {slots} port slots runs at most {slots - 1} engines (one slot stays free for "
+                f"a lease-end replacement): set {TUNNEL_SECTION}.port_slots >= {target + 1} (and widen "
+                "session_host.engines.pool's ranges if needed), then restart the pool")
+    return None
 
 
 def slot_ports(spec: Mapping[str, Any], host: Any, slots: int) -> tuple[list[int], list[int]]:
@@ -401,14 +449,23 @@ def tunnel_run_argv(t: EngineTunnel, shard: EngineShard, *, nvme: str, yeto_dir:
                     python: str) -> list[str]:
     """``docker run`` of the tunnel helper (:mod:`yeto.launch.agentic_node_agent` ``tunnel``):
     host network, the tunnel key directory and the events directory only; no remote
-    port probe (the tunnel key runs no command on the session host)."""
-    return ["sudo", "docker", "run", "-d", "--name", TUNNEL_CONTAINER, "--restart", "unless-stopped",
-            "--network", "host", "--label", f"yeto.engine={shard.engine_id}",
-            "-v", f"{yeto_dir}:/yeto:ro", "-v", f"{nvme}/engine-tunnel:/tunnel",
+    port probe (the tunnel key runs no command on the session host). The label
+    :data:`TUNNEL_LABEL` holds a digest of the rest of the command (the forwards, the
+    image, the settings): a container with another digest is replaced."""
+    rest = ["-v", f"{yeto_dir}:/yeto:ro", "-v", f"{nvme}/engine-tunnel:/tunnel",
             "-v", f"{nvme}{NODE_DIR}/events:/events", "-e", "PYTHONPATH=/yeto", "--entrypoint", python, image,
             "-m", "yeto.launch.agentic_node_agent", "tunnel", "--events", TUNNEL_EVENTS,
             "--settle-s", f"{t.settle_s:g}", "--retry-s", f"{t.retry_s:g}", "--max-backoff-s",
             f"{t.max_backoff_s:g}", "--remote-port-probe", "off", "--", *tunnel_ssh_argv(shard)]
+    digest = hashlib.sha256(shlex.join([shard.engine_id, *rest]).encode()).hexdigest()[:16]
+    return ["sudo", "docker", "run", "-d", "--name", TUNNEL_CONTAINER, "--restart", "unless-stopped",
+            "--network", "host", "--label", f"yeto.engine={shard.engine_id}", "--label", f"{TUNNEL_LABEL}={digest}",
+            *rest]
+
+
+def tunnel_digest(argv: list[str]) -> str:
+    """The :data:`TUNNEL_LABEL` value of a :func:`tunnel_run_argv`."""
+    return next(a.partition("=")[2] for a in argv if a.startswith(f"{TUNNEL_LABEL}="))
 
 
 def container_name(shard: str) -> str:
@@ -482,6 +539,8 @@ def check_engine_pool_spec(cfg: Mapping[str, Any], pc: Any) -> dict[str, Any]:
     check_route(cfg)
     agent = agent_config(cfg)
     slots = port_slots(cfg, pc.target)
+    slot_cooldown_s(cfg)
+    check_engine_ids(pc.shard_base)
     shards = [f"{pc.shard_base}-{i}" for i in range(pc.target)]
     first = None
     for i in range(max(1, pc.target)):
@@ -501,6 +560,7 @@ def check_engine_pool_spec(cfg: Mapping[str, Any], pc: Any) -> dict[str, Any]:
                 first = spec
         except ValueError as error:
             raise EngineRoleError(f"member {i} (shard {member.shard}): {error}") from None
+    host_sampler_id(json.loads(Path(str(cfg["spec"])).expanduser().read_text()))
     return first
 
 
@@ -548,13 +608,15 @@ def dry_run_report(cfg: Mapping[str, Any], pc: Any) -> tuple[list[str], list[str
         lines.append(f"engine agent {name}: {container_name(name)} (engine_agent_entry, {LOOPBACK}:"
                      f"{shard.node_agent_port} on the node, vLLM {LOOPBACK}:{shard.node_vllm_port}), registers "
                      f"{shard.vllm_url} / {shard.agent_url}, beat {agent.heartbeat_s:g} s")
+    host_id = host_sampler_id(raw)
     trainers = run_end_trainers(raw)
     by_trainers = (f" or when {trainers} trainer(s) wrote their end record (sample-buffer/trainers-ended/, at "
                    "rl_run_end; the spec's until_trainers_end)") if trainers else \
         " (trainer end records alone end nothing: the spec sets no until_trainers_end)"
-    lines.append(f"engine pool ends: when the session host leaves {FINISHED} (its member record under "
-                 f"sample-buffer/members/){by_trainers}, read every {RUN_END_POLL_S:g} s; then every node is "
-                 "drained (also on pool-stop)")
+    lines.append(f"engine pool ends: when the session host {host_id} leaves {FINISHED} after the pool started (its "
+                 f"member records under sample-buffer/members/{host_id}/; a not-run or handed-off leave ends "
+                 f"nothing){by_trainers}, read every {RUN_END_POLL_S:g} s; then every node is drained (also on "
+                 "pool-stop)")
     from os import environ  # noqa: PLC0415
 
     for what, ref, private in (("engine_tunnel.key", tunnel.key, True),
@@ -569,31 +631,45 @@ def dry_run_report(cfg: Mapping[str, Any], pc: Any) -> tuple[list[str], list[str
     notes.append(f"the session host's authorized_keys line of the tunnel key (user {tunnel.user}, a dedicated user): "
                  f"{authorized_keys_options(vports + aports)} <tunnel public key>; its sshd GatewayPorts must not be "
                  f"yes (run_session_host.sh --tunnel-user {tunnel.user} checks it)")
+    interval, count = RECOMMENDED_CLIENT_ALIVE
+    notes.append(f"a freed port slot waits {slot_cooldown_s(cfg):g} s before reuse ({TUNNEL_SECTION}.slot_cooldown_s): "
+                 "the session host's sshd keeps a lost node's reverse forwards until it sees the client gone; set "
+                 f"ClientAliveInterval {interval} and ClientAliveCountMax {count} for user {tunnel.user} (Match User "
+                 "block) so that takes about a minute, not TCP keepalive's two hours")
+    if cfg.get("shard_limit") is not None:
+        notes.append(f"shard_limit {cfg['shard_limit']} caps the shard numbers this engine pool ever orders (every "
+                     "order, including each lease-end replacement, takes a new one): the pool stops ordering once "
+                     "they are used; leave it unset unless that lifetime cap is meant")
     return lines, problems, notes
 
 
 # -- the pool's ops ----------------------------------------------------------------------------
 
-class EngineSlots:
-    """The port slot of each engine shard (module doc): ``assign(shard, live)`` gives
-    the shard its slot (the one it holds, else the lowest slot no shard of ``live``
-    holds; EngineRoleError when none is free) and forgets the shards not in ``live``
-    (gone members). ``path``: where the map is kept (JSON), so a restarted pool process
-    starts every member on the slot it had."""
+class SlotUnavailable(EngineRoleError):
+    """No port slot is free now (all held, or the free ones still cooling down)."""
 
-    def __init__(self, count: int, path: Path | str | None = None) -> None:
+    def __init__(self, message: str, wait_s: float | None) -> None:
+        super().__init__(message)
+        self.wait_s = wait_s  # when a cooling slot frees (None: only when a member goes)
+
+
+class EngineSlots:
+    """The port slot of each engine shard (module doc). ``assign(shard, live)`` gives
+    the shard the slot it holds, else the free slot released longest ago (never used
+    first), forgetting the shards not in ``live`` (gone members); a slot released less
+    than ``cooldown_s`` ago is not given out (the session host's sshd may still hold
+    the reverse forwards of a node lost without a word). :class:`SlotUnavailable` when
+    none is free. ``release(shard)`` frees a drained member's slot. The map lives in
+    the pool's state (:meth:`doc` / :meth:`load`, the pool's ``ops_state``)."""
+
+    def __init__(self, count: int, *, cooldown_s: float = 0.0, wall: Callable[[], float] = time.time,
+                 emit: Callable[..., None] | None = None) -> None:
         if isinstance(count, bool) or not isinstance(count, int) or count < 1:
             raise EngineRoleError(f"port slots must be a whole number >= 1, got {count!r}")
-        self.count, self.path = int(count), None if path is None else Path(path)
+        self.count, self.cooldown_s, self.wall, self.emit = int(count), float(cooldown_s), wall, emit
         self._lock = threading.Lock()
         self._slots: dict[str, int] = {}
-        if self.path is not None and self.path.is_file():
-            try:
-                doc = json.loads(self.path.read_text())
-                self._slots = {str(k): int(v) for k, v in (doc.get("slots") or {}).items()
-                               if isinstance(v, int) and 0 <= v < self.count}
-            except (OSError, ValueError, AttributeError):
-                self._slots = {}
+        self._released: dict[int, float] = {}  # slot -> wall time it was freed
 
     def slot_of(self, shard: str) -> int | None:
         with self._lock:
@@ -603,49 +679,96 @@ class EngineSlots:
         with self._lock:
             return dict(self._slots)
 
+    def doc(self) -> dict[str, Any]:
+        with self._lock:
+            return {"count": self.count, "slots": dict(sorted(self._slots.items())),
+                    "released": {str(k): v for k, v in sorted(self._released.items())}}
+
+    def load(self, doc: Any) -> list[str]:
+        """Take the map of a saved pool state; returns what was wrong with it (a slot held
+        twice keeps its first shard by name, a slot out of range is dropped; an event each)."""
+        problems: list[str] = []
+        slots: dict[str, int] = {}
+        released: dict[int, float] = {}
+        if isinstance(doc, Mapping):
+            for shard, slot in sorted((doc.get("slots") or {}).items()):
+                if isinstance(slot, bool) or not isinstance(slot, int) or not 0 <= slot < self.count:
+                    problems.append(f"engine shard {shard}: port slot {slot!r} is outside 0..{self.count - 1}")
+                    continue
+                holder = next((s for s, k in slots.items() if k == slot), None)
+                if holder is not None:
+                    problems.append(f"port slot {slot} is held by both {holder} and {shard}: {shard} gets a new "
+                                    "slot at its next start")
+                    continue
+                slots[str(shard)] = slot
+            for slot, at in (doc.get("released") or {}).items():
+                try:
+                    released[int(slot)] = float(at)
+                except (TypeError, ValueError):
+                    continue
+        with self._lock:
+            self._slots, self._released = slots, released
+        for problem in problems:
+            if self.emit is not None:
+                self.emit("engine_slot_state_repaired", problem=problem[:300])
+        return problems
+
+    def release(self, shard: str) -> None:
+        with self._lock:
+            slot = self._slots.pop(str(shard), None)
+            if slot is not None:
+                self._released[slot] = self.wall()
+
     def assign(self, shard: str, live: list[str]) -> int:
         shard = str(shard)
         with self._lock:
+            now = self.wall()
             keep = {str(s) for s in live} | {shard}
-            changed = False
             for name in set(self._slots) - keep:
-                del self._slots[name]
-                changed = True
+                self._released[self._slots.pop(name)] = now
             slot = self._slots.get(shard)
-            if slot is None:
-                held = set(self._slots.values())
-                free = [k for k in range(self.count) if k not in held]
-                if not free:
-                    raise EngineRoleError(f"no free port slot for engine shard {shard}: all {self.count} are held by "
-                                          f"live members {sorted(self._slots)} (engine_tunnel.port_slots)")
-                slot = self._slots[shard] = free[0]
-                changed = True
-            if changed:
-                self._save()
+            if slot is not None:
+                return slot
+            held = set(self._slots.values())
+            free = [k for k in range(self.count) if k not in held]
+            ready = [k for k in free if now - self._released.get(k, float("-inf")) >= self.cooldown_s]
+            if not ready:
+                wait = min((self._released[k] + self.cooldown_s - now for k in free), default=None)
+                raise SlotUnavailable(
+                    f"no free port slot for engine shard {shard}: {len(held)} of {self.count} held by live members "
+                    f"{sorted(self._slots)}" + (f", {len(free)} cooling down (engine_tunnel.slot_cooldown_s "
+                                                f"{self.cooldown_s:g})" if free else ""), wait)
+            slot = min(ready, key=lambda k: (self._released.get(k, float("-inf")), k))
+            self._slots[shard] = slot
+            self._released.pop(slot, None)
             return slot
-
-    def _save(self) -> None:
-        if self.path is None:
-            return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_name(self.path.name + ".tmp")
-        tmp.write_text(json.dumps({"count": self.count, "slots": self._slots}, sort_keys=True) + "\n")
-        tmp.replace(self.path)
 
 
 class RunEndWatch:
-    """``() -> why | None``: whether the run of an engine pool ended (module doc), read
-    from the run store (``store()``) at most every ``poll_s``; a read that fails ends
-    nothing (read again after ``poll_s``). Once ended, always ended."""
+    """``() -> why | None``: whether the run of an engine pool ended (module doc), from
+    the run store (``store()``) at most every ``poll_s``. The session host's own
+    records only (``sample-buffer/members/<host_sampler>/``): one that left
+    ``FINISHED`` after ``started_at`` (wall clock: an earlier run under the same prefix
+    ends nothing), that is no ``not_run`` leave, while no handoff of the host's shard
+    is asked for. With ``trainers`` (the spec's ``until_trainers_end``), also that
+    many trainer end records written after ``started_at``. Each record is read on its
+    own (a torn one is skipped, an event); a read that fails ends nothing.
+    ``background``: the reads run on their own thread (the pool's tick never waits for
+    the store; the answer comes at a later call). Once ended, always ended."""
 
-    def __init__(self, store: Callable[[], Any], *, trainers: int | None = None, poll_s: float = RUN_END_POLL_S,
-                 clock: Callable[[], float] = time.monotonic, emit: Callable[..., None] | None = None) -> None:
-        self.store, self.poll_s, self.clock = store, float(poll_s), clock
+    def __init__(self, store: Callable[[], Any], *, host_sampler: str, trainers: int | None = None,
+                 started_at: float | None = None, poll_s: float = RUN_END_POLL_S,
+                 clock: Callable[[], float] = time.monotonic, wall: Callable[[], float] = time.time,
+                 emit: Callable[..., None] | None = None, background: bool = False) -> None:
+        self.store, self.host_sampler, self.poll_s, self.clock = store, str(host_sampler), float(poll_s), clock
         self.trainers = None if not trainers else max(1, int(trainers))  # None: the host's FINISHED only
-        self.emit = emit
+        self.started_at = wall() if started_at is None else float(started_at)
+        self.emit, self.background = emit, background
         self.ended: str | None = None
         self._next: float | None = None
+        self._busy = threading.Lock()
         self.failed_reads = 0
+        self._torn: set[str] = set()
 
     def __call__(self) -> str | None:
         if self.ended is not None:
@@ -653,35 +776,79 @@ class RunEndWatch:
         now = self.clock()
         if self._next is not None and now < self._next:
             return None
+        if not self._busy.acquire(blocking=False):
+            return None  # a background read still runs
         self._next = now + self.poll_s
-        try:
-            self.ended = self._read(self.store())
-        except Exception as error:  # noqa: BLE001 - nothing known: nothing ends
-            self.failed_reads += 1
-            if self.emit is not None and (self.failed_reads == 1 or self.failed_reads % 10 == 0):
-                self.emit("engine_pool_run_end_unread", failures=self.failed_reads,
-                          error=f"{type(error).__name__}: {error}"[:300])
+        if self.background:
+            threading.Thread(target=self._look, name="engine-run-end", daemon=True).start()
             return None
-        self.failed_reads = 0
+        self._look()
         return self.ended
 
-    def _read(self, store: Any) -> str | None:
-        from yeto.rl.engine.sampler_resume import MEMBERS_DIR, _read_record, trainers_ended  # noqa: PLC0415
+    def _look(self) -> None:
+        try:
+            ended = self._read(self.store())
+        except Exception as error:  # noqa: BLE001 - nothing known: nothing ends
+            self.failed_reads += 1
+            self._event("engine_run_end_unread", failures=self.failed_reads,
+                        error=f"{type(error).__name__}: {error}"[:300], once=self.failed_reads % 10 != 1)
+        else:
+            self.failed_reads = 0
+            if ended is not None:
+                self.ended = ended
+        finally:
+            self._busy.release()
+
+    def _event(self, name: str, *, once: bool = False, **fields: Any) -> None:
+        if self.emit is not None and not once:
+            try:
+                self.emit(name, **fields)
+            except Exception:  # noqa: BLE001 - an event never ends the watch
+                pass
+
+    def _records(self, store: Any, prefix: str) -> list[tuple[str, Any]]:
+        from yeto.rl.engine.sampler_resume import _read_record  # noqa: PLC0415
 
         objects = getattr(store, "objects", None)
         if objects is not None:
-            keys = [k for k in objects.list(f"{MEMBERS_DIR}/") if k.endswith(".json")]
+            keys = sorted(k for k in objects.list(f"{prefix}/") if k.endswith(".json"))
         else:
-            root = Path(store.root) / MEMBERS_DIR
-            keys = sorted(str(p.relative_to(store.root)) for p in root.rglob("*.json")) if root.is_dir() else []
+            root = Path(store.root) / prefix
+            keys = sorted(f"{prefix}/{p.name}" for p in root.glob("*.json")) if root.is_dir() else []
+        out = []
         for key in keys:
-            record = _read_record(store, key)
-            if isinstance(record, Mapping) and record.get("left_at") is not None \
-                    and record.get("leave_reason") == FINISHED:
-                return f"session host {record.get('sampler')} finished ({key})"
+            try:
+                out.append((key, _read_record(store, key)))
+            except ValueError as error:  # a torn record (JSON): skipped, the others count
+                if key not in self._torn:
+                    self._torn.add(key)
+                    self._event("engine_run_end_record_unread", key=key, error=str(error)[:300])
+        return out
+
+    def _read(self, store: Any) -> str | None:
+        from yeto.rl.engine.sampler_resume import MEMBERS_DIR, TRAINERS_ENDED_DIR, read_handoff  # noqa: PLC0415
+
+        for key, record in self._records(store, f"{MEMBERS_DIR}/{self.host_sampler}"):
+            if not isinstance(record, Mapping) or record.get("leave_reason") != FINISHED:
+                continue
+            try:
+                left_at = float(record.get("left_at"))
+            except (TypeError, ValueError):
+                continue
+            detail = record.get("detail") if isinstance(record.get("detail"), Mapping) else {}
+            if left_at < self.started_at or detail.get("not_run"):
+                continue  # an earlier run's record; an incarnation that did not run (handed off, ended shard)
+            if read_handoff(store, self.host_sampler) is not None:
+                continue  # its shard was handed on: a successor continues
+            return f"session host {self.host_sampler} finished ({key})"
         if self.trainers is None:
             return None
-        ended = trainers_ended(store)
+        ended = 0
+        for _key, record in self._records(store, TRAINERS_ENDED_DIR):
+            try:
+                ended += isinstance(record, Mapping) and float(record.get("ended_at")) >= self.started_at
+            except (TypeError, ValueError):
+                continue
         if ended >= self.trainers:
             return f"{ended} trainer(s) ended (sample-buffer/trainers-ended/)"
         return None
@@ -692,13 +859,16 @@ class EngineRoleOps:
     are hidden (``getattr`` finds none, so the pool skips them), members start without
     the continuity fields of the shard they replace, each start takes the member's
     port slot (``slots``: :class:`EngineSlots`, also handed to the inner ops as
-    ``engine_slots``), and ``run_ended()`` asks ``run_end`` (:class:`RunEndWatch`)."""
+    ``engine_slots``; with ``slot_wait_s`` a start waits that long for a slot instead
+    of failing), a drain frees the slot, the slot map rides in the pool's state
+    (``ops_state`` / ``restore_ops_state``), and ``run_ended()`` asks ``run_end``
+    (:class:`RunEndWatch`)."""
 
     def __init__(self, ops: Any, *, slots: EngineSlots | None = None,
-                 run_end: Callable[[], str | None] | None = None) -> None:
-        self.__dict__["_ops"] = ops
-        self.__dict__["slots"] = slots
-        self.__dict__["_run_end"] = run_end
+                 run_end: Callable[[], str | None] | None = None, slot_wait_s: float = 0.0,
+                 sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic) -> None:
+        self.__dict__.update(_ops=ops, slots=slots, _run_end=run_end, _slot_wait_s=float(slot_wait_s),
+                             _sleep=sleep, _clock=clock)
         if slots is not None and hasattr(ops, "__dict__"):
             ops.engine_slots = slots
 
@@ -720,8 +890,19 @@ class EngineRoleOps:
 
     def _slot(self, member: Any, shards: list[str]) -> None:
         slots = self.__dict__["slots"]
-        if slots is not None:
-            slots.assign(member.shard, shards)
+        if slots is None:
+            return
+        clock, sleep = self.__dict__["_clock"], self.__dict__["_sleep"]
+        deadline = clock() + self.__dict__["_slot_wait_s"]
+        while True:
+            try:
+                slots.assign(member.shard, shards)
+                return
+            except SlotUnavailable as error:
+                left = deadline - clock()
+                if left <= 0:
+                    raise
+                sleep(min(left, 30.0, error.wait_s if error.wait_s is not None and error.wait_s > 0 else 30.0))
 
     def start(self, member: Any, shards: list[str]) -> None:
         self._slot(member, shards)
@@ -731,9 +912,24 @@ class EngineRoleOps:
         self._slot(member, shards)
         return self.__dict__["_ops"].restart(self.engine_member(member), shards)
 
+    def drain(self, member: Any) -> None:
+        self.__dict__["_ops"].drain(member)
+        slots = self.__dict__["slots"]
+        if slots is not None and getattr(member, "shard", None):
+            slots.release(member.shard)
+
     def run_ended(self) -> str | None:
         watch = self.__dict__["_run_end"]
         return None if watch is None else watch()
+
+    def ops_state(self) -> dict[str, Any] | None:
+        slots = self.__dict__["slots"]
+        return None if slots is None else {"engine_slots": slots.doc()}
+
+    def restore_ops_state(self, doc: Any) -> None:
+        slots = self.__dict__["slots"]
+        if slots is not None and isinstance(doc, Mapping) and "engine_slots" in doc:
+            slots.load(doc["engine_slots"])
 
 
 def engine_probe(probe: Any) -> Any:
@@ -786,20 +982,26 @@ def _nc_ops_class() -> type:
 
 def nc_engine_ops(cfg: Mapping[str, Any], **kw: Any) -> EngineRoleOps:
     """The pool ops of an engine pool on the National Compute route: the port slots
-    kept in the pool's state directory, the run end read from the run store."""
-    from yeto.launch.nc import tunnel  # noqa: PLC0415
+    (kept in the pool's state), the run end read from the run store on its own thread,
+    both with events in the pool's event file."""
+    from yeto.launch.nc import cli  # noqa: PLC0415
+    from yeto.launch.pool import status as island_status  # noqa: PLC0415
 
     check_route(cfg)
     inner = _nc_ops_class()(dict(cfg), **kw)
+    events = island_status.EventLog(path=cli.pool_events_path(dict(cfg)), run=cli.run_id(dict(cfg)),
+                                    log=lambda line: None)
+
+    def emit(event: str, **fields: Any) -> None:
+        events(event, **fields)
+
     target = cfg.get("target", 1)
-    slots = EngineSlots(port_slots(cfg, target if isinstance(target, int) and not isinstance(target, bool) else 1),
-                        tunnel.state_dir() / f"engine-slots-{cfg.get('shard_base', 'engine')}.json")
-    try:
-        raw = json.loads(Path(str(cfg["spec"])).expanduser().read_text())
-    except (KeyError, OSError, ValueError):
-        raw = {}
-    run_end = RunEndWatch(inner._fence_store, trainers=run_end_trainers(raw if isinstance(raw, Mapping) else {}))  # noqa: SLF001
-    return EngineRoleOps(inner, slots=slots, run_end=run_end)
+    target = target if isinstance(target, int) and not isinstance(target, bool) else 1
+    slots = EngineSlots(port_slots(cfg, target), cooldown_s=slot_cooldown_s(cfg), emit=emit)
+    raw = json.loads(Path(str(cfg["spec"])).expanduser().read_text())
+    run_end = RunEndWatch(inner._fence_store, host_sampler=host_sampler_id(raw), trainers=run_end_trainers(raw),  # noqa: SLF001
+                          emit=emit, background=True)
+    return EngineRoleOps(inner, slots=slots, run_end=run_end, slot_wait_s=SLOT_WAIT_S)
 
 
 # -- the node ----------------------------------------------------------------------------------
@@ -861,37 +1063,52 @@ def _start_tunnel(node: Any, t: EngineTunnel, shard: EngineShard, *, image: str,
     if t.known_hosts is not None:
         changed |= node.put(t.known_hosts.read(os.environ), f"{tdir}/known_hosts", mode="644")
     argv = tunnel_run_argv(t, shard, nvme=node.nvme, yeto_dir=node.yeto_dir, image=image, python=python)
-    # the forwards are part of the container's command: another shard's (a reused node) replaces it
-    want = shlex.join(argv)
+    # the forwards are part of the container's command: any change of it (another slot, other ranges, a
+    # reused node of another shard) replaces the container, which the digest label tells
     events = f"{node.nvme}{NODE_DIR}/events/tunnel.jsonl"
-    out = node.sh(f"sudo docker inspect -f '{{{{.State.Running}}}} {{{{index .Config.Labels \"yeto.engine\"}}}}' "
-                  f"{TUNNEL_CONTAINER} 2>/dev/null", timeout=120)
-    running = (out.stdout or "").split() == ["true", shard.engine_id]
+    out = node.sh(f"sudo docker inspect -f '{{{{.State.Running}}}} {{{{index .Config.Labels \"yeto.engine\"}}}} "
+                  f"{{{{index .Config.Labels \"{TUNNEL_LABEL}\"}}}}' {TUNNEL_CONTAINER} 2>/dev/null", timeout=120)
+    running = (out.stdout or "").split() == ["true", shard.engine_id, tunnel_digest(argv)]
+    node.sh(f"sudo mkdir -p {shlex.quote(os.path.dirname(events))}", timeout=120)
+    known = _tunnel_events(node, events)
+    seen = len(known)
     if running and not changed:
-        return
-    before = node.sh(f"sudo mkdir -p {shlex.quote(os.path.dirname(events))}; sudo cat {shlex.quote(events)} "
-                     "2>/dev/null | wc -l", timeout=120)
-    try:
-        seen = int((before.stdout or "0").split()[-1])
-    except (ValueError, IndexError):
-        seen = 0
-    out = node.sh(f"sudo docker rm -f {TUNNEL_CONTAINER} >/dev/null 2>&1; {want}", timeout=300)
-    if out.returncode != 0:
-        raise RuntimeError(f"starting {TUNNEL_CONTAINER}: {(out.stderr or '').strip()[-300:]}")
+        # kept: ready only while its forward is up (the helper's last event), else wait for the next up
+        if [e.get("state") for e in known][-1:] == ["up"]:
+            return
+    else:
+        out = node.sh(f"sudo docker rm -f {TUNNEL_CONTAINER} >/dev/null 2>&1; {shlex.join(argv)}", timeout=300)
+        if out.returncode != 0:
+            raise RuntimeError(f"starting {TUNNEL_CONTAINER}: {(out.stderr or '').strip()[-300:]}")
     deadline = clock() + t.ready_timeout_s
     while True:
-        text = node.sh(f"sudo cat {shlex.quote(events)} 2>/dev/null", timeout=120).stdout or ""
-        fresh = [json.loads(line) for line in text.splitlines()[seen:] if line.startswith("{")]
-        states = [e.get("state") for e in fresh if e.get("event") == "rl_agentic_tunnel"]
+        fresh = _tunnel_events(node, events)[seen:]
+        states = [e.get("state") for e in fresh]
         if states and states[-1] == "up":
             return
-        downs = [e for e in fresh if e.get("state") == "down"]
+        downs = [e for e in fresh if e.get("state") in ("down", "port_busy")]
         if len(downs) >= 3 or clock() >= deadline:
-            detail = str(downs[-1].get("stderr") or "")[-300:] if downs else "no up event"
+            detail = str(downs[-1].get("stderr") or downs[-1].get("holder") or "")[-300:] if downs else "no up event"
             raise RuntimeError(f"engine tunnel of {shard.engine_id} to {t.target} did not come up: {detail} (the "
                                f"tunnel key needs permitlisten {LOOPBACK}:{shard.host_vllm_port} and "
                                f"{LOOPBACK}:{shard.host_agent_port} on the session host, and both ports free there)")
         sleep(2.0)
+
+
+def _tunnel_events(node: Any, events: str) -> list[dict[str, Any]]:
+    """The tunnel helper's ``rl_agentic_tunnel`` events (a torn line is skipped)."""
+    text = node.sh(f"sudo cat {shlex.quote(events)} 2>/dev/null", timeout=120).stdout or ""
+    out = []
+    for line in text.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            doc = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(doc, dict) and doc.get("event") == "rl_agentic_tunnel":
+            out.append(doc)
+    return out
 
 
 def stop_engine_node(cfg: Mapping[str, Any], member: Any, *, run: Callable[..., Any] = subprocess.run) -> None:
