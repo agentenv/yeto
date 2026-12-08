@@ -65,6 +65,8 @@ class _AgentEngine(FakeEngine):
         self.fetch_polls: dict[int, int] = {}
         self.fetch_errors: dict[int, tuple[str, str]] = {}
         self.agent_loads: list[int] = []
+        self.resumes = 0
+        self.resume_error: Exception | None = None
         self.attaches: list[int | None] = []
         self.prefetched: list[tuple[int, bool]] = []
         self.marked: list[int] = []
@@ -96,6 +98,14 @@ class _AgentEngine(FakeEngine):
     def agent_state(self, fresh=False):
         self._alive()
         return {"base_fingerprint": "base-fp", "checked": self._version is not None}
+
+    def call(self, method, path, body=None):  # the vLLM server (data plane)
+        assert (method, path) == ("POST", "/resume"), (method, path)
+        self._alive()
+        if self.resume_error is not None:
+            raise self.resume_error
+        self.resumes += 1
+        return {}
 
     def agent_call(self, method, path, body=None):
         self._alive()
@@ -384,6 +394,23 @@ def test_a_readmission_uses_the_adapters_bounded_rejoin_after_the_hosts_checks()
     engines["e1"].up = True
     pool.probe()  # back on the served release r1, never on the refused r2
     assert rejoined == [1, 1]
+
+
+def test_every_attach_resumes_the_server_and_one_that_stays_paused_stays_out():
+    """A server left paused (an abort whose /resume failed only detached the adapter)
+    answers /health and its agent reports checked: the attach resumes it, and an
+    engine whose resume fails is not readmitted."""
+    pool, engines = _pool("e0", "e1")
+    assert [engines[e].resumes for e in ("e0", "e1")] == [1, 1]  # the pool's start
+    engines["e1"].up = False
+    pool.probe()
+    engines["e1"].up = True
+    engines["e1"].resume_error = EngineUnavailable("POST /resume: HTTP 0: connection reset", status=0)
+    pool.probe()
+    assert pool.engine_states()["e1"]["state"] == DOWN and engines["e1"].resumes == 1
+    engines["e1"].resume_error = None
+    pool.probe()
+    assert pool.engine_states()["e1"]["state"] == UP and engines["e1"].resumes == 2
 
 
 # ------------------------------------------------------------------ the follower over both

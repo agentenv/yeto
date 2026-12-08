@@ -451,10 +451,15 @@ class _FakeVllm(ThreadingHTTPServer):
         self.dead = False
         self.completions = 0
         self.refused = 0
+        self.resumes = 0
 
     @property
     def url(self):
         return f"http://127.0.0.1:{self.server_address[1]}"
+
+    def resume(self):
+        self.resumes += 1
+        return {}
 
     def complete(self, body):
         choices = []
@@ -493,7 +498,7 @@ class _VllmHandler(BaseHTTPRequestHandler):
         routes = {("GET", "/health"): lambda: {}, ("GET", "/version"): lambda: {"version": "0.33.0"},
                   ("GET", "/v1/models"): lambda: {"data": [{"id": "yeto-policy", "max_model_len": 32768}]},
                   ("POST", "/v1/completions"): lambda: server.complete(body),
-                  ("POST", "/pause?mode=abort"): lambda: {}, ("POST", "/resume"): lambda: {}}
+                  ("POST", "/pause?mode=abort"): lambda: {}, ("POST", "/resume"): lambda: server.resume()}
         handler = routes.get((method, self.path))
         status, answer = (200, handler()) if handler else (404, {"error": self.path})
         data = json.dumps(answer).encode()
@@ -601,6 +606,7 @@ def test_a_session_host_finishes_a_group_over_http_when_one_engine_dies(tmp_path
         victim = shared.victim
         assert victim is not None and victim.dead and victim.refused >= 1 and victim.completions == 1
         survivor = next(v for _, _, v in agents if v is not victim)
+        assert victim.resumes >= 1 and survivor.resumes >= 1  # every attach resumed its server
         assert survivor.completions == n * 3 - 1
         stats = pool.stats()
         assert stats["migrations"] >= 1 and pool.engine_states()[victim.name]["state"] == "down"
