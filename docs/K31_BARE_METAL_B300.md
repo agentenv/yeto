@@ -620,9 +620,41 @@ If one node's upload fails, the trainer stops and names the node and the file;
 `LATEST.json` stays on the previous release and the relaunch continues from
 it. The release content is the same as with one writer (same files, index and
 tensor bytes). To go back to one writer (rank 0 writes every file and node 0
-uploads them), add `--island-env YETO_RL_RELEASE_EXPORT=miles`. Releases with
-`--rl-release-delta-full-every` always use one writer: node 0 encodes the delta
-against the previous release on its own disk.
+uploads them), add `--island-env YETO_RL_RELEASE_EXPORT=miles`.
+
+**Delta releases by node.** With `--rl-release-delta-full-every N` each node
+also encodes its own files: before its upload, a node writes the delta of each
+of its files against its copy of the last published release and uploads that
+(`<file>.ydelta`) instead of the file; every N-th release goes in full. The
+trainer collects every node's file entries (delta or full, size, sha256) into
+the release record, and a sampler rebuilds the release exactly as from one
+writer and checks every file's sha256. A file goes in full on its own when its
+node holds no copy of the previous release (a restarted or replaced node, a
+different number of nodes), when the copy's sha256 is not the previous
+release's, or when the file's delta is above half its size; the node's other
+files and the other nodes' files stay deltas. `rl_policy_released` counts the
+files sent as deltas and in full (`delta_files`) and, per node, why files went
+in full and how long the encoding and the upload took (`node_uploads`).
+
+**Node baselines and disk.** Each node keeps its files of the last published
+release in the release staging (`current/`, stamped with that release). A new
+release becomes a node's baseline only after its record and `LATEST.json` are
+written; when the release fails, every node drops its new copy and the next
+delta goes against the last published release. At a start the head node keeps
+its copy only when it holds the store's `LATEST`, and every other node drops a
+copy of any other release before it writes. On each node this is one share of a
+release (about 35 GB for 128 experts on 6 nodes) plus, during an upload, the
+deltas of its files. The deltas it keeps take at most half of its share; while it
+encodes, use runs briefly higher, because a delta that turns out above half its
+file is written out in full (up to about 1.06 times that file) before it is
+dropped. The scratch floor counts the copy (`scratch.node_copy_gib` in the
+dry-run plan).
+
+**Switches.** `--rl-release-no-node-delta` keeps a delta chain on one writer:
+rank 0 writes every file and node 0 encodes and uploads the whole release, as
+before. `--island-env YETO_RL_RELEASE_EXPORT=miles` goes back to one writer for
+every release, with or without deltas. Without `--rl-release-delta-full-every`
+nothing changes: every node uploads its files in full.
 
 **Relaunch by pipeline stage.** On a relaunch from a release
 (`--rl-round-cuts off`, or `--rl-init-from-release`) every node downloads only
@@ -644,10 +676,16 @@ nodes (the own-cluster example) 413 GB, about 96 s to upload, about 289 s to
 download, and 8 versions. The estimate assumes
 270 MB/s of upload per node, 1430 MB/s of download per sampler and 200 s per
 step. Set your measured values with `--rl-release-upload-mbps`,
-`--rl-release-download-mbps` and `--rl-expected-step-s`. The launch is refused
-when the lag is above `--rl-max-policy-age` (or above 16, the buffer trainer's
-limit). `--preflight-memory warn` launches anyway; `--preflight-memory off`
-only records the estimate.
+`--rl-release-download-mbps` and `--rl-expected-step-s`. With
+`--rl-release-delta-full-every` every node still uploads (`upload_nodes`), the
+top-level numbers are those of a full release, and `delta_release` adds the
+same estimate for a delta release at `--rl-release-delta-ratio` of the full size
+(default 0.15, or 0.05 with `YETO_RL_DELTA_FORMAT=v2`; measured on K3.1 releases
+1-2 steps apart; the sampler's rebuild is not counted): with 128 experts on 6
+nodes about 31 GB, 19 s to upload and 22 s to download. The launch is refused
+when the lag of a full release is above `--rl-max-policy-age` (or above 16, the
+buffer trainer's limit). `--preflight-memory warn` launches anyway;
+`--preflight-memory off` only records the estimate.
 
 ## 11. Monitoring
 

@@ -25,7 +25,11 @@
   Each writing node may keep its files of the last published release as its baseline
   (:mod:`yeto.rl.engine.release_baseline`: promoted once the release is published,
   discarded when it fails); the MXFP4 flips of each release against it go into
-  ``rl_policy_released`` (:mod:`yeto.rl.engine.release_flips`). The next release waits for that
+  ``rl_policy_released`` (:mod:`yeto.rl.engine.release_flips`). With a delta chain
+  each node uploads the delta of its files against that baseline (a file without a
+  good copy goes whole; ``--rl-release-no-node-delta``: one writer, as before), and
+  ``rl_policy_released`` counts the files sent as deltas and whole
+  (``delta_files``, ``node_uploads``). The next release waits for that
   upload, so releases stay in order and at most one is in flight; the driver
   waits for the last one before the run ends (``drain_releases``). The release
   records the trainer's buffer read position after the weights are uploaded, so
@@ -114,9 +118,9 @@ from yeto.rl.engine.merged_release import (
     resumed_releases,
 )
 from yeto.rl.engine.policy_versions import engine_weight_version
-from yeto.rl.engine.release_baseline import ReleaseBaselines
-from yeto.rl.engine.release_delta import DeltaMirror, default_mirror
-from yeto.rl.engine.sample_roles import CONVERTIBLE, SAMPLER, TRAINER
+from yeto.rl.engine.release_baseline import CURRENT, ReleaseBaselines
+from yeto.rl.engine.release_delta import DeltaMirror, default_mirror, delta_files
+from yeto.rl.engine.sample_roles import CONVERTIBLE, NO_NODE_DELTA_REASON, SAMPLER, TRAINER
 from yeto.rl.quant.schemes import BF16, FP8_FFN_CHANNEL, release_dir_for
 from yeto.rl.quant.scope import QuantScopeError
 from yeto.rl.quant.tiers import TIER_TRAINER_FP8, check_release_scope, describe, release_scheme
@@ -793,7 +797,7 @@ class ReleasingPublisher:
                  read_trained: Callable[[int], int | None] | None = None,
                  read_positions: Callable[[], tuple[int, dict[str, int] | None] | None] | None = None,
                  base_fingerprint: str | None = None,
-                 uploader: Callable[[Path], Callable[[str], dict[str, int]] | None] | None = None,
+                 uploader: Callable[[Path], Callable[..., Any] | None] | None = None,
                  baselines: ReleaseBaselines | None = None,
                  ) -> None:
         """``read_positions()``: ``(read position, per shard)`` in one read, callable
@@ -980,11 +984,18 @@ class ReleasingPublisher:
                 kept = self.baselines.finish(staged, release, measuring.census)
                 if self.delta is not None and kept is not None:
                     self.delta.advance(release, kept)  # a single writer's delta base is its baseline
+                elif self.delta is not None and by_node is not None and release is not None:
+                    # each node's delta base is its own baseline: a node that holds no copy
+                    # of this release sends its files whole (release_nodes)
+                    self.delta.advance(release, self.baselines.root / CURRENT)
             delta = None if release is None else release.delta
+            nodes = getattr(self.releases, "last_node_upload", None) if by_node is not None else None
             self._emit_released(release, {**event, "staged": True,
                                           "visible_at": self.releases.last_visible_at,
                                           "delta_base_seq": None if delta is None else delta["base_seq"],
                                           "delta_ratio": None if delta is None else delta["ratio"],
+                                          "delta_files": None if delta is None else delta_files(delta["files"]),
+                                          **({"node_uploads": nodes} if nodes else {}),
                                           **self.baselines.flip_fields(flips, baseline)},
                                 {**stage, **self.releases.last_timings})
 
@@ -1219,7 +1230,8 @@ def wire_policy_releases(driver: Any, *, miles_args: Any, actor_model: Any, runn
     delta_every = int(getattr(config, "release_delta_full_every", 0) or 0)
     publisher_releases = release_store(config, environ)
     nodes = int(getattr(miles_args, "actor_num_nodes", 1) or 1)
-    blocker = release_by_node_blocker(miles_args, env, publisher_releases.store, delta_every=delta_every) \
+    blocker = release_by_node_blocker(miles_args, env, publisher_releases.store, delta_every=delta_every,
+                                      node_delta=bool(getattr(config, "release_node_delta", True))) \
         if staged and nodes > 1 else None
     all_ranks_write = staged_export_by_all_ranks(miles_args, env, staged=staged,
                                                  node_uploads=staged and nodes > 1 and blocker is None)
@@ -1254,7 +1266,7 @@ def wire_policy_releases(driver: Any, *, miles_args: Any, actor_model: Any, runn
             baselines.note_nodes(directory, results or (), lambda stamp, keep: settle_node_shares(
                 shares, directory, stamp, keep, ray_settle_shares))
 
-    def node_uploader(staged_dir: Path) -> Callable[[str], dict[str, int]]:
+    def node_uploader(staged_dir: Path) -> Callable[..., Any]:
         # a node keeps its copy after its upload when the head keeps this release's copies,
         # and measures its flips beside the upload (release_baseline)
         return node_share_uploader(exported.pop("shares"), staged_dir, publisher_releases.store,
@@ -1324,18 +1336,20 @@ def staged_export_by_all_ranks(miles_args: Any, env: Mapping[str, str], *, stage
 
 
 def release_by_node_blocker(miles_args: Any, env: Mapping[str, str], store: Any, *,
-                            delta_every: int) -> str | None:
+                            delta_every: int, node_delta: bool = True) -> str | None:
     """Why a trainer on several nodes cannot write and upload its staged releases by
     node (None: it can): :data:`STAGED_EXPORT_ENV` ``miles``, a model the bridge
-    exports (``--megatron-to-hf-mode`` other than raw), a delta chain (its encoder
-    reads the whole release on the driver's disk), or a store without an object API
-    (each node uploads by object key)."""
+    exports (``--megatron-to-hf-mode`` other than raw), a delta chain with
+    ``--rl-release-no-node-delta`` (``node_delta`` False: the driver encodes the
+    whole release on its disk; by default each node encodes its own files,
+    ``release_nodes``), or a store without an object API (each node uploads by
+    object key)."""
     if env.get(STAGED_EXPORT_ENV, "") == "miles":
         return f"{STAGED_EXPORT_ENV}=miles"
     if getattr(miles_args, "megatron_to_hf_mode", None) != "raw":
         return "--megatron-to-hf-mode is not raw"
-    if int(delta_every or 0):
-        return "delta releases (--rl-release-delta-full-every) encode the whole release on the driver"
+    if int(delta_every or 0) and not node_delta:
+        return NO_NODE_DELTA_REASON
     if getattr(store, "objects", None) is None:
         return "the store has no object API (each node uploads by object key)"
     return None
@@ -1344,45 +1358,51 @@ def release_by_node_blocker(miles_args: Any, env: Mapping[str, str], store: Any,
 def node_share_uploader(shares: Any, staged: Path, store: Any, store_path: str,
                         run_on_node: Callable[..., list[Any]] | None = None, *,
                         remove: bool = True, measure: dict[str, Any] | None = None,
-                        on_results: Callable[[list[Any]], None] | None = None) -> Callable[[str], dict[str, int]]:
+                        on_results: Callable[[list[Any]], None] | None = None) -> Callable[..., Any]:
     """``PolicyReleaseStore.release_staged(uploader=...)`` of a by-node export: every
     node uploads its share of ``staged`` (a Ray task pinned to it,
     :func:`ray_upload_shares`), then the driver checks the objects
     (``release_nodes.publish_node_shares``). ``remove``: each node drops its copy after
     its upload; else it keeps it for the head to settle (``release_baseline``).
     ``measure``: each node measures its flips beside its upload
-    (``release_nodes.upload_node_share``); ``on_results``: sees the nodes' results."""
+    (``release_nodes.upload_node_share``); ``on_results``: sees the nodes' results. A
+    release of a delta chain calls it with ``encode`` (``policy_release.node_encoding``):
+    each node encodes its files before it uploads them."""
     from yeto.rl.engine.release_nodes import publish_node_shares
 
     run = run_on_node or ray_upload_shares
 
-    def upload(prefix: str) -> dict[str, int]:
+    def upload(prefix: str, encode: dict[str, Any] | None = None) -> Any:
+        extra = {} if encode is None else {"encode": encode}
         return publish_node_shares(shares, prefix, store.objects,
                                    lambda items: run(items, str(staged), prefix, store_path, remove=remove,
-                                                     measure=measure),
-                                   on_results=on_results)
+                                                     measure=measure, **extra),
+                                   on_results=on_results, encoded=encode is not None)
 
     return upload
 
 
 def ray_upload_shares(shares: Any, staged: str, prefix: str, store_path: str, *,
-                      remove: bool = True, measure: dict[str, Any] | None = None) -> list[Any]:
+                      remove: bool = True, measure: dict[str, Any] | None = None,
+                      encode: dict[str, Any] | None = None) -> list[Any]:
     """Each share's ``release_nodes.upload_node_share`` on its own node (a Ray task
     pinned there, ``NodeAffinitySchedulingStrategy``); the node opens the island's
-    store itself (``store_for``). A failed task's exception takes its place."""
+    store itself (``store_for``). ``encode``: the node encodes its files first
+    (a release of a delta chain). A failed task's exception takes its place."""
     import ray
     from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
     @ray.remote(num_cpus=0, num_gpus=0)
     def _upload(directory: str, files: dict[str, int], key_prefix: str, path: str, drop: bool,
-                flips: dict[str, Any] | None) -> dict[str, Any]:
+                flips: dict[str, Any] | None, how: dict[str, Any] | None) -> dict[str, Any]:
         from yeto.rl.engine.release_nodes import upload_node_share
         from yeto.rl.engine.resume import store_for
 
-        return upload_node_share(directory, files, key_prefix, store_for(path).objects, remove=drop, measure=flips)
+        return upload_node_share(directory, files, key_prefix, store_for(path).objects, remove=drop, measure=flips,
+                                 encode=how)
 
     refs = [_upload.options(scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=share.node, soft=False))
-            .remote(staged, dict(share.files), prefix, store_path, bool(remove), measure) for share in shares]
+            .remote(staged, dict(share.files), prefix, store_path, bool(remove), measure, encode) for share in shares]
     out: list[Any] = []
     for ref in refs:
         try:

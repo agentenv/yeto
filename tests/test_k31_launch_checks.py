@@ -352,11 +352,15 @@ def test_scratch_counts_the_node_baseline_copy_where_it_lives(monkeypatch):
     assert mode(nodes=1) == k31_checks.BASELINE_WHOLE
     assert mode(island_env=["YETO_RL_RELEASE_EXPORT=miles"]) == k31_checks.BASELINE_WHOLE
     assert k31_checks.node_baseline(SimpleNamespace(rl_checkpoint_store="/shared/run"), 6) == k31_checks.BASELINE_WHOLE
-    assert mode(rl_release_delta_full_every=8) == k31_checks.BASELINE_DELTA_BASE
+    # a delta chain by node: each node's share is its delta base; one writer's base is a staged release
+    assert mode(rl_release_delta_full_every=8) == k31_checks.BASELINE_SHARE
+    assert mode(rl_release_delta_full_every=8, rl_release_no_node_delta=True) == k31_checks.BASELINE_DELTA_BASE
     # --rl-release-no-flip-baseline: no copy, unless a delta chain needs it as its base
     assert mode(rl_release_no_flip_baseline=True) == k31_checks.BASELINE_NONE
     assert mode(nodes=1, rl_release_no_flip_baseline=True) == k31_checks.BASELINE_NONE
-    assert mode(rl_release_no_flip_baseline=True, rl_release_delta_full_every=8) == k31_checks.BASELINE_DELTA_BASE
+    assert mode(rl_release_no_flip_baseline=True, rl_release_delta_full_every=8) == k31_checks.BASELINE_SHARE
+    assert mode(rl_release_no_flip_baseline=True, rl_release_delta_full_every=8,
+                rl_release_no_node_delta=True) == k31_checks.BASELINE_DELTA_BASE
 
 
 def test_the_selection_tool_lists_the_legal_trainable_counts(tmp_path, capsys):

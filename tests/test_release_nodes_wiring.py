@@ -1,9 +1,10 @@
 """A Miles trainer on several nodes releases by node (``sampler_island`` wiring).
 
 ``wire_policy_releases`` picks the writer: one node, every rank; several nodes with
-a raw export, an object store and no delta chain, each node's first rank on its own
-disk, then each node uploads its share (``release_nodes``); otherwise rank 0
-(``export_hf``), also with ``YETO_RL_RELEASE_EXPORT=miles``. The release plugin and
+a raw export and an object store (with a delta chain too, unless
+``--rl-release-no-node-delta``), each node's first rank on its own disk, then each
+node uploads its share (``release_nodes``); otherwise rank 0 (``export_hf``), also
+with ``YETO_RL_RELEASE_EXPORT=miles``. The release plugin and
 the per-node Ray upload are faked: the plugin writes two "nodes'" staging
 directories, ``ray_upload_shares`` uploads each from its own directory. The synced
 lane's publisher island (learner 0) goes through the same wiring."""
@@ -49,11 +50,12 @@ def _env(tmp_path, **extra):
     return {si.STAGING_ENV: str(tmp_path / "staging"), STORE_IMPL_ENV: IMPL, **extra}
 
 
-def _args(tmp_path, *, nodes=2, mode="raw", delta=0, lane=None):
+def _args(tmp_path, *, nodes=2, mode="raw", delta=0, lane=None, node_delta=True):
     return SimpleNamespace(actor_num_nodes=nodes, megatron_to_hf_mode=mode, lora_rank=0,
                            yeto_rl_sample_lane=lane,
                            yeto_rl_sample_buffer=sample_roles.SampleBufferConfig(
-                               role="trainer", store=str(tmp_path / "store"), release_delta_full_every=delta))
+                               role="trainer", store=str(tmp_path / "store"), release_delta_full_every=delta,
+                               release_node_delta=node_delta))
 
 
 def _driver(events):
@@ -116,7 +118,9 @@ def test_writer_choice_single_multi_and_fallback(tmp_path):
     assert si.release_by_node_blocker(two, {}, objects, delta_every=0) is None
     assert "miles" in si.release_by_node_blocker(two, miles, objects, delta_every=0)
     assert "raw" in si.release_by_node_blocker(_args(tmp_path, mode="bridge"), {}, objects, delta_every=0)
-    assert "delta" in si.release_by_node_blocker(two, {}, objects, delta_every=2)
+    assert si.release_by_node_blocker(two, {}, objects, delta_every=2) is None  # each node encodes its own files
+    assert "--rl-release-no-node-delta" in si.release_by_node_blocker(two, {}, objects, delta_every=2,
+                                                                      node_delta=False)
     assert "object API" in si.release_by_node_blocker(two, {}, CheckpointStore(tmp_path / "s"), delta_every=0)
 
 
@@ -164,10 +168,11 @@ def test_a_failed_node_upload_stops_the_trainer_and_keeps_latest(tmp_path, monke
     assert PolicyReleaseStore(_object_store(tmp_path / "store")).latest().version == 1
 
 
-@pytest.mark.parametrize("case", ["delta", "miles", "bridge"])
+@pytest.mark.parametrize("case", ["no_node_delta", "miles", "bridge"])
 def test_a_multi_node_trainer_falls_back_to_rank_0(tmp_path, case):
     events, exported = [], []
-    args = _args(tmp_path, delta=2 if case == "delta" else 0, mode="bridge" if case == "bridge" else "raw")
+    args = _args(tmp_path, delta=2 if case == "no_node_delta" else 0, mode="bridge" if case == "bridge" else "raw",
+                 node_delta=case != "no_node_delta")
     env = _env(tmp_path, **({si.STAGED_EXPORT_ENV: "miles"} if case == "miles" else {}))
     wired = si.wire_policy_releases(
         _driver(events), miles_args=args, runner=SimpleNamespace(run=lambda value: value),

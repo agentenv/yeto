@@ -39,10 +39,14 @@ package; only v2 files need it.
 
 A directory delta (:func:`encode_directory`) covers every file of the target
 release: a ``*.safetensors`` file with a same-size file of the same name in the
-base gets a delta; every other file is copied whole. Its entries
-(:class:`FileEntry`: mode, size, sha256 of the target) go into the release
-record; :func:`apply_directory` rebuilds the target directory from a base
-directory and checks every digest.
+base gets a delta (:func:`encode_one`), unless its delta is larger than
+``max_ratio`` of the file; every other file is copied whole. So each file is a
+delta or whole on its own, and a release may mix both. Its entries
+(:class:`FileEntry`: mode, size, sha256 of the target, changed words of a
+delta) go into the release record; :func:`apply_directory` rebuilds the target
+directory from a base directory and checks every digest. A trainer on several
+nodes encodes each node's files there (``release_nodes``) with the same
+:func:`encode_one`, and its record has the same form.
 
 :class:`DeltaMirror` is the sampler side: a local directory that keeps the last
 rebuilt releases, so the next delta applies to a local copy; a delta whose base
@@ -96,18 +100,25 @@ class ReleaseDeltaError(RuntimeError):
 @dataclass(frozen=True)
 class FileEntry:
     """One file of a delta release: ``mode`` (:data:`DELTA` or :data:`FULL_COPY`),
-    the target's ``size`` and ``sha256``."""
+    the target's ``size`` and ``sha256``; ``changed_words``: the 16-bit words a
+    delta changes (None for a whole file; not in its dict form)."""
 
     mode: str
     size: int
     sha256: str
+    changed_words: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        out = asdict(self)
+        if out["changed_words"] is None:
+            del out["changed_words"]
+        return out
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> "FileEntry":
-        return cls(mode=str(value["mode"]), size=int(value["size"]), sha256=str(value["sha256"]))
+        changed = value.get("changed_words")
+        return cls(mode=str(value["mode"]), size=int(value["size"]), sha256=str(value["sha256"]),
+                   changed_words=None if changed is None else int(changed))
 
 
 @dataclass(frozen=True)
@@ -184,11 +195,17 @@ def _read_words(handle: Any, count: int) -> np.ndarray:
     return words
 
 
+class BaseDigestMismatch(ReleaseDeltaError):
+    """The base file of a delta is not the file the base release holds."""
+
+
 def encode_file(base: Path, target: Path, out: Path, *, chunk_words: int = CHUNK_WORDS,
-                fmt: int = 1, level: int = ZSTD_LEVEL) -> tuple[int, str]:
+                fmt: int = 1, level: int = ZSTD_LEVEL, base_sha256: str | None = None) -> tuple[int, str]:
     """Write the delta ``base`` -> ``target`` into ``out`` in format ``fmt`` (1 or
     2, module doc); the two files must have the same size. Returns (changed
-    words, sha256 of ``target``)."""
+    words, sha256 of ``target``). ``base_sha256``: the digest ``base`` must have
+    (hashed while it is read); another raises :class:`BaseDigestMismatch` once
+    ``out`` is written (the caller drops it)."""
     if fmt not in (1, 2):
         raise ValueError(f"unknown delta format {fmt}")
     compress = _zstd()[0] if fmt == 2 else None
@@ -197,6 +214,7 @@ def encode_file(base: Path, target: Path, out: Path, *, chunk_words: int = CHUNK
         raise ReleaseDeltaError(f"{target.name}: base and target sizes differ")
     words, tail = divmod(size, 2)
     digest = hashlib.sha256()
+    base_digest = None if base_sha256 is None else hashlib.sha256()
     chunks: list[list[Any]] = []
     changed_total = 0
     with base.open("rb") as old, target.open("rb") as new, out.open("wb") as sink:
@@ -204,6 +222,8 @@ def encode_file(base: Path, target: Path, out: Path, *, chunk_words: int = CHUNK
             count = min(chunk_words, words - start)
             a, b = _read_words(old, count), _read_words(new, count)
             digest.update(b.data)
+            if base_digest is not None:
+                base_digest.update(a.data)
             mask = a != b
             changed = int(np.count_nonzero(mask))
             changed_total += changed
@@ -227,7 +247,9 @@ def encode_file(base: Path, target: Path, out: Path, *, chunk_words: int = CHUNK
                 chunks.append([_BITS, changed])
         tail_byte = None
         if tail:
-            old.read(1)
+            first = old.read(1)
+            if base_digest is not None:
+                base_digest.update(first)
             last = new.read(1)
             digest.update(last)
             tail_byte = last[0]
@@ -237,6 +259,9 @@ def encode_file(base: Path, target: Path, out: Path, *, chunk_words: int = CHUNK
             fields.update({"format": 2, "codec": "zstd", "xor": True})
         footer = json.dumps(fields, separators=(",", ":")).encode()
         sink.write(footer + _FOOTER.pack(len(footer)) + (MAGIC_V2 if fmt == 2 else MAGIC))
+    if base_digest is not None and base_digest.hexdigest() != base_sha256:
+        raise BaseDigestMismatch(f"{target.name}: the base copy has sha256 {base_digest.hexdigest()}, "
+                                 f"the base release holds {base_sha256}", file=target.name)
     return changed_total, digest.hexdigest()
 
 
@@ -385,12 +410,62 @@ def _delta_mode(name: str, target: Path, base: Path | None) -> str:
     return DELTA
 
 
+# why encode_one sends a file whole (None: as a delta)
+WHOLE_KIND = "not_a_delta_file"  # not *.safetensors, below MIN_DELTA_BYTES, or a base of another size
+NO_BASE = "no_base_file"  # no file of that name in the base
+BASE_DIGEST = "base_sha256"  # the base copy is not the base release's file
+OVER_RATIO = "over_ratio"  # the delta is larger than max_ratio of the file
+
+
+def encode_one(name: str, target: Path, base: Path | None, out: Path, *, fmt: int,
+               max_ratio: float | None = None, base_sha256: str | None = None,
+               copy: bool = True) -> tuple[FileEntry, Path, str | None]:
+    """One file of a delta release (module doc): the delta of ``target`` against
+    ``base`` (None: no base copy) into ``out/<name>.ydelta`` when the file takes
+    one, the delta is at most ``max_ratio`` of the file (None: any size) and
+    ``base`` has ``base_sha256`` (None: not checked); else the whole file, copied to
+    ``out/<name>`` (``copy``) or left where it is. Returns the entry, the path of
+    what goes into the store, and why the file went whole (None for a delta:
+    :data:`WHOLE_KIND`, :data:`NO_BASE`, :data:`BASE_DIGEST`, :data:`OVER_RATIO`)."""
+    target, out = Path(target), Path(out)
+    size = target.stat().st_size
+    reason = NO_BASE if base is None or not Path(base).is_file() else None
+    if reason is None and _delta_mode(name, target, Path(base)) != DELTA:
+        reason = WHOLE_KIND
+    sha256 = None
+    if reason is None:
+        destination = out / (name + DELTA_SUFFIX)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            changed, sha256 = encode_file(Path(base), target, destination, fmt=fmt, base_sha256=base_sha256)
+        except BaseDigestMismatch:
+            destination.unlink(missing_ok=True)
+            reason = BASE_DIGEST
+        except BaseException:
+            destination.unlink(missing_ok=True)
+            raise
+        else:
+            if max_ratio is None or destination.stat().st_size <= float(max_ratio) * size:
+                return FileEntry(DELTA, size, sha256, changed_words=int(changed)), destination, None
+            destination.unlink(missing_ok=True)
+            reason = OVER_RATIO
+    source = target
+    if copy:
+        source = out / name
+        source.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(target, source)
+    return FileEntry(FULL_COPY, size, sha256 or file_sha256(target)), source, reason
+
+
 def encode_directory(base: Path, target: Path, out: Path, *, skip: Callable[[str], bool] = lambda n: False,
-                     workers: int = DEFAULT_WORKERS, fmt: int | None = None) -> DirectoryDelta:
+                     workers: int = DEFAULT_WORKERS, fmt: int | None = None,
+                     max_ratio: float | None = None) -> DirectoryDelta:
     """Write the delta of every file of ``target`` against ``base`` into ``out``
-    (created; module doc). ``skip(name)``: files left out of the release (its
-    record). ``fmt``: the delta file format (default :func:`delta_format`). Files
-    run in parallel threads (numpy, hashlib and zstd release the GIL)."""
+    (created; module doc, :func:`encode_one`). ``skip(name)``: files left out of
+    the release (its record). ``fmt``: the delta file format (default
+    :func:`delta_format`). ``max_ratio``: a file whose delta is larger than this
+    share of it is copied whole. Files run in parallel threads (numpy, hashlib
+    and zstd release the GIL)."""
     base, target, out = Path(base), Path(target), Path(out)
     fmt = delta_format() if fmt is None else int(fmt)
     out.mkdir(parents=True, exist_ok=True)
@@ -398,21 +473,20 @@ def encode_directory(base: Path, target: Path, out: Path, *, skip: Callable[[str
 
     def one(item: tuple[str, Path]) -> tuple[str, FileEntry, int]:
         name, path = item
-        mode = _delta_mode(name, path, bases.get(name))
-        destination = out / (name + DELTA_SUFFIX if mode == DELTA else name)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        if mode == DELTA:
-            _changed, sha256 = encode_file(bases[name], path, destination, fmt=fmt)
-        else:
-            shutil.copyfile(path, destination)
-            sha256 = file_sha256(path)
-        return name, FileEntry(mode, path.stat().st_size, sha256), destination.stat().st_size
+        entry, stored, _why = encode_one(name, path, bases.get(name), out, fmt=fmt, max_ratio=max_ratio)
+        return name, entry, stored.stat().st_size
 
     with ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
         results = list(pool.map(one, _files(target, skip).items()))
     return DirectoryDelta(entries={name: entry for name, entry, _ in results},
                           delta_bytes=sum(size for _, _, size in results),
                           target_bytes=sum(entry.size for _, entry, _ in results))
+
+
+def delta_files(entries: Mapping[str, FileEntry | Mapping[str, Any]]) -> dict[str, int]:
+    """``{"delta": n, "full": m}``: how many files of a delta release are deltas and whole."""
+    modes = [entry.mode if isinstance(entry, FileEntry) else str(entry["mode"]) for entry in entries.values()]
+    return {DELTA: modes.count(DELTA), FULL_COPY: modes.count(FULL_COPY)}
 
 
 def apply_directory(base: Path, links: Sequence[tuple[Path, Mapping[str, FileEntry]]], out: Path, *,

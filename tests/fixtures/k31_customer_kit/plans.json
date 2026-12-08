@@ -2027,6 +2027,10 @@
    "k31_release_lag": {
     "age_limit": 12,
     "assumptions": {
+     "delta_ratio": {
+      "source": "delta format v1: measured 2026-12 on K3.1 releases, 1-2 steps apart",
+      "value": 0.15
+     },
      "download_mbps": {
       "source": "a MI355X sampler's download of the 128-expert release",
       "value": 1430.0
@@ -2040,11 +2044,20 @@
       "value": 270.0
      }
     },
-    "by_node": false,
-    "by_node_reason": "delta releases (--rl-release-delta-full-every) are written and uploaded by node 0",
+    "by_node": true,
+    "by_node_reason": null,
     "delta": true,
+    "delta_release": {
+     "download_s": 21.7,
+     "format": "v1",
+     "full_every": 2,
+     "lag_versions": 7,
+     "ratio": 0.15,
+     "release_gb": 31.0,
+     "upload_s": 19.1
+    },
     "download_s": 144.5,
-    "lag_versions": 10,
+    "lag_versions": 7,
     "max_policy_age": 12,
     "mode": "error",
     "moe_layers": 92,
@@ -2053,8 +2066,8 @@
     "release_every": 6,
     "release_gb": 206.6,
     "trainer_nodes": 6,
-    "upload_nodes": 1,
-    "upload_s": 765.3
+    "upload_nodes": 6,
+    "upload_s": 127.6
    },
    "kimi_k31_full": {
     "advisories": [
@@ -2160,10 +2173,10 @@
      ],
      "rough": false,
      "scratch": {
-      "basis": "max(2000, one cut stage 732 GiB + 2 releases x 192 GiB (one writer: node 0's baseline is its delta base, one of them) x 1.1 = 1156) GiB (128 trainable experts x 92 MoE layers)",
+      "basis": "max(2000, one cut stage 732 GiB + (2 releases x 192 GiB + each node's baseline share 32 GiB) x 1.1 = 1191) GiB (128 trainable experts x 92 MoE layers)",
       "cut_stage_gib": 732.4,
       "need_gib": 2000.0,
-      "node_copy_gib": 0.0,
+      "node_copy_gib": 32.1,
       "release_gib": 192.4
      },
      "scratch_need_gib": 2000.0,

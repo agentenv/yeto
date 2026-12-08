@@ -23,7 +23,7 @@ from safetensors.torch import load_file, save_file
 
 from yeto.rl.engine import release_nodes as rn
 from yeto.rl.engine.object_store import DirectoryObjectStore
-from yeto.rl.engine.policy_release import LATEST, RECORD, PolicyFollower, PolicyReleaseStore
+from yeto.rl.engine.policy_release import LATEST, RECORD, PolicyFollower, PolicyReleaseError, PolicyReleaseStore
 from yeto.rl.engine.resume import CheckpointStore
 
 WORLD, PER_NODE = 4, 2
@@ -284,10 +284,21 @@ def test_an_index_naming_a_file_nobody_uploaded_is_refused(tmp_path):
         rn.publish_node_shares(shares, run.prefix, objects, run, log=lambda line: None)
 
 
-def test_a_by_node_upload_refuses_deltas_and_digests(tmp_path):
+def test_a_by_node_upload_of_a_delta_chain_needs_the_nodes_entries(tmp_path):
+    """A release of a delta chain asks the nodes to encode (``encode``) and needs every
+    file's entry back (``tests/test_release_node_delta.py``); a LoRA release never goes by node."""
     releases = PolicyReleaseStore(_object_store(tmp_path / "store"))
     staged = tmp_path / "s"
     staged.mkdir()
-    with pytest.raises(ValueError, match="without delta or digests"):
-        releases.release_staged(1, "h", staged, position=lambda: (0, None), digest_full=True,
+    asked = []
+
+    def uploader(prefix, encode=None):
+        asked.append(encode)
+        return {}
+
+    with pytest.raises(PolicyReleaseError, match="without its file entries"):
+        releases.release_staged(1, "h", staged, position=lambda: (0, None), digest_full=True, uploader=uploader)
+    assert asked[0]["base"] is None and asked[0]["fmt"] in (1, 2)
+    with pytest.raises(ValueError, match="full-weight release"):
+        releases.release_staged(1, "h", staged, position=lambda: (0, None), weights="lora",
                                 uploader=lambda prefix: {})
