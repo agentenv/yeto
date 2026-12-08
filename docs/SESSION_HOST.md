@@ -120,6 +120,22 @@ an engine failure is rare and the restart is cheap.
   only the tokenizer files, no weights), the task directories
   (`HARBOR_TASKS_DIR`) and the records proxy's path secret file
   (`YETO_RECORDS_PROXY_SECRET_FILE`), as on a sampler node.
+- **R3 layer counts (no weights needed).** With R3
+  (`engine.options.return_routed_experts`) the host shapes the routed experts
+  with the model's MoE layer count and leading dense layer count. It takes them,
+  in this order, from `engine.options.moe_layers` / `engine.options.dense_layers`,
+  then from `<engine.server.base_dir>/config.json` if that file is readable on the
+  host, and for any count still unknown from the engine agent: every agent
+  reports the counts its engine started with (`r3_layers` in `GET /agent/state`
+  and in every attach answer, read from the checkpoint on the node). So the host
+  needs neither the weights nor `config.json`. If a count is known on both sides
+  and the values differ, the engine's attach is refused. The attach is also
+  refused with R3 on when no source gives a MoE layer count (an agent from an
+  older yeto, or a node engine without R3). The message says how to fix it:
+  mount `config.json` on the host under the same path, or set
+  `engine.options.moe_layers` (and `options.dense_layers`). A plain `vllm-remote`
+  engine sampler, which has no agent, refuses this case at its start, before any
+  engine is attached.
 - **Credentials.** The object store credentials (`--r2-env-file`: the host
   writes the buffer, renews leases and reads the release records) and the
   engine agents' shared secret (`session_host.engines.agent_secret`).

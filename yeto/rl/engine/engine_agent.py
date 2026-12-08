@@ -25,7 +25,11 @@ serves nothing checked), ``checked`` (the engine serves ``served`` and every
 post-load check passed), ``on_disk`` (the seqs whose files are in the cache and
 checked), ``downloading``, ``base_fingerprint``, ``last_error``,
 ``bad_releases``, ``heal_failures``, ``engine_exited`` (why the engine is down,
-until it is restarted), ``heal_retry_in_s`` (the backoff left) and ``watchdog``.
+until it is restarted), ``heal_retry_in_s`` (the backoff left), ``watchdog`` and
+``r3_layers`` (``{"moe_layers", "dense_layers"}``: the R3 layer counts the node's
+engine was started with, read from the checkpoint on this node; None without R3 or
+until the engine started: the session host has no weights and shapes the routed
+experts with these unless its own config says otherwise).
 
 A release's errors and the engine's errors are told apart:
 
@@ -555,7 +559,21 @@ class EngineAgent:
                                  for (seq, path, policy_hash), reason in sorted(self._bad.items(),
                                                                                 key=lambda kv: kv[0][0])],
                 "start_on_latest": self.start_on_latest, "fatal": self.fatal,
+                "r3_layers": self._r3_layers(),
             }
+
+    def _r3_layers(self) -> dict[str, int] | None:
+        """The engine's R3 layer counts (module doc), once its start checks set them."""
+        if self._start is None:
+            return None
+        counts = getattr(self.engine, "r3_layers", None)
+        if not callable(counts):
+            return None
+        try:
+            value = counts()
+        except Exception:  # noqa: BLE001 - a state answer never fails on it
+            return None
+        return dict(value) if isinstance(value, Mapping) else None
 
     def _note_error(self, kind: str, message: str, **fields: Any) -> None:
         with self._lock:
