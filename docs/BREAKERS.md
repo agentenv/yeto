@@ -272,7 +272,7 @@ later (see [CHANGELOG.md](../CHANGELOG.md)).
 | `monitor.health_is_clipped` | alert | max_ratio=0.05 | warn | yes | - | sc_is_clipped, mean over the window |
 | `monitor.health_is_weight` | alert | min_ratio=0.9 | warn | yes | - | sc_importance_weight, mean over the window |
 | `monitor.health_stale` | alert | max_ratio=0.3 | warn | yes | - | stale groups / (stale + trained) |
-| `monitor.health_flips` | alert | max_ratio=0.01 | warn | yes | - | decoded MXFP4 values changed / compared by the last judged release (rl_policy_released fp4_value_changed_frac, or --flips) |
+| `monitor.health_flips` | alert | max_ratio=0.01 | warn | yes | - | decoded MXFP4 values changed / compared by the last judged release (rl_policy_released fp4_value_changed_frac, or rl_policy_flips when the measurement outlasted the upload; or --flips) |
 | `monitor.health_flips_floor` | alert | min_ratio=1e-05 releases_n=3 | warn | yes | - | each of the last releases_n judged releases changed fewer decoded MXFP4 values than this: the grid holds the released experts (warns, never trips) |
 | `monitor.health_aborted` | alert | max_ratio=0.2 | warn | yes | - | agentic trials lost / trials |
 | `monitor.health_zero_call` | alert | max_ratio=0.05 | warn | yes | - | agentic trials retried before any model call / trials |
