@@ -41,10 +41,11 @@ budget), but a member is an engine, not a buffer shard:
   with the host ends of its two forwards; the session host polls the records and
   adds / takes out engines. Nothing else of the run store is written for a member;
 * the pool ends with the run (:class:`RunEndWatch`, read every ``poll_s``): when the
-  session host left ``FINISHED`` (its member record under ``sample-buffer/members/``)
-  or the spec's ``until_trainers_end`` trainers (default 1) wrote their end record
-  (``sample-buffer/trainers-ended/``, written at ``rl_run_end``); the pool then stops
-  and drains every node (also on ``pool-stop``).
+  session host left ``FINISHED`` (its member record under ``sample-buffer/members/``;
+  the host ends after all its trainers ended, so it is the authority), and, only when
+  the spec sets ``until_trainers_end``, also when that many trainers wrote their end
+  record (``sample-buffer/trainers-ended/``, written at ``rl_run_end``); the pool then
+  stops and drains every node (also on ``pool-stop``).
 
 Pool config keys of the role (only with ``"role": "engine"``)::
 
@@ -503,11 +504,12 @@ def check_engine_pool_spec(cfg: Mapping[str, Any], pc: Any) -> dict[str, Any]:
     return first
 
 
-def run_end_trainers(spec: Mapping[str, Any]) -> int:
-    """How many trainer end records end the run: the spec's ``until_trainers_end``
-    (default 1)."""
-    value = spec.get("until_trainers_end") or 1
-    return int(value) if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 1
+def run_end_trainers(spec: Mapping[str, Any]) -> int | None:
+    """How many trainer end records end the run: the spec's ``until_trainers_end``;
+    None when it is not set (only the session host's FINISHED ends it: a fleet's
+    first trainer to end must not stop the engines of the others)."""
+    value = spec.get("until_trainers_end")
+    return int(value) if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
 
 def dry_run_report(cfg: Mapping[str, Any], pc: Any) -> tuple[list[str], list[str], list[str]]:
@@ -547,10 +549,12 @@ def dry_run_report(cfg: Mapping[str, Any], pc: Any) -> tuple[list[str], list[str
                      f"{shard.node_agent_port} on the node, vLLM {LOOPBACK}:{shard.node_vllm_port}), registers "
                      f"{shard.vllm_url} / {shard.agent_url}, beat {agent.heartbeat_s:g} s")
     trainers = run_end_trainers(raw)
+    by_trainers = (f" or when {trainers} trainer(s) wrote their end record (sample-buffer/trainers-ended/, at "
+                   "rl_run_end; the spec's until_trainers_end)") if trainers else \
+        " (trainer end records alone end nothing: the spec sets no until_trainers_end)"
     lines.append(f"engine pool ends: when the session host leaves {FINISHED} (its member record under "
-                 f"sample-buffer/members/) or {trainers} trainer(s) wrote their end record "
-                 f"(sample-buffer/trainers-ended/, at rl_run_end), read every {RUN_END_POLL_S:g} s; then every node "
-                 "is drained (also on pool-stop)")
+                 f"sample-buffer/members/){by_trainers}, read every {RUN_END_POLL_S:g} s; then every node is "
+                 "drained (also on pool-stop)")
     from os import environ  # noqa: PLC0415
 
     for what, ref, private in (("engine_tunnel.key", tunnel.key, True),
@@ -634,9 +638,10 @@ class RunEndWatch:
     from the run store (``store()``) at most every ``poll_s``; a read that fails ends
     nothing (read again after ``poll_s``). Once ended, always ended."""
 
-    def __init__(self, store: Callable[[], Any], *, trainers: int = 1, poll_s: float = RUN_END_POLL_S,
+    def __init__(self, store: Callable[[], Any], *, trainers: int | None = None, poll_s: float = RUN_END_POLL_S,
                  clock: Callable[[], float] = time.monotonic, emit: Callable[..., None] | None = None) -> None:
-        self.store, self.trainers, self.poll_s, self.clock = store, max(1, int(trainers)), float(poll_s), clock
+        self.store, self.poll_s, self.clock = store, float(poll_s), clock
+        self.trainers = None if not trainers else max(1, int(trainers))  # None: the host's FINISHED only
         self.emit = emit
         self.ended: str | None = None
         self._next: float | None = None
@@ -674,6 +679,8 @@ class RunEndWatch:
             if isinstance(record, Mapping) and record.get("left_at") is not None \
                     and record.get("leave_reason") == FINISHED:
                 return f"session host {record.get('sampler')} finished ({key})"
+        if self.trainers is None:
+            return None
         ended = trainers_ended(store)
         if ended >= self.trainers:
             return f"{ended} trainer(s) ended (sample-buffer/trainers-ended/)"

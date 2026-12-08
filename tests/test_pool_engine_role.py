@@ -422,7 +422,12 @@ def test_the_dry_run_names_the_port_slots_and_how_the_pool_ends(tmp_path, capsys
     assert pool_run.dry_run(cfg, path) == 0
     out = capsys.readouterr().out
     assert "4 port slots" in out and "a lease-end replacement takes a free slot" in out
-    assert "engine pool ends:" in out and "sample-buffer/trainers-ended/" in out and "FINISHED" in out
+    ends = next(line for line in out.splitlines() if line.startswith("engine pool ends:"))
+    assert "FINISHED" in ends and "trainer end records alone end nothing" in ends
+    cfg, path = _engine_cfg(tmp_path, spec_doc=_engine_spec() | {"until_trainers_end": 3}, target=2, accounts=[1, 4])
+    assert pool_run.dry_run(cfg, path) == 0
+    ends = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("engine pool ends:"))
+    assert "FINISHED" in ends and "when 3 trainer(s) wrote their end record" in ends
 
 
 def test_a_tunnel_user_is_required_and_may_not_be_the_sandbox_hosts_docker_user(tmp_path, capsys):
@@ -629,3 +634,20 @@ def test_a_run_end_read_that_raises_is_an_event_and_the_pool_goes_on():
     _run(pool, clock, 1800)
     assert not pool.stopped and "run_end_unread" in _names(pool)
     assert [m for m in pool.members if m.state == READY]
+
+
+def test_without_until_trainers_end_only_the_session_hosts_finished_ends_the_run():
+    """A fleet's first trainer to end must not stop the engines of the others: trainer
+    end records count only when the spec sets until_trainers_end."""
+    clock = Clock()
+    store = EndStore()
+    for t in range(3):
+        store.put(f"sample-buffer/trainers-ended/{t}.json", {"trainer": str(t), "ended_at": 2.0})
+    assert engine_role.run_end_trainers({}) is None and engine_role.run_end_trainers({"until_trainers_end": 4}) == 4
+    watch = engine_role.RunEndWatch(lambda: store, trainers=engine_role.run_end_trainers({}), poll_s=0, clock=clock)
+    assert watch() is None
+    assert engine_role.RunEndWatch(lambda: store, trainers=4, poll_s=0, clock=clock)() is None
+    assert "3 trainer(s) ended" in engine_role.RunEndWatch(lambda: store, trainers=3, poll_s=0, clock=clock)()
+    store.put("sample-buffer/members/host-a/i1.json", {"sampler": "host-a", "incarnation": "i1", "joined_at": 1.0,
+                                                       "resume": {}, "left_at": 2.0, "leave_reason": "FINISHED"})
+    assert "session host host-a finished" in watch()
