@@ -417,7 +417,8 @@ def test_turns_served_by_a_pool_carry_served_at_and_single_engine_records_are_un
     before = time.time()
     asyncio.run(proxy.handle("responses", responses_body([user_item("go")]), trajectory_id="t"))
     (turn,) = [t for s in proxy.records("t")["sessions"] for seg in s["samples"] for t in seg["turns"]]
-    assert before <= turn["served_at"] <= time.time() and "served_at" not in turn["provenance"]
+    # served_at is rounded to the millisecond: either way of a bound by at most half of one
+    assert before - 0.001 <= turn["served_at"] <= time.time() + 0.001 and "served_at" not in turn["provenance"]
     pool.stop()
     single = RecordsProxy(engine_for(ScriptedModel(qwen, copy.deepcopy(SCRIPT))), qwen, model="policy",
                           signed_sampling=SIGNED)
@@ -472,7 +473,8 @@ class _TolerantAgent(Agent):
 def test_a_trial_whose_engine_wait_ran_out_ends_aborted_and_is_not_run_again(tmp_path, qwen):
     """The pool waited its limit: the trial is ABORTED on the invalidated trajectory
     (token_alignment: engine_unavailable), never run again in the island although
-    infra retries are allowed, and the group is dropped below min_samples."""
+    infra retries are allowed, and the group is dropped below min_samples. Both trials
+    start before the engine goes (a queued trial would not start with no engine up)."""
     member = _Member(ScriptedModel(qwen, copy.deepcopy(SCRIPT)))
     pool = build_host_pool({"e0": member}, wait_limit_s=0.0, probe_interval_s=None)
     store = CheckpointStore(tmp_path)
@@ -488,7 +490,7 @@ def test_a_trial_whose_engine_wait_ran_out_ends_aborted_and_is_not_run_again(tmp
                                  sampling=SamplingParams(max_tokens=256, n=2), max_prompt_tokens=1024, base_version=5)
 
     def make(engine_, writer, **kw):
-        return AgenticRound(engine_, writer, recorder=recorder, harness=agent, max_in_flight=1,
+        return AgenticRound(engine_, writer, recorder=recorder, harness=agent, max_in_flight=2,
                             max_response_len=4096, max_prompt_len=4096, min_samples=2,
                             task_defaults={"provider": "boat", "model_name": "policy"}, infra_retries=2,
                             weight_switch="turn", turn_switch=switch, engine_waits=True, **kw)
@@ -508,6 +510,147 @@ def test_a_trial_whose_engine_wait_ran_out_ends_aborted_and_is_not_run_again(tmp
     (group,) = [f for n, f in events if n == "rl_agentic_group"]
     assert group["written"] is False and group["dropped_reason"] == "below_min_samples"
     assert sum(group["lost"].values()) == 2 and set(group["lost"]) == {"token_alignment"}
+
+
+def _gated_island(tmp_path, qwen, pool, agent, events, *, max_in_flight, min_samples=2, wait_s=0.05):
+    switch = TurnSwitch(pool, wait_s=30.0)
+    proxy = RecordsProxy(switch, qwen, model="policy", signed_sampling=SIGNED, sampler_id="host-0")
+    recorder = ProxyTokenRecorder(proxy)
+    store = CheckpointStore(tmp_path)
+    config = EngineSamplerConfig(sampler_id="host-0", num_rollouts=1, max_backlog_groups=100,
+                                 sampling=SamplingParams(max_tokens=256, n=2), max_prompt_tokens=1024, base_version=5)
+
+    def make(engine_, writer, **kw):
+        return AgenticRound(engine_, writer, recorder=recorder, harness=agent, max_in_flight=max_in_flight,
+                            max_response_len=4096, max_prompt_len=4096, min_samples=min_samples,
+                            task_defaults={"provider": "boat", "model_name": "policy"}, infra_retries=2,
+                            weight_switch="turn", turn_switch=switch, engine_waits=True, wait_s=wait_s, **kw)
+
+    return build_engine_sampler(
+        config, engine=pool, releases=PolicyReleaseStore(store), buffer=FileSampleBuffer(store, batch_size=1),
+        emit=lambda name, **f: events.append((name, f)),
+        prompts=lambda rid: [PromptItem("row0", "TB2.1 task t0", metadata={"row": 0, "agent_task": dict(TASK)})],
+        reward=lambda item, c: 0.0, checks=PostLoadChecks(expected_expert_matrices=None, require_fixed_answers=False),
+        sleep=lambda s: None, make_round=make, loader=PoolReleaseLoader(pool, lambda name, **f: None))
+
+
+def test_no_queued_trial_starts_while_no_engine_is_up(tmp_path, qwen):
+    """One trial at a time: the engine goes during the first one (its call ends the
+    trajectory, wait limit 0). The second trial is queued and does not start while no
+    engine is up (it would run into the same outage); it starts once the engine is
+    back and its call is answered."""
+    member = _Member(ScriptedModel(qwen, copy.deepcopy(SCRIPT)))
+    pool = build_host_pool({"e0": member}, wait_limit_s=0.0, probe_interval_s=None)
+    agent = _TolerantAgent([1.0, 1.0])
+    agent.statuses = []
+    marks: dict = {}
+
+    def before_request():
+        if agent.calls == 1:
+            pool.mark_down("e0", "replaced")
+
+            def back():  # the replacement node comes up a while after the first trial ended
+                _wait(lambda: len(agent.statuses) == 1, timeout=10)
+                time.sleep(0.5)
+                marks["calls_while_down"] = agent.calls
+                pool.mark_up("e0")
+
+            threading.Thread(target=back, daemon=True).start()
+
+    agent.before_request = before_request
+    events: list[tuple[str, dict]] = []
+    island = _gated_island(tmp_path, qwen, pool, agent, events, max_in_flight=1, min_samples=1)
+    try:
+        island.run()
+    finally:
+        island.round.close()
+        pool.stop()
+    assert marks["calls_while_down"] == 1  # the queued trial waited for the engine
+    assert agent.calls == 2 and agent.statuses == [409, 200] and member.calls == 1
+
+
+def test_the_waiting_heartbeat_of_a_host_with_no_engine_says_engines(tmp_path, qwen):
+    member = _Member(ScriptedModel(qwen, []))
+    pool = build_host_pool({"e0": member}, probe_interval_s=None)
+    events: list[tuple[str, dict]] = []
+    island = _gated_island(tmp_path, qwen, pool, _TolerantAgent([]), events, max_in_flight=1)
+    try:
+        pool.mark_down("e0", "replaced")
+        island.loop.heartbeat_s = 0.0
+        stops = iter([False, False, True])
+        island.loop.should_stop = lambda: next(stops)
+        assert island.loop._admit(0) is False
+    finally:
+        island.round.close()
+        pool.stop()
+    waits = [f for n, f in events if n == "rl_sampler_waiting"]
+    assert waits and {f["reason"] for f in waits} == {"engines"}
+
+
+def test_the_records_executor_runs_the_engine_call_in_the_callers_context(qwen):
+    import contextvars
+
+    from yeto.rl.harness.gateway.records import RecordingBackend
+
+    var: contextvars.ContextVar[str] = contextvars.ContextVar("trial")
+    seen: list = []
+
+    class _Ctx(FakeEngine):
+        def generate_tokens(self, prompts, sampling, *, stop_token_ids=()):
+            seen.append((var.get(None), threading.current_thread().name))
+            return super().generate_tokens(prompts, sampling, stop_token_ids=stop_token_ids)
+
+    engine = _Ctx(token_reply=lambda prompt, i: [7])
+    engine.start(None, 0)
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="records-engine")
+    backend = RecordingBackend(engine, qwen, executor=executor)
+
+    async def call():
+        var.set("trial-7")
+        return await backend._generate([1, 2], SamplingParams(max_tokens=1))
+
+    try:
+        (group,), route = asyncio.run(call())
+    finally:
+        executor.shutdown(wait=True)
+    assert route is None and seen == [("trial-7", seen[0][1])] and seen[0][1].startswith("records-engine")
+
+
+def test_a_request_replaying_one_that_ended_the_trajectory_ends_too_without_another_engine_call():
+    """Two identical requests of one trajectory (an agent's retry while the first runs):
+    the second replays the first. The first ends the trajectory (an engine outage);
+    the replay must end too, not locate again and send the call into the outage."""
+    from test_harness_gateway import SIGNED as GATEWAY_SIGNED
+    from test_harness_gateway import FakeBackend
+
+    from yeto.rl.harness.gateway import Gateway, GatewayConfig
+    from yeto.rl.harness.gateway.core import TrajectoryEnded, TrajectoryInvalid
+
+    class _Outage(FakeBackend):
+        def __init__(self):
+            super().__init__([])
+            self.release = asyncio.Event()
+
+        async def chat(self, session_id, messages, sampling):
+            self.calls.append(session_id)
+            await self.release.wait()
+            raise TrajectoryEnded("engine_unavailable: engine pool: no engine up")
+
+    backend = _Outage()
+    gw = Gateway(GatewayConfig(model="qwen35", signed_sampling=GATEWAY_SIGNED, replay_retries=True), backend)
+    body = {"messages": [{"role": "system", "content": "S"}, {"role": "user", "content": "fix it"}]}
+
+    async def go():
+        first = asyncio.create_task(gw.handle("chat", copy.deepcopy(body), trajectory_id="t"))
+        await asyncio.sleep(0.05)
+        second = asyncio.create_task(gw.handle("chat", copy.deepcopy(body), trajectory_id="t"))
+        await asyncio.sleep(0.05)
+        backend.release.set()
+        return await asyncio.gather(first, second, return_exceptions=True)
+
+    results = asyncio.run(go())
+    assert all(isinstance(r, TrajectoryInvalid) for r in results), results
+    assert len(backend.calls) == 1 and gw.replays.get("t", 0) == 0
 
 
 # ------------------------------------------------------------------ real HTTP end to end

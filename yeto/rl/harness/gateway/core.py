@@ -259,6 +259,8 @@ class Gateway:
             try:
                 completion = await asyncio.shield(generation)
             except Exception:  # noqa: BLE001 - the first request failed and answered its own error: locate again
+                if trajectory_id in self.invalidated:  # it ended the trajectory (an engine outage): so does this one
+                    raise TrajectoryInvalid(self.invalidated[trajectory_id]) from None
                 continue
             if trajectory_id in self.invalidated:
                 raise TrajectoryInvalid(self.invalidated[trajectory_id])

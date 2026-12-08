@@ -621,6 +621,7 @@ def build_engine_sampler(config: EngineSamplerConfig, *, engine: SamplerEngine,
          # a session host: its incarnation owns the sandboxes, leases and writes (the engines are not it)
          **({} if loader is None else {"incarnation": incarnation}))
     injected = loader is not None
+    start_version = int(config.base_version)
     if loader is None:
         loader = PortReleaseLoader(engine, checks or PostLoadChecks(), emit,
                                    max_consecutive_failures=config.max_consecutive_load_failures,
@@ -632,18 +633,24 @@ def build_engine_sampler(config: EngineSamplerConfig, *, engine: SamplerEngine,
             raise SamplerLoadFatal(f"the engine failed its start checks: {error}") from error
         base_fingerprint = checkpoint_fingerprint(
             config.base_dir or getattr(getattr(engine, "config", None), "base_dir", None))
+        start_release = started_on_release(releases, start_version)
     else:  # a session host: the engines start on the newest release when they were started on it
-        loader.start(config.base_dir, int(config.base_version),
-                     release=started_on_release(releases, int(config.base_version)))
+        # (and on a newer one when every engine refused it: the loader reads ``latest`` again)
+        start_release = started_on_release(releases, start_version)
+        loader.start(config.base_dir, start_version, release=start_release,
+                     latest=None if start_release is None else releases.latest)
+        started = getattr(loader, "started_on", None)
+        if started is not None:
+            start_release, start_version = started[0], int(started[1])
         base_fingerprint = getattr(loader, "base_fingerprint", None)
     # background download: a 207 GB Kimi-K3.1 release took longer to fetch than a
     # trainer step, and the engines idled through it
-    follower = PolicyFollower(releases, loader, version=int(config.base_version),
+    follower = PolicyFollower(releases, loader, version=start_version,
                               live_update=updates_during_generation(engine), background_download=True,
                               max_defer_s=config.reload_max_defer_s,
                               # a synced trainer's v0 of this very checkpoint is adopted, not loaded
                               base_fingerprint=base_fingerprint)
-    follower.release = started_on_release(releases, int(config.base_version))
+    follower.release = start_release
     engine_round = (make_round or EngineRound)(engine, GroupWriter(buffer, config.sampler_id), prompts=prompts,
                                reward=reward, sampling=sampling, provenance=provenance, emit=emit,
                                loop_guard=config.loop_guard, incarnation=incarnation,
@@ -665,6 +672,8 @@ def build_engine_sampler(config: EngineSamplerConfig, *, engine: SamplerEngine,
     loop: SamplerLoop
     if injected and getattr(loader, "unchecked_never_serves", False):
         engine_round.unchecked_in_flight = lambda: False  # a failed engine leaves the pool at once
+    if injected and hasattr(engine_round, "engines_up"):  # no queued trial starts while no engine is up
+        engine_round.engines_up = lambda: bool(loader.ready)
     else:
         engine_round.unchecked_in_flight = lambda: loop.unchecked_in_flight
     engine_round.should_stop = should_stop  # a group waiting for the store is given up on a stop
@@ -674,6 +683,8 @@ def build_engine_sampler(config: EngineSamplerConfig, *, engine: SamplerEngine,
                        poll_s=config.poll_s, should_stop=should_stop,
                        min_round_s=config.min_round_s, loaded_fields=loader.loaded_fields,
                        ready=lambda: loader.ready, live_poll_s=config.live_poll_s, **extra)
+    if injected and callable(getattr(loader, "not_ready_reason", None)):
+        loop.not_ready_reason = loader.not_ready_reason  # rl_sampler_waiting reason: engines
     if getattr(engine_round, "warmup_max_in_flight", None) is not None:  # agentic warm-up cap
         engine_round.trainer_trained = loop.trainer_trained
     return EngineSamplerIsland(loop=loop, loader=loader, follower=follower, round=engine_round,

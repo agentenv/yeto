@@ -72,6 +72,7 @@ Miles session server can also sit behind this backend.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import copy
 import functools
 import itertools
@@ -445,7 +446,9 @@ class RecordingBackend:
             if self.executor is None:
                 result = await asyncio.to_thread(call)
             else:
-                result = await asyncio.get_running_loop().run_in_executor(self.executor, call)
+                # the caller's context goes along, as asyncio.to_thread does
+                result = await asyncio.get_running_loop().run_in_executor(
+                    self.executor, functools.partial(contextvars.copy_context().run, call))
         except SamplerEngineError as error:
             if _no_healthy_engine(error):
                 raise EngineOutage(f"engine_unavailable: {error}"[:600]) from error

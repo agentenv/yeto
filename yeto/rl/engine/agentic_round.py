@@ -873,6 +873,9 @@ class AgenticRound(EngineRound):
         self._drain_quiet_at: float | None = None  # when the drain's last trial ended
         self._drain_timer: asyncio.TimerHandle | None = None  # loop thread
         self._paused = False  # draining: no new group starts
+        # a session host: False while no engine is up, and then no queued trial starts (the
+        # running ones wait in the pool); None: always
+        self.engines_up: Callable[[], bool] | None = None
         self._cancel_reason = LOST_DRAIN
         self._busy, self._busy_mark = 0.0, clock()  # trial-seconds in flight
         self._drain_total, self._drain_since = 0.0, None
@@ -1027,7 +1030,10 @@ class AgenticRound(EngineRound):
 
     def _fill(self) -> None:
         """Start queued trials up to ``max_in_flight``: the rest of a started group
-        always, a new group unless draining or reclaimed."""
+        always, a new group unless draining or reclaimed; none while no engine is up
+        (``engines_up``: the stream starts them once one is)."""
+        if self.engines_up is not None and not self.engines_up():
+            return
         # a detached trial still holds its admission slot and its sandbox until it ends
         while len(self._running) + len(self._detached) < self.in_flight_cap() and self._error is None:
             fresh = not self._paused and not self.reclaimed()
@@ -1362,6 +1368,8 @@ class AgenticRound(EngineRound):
                 self.emit(WAIT_EVENT, in_flight=len(self._running), detached_in_flight=len(self._detached),
                           queued_groups=len(self._queue), draining=self._paused,
                           policy_version=self.engine.served_version())
+            if self.engines_up is not None and self._queue:  # trials held while no engine was up
+                self._on_loop(self._fill)
             self._wake.wait(self.wait_s)
 
     # The drain's deadlines run as timers on the loop thread, so a slow settle on the

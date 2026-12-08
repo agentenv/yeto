@@ -178,6 +178,9 @@ class SamplerLoop:
         # so the NC pool's stall check (elastic stall_s) never takes a paused sampler for a
         # crashed one and restarts or replaces it while the trainer is away
         self.heartbeat_s = WAIT_HEARTBEAT_S
+        # why ``ready`` is false, as rl_sampler_waiting's reason (None: "policy"; a session
+        # host: "engines" while no engine is up)
+        self.not_ready_reason: Callable[[], str | None] | None = None
         self.read_failures = 0  # store polls of the loop that failed
         self.max_damaged_latest_reads = DEFAULT_MAX_DAMAGED_LATEST_READS
         self._damaged_latest = 0  # in a row
@@ -395,7 +398,8 @@ class SamplerLoop:
                 if waiting_policy_since is None:
                     waiting_policy_since = time.monotonic()
                     self.emit("rl_sampler_waiting_policy", rollout_id=rollout_id)
-                heartbeat("policy", waiting_policy_since)
+                why = self.not_ready_reason() if self.not_ready_reason is not None and not self.ready() else None
+                heartbeat(why or "policy", waiting_policy_since)
                 if self.should_stop():
                     return False
                 self.sleep(self.poll_s)
