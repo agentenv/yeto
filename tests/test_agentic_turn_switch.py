@@ -272,6 +272,23 @@ def test_the_switch_is_the_engine_for_everything_else():
         TurnSwitch(engine, wait_s=-1)
 
 
+def test_routing_keywords_reach_the_engine_and_none_are_added():
+    seen = []
+
+    class Routed:
+        def served_version(self):
+            return 3
+
+        def generate_tokens(self, prompts, sampling, *, stop_token_ids=(), **routing):
+            seen.append(routing)
+            return [[]]
+
+    switch = TurnSwitch(Routed(), wait_s=1.0)
+    switch.generate_tokens([[1, 2]], None, affinity="session-7")
+    switch.generate_tokens([[1, 2]], None)
+    assert seen == [{"affinity": "session-7"}, {}]
+
+
 def test_reloads_in_place_reads_the_engine():
     assert reloads_in_place(FakeEngine()) and not reloads_in_place(FakeEngine(in_place=False))
 

@@ -150,14 +150,15 @@ class TurnSwitch:
 
     # ------------------------------------------------------------------ engine calls (worker threads)
     def generate_tokens(self, prompts: Sequence[Sequence[int]], sampling: Any, *,
-                        stop_token_ids: Sequence[int] = ()) -> list[list[Any]]:
-        """The engine's ``generate_tokens`` behind the gate (module doc)."""
+                        stop_token_ids: Sequence[int] = (), **routing: Any) -> list[list[Any]]:
+        """The engine's ``generate_tokens`` behind the gate (module doc). Other
+        keywords (an engine pool's ``affinity``) go to the engine unchanged."""
         tokens = sum(len(p) for p in prompts)
         released = False
         while True:
             call = self._enter(tokens, released)
             try:
-                out = self.engine.generate_tokens(prompts, sampling, stop_token_ids=stop_token_ids)
+                out = self.engine.generate_tokens(prompts, sampling, stop_token_ids=stop_token_ids, **routing)
             except BaseException:
                 if self._leave(call, ok=False):
                     released = True
