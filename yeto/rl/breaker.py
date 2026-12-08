@@ -19,6 +19,16 @@ trainer's recompute by their numerics alone. Its limits come per hardware class
 breaker fails closed: the strictest class's limits apply (:data:`UNKNOWN_HARDWARE`) and the
 check's note says so; pass ``--sampler-hardware`` to judge such a run. Per-source rows of
 the in-run guard (``rl_xhw_mismatch``) are reported with the level that guard gave.
+
+The MXFP4 flips of the releases (``flips``, ``flips_floor``) come from the trainer's
+``rl_policy_released`` events: ``fp4_value_changed_frac``, the share of decoded FP4 values
+the release changed against the previous one (:mod:`yeto.rl.engine.release_flips`), or from
+``--flips`` (``{release: {changed, total}}``), which replaces the events when given. A
+release whose fraction is None (nothing compared: the first release, a lost baseline) is
+not judged: it neither counts toward nor breaks a run of low releases. ``flips`` trips
+above its limit on the last judged release; ``flips_floor`` only warns, when each of the
+last :data:`FLIPS_FLOOR` judged releases changed less than the floor: the MXFP4 grid holds
+the released experts and the samplers keep sampling the same policy.
 """
 
 from __future__ import annotations
@@ -41,13 +51,21 @@ LIMITS: dict[str, tuple[float, str]] = {
     "is_clipped": (0.05, "max"),        # sc_is_clipped, mean over the window
     "is_weight": (0.9, "min"),          # sc_importance_weight
     "stale": (0.30, "max"),             # stale groups / (stale + trained)
-    "flips": (0.01, "max"),             # changed / total weights of the last release (--flips)
+    "flips": (0.01, "max"),             # decoded MXFP4 values changed / compared, last judged release
     "aborted": (0.20, "max"),           # agentic trials lost / trials
     "zero_call": (0.05, "max"),         # agentic trials retried before any model call / trials
     "nan_skip_consecutive": (2, "max"),
     "nan_skip_fraction": (0.05, "max"),  # judged from NAN_SKIP_MIN_ROUNDS trained rounds on
 }
 NAN_SKIP_MIN_ROUNDS = 20
+# flips_floor (warn only): (floor, releases) = every one of the last `releases` judged releases
+# changed fewer than `floor` of its decoded MXFP4 values. Measured offline on stored Kimi-K3.1
+# releases (2026-12-08): lr <= 1e-5 changed exactly 0 (frozen by the grid), the smallest change
+# of an unfrozen release was 9.4e-4 (one step at lr 2.5e-5); the floor sits between them.
+FLIPS_FLOOR: tuple[float, int] = (1e-5, 3)
+FLIPS_FIELD = "fp4_value_changed_frac"  # rl_policy_released (yeto.rl.engine.release_flips.FP4_VALUE_FRAC)
+FLIPS_FLOOR_CAUSE = ("MXFP4 grid holds the released experts: fp32 master updates have not crossed a "
+                     "rounding boundary")
 
 _GUARD = XhwGuard()
 # (warn, act) of train_rollout_logprob_abs_diff per sampler hardware class.
@@ -125,30 +143,38 @@ def _mean(xs: Iterable[float | None]) -> float | None:
 
 @dataclass
 class Check:
+    """One breaker's value against its limits. ``direction`` applies to both: ``max`` judges
+    values above the limit (and above ``warn``), ``min`` values below them. ``limit`` None:
+    the check only warns, it never trips."""
+
     name: str
     value: float | None
-    limit: float
+    limit: float | None
     direction: str = "max"
     warn: float | None = None
     note: str = ""
 
+    def _beyond(self, line: float | None) -> bool:
+        if line is None or self.value is None:
+            return False
+        return self.value < line if self.direction == "min" else self.value > line
+
     @property
     def level(self) -> str:
-        v = self.value
-        if v is None:
-            return "ok"
-        if (v < self.limit) if self.direction == "min" else (v > self.limit):
+        if self._beyond(self.limit):
             return "trip"
-        if self.warn is not None and v > self.warn:
+        if self._beyond(self.warn):
             return "warn"
         return "ok"
 
     def line(self) -> str:
         tag = {"trip": "TRIP", "warn": "WARN", "ok": "ok  "}[self.level]
-        shown = "-" if self.value is None else f"{round(self.value, 4)}"
+        v = self.value
+        shown = "-" if v is None else f"{round(v, 4)}" if v == 0 or round(v, 4) else f"{v:.2g}"
         op = "<" if self.direction == "min" else ">"
-        warn = f", warn > {self.warn}" if self.warn is not None else ""
-        return f"{tag} {self.name:20s} {shown:>8} ({op} {self.limit}{warn}){'  ' + self.note if self.note else ''}"
+        limits = ([f"{op} {self.limit}"] if self.limit is not None else []) + (
+            [f"warn {op} {self.warn}"] if self.warn is not None else [])
+        return f"{tag} {self.name:20s} {shown:>8} ({', '.join(limits)}){'  ' + self.note if self.note else ''}"
 
     def to_json(self) -> dict[str, Any]:
         return {"name": self.name, "value": self.value, "limit": self.limit, "direction": self.direction,
@@ -227,11 +253,7 @@ def evaluate(trainer: Sequence[Mapping[str, Any]], sampler: Sequence[Mapping[str
     zero = sum(sum((d["agentic"].get("infra_retries") or {}).values()) for d in agentic)
     checks.append(Check("aborted", lost / trials if trials else None, *LIMITS["aborted"]))
     checks.append(Check("zero_call", zero / trials if trials else None, *LIMITS["zero_call"]))
-    flip = None
-    if flips:
-        last = list(flips.values())[-1]
-        flip = float(last["changed"]) / float(last["total"])
-    checks.append(Check("flips", flip, *LIMITS["flips"]))
+    checks.extend(flip_checks(trainer, flips))
 
     skips = [d for d in trainer if d.get("event") == "rl_nan_skip"]
     consecutive = int(skips[-1].get("nan_consecutive") or 0) if skips else 0
@@ -259,6 +281,69 @@ def evaluate(trainer: Sequence[Mapping[str, Any]], sampler: Sequence[Mapping[str
             "trained_steps": len(trained), "sampler_rounds": len(rounds), "_checks": checks}
 
 
+def release_flips(trainer: Sequence[Mapping[str, Any]]) -> list[tuple[str, float | None]]:
+    """``(v<seq>, fp4_value_changed_frac)`` of every ``rl_policy_released`` that carries the
+    field, by release seq (a seq written twice: its last record); a release of a model
+    without MXFP4 weights carries no field and is not listed."""
+    by_seq: dict[int, float | None] = {}
+    for d in trainer:
+        if d.get("event") != "rl_policy_released" or FLIPS_FIELD not in d or not isinstance(d.get("seq"), int):
+            continue
+        value = d[FLIPS_FIELD]
+        by_seq[d["seq"]] = float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+    return [(f"v{seq}", by_seq[seq]) for seq in sorted(by_seq)]
+
+
+def _flips_json(flips: Mapping[str, Mapping[str, Any]]) -> list[tuple[str, float | None]]:
+    """``(release, changed / total)`` of ``--flips`` in its order (a release of total 0: None)."""
+    return [(str(name), float(row["changed"]) / float(row["total"]) if float(row["total"]) else None)
+            for name, row in flips.items()]
+
+
+def trained_lr(trainer: Sequence[Mapping[str, Any]]) -> float | None:
+    """The learning rate of the trainer's last trained round: its last optimizer step's
+    applied LR (``applied_lrs``), else the logged ``lr-pg_0``; None when no round tells."""
+    for d in reversed(trainer):
+        if d.get("event") != "rl_round_trained":
+            continue
+        lrs = [x for x in (d.get("applied_lrs") or []) if isinstance(x, (int, float)) and not isinstance(x, bool)]
+        if lrs:
+            return float(lrs[-1])
+        logged = step_value(d.get("train_metrics") or {}, "lr-pg_0")
+        if logged is not None:
+            return logged
+    return None
+
+
+def flip_checks(trainer: Sequence[Mapping[str, Any]],
+                flips: Mapping[str, Mapping[str, Any]] | None = None) -> list[Check]:
+    """``flips`` (trips above its limit on the last judged release) and ``flips_floor`` (warns
+    when each of the last :data:`FLIPS_FLOOR` judged releases is below the floor; its value is
+    the largest of them). A release with None is skipped: it neither counts nor breaks the run."""
+    rows = _flips_json(flips) if flips else release_flips(trainer)
+    judged = [(name, value) for name, value in rows if value is not None]
+    last = judged[-1] if judged else None
+    upper = Check("flips", None if last is None else last[1], *LIMITS["flips"],
+                  note="" if flips or last is None else f"{last[0]} {FLIPS_FIELD}")
+    floor, releases = FLIPS_FLOOR
+    tail = judged[-releases:] if len(judged) >= releases else []
+    lower = Check("flips_floor", max(v for _, v in tail) if tail else None, None, "min", floor)
+    if lower.level == "warn":
+        streak = 0
+        for _, value in reversed(judged):
+            if value >= floor:
+                break
+            streak += 1
+        first = judged[-streak][0]
+        lr = trained_lr(trainer)
+        lower.note = (f"{FLIPS_FLOOR_CAUSE} (lr={'unknown' if lr is None else f'{lr:g}'}); "
+                      f"{first}-{last[0]}: {streak} releases in a row below {floor:g}, "
+                      f"the last {', '.join(f'{v:.2g}' for _, v in tail)}")
+    elif judged and not tail:
+        lower.note = f"{len(judged)} of {releases} judged releases"
+    return [upper, lower]
+
+
 def add_parser(sub: Any) -> argparse.ArgumentParser:
     """The ``yeto breaker`` command group (``check`` is this module; :mod:`yeto.breakers.cli`)."""
     from yeto.breakers.cli import add_parser as add_group  # noqa: PLC0415
@@ -272,7 +357,8 @@ def add_check_args(p: argparse.ArgumentParser) -> None:
                    help="trainer events: launcher log(s) with YETO_RL_EVENT lines, JSONL tapes or directories")
     p.add_argument("--sampler-tapes", nargs="*", default=[],
                    help="sampler event tapes: files, globs or directories (every *.jsonl under them)")
-    p.add_argument("--flips", help="JSON {release: {changed, total}} of weight flips per release")
+    p.add_argument("--flips", help="JSON {release: {changed, total}} of weight flips per release, in place of "
+                                   "the fp4_value_changed_frac of the trainer's rl_policy_released events")
     p.add_argument("--window", type=int, default=3, help="trailing trained steps (sampler: 3x rounds)")
     p.add_argument("--sampler-hardware", choices=HARDWARE, default="auto",
                    help="hardware class whose log-prob mismatch limits apply (auto: from the sampler tapes)")

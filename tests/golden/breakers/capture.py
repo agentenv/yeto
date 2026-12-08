@@ -412,6 +412,7 @@ def monitor_values() -> dict[str, Any]:
 
     out: dict[str, Any] = {f"monitor.health.{k}": v[0] for k, v in sorted(breaker.LIMITS.items())}
     out["monitor.health.nan_skip_min_rounds_n"] = breaker.NAN_SKIP_MIN_ROUNDS
+    out["monitor.health.flips_floor_min_ratio"], out["monitor.health.flips_floor_releases_n"] = breaker.FLIPS_FLOOR
     for hw, (warn, act) in sorted(breaker.LOGPROB_LIMITS.items()):
         out[f"monitor.health.logprob_{hw}_warn"] = warn
         out[f"monitor.health.logprob_{hw}_act"] = act

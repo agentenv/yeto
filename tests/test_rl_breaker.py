@@ -206,3 +206,116 @@ def test_ascend_auto_opt_in_reads_the_tapes_and_amd_still_wins_a_mixed_fleet(mon
     assert out["hardware"] == "amd" and not out["tripped"]
     # nvidia-only and amd-only fleets are judged exactly as without the switch
     assert breaker.evaluate([_trained(i, 0.06) for i in range(3)], [_round(NV_SOURCE)])["hardware"] == "nvidia"
+
+
+# --- MXFP4 flips of the releases: rl_policy_released fp4_value_changed_frac, the warn-only floor ----------
+def _released(seq, value, **extra):
+    """An rl_policy_released record of the K3.1 trainer (only the flip fields matter here)."""
+    return {"event": "rl_policy_released", "seq": seq, "policy_hash": f"h{seq}",
+            "fp4_value_changed_frac": value, "fp4_code_changed_frac": None if value is None else 10 * value,
+            **extra}
+
+
+def _lr_round(rid, lr):
+    return {"event": "rl_round_trained", "rollout_id": rid, "trained_groups": 8, "applied_lrs": [lr],
+            "train_metrics": {}}
+
+
+def test_check_warns_in_its_own_direction_and_a_warn_only_check_never_trips():
+    assert breaker.Check("x", 0.5, None, "min", 1e-5).level == "ok"
+    assert breaker.Check("x", 0.0, None, "min", 1e-5).level == "warn"
+    assert breaker.Check("x", None, None, "min", 1e-5).level == "ok"
+    assert breaker.Check("x", 0.95, 0.9, "min", 1.0).level == "warn"
+    assert breaker.Check("x", 0.8, 0.9, "min", 1.0).level == "trip"
+    # max direction as before: trip above the limit, warn above warn
+    assert [breaker.Check("x", v, 0.15, "max", 0.10).level for v in (0.05, 0.12, 0.2)] == ["ok", "warn", "trip"]
+    assert breaker.Check("x", 0.12, 0.15, "max", 0.10).line().endswith("(> 0.15, warn > 0.1)")
+    line = breaker.Check("flips_floor", 4e-6, None, "min", 1e-5).line()
+    assert line.startswith("WARN flips_floor") and "4e-06" in line and line.endswith("(warn < 1e-05)")
+
+
+def test_flips_reads_the_value_fraction_of_the_release_events():
+    # the code fraction (10x here) is not the measure: only fp4_value_changed_frac is judged
+    trainer = [_released(1, None), _released(2, 0.004), _released(3, 0.006)]
+    c = _checks(breaker.evaluate(trainer, []))
+    assert c["flips"]["value"] == 0.006 and c["flips"]["level"] == "ok" and c["flips"]["note"] == (
+        "v3 fp4_value_changed_frac")
+    out = breaker.evaluate([*trainer, _released(4, 0.02)], [])
+    assert out["tripped"] == ["flips"] and _checks(out)["flips"]["value"] == 0.02
+    # the release fields come from yeto.rl.engine.release_flips under this name
+    from yeto.rl.engine import release_flips
+
+    assert breaker.FLIPS_FIELD == release_flips.FP4_VALUE_FRAC
+    # a run without MXFP4 releases (no field) is not judged
+    plain = [{"event": "rl_policy_released", "seq": s} for s in (1, 2, 3)]
+    c = _checks(breaker.evaluate(plain, []))
+    assert c["flips"]["value"] is None and c["flips_floor"]["value"] is None and "note" not in c["flips_floor"]
+
+
+def test_flips_floor_warns_after_three_low_releases_in_a_row_and_the_run_goes_on(tmp_path, capsys):
+    trainer = [_lr_round(0, 1e-6), _released(1, None), _released(2, 0.0), _lr_round(6, 1e-6), _released(3, 0.0),
+               _released(4, 0.0)]
+    out = breaker.evaluate(trainer, [])
+    c = _checks(out)["flips_floor"]
+    assert c["level"] == "warn" and c["value"] == 0.0 and c["limit"] is None and c["direction"] == "min"
+    assert c["warn"] == breaker.FLIPS_FLOOR[0] == 1e-5 and breaker.FLIPS_FLOOR[1] == 3
+    assert c["note"] == ("MXFP4 grid holds the released experts: fp32 master updates have not crossed a rounding "
+                         "boundary (lr=1e-06); v2-v4: 3 releases in a row below 1e-05, the last 0, 0, 0")
+    assert not out["tripped"]  # a warning: nothing stops
+    log = _write(tmp_path / "launcher.log", trainer, prefix="YETO_RL_EVENT ")
+    assert cli.main(["breaker", "check", "--trainer-log", str(log), "--sampler-hardware", "amd"]) == 0
+    text = capsys.readouterr().out
+    assert "WARN flips_floor" in text and "(lr=1e-06)" in text and "v2-v4" in text
+    # two low releases are not yet a run of three
+    c = _checks(breaker.evaluate(trainer[:-1], []))["flips_floor"]
+    assert c["level"] == "ok" and c["value"] is None and c["note"] == "2 of 3 judged releases"
+
+
+def test_a_release_above_the_floor_resets_the_count():
+    values = [0.0, 0.0, 9.4e-4, 0.0, 0.0]
+    trainer = [_released(i + 1, v) for i, v in enumerate(values)]
+    c = _checks(breaker.evaluate(trainer, []))["flips_floor"]
+    assert c["level"] == "ok" and c["value"] == 9.4e-4
+    c = _checks(breaker.evaluate([*trainer, _released(6, 2e-6)], []))["flips_floor"]
+    assert c["level"] == "warn" and c["value"] == 2e-6 and "v4-v6: 3 releases in a row" in c["note"]
+    assert "(lr=unknown)" in c["note"]  # no trained round on the tapes
+    # a longer run reports its whole length; the value is the largest of the last three
+    c = _checks(breaker.evaluate([_released(i, 0.0) for i in range(1, 6)], []))["flips_floor"]
+    assert "v1-v5: 5 releases in a row" in c["note"] and c["value"] == 0.0
+
+
+def test_unmeasured_releases_neither_count_nor_break_the_run():
+    # v1 (first release) and v3 (a lost baseline) compared nothing: skipped, the run is v2, v4, v5
+    trainer = [_released(1, None), _released(2, 0.0), _released(3, None), _released(4, 0.0), _released(5, 0.0)]
+    c = _checks(breaker.evaluate(trainer, []))["flips_floor"]
+    assert c["level"] == "warn" and "v2-v5: 3 releases in a row" in c["note"]
+    assert _checks(breaker.evaluate(trainer, []))["flips"]["note"] == "v5 fp4_value_changed_frac"
+    # a None last release: flips judges the last measured one
+    c = _checks(breaker.evaluate([*trainer, _released(6, None)], []))
+    assert c["flips"]["value"] == 0.0 and c["flips"]["note"] == "v5 fp4_value_changed_frac"
+    assert c["flips_floor"]["level"] == "warn"
+    # a release written twice (a restarted upload) counts once, by seq
+    c = _checks(breaker.evaluate([_released(2, 0.0), _released(2, 0.0), _released(3, 0.0)], []))["flips_floor"]
+    assert c["value"] is None and c["note"] == "2 of 3 judged releases"
+
+
+def test_the_lr_comes_from_the_last_trained_round():
+    assert breaker.trained_lr([_lr_round(0, 3e-4), _lr_round(1, 1e-6)]) == 1e-6
+    logged = {"event": "rl_round_trained", "rollout_id": 2, "train_metrics": {"train/lr-pg_0": 2.5e-5}}
+    assert breaker.trained_lr([_lr_round(0, 1e-6), logged]) == 2.5e-5
+    assert breaker.trained_lr([_released(1, 0.0)]) is None
+
+
+def test_flips_json_keeps_its_path_and_replaces_the_events():
+    flips = {"r1": {"changed": 5, "total": 100}}
+    out = breaker.evaluate([], [], flips=flips)
+    c = _checks(out)["flips"]
+    assert (c["value"], c["limit"], c["level"], "note" in c) == (0.05, 0.01, "trip", False)
+    assert out["tripped"] == ["flips"]
+    # given, the JSON is the source: the release events are not read
+    events = [_released(i, 0.0) for i in range(1, 5)]
+    c = _checks(breaker.evaluate(events, [], flips=flips))
+    assert c["flips"]["value"] == 0.05 and c["flips_floor"]["level"] == "ok"
+    low = {f"r{i}": {"changed": 0, "total": 100} for i in range(1, 4)}
+    c = _checks(breaker.evaluate([], [], flips=low))["flips_floor"]
+    assert c["level"] == "warn" and "r1-r3: 3 releases in a row" in c["note"]
