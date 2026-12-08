@@ -116,7 +116,10 @@ the base (:func:`node_encoding`, :mod:`.release_nodes`), into a record of the sa
 form. A reader with a
 :class:`~.release_delta.DeltaMirror` rebuilds the release on its local disk
 (:meth:`PolicyReleaseStore.resolve`) and loads that copy. Pruning keeps every
-base a kept release needs.
+base a kept release needs. A restarted trainer continues the chain from
+``LATEST`` (:meth:`DeltaChain.adopt`, :func:`delta_base_blocker`) when the
+copies its nodes kept may hold it; each copy is checked against the digests of
+``LATEST``'s files first, and a file whose copy differs goes whole.
 """
 
 from __future__ import annotations
@@ -152,6 +155,7 @@ W4A8_RELEASE_DIR = release_dir_for(W4A8_INT4_CHANNEL)
 LATEST = "LATEST.json"
 RECORD = "RELEASE.json"
 _RELEASE_NAME = re.compile(r"r(\d+)-v\d+")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 FULL = "full"
 LORA = "lora"
 MERGED_SUFFIX = ".merged"  # a LoRA release merged into the engine's base (sampler_checks._merged_lora writes it)
@@ -490,10 +494,15 @@ class DeltaBase:
     """The previous release of this trainer and its full weight files on local
     disk: the base of the next delta release (``release_delta`` module doc). A
     release uploaded by node encodes on each node against its own copy of the
-    release (``release_nodes``); ``directory`` is then the head node's copy."""
+    release (``release_nodes``); ``directory`` is then the head node's copy.
+    ``digests``: {file: sha256} each file in ``directory`` must have to be a
+    delta's base (a copy an earlier process left, :meth:`DeltaChain.adopt`); a
+    file whose copy differs goes whole. None: not checked (the files this
+    process staged itself)."""
 
     release: PolicyRelease
     directory: Path
+    digests: Mapping[str, str] | None = None
 
 
 def delta_field(base: PolicyRelease, entries: Mapping[str, FileEntry], ratio: float) -> dict[str, Any]:
@@ -509,6 +518,30 @@ def release_file_digests(release: PolicyRelease) -> dict[str, str] | None:
     if release.delta is not None:
         return {name: str(entry["sha256"]) for name, entry in release.delta["files"].items()}
     return None if not release.file_sha256 else dict(release.file_sha256)
+
+
+# why a restarted trainer's delta chain does not continue from the store's LATEST
+NO_RELEASE = "no_release"  # the store holds no release
+NOT_TRAINED_FULL = "not_a_trained_full_release"  # a LoRA adapter, or derived from another release
+NO_FILE_DIGESTS = "no_file_digests"  # no sha256 of each file (an earlier yeto, or no delta chain)
+
+
+def delta_base_blocker(release: PolicyRelease | None) -> str | None:
+    """Why a restarted trainer cannot continue its delta chain from ``release`` (the
+    store's ``LATEST``; :meth:`DeltaChain.adopt`): :data:`NO_RELEASE`,
+    :data:`NOT_TRAINED_FULL`, or :data:`NO_FILE_DIGESTS` (a copy of it on a node
+    could not be checked against the release). None: it can."""
+    if release is None:
+        return NO_RELEASE
+    if release.weights != FULL or release.derived_from is not None:
+        return NOT_TRAINED_FULL
+    try:
+        digests = release_file_digests(release)
+    except (KeyError, TypeError, AttributeError):  # a malformed record names no usable digests
+        digests = None
+    if not digests or not all(isinstance(v, str) and _SHA256.fullmatch(v) for v in digests.values()):
+        return NO_FILE_DIGESTS
+    return None
 
 
 def node_encoding(base: DeltaBase | None, *, fmt: int | None = None) -> dict[str, Any]:
@@ -563,22 +596,32 @@ class DeltaChain:
         return self._base
 
     def adopt(self, release: PolicyRelease, directory: str | os.PathLike[str], *,
-              since_full: int = 0) -> None:
+              since_full: int = 0, digests: Mapping[str, str] | None = None) -> None:
         """Start the chain from a release that is already in the store and whose
         files are readable at ``directory``: the trainer's first
         release of the process is then a delta against it instead of a full
-        upload. The usual case is the base policy (version 0) that both sides
+        upload. The usual cases are the base policy (version 0) that both sides
         hold -- the sampler's own copy of the base checkpoint -- so the first
-        cross-cloud update sends only the words the first optimizer step moved.
-        ``advance`` deletes a base this chain staged itself, never an adopted
-        directory. ``since_full``: the deltas from the last full release up to
-        and including ``release`` (``PolicyReleaseStore.delta_depth``), so a
-        restarted trainer keeps the ``full_every`` bound of the chain it continues."""
+        cross-cloud update sends only the words the first optimizer step moved,
+        and a relaunched trainer's node baselines of the store's ``LATEST``
+        (``release_baseline``), so its first release is a delta as before the
+        relaunch. ``advance`` deletes a base this chain staged itself, never an
+        adopted directory. ``since_full``: the deltas from the last full release
+        up to and including ``release`` (``PolicyReleaseStore.delta_depth``), so a
+        restarted trainer keeps the ``full_every`` bound of the chain it continues.
+        ``digests``: the sha256 each file in ``directory`` must have
+        (:class:`DeltaBase`; a copy an earlier process left): a file whose copy
+        differs goes whole."""
         if self._base is not None:
             raise ValueError("the delta chain already has a base")
-        self._base = DeltaBase(release, Path(directory))
+        self._base = DeltaBase(release, Path(directory), None if digests is None else dict(digests))
         self._adopted = Path(directory)
         self._since_full = max(0, int(since_full))
+
+    @property
+    def since_full(self) -> int:
+        """The deltas since the last full release, up to and including the base."""
+        return self._since_full
 
     def advance(self, release: PolicyRelease | None, staged: Path) -> bool:
         """Record the upload of ``staged`` (``release``: what the store now holds;
@@ -1117,7 +1160,8 @@ class PolicyReleaseStore:
     def _stage_delta(self, staged: Path, base: DeltaBase) -> tuple[Path, dict[str, Any] | None]:
         """(directory to upload, the record's ``delta`` field): the delta of
         ``staged`` against ``base`` when its files are still there, a file whose
-        delta is above :data:`MAX_DELTA_RATIO` of it whole; ``staged`` (a full
+        delta is above :data:`MAX_DELTA_RATIO` of it whole (and, for an adopted
+        base, one whose copy is not the base release's file); ``staged`` (a full
         release) when no file took a delta."""
         if not Path(base.directory).is_dir():
             return staged, None
@@ -1125,7 +1169,7 @@ class PolicyReleaseStore:
         shutil.rmtree(out, ignore_errors=True)
         try:
             result = encode_directory(base.directory, staged, out, skip=lambda name: name == RECORD,
-                                      max_ratio=MAX_DELTA_RATIO)
+                                      max_ratio=MAX_DELTA_RATIO, base_sha256=base.digests)
         except BaseException:
             shutil.rmtree(out, ignore_errors=True)
             raise

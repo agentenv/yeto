@@ -31,8 +31,11 @@
   each node uploads the delta of its files against that baseline (a file without a
   good copy goes whole; ``--rl-release-no-node-delta``: one writer, as before), and
   ``rl_policy_released`` counts the files sent as deltas and whole
-  (``delta_files``, ``node_uploads``). The next release waits for that
-  upload, so releases stay in order and at most one is in flight; the driver
+  (``delta_files``, ``node_uploads``). A relaunched trainer continues its delta chain
+  from the store's ``LATEST`` over the baselines the earlier process left
+  (:func:`start_delta_chain`, ``rl_policy_release_delta_base``), so its first release
+  is a delta too and the every-N-th full release keeps its count. The next release
+  waits for that upload, so releases stay in order and at most one is in flight; the driver
   waits for the last one before the run ends (``drain_releases``). The release
   records the trainer's buffer read position after the weights are uploaded, so
   it includes the rounds the trainer finished taking meanwhile: a sampler at its
@@ -113,6 +116,8 @@ from yeto.rl.engine.policy_release import (
     PolicyReleaseStore,
     check_release_digest,
     copy_with_digest,
+    delta_base_blocker,
+    release_file_digests,
     ReleaseNotLoaded,
 )
 from yeto.rl.engine.merged_release import (
@@ -122,7 +127,7 @@ from yeto.rl.engine.merged_release import (
     resumed_releases,
 )
 from yeto.rl.engine.policy_versions import engine_weight_version
-from yeto.rl.engine.release_baseline import CURRENT, ReleaseBaselines
+from yeto.rl.engine.release_baseline import CURRENT, BaselineStamp, ReleaseBaselines, stamp_of
 from yeto.rl.engine.release_delta import DeltaMirror, default_mirror, delta_files
 from yeto.rl.engine.release_flips import FLIPS_EVENT
 from yeto.rl.engine.sample_roles import CONVERTIBLE, NO_NODE_DELTA_REASON, SAMPLER, TRAINER
@@ -1268,14 +1273,18 @@ def wire_policy_releases(driver: Any, *, miles_args: Any, actor_model: Any, runn
     if staged and nodes > 1:
         driver.emit("rl_policy_release_writers", nodes=nodes, by_node=by_node, reason=blocker)
 
-    staging = baselines = None
+    staging = baselines = chain = None
     if staged:
         staging = Path(env.get(STAGING_ENV) or Path(tempfile.gettempdir()) / "yeto-release-staging")
         # each writing node's files of the last published release (release_baseline): kept
         # with a delta chain, or to count an MXFP4 release's flips unless the run turned it off
         baselines = ReleaseBaselines(staging, delta=bool(delta_every),
                                      measure=bool(getattr(config, "release_flip_baseline", True)))
-        start_baselines(baselines, publisher_releases)  # an earlier process's pending copies go
+        # an earlier process's pending copies go; its baselines of LATEST stay
+        latest, kept = start_baselines(baselines, publisher_releases)
+        if delta_every:  # a relaunch continues the chain from those baselines
+            chain = start_delta_chain(delta_every, publisher_releases, baselines, latest, kept,
+                                      by_node=by_node, emit=driver.emit)
     # local disk: every rank writes a share of the files (one node), each node's first
     # rank a share on its own disk (several nodes, release_nodes), else rank 0 all of them
     write_full = full_checkpoint_writer(actor_model, runner, all_ranks=all_ranks_write,
@@ -1318,7 +1327,7 @@ def wire_policy_releases(driver: Any, *, miles_args: Any, actor_model: Any, runn
                                    skip_base=not lora and lane is None,
                                    read_position_from_thread=lambda: from_thread(executor_read_cursor),
                                    read_shards_from_thread=lambda: from_thread(executor_read_shards),
-                                   delta=DeltaChain(delta_every) if staged and delta_every else None,
+                                   delta=chain,
                                    manifest=getattr(miles_args, "yeto_rl_release_manifest", None),
                                    release_every=int(getattr(config, "release_every", 1) or 1),
                                    skip_busy=bool(staged and getattr(config, "release_skip_busy", False)),
@@ -1335,16 +1344,57 @@ def wire_policy_releases(driver: Any, *, miles_args: Any, actor_model: Any, runn
     return publisher
 
 
-def start_baselines(baselines: ReleaseBaselines, releases: PolicyReleaseStore) -> None:
+def start_baselines(baselines: ReleaseBaselines, releases: PolicyReleaseStore
+                    ) -> tuple[PolicyRelease | None, BaselineStamp | None]:
     """Process start of the node baselines (``ReleaseBaselines.start``) against the
-    store's ``LATEST``; a store that cannot be read keeps no baseline."""
+    store's ``LATEST``; a store that cannot be read keeps no baseline. Returns
+    ``(LATEST, the baseline kept on this node)`` (``(None, None)`` when the store
+    cannot be read)."""
     try:
         latest = releases.latest()
     except Exception as error:  # noqa: BLE001 - no baseline is a full comparison later, never a failure
         print(f"[sampler-island] LATEST not read for the node baselines: {type(error).__name__}: {error}",
               flush=True)
         latest = None
-    baselines.start(latest)
+    return latest, baselines.start(latest)
+
+
+NO_BASELINE_OF_LATEST = "no_baseline_of_latest"  # one writer: this node keeps no copy of LATEST
+DELTA_BASE_EVENT = "rl_policy_release_delta_base"
+
+
+def start_delta_chain(full_every: int, releases: PolicyReleaseStore, baselines: ReleaseBaselines,
+                      latest: PolicyRelease | None, kept: BaselineStamp | None, *, by_node: bool,
+                      emit: Callable[..., None]) -> DeltaChain:
+    """The delta chain of a staged trainer (``--rl-release-delta-full-every``), continued
+    from the store's ``LATEST`` (:func:`start_baselines`) on a relaunch, so the first
+    release is a delta against the node baselines the earlier process left
+    (``release_baseline``) and the every-``full_every``-th full release keeps its count
+    (``PolicyReleaseStore.delta_depth``). One writer: only when this node kept its copy
+    of ``LATEST`` (``kept``), whose files are checked against ``LATEST``'s digests as they
+    are encoded. By node: each node checks its own copy (``release_nodes.encode_share``:
+    the stamp, then each file's sha256) and sends a file whole without a good one, so a
+    node that kept none sends everything whole. Not continued (the first release is
+    full): no ``LATEST``, a record without each file's sha256 (an earlier yeto), or no
+    copy here (one writer). Emits :data:`DELTA_BASE_EVENT` either way (``kept_here``:
+    this node kept its copy of ``LATEST``; ``next_full``: the chain is at its bound, the
+    first release is full all the same)."""
+    chain = DeltaChain(full_every)
+    reason = delta_base_blocker(latest)
+    if reason is None and not by_node and kept != stamp_of(latest):
+        reason = NO_BASELINE_OF_LATEST
+    fields: dict[str, Any] = {"full_every": chain.full_every, "by_node": bool(by_node),
+                              "kept_here": kept is not None}
+    if latest is not None:
+        fields.update(base_seq=int(latest.seq), base_version=int(latest.version), base_path=str(latest.path))
+    if reason is not None:
+        emit(DELTA_BASE_EVENT, adopted=False, reason=reason, **fields)
+        return chain
+    chain.adopt(latest, baselines.root / CURRENT, since_full=releases.delta_depth(latest, limit=chain.full_every),
+                digests=None if by_node else release_file_digests(latest))
+    emit(DELTA_BASE_EVENT, adopted=True, reason=None, since_full=chain.since_full,
+         next_full=chain.base() is None, **fields)
+    return chain
 
 
 def staged_export_by_all_ranks(miles_args: Any, env: Mapping[str, str], *, staged: bool,
