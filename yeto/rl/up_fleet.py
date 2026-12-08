@@ -28,6 +28,10 @@ island, from the :class:`~yeto.rl.fleet.FleetPlan` and the pool configs:
 * :func:`budget_lines`: the fleet's hourly estimate (pools, each island's
   trainer, the syncer) over the wall clock, against ``budget.usd``.
 
+:func:`release_load_warnings` reads the same release cost model but runs for every
+run, fleet or not (``yeto.rl.up.Run.log_release_load``): a run whose ``--total-steps``
+end before its first release could ever be served.
+
 Import-light: no torch, ray or miles; only local files are read.
 """
 
@@ -80,20 +84,53 @@ def island_shards(trainer_argv: Sequence[str]) -> dict[int, list[str]]:
     return out
 
 
+def argv_release_every(trainer_argv: Sequence[str]) -> int:
+    """``--rl-release-every`` of the trainer argv (1: unset, every local version)."""
+    value = _argv_value([str(a) for a in trainer_argv], "--rl-release-every")
+    return int(value) if value and value.isdigit() and int(value) > 0 else 1
+
+
+def argv_max_policy_age(trainer_argv: Sequence[str]) -> int | None:
+    """``--rl-max-policy-age`` of the trainer argv (None: unset, the launcher's default)."""
+    value = _argv_value([str(a) for a in trainer_argv], "--rl-max-policy-age")
+    return int(value) if value and value.isdigit() else None
+
+
+def argv_total_steps(trainer_argv: Sequence[str]) -> int | None:
+    """``--total-steps`` of the trainer argv (None: unset, or not a number: the guide's
+    example configs carry a ``<total-steps>`` placeholder the operator fills in)."""
+    value = _argv_value([str(a) for a in trainer_argv], "--total-steps")
+    return int(value) if value and value.isdigit() and int(value) > 0 else None
+
+
+def argv_float(trainer_argv: Sequence[str], flag: str) -> float | None:
+    """A ``--flag N`` of the trainer argv as a positive float (None: unset, or not a number)."""
+    value = _argv_value([str(a) for a in trainer_argv], flag)
+    try:
+        return float(value) if value is not None and float(value) > 0 else None
+    except ValueError:
+        return None
+
+
+def argv_recipe(trainer_argv: Sequence[str]) -> str:
+    """``--rl-model-recipe`` read from the argv alone (``generic``: unset).
+    :func:`trainer_recipe` runs the launcher's own parser, which an argv holding a
+    placeholder value does not survive; this one only needs the flag."""
+    return _argv_value([str(a) for a in trainer_argv], "--rl-model-recipe") or "generic"
+
+
 def island_release_every(island: Any, trainer_argv: Sequence[str]) -> int:
     """The island's release cadence: its own ``--rl-release-every`` override, else
     ``fleet.trainer_argv``'s, else 1 (every local version)."""
     if island.release_every is not None:
         return int(island.release_every)
-    value = _argv_value([str(a) for a in trainer_argv], "--rl-release-every")
-    return int(value) if value and value.isdigit() and int(value) > 0 else 1
+    return argv_release_every(trainer_argv)
 
 
 def island_max_policy_age(island: Any, trainer_argv: Sequence[str]) -> int | None:
     if island.max_policy_age is not None:
         return int(island.max_policy_age)
-    value = _argv_value([str(a) for a in trainer_argv], "--rl-max-policy-age")
-    return int(value) if value and value.isdigit() else None
+    return argv_max_policy_age(trainer_argv)
 
 
 def _where(plan: Any, pool: str) -> tuple[Any, str]:
@@ -367,6 +404,87 @@ def release_every_warnings(plan: Any, trainer_argv: Sequence[str],
                    f"releases faster than its pools take a release in: set islands[{island.index}].trainer.argv "
                    f"[\"--rl-release-every\", \"{suggest}\"]{age_note} (N = max(2, ceil({cost:.0f} s / "
                    f"{step:g} s)))")
+    return out
+
+
+def release_load_warnings(plan: Any, trainer_argv: Sequence[str],
+                          pools: Sequence[tuple[str, dict[str, Any] | None]],
+                          step_s: dict[int, float] | None = None) -> list[str]:
+    """A run that can end before its first policy release is ever served: the hot-load
+    path is configured but never exercised and every group carries policy version 0
+    (the initial weights). Warnings only, for any run (with a fleet: per island); a
+    short run is a deliberate trade-off, never a refusal.
+
+    A release reaches a sampler about ``publish + fetch + load + drain`` after the
+    trainer wrote it: the release is uploaded to the store and fetched back at
+    :data:`FETCH_BYTES_PER_S` (the same link class on both legs, each overridden by the
+    operator's measured ``--rl-release-upload-mbps`` / ``--rl-release-download-mbps``),
+    the engine loads it at :data:`LOAD_BYTES_PER_S`, and a draining engine first waits
+    out its drain cut (:func:`pool_drain_s`). The first release is published at local
+    version ``--rl-release-every``, so the ``--total-steps`` left after it are all the
+    training time there is for it to land:
+
+    * ``--total-steps`` at or below ``--rl-release-every``: no release is published
+      before the last step, so none is ever served (certain, no step time needed);
+    * with a step time (the island's ``step_s``, :func:`yeto.rl.fleet.island_step_s`,
+      else the trainer's own ``--rl-expected-step-s``): those steps are shorter than the
+      release takes to reach a sampler;
+    * without one: ``--total-steps`` is inside the policy-age window, where even the
+      pipeline's own allowance (``--rl-max-policy-age`` versions of lag) puts the first
+      release in service at the last step or past the end.
+
+    Only for a release that is a whole checkpoint (the generic recipe, full parameters
+    or partial experts: :func:`release_form_lines`) whose size is known here; the
+    ``kimi_k31`` recipe releases a small expert overlay against the engine's base and is
+    left alone."""
+    argv = [str(a) for a in trainer_argv]
+    total = argv_total_steps(argv)
+    if total is None or argv_recipe(argv) == KIMI_K31:
+        return []
+    size, size_why = release_bytes(argv)
+    if size is None:
+        return []  # no release size here (release_every_warnings reports that): nothing to time
+    specs = dict(pools)
+    told = argv_float(argv, "--rl-expected-step-s")  # the trainer's own step-time estimate
+    if plan is not None:
+        rows = [(f"{island_label(island)}: ", [p.name for p in island.pools],
+                 island_release_every(island, argv), island_max_policy_age(island, argv),
+                 (step_s or {}).get(island.index) or told) for island in plan.islands]
+    else:
+        rows = [("", [name for name, _ in pools], argv_release_every(argv), argv_max_policy_age(argv), told)]
+    push = (argv_float(argv, "--rl-release-upload-mbps") or 0) * 1e6 or FETCH_BYTES_PER_S
+    pull = (argv_float(argv, "--rl-release-download-mbps") or 0) * 1e6 or FETCH_BYTES_PER_S
+    out = []
+    for where, names, every, age, step in rows:
+        costs = [(name, engine, *pool_drain_s(engine, specs.get(name))) for name in names
+                 if (engine := _engine(specs.get(name))[0]) in SERVER_ENGINES]
+        if not costs:
+            continue
+        name, engine, drain, drain_why = max(costs, key=lambda c: c[2] if c[2] is not None else 0.0)
+        reach = size / push + size / pull + size / LOAD_BYTES_PER_S + (drain or 0.0)
+        left = total - every
+        if left <= 0:
+            why = (f"--total-steps {total} does not reach the first release (--rl-release-every {every}): nothing "
+                   "is released at all" if total < every else
+                   f"it is published by the last of --total-steps {total} steps, with no step left to serve it")
+        elif step:
+            if left * step >= reach:
+                continue
+            why = f"the {left} step(s) left after it last about {_dur(left * step)} at a step of {_dur(step)}"
+        elif age and total <= every + age + 1:
+            why = (f"the trainer takes groups up to --rl-max-policy-age {age} versions old, so the first release "
+                   f"is in service by step {every + age} of --total-steps {total} at best, leaving at most "
+                   f"{max(0, total - every - age)} step(s) to train on it")
+        else:
+            continue
+        out.append(f"WARNING: {where}the run can end before its first release is loaded: a release reaches pool "
+                   f"{name} ({engine}) about {_dur(reach)} after the trainer publishes it (publish "
+                   f"{_dur(size / push)} + fetch {_dur(size / pull)} + load {_dur(size / LOAD_BYTES_PER_S)} of a "
+                   f"{size / 1e9:.0f} GB release ({size_why}) + {drain_why}), and {why}. Every group would carry "
+                   "policy version 0 (the initial weights): raise --total-steps, lower --rl-release-every, or keep "
+                   "the short run as a rehearsal of everything but the hot load (--rl-expected-step-s, "
+                   "--rl-release-upload-mbps and --rl-release-download-mbps put your measured numbers in this "
+                   "estimate)")
     return out
 
 

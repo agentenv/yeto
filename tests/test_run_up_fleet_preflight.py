@@ -10,7 +10,7 @@ import types
 
 import pytest
 
-from tests.test_run_up_fleet import TRAINER_ARGV, _cfg, _main_args, _write, files, no_subprocess  # noqa: F401
+from tests.test_run_up_fleet import ROOT, TRAINER_ARGV, _cfg, _main_args, _write, files, no_subprocess  # noqa: F401
 from yeto.rl import fleet, up, up_fleet
 
 
@@ -279,6 +279,118 @@ def test_a_generic_partial_experts_fleet_refuses_a_pool_bound_to_a_selection(fil
     assert "carry no expert selection" in refused and "remove expert_selection_sha256 from the sampler spec" in refused
     assert refused.endswith("(island 0 (east), pool i0-sglang)")
     assert not any(a for a in no_subprocess if "--dry-run" in a)
+
+
+# -- the first hot load against --total-steps (spec: a run shorter than its release path) --
+# The e2e run of 2026-12-07 trained Qwen3-30B-A3B with generic partial experts (a whole
+# 61 GB checkpoint per release, no delta) for --total-steps 3 at --rl-release-every 1: it
+# finished in 2 minutes, every group carried policy version 0 and no hot load ever
+# completed. That is a trade-off, not a bug, but nothing said so before the run.
+
+SHORT = ["--rl-max-policy-age", "2", "--rl-release-every", "1", "--total-steps", "3"]
+VLLM = {"engine": {"adapter": "vllm-server"}, "reload_max_defer_s": 900, "agentic": {"drain_timeout_s": 300}}
+
+
+def test_a_run_that_ends_before_its_first_release_lands_is_a_warning(files):
+    (line,) = up_fleet.release_load_warnings(None, _argv(files) + SHORT, [("h100", VLLM)])
+    assert line.startswith(
+        "WARNING: the run can end before its first release is loaded: a release reaches pool h100 (vllm) about "
+        "8.0 min after the trainer publishes it (publish 82 s + fetch 82 s + load 16 s of a 16 GB release "
+        f"(8.2B parameters of {files / 'model'} x 2 B) + drain up to 5.0 min (min of drain_timeout_s, "
+        "reload_max_defer_s)), and the trainer takes groups up to --rl-max-policy-age 2 versions old, so the "
+        "first release is in service by step 3 of --total-steps 3 at best, leaving at most 0 step(s) to train "
+        "on it.")
+    assert "raise --total-steps, lower --rl-release-every" in line
+    assert "--rl-expected-step-s" in line  # how to put a measured number in the estimate
+
+
+def test_a_run_long_enough_for_its_release_path_says_nothing(files):
+    argv = _argv(files) + SHORT
+    for total in ("5", "50"):  # past release_every 1 + max_policy_age 2 + 1
+        argv[argv.index("--total-steps") + 1] = total
+        assert up_fleet.release_load_warnings(None, argv, [("h100", VLLM)]) == []
+    # a sync trainer (no --rl-max-policy-age) waits for its release instead of ending early
+    assert up_fleet.release_load_warnings(None, _argv(files) + ["--rl-release-every", "1", "--total-steps", "3"],
+                                          [("h100", VLLM)]) == []
+
+
+def test_without_a_step_count_or_a_release_size_nothing_is_estimated(files):
+    assert up_fleet.release_load_warnings(None, _argv(files), [("h100", VLLM)]) == []
+    # the guide's configs carry a placeholder, filled in by the operator
+    placeholder = _argv(files) + SHORT[:-1] + ["<total-steps>"]
+    assert up_fleet.argv_total_steps(placeholder) is None
+    assert up_fleet.release_load_warnings(None, placeholder, [("h100", VLLM)]) == []
+    no_model = [a if a != str(files / "model") else str(files / "absent") for a in _argv(files)] + SHORT
+    assert up_fleet.release_load_warnings(None, no_model, [("h100", VLLM)]) == []
+    # an engine that loads no store release has no release path to be shorter than
+    assert up_fleet.release_load_warnings(None, _argv(files) + SHORT, [("h100", {"engine": {"adapter": "fake"}})]) == []
+
+
+def test_the_kimi_k31_overlay_release_is_left_alone(files):
+    """The customer path: a kimi_k31 release is an expert overlay, not a whole checkpoint."""
+    k31 = _argv(files) + SHORT + ["--rl-model-recipe", "kimi_k31"]
+    assert up_fleet.argv_recipe(k31) == "kimi_k31"
+    assert up_fleet.release_load_warnings(None, k31, [("h100", VLLM)]) == []
+    customer = json.loads((ROOT / "examples" / "k31" / "run.agentic-262k.json").read_text())["trainer"]["argv"]
+    filled = [str(a).replace("<total-steps>", "3") for a in customer]
+    assert up_fleet.argv_total_steps(filled) == 3 and up_fleet.argv_recipe(filled) == "kimi_k31"
+    assert up_fleet.release_load_warnings(None, filled, [("i0-vllm", VLLM)]) == []
+
+
+def test_a_run_that_releases_nothing_or_only_at_its_last_step_is_named(files):
+    argv = _argv(files) + ["--rl-release-every", "6", "--total-steps", "3"]
+    (line,) = up_fleet.release_load_warnings(None, argv, [("h100", VLLM)])
+    assert ("--total-steps 3 does not reach the first release (--rl-release-every 6): nothing is released at all"
+            in line)
+    argv[argv.index("--total-steps") + 1] = "6"
+    (line,) = up_fleet.release_load_warnings(None, argv, [("h100", VLLM)])
+    assert "it is published by the last of --total-steps 6 steps, with no step left to serve it" in line
+
+
+def test_a_known_step_time_decides_instead_of_the_age_window(files):
+    """A step time (the island's step_s, else --rl-expected-step-s) is the measured answer."""
+    argv = _argv(files) + SHORT
+    plan = fleet.plan_of(up.load_config(_write(files, _local_model(files, _cfg(files)))))
+    # island 0 releases every 2 versions, so one of its --total-steps 3 is left after the
+    # first release: at 10 min a step that step outlasts the 8.0 min release path, at 1 min it does not
+    assert up_fleet.release_load_warnings(plan, argv, [("i0-vllm", VLLM)], step_s={0: 600}) == []
+    (line,) = up_fleet.release_load_warnings(plan, argv, [("i0-vllm", VLLM)], step_s={0: 60})
+    assert line.startswith("WARNING: island 0 (east): the run can end before its first release is loaded")
+    assert "and the 1 step(s) left after it last about 60 s at a step of 60 s." in line
+    told = argv + ["--rl-expected-step-s", "60"]
+    assert "at a step of 60 s." in up_fleet.release_load_warnings(None, told, [("h100", VLLM)])[0]
+    assert up_fleet.release_load_warnings(None, argv + ["--rl-expected-step-s", "600"], [("h100", VLLM)]) == []
+
+
+def test_the_measured_release_rates_go_into_the_estimate(files):
+    argv = _argv(files) + SHORT + ["--rl-release-upload-mbps", "470", "--rl-release-download-mbps", "1430"]
+    (line,) = up_fleet.release_load_warnings(None, argv, [("h100", VLLM)])
+    assert "about 6.0 min after the trainer publishes it (publish 35 s + fetch 11 s + load 16 s" in line
+
+
+def test_the_run_preflight_warns_without_refusing_the_run(files, no_subprocess, capsys):
+    cfg = _local_model(files, _cfg(files))
+    cfg["fleet"]["trainer_argv"] += SHORT
+    assert up.main(_main_args(_write(files, cfg))) == 0  # a warning, never a refusal
+    warned = [line for line in _lines(capsys) if "before its first release is loaded" in line]
+    assert len(warned) == 2 and warned[0].startswith("preflight: WARNING: island 0 (east):")
+    assert warned[1].startswith("preflight: WARNING: island 1 (west):")
+
+
+def test_a_single_trainer_run_gets_the_same_warning(tmp_path, monkeypatch, capsys):
+    """The check is not a fleet check: the e2e run that hit it had one trainer and one pool."""
+    monkeypatch.setattr(up, "STATE_ROOT", tmp_path / "rl-up")
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text(json.dumps(MODEL_CONFIG))
+    (tmp_path / "spec.json").write_text(json.dumps(VLLM))
+    (tmp_path / "pool.json").write_text(json.dumps({"shard_base": "s", "spec": str(tmp_path / "spec.json")}))
+    run = up.Run({"run": "r1", "store": "s3://b/runs/r1", "pool": {"config": str(tmp_path / "pool.json")},
+                  "trainer": {"argv": ["--model", str(model), "--rl-buffer-shards", "s-0", *SHORT]}})
+    run.log_release_load()
+    (warned,) = [line for line in capsys.readouterr().out.splitlines() if "first release is loaded" in line]
+    assert "preflight: WARNING: the run can end before its first release is loaded: a release reaches pool " in warned
+    assert "--total-steps 3 at best" in warned
 
 
 # -- syncer and budget (spec: fleet-level syncer region and budget) ------------------------

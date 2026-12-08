@@ -864,7 +864,11 @@ def prompts_file_report(cfg: dict[str, Any], spec: dict[str, Any]) -> tuple[list
     """``(lines, problems, notes)`` of the pool's ``prompts_file`` for ``pool --dry-run``:
     the file must exist and be readable; without it, the spec's ``prompts.path`` must
     reach each node another way (a ``node_hooks`` copy), which a sandbox reached through
-    a provider API only (Daytona ``transport: sdk``) has no ssh alias for."""
+    a provider API only (Daytona ``transport: sdk``) has no ssh alias for.
+
+    A path the provider mounts into every sampler needs neither
+    (:func:`mounted_prompts_volume`): it is reported as the mount it is, never as a
+    start that would fail."""
     prompts = spec.get("prompts") if isinstance(spec.get("prompts"), dict) else {}
     remote = prompts.get("path")
     if cfg.get("prompts_file"):
@@ -892,6 +896,15 @@ def prompts_file_report(cfg: dict[str, Any], spec: dict[str, Any]) -> tuple[list
         from yeto.launch.ssh_sampler_pool import prompts_report  # noqa: PLC0415
 
         return prompts_report(cfg, str(remote))
+    mounted = mounted_prompts_volume(cfg, str(remote))
+    if mounted is not None:  # mounted into every sampler: no prompts_file, no node copy, no failing start
+        volume, mount = mounted
+        lines = [f"prompts.path: {remote} on volume {volume}, which the provider mounts read-only at {mount} in "
+                 "every sampler: no prompts_file needed (nothing is copied to a node)"]
+        if isinstance(spec.get("agentic"), dict) and str(prompts.get("format", "text")) == "agentic":
+            return lines, [], []  # the provider's task_dir_report reads those rows off the volume
+        return lines, [], [f"prompts.path {remote}: that the file is on volume {volume} is not confirmed here "
+                           "(this pool's prompt rows are not read offline); check it with `modal volume ls`"]
     provider = cfg.get("provider") if isinstance(cfg.get("provider"), dict) else {}
     if provider.get("transport") == "sdk":
         return [], [f"the sampler spec reads prompts.path {remote}, and these sandboxes are reached through the "
@@ -901,6 +914,23 @@ def prompts_file_report(cfg: dict[str, Any], spec: dict[str, Any]) -> tuple[list
                         "node_hooks: each sampler start fails unless the file is already on the node; set "
                         "prompts_file (copied and checked by size and sha256 at every start)"]
     return [], [], []
+
+
+def mounted_prompts_volume(cfg: dict[str, Any], remote: str) -> tuple[str, str] | None:
+    """``(volume, mount)`` when ``remote`` is on a volume the pool's provider mounts into
+    every sampler, so no ``prompts_file`` upload and no node copy reaches it: a Modal
+    pool's read-only ``provider.model_volume`` at ``provider.model_mount``, where
+    :func:`yeto.launch.pool.modal_provider.agentic_problems` requires the spec's
+    ``prompts.path`` to be. None: the provider mounts no volume, or the path is outside
+    its mount (which that check refuses)."""
+    provider = cfg.get("provider") if isinstance(cfg.get("provider"), dict) else {}
+    volume, path = provider.get("model_volume"), str(remote or "").rstrip("/")
+    if not volume or not path:
+        return None
+    from ..pool.modal_provider import DEFAULT_MODEL_MOUNT  # noqa: PLC0415
+
+    mount = str(provider.get("model_mount") or DEFAULT_MODEL_MOUNT).rstrip("/")
+    return (str(volume), mount) if (path + "/").startswith(mount + "/") else None
 
 
 def _own_ssh_pool(cfg: dict[str, Any]) -> bool:
