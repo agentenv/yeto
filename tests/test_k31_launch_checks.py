@@ -291,6 +291,29 @@ def test_scratch_floor_follows_the_release_size():
     assert scratch["need_gib"] > 2000 and "one cut stage" in scratch["basis"] and "2 releases" in scratch["basis"]
 
 
+def test_scratch_counts_the_node_baseline_copy_unless_switched_off():
+    import re
+
+    host = k31_checks.host_estimate(_formal(modal_env=[]), num_trainable=128, moe_layers=92, num_nodes=6,
+                                    cards_per_node=8)
+    on = k31_checks.scratch_need(host, num_trainable=128, moe_layers=92)
+    off = k31_checks.scratch_need(host, num_trainable=128, moe_layers=92, node_copy=False)
+
+    def derived(scratch):
+        return float(re.search(r"= (\d+)\) GiB", scratch["basis"]).group(1))
+
+    # one node's share of a release (the release over 6 nodes, about 35 GiB with the slack) on top
+    assert on["node_copy_gib"] == pytest.approx(on["release_gib"] / 6, abs=0.1) and off["node_copy_gib"] == 0.0
+    assert derived(on) - derived(off) == pytest.approx(on["release_gib"] / 6 * 1.1, abs=1.0)
+    assert 30 < derived(on) - derived(off) < 40 and "node baseline" in on["basis"]
+    assert on["need_gib"] == off["need_gib"] == 2000.0  # still under the old fixed floor
+    assert k31_checks.node_baseline_copy(SimpleNamespace())
+    assert not k31_checks.node_baseline_copy(SimpleNamespace(rl_release_no_flip_baseline=True))
+    # a delta chain's base is that copy: the switch does not drop it
+    assert k31_checks.node_baseline_copy(SimpleNamespace(rl_release_no_flip_baseline=True,
+                                                         rl_release_delta_full_every=8))
+
+
 def test_the_selection_tool_lists_the_legal_trainable_counts(tmp_path, capsys):
     from yeto.rl.adapters.miles.models.partial_experts import selection as sel
 

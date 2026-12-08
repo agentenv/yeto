@@ -25,32 +25,40 @@ grows with the trained experts. Here the files are spread over the nodes:
   that fails, or a size that differs, raises :class:`NodeUploadError` naming the
   node and the file: no record, ``LATEST`` stays on the previous release.
 
-Each node's staging directory is removed once its upload ended (also after a
-failure: the next release is written into a new directory). A release with a delta
-chain (``--rl-release-delta-full-every``) stays with one writer: its encoder needs
-the whole release on the driver's disk.
+Each node's staging directory is its pending copy of the release
+(:mod:`.release_baseline`). It is removed once its upload ended, unless the head keeps
+the copies of this release: then the node marks it with the release it went to and
+the head has every node promote it to the node's baseline once the release is
+published, or discard it when it is not (:func:`.release_baseline.settle`). A writer
+checks its baseline against the release the head expects (``baseline``) and counts
+the MXFP4 flips of every file it writes against the baseline's copy of that file
+(:mod:`.release_flips`, on a thread beside the export); the flips go back in its
+report. A release with a delta chain (``--rl-release-delta-full-every``) stays with
+one writer: its encoder needs the whole release on the driver's disk.
 """
 
 from __future__ import annotations
 
 import json
 import os
-import re
 import shutil
 import socket
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import release_baseline
 from .hf_export import COMPLETE_MARKER
 from .object_store import object_size, upload_file
 from .policy_release import PolicyReleaseError
+from .release_flips import FlipTally, mxfp4_kind
 
 INDEX_FILE = "model.safetensors.index.json"
 HF_WEIGHT_SUFFIXES = (".safetensors", ".bin", ".pt", ".pth", ".gguf")
 # the staging directories ReleasingPublisher creates (tempfile.mkdtemp(prefix=f"v{version}-"))
-_STAGE_NAME = re.compile(r"v\d+-\w+")
+_STAGE_NAME = release_baseline.PENDING_NAME
 
 
 class NodeUploadError(PolicyReleaseError):
@@ -82,9 +90,9 @@ def is_hf_metadata_file(path: Path) -> bool:
 
 
 def _prepare(path: Path) -> None:
-    """A new, empty ``path``; earlier staging directories beside it are removed (a
-    node other than the driver's keeps no copy of a release once it uploaded it,
-    and none of an export that was stopped part way)."""
+    """A new, empty ``path``; earlier staging directories beside it are removed (the
+    pending copies of releases that are settled, or of an export that was stopped part
+    way). The node's baseline (``release_baseline.CURRENT``) stays."""
     if path.parent.is_dir():
         for old in path.parent.iterdir():
             if old != path and old.is_dir() and _STAGE_NAME.fullmatch(old.name):
@@ -102,21 +110,77 @@ def local_files(path: Path) -> dict[str, int]:
             if p.is_file() and p.name != COMPLETE_MARKER}
 
 
+class _BaselineCompare:
+    """A writer's MXFP4 flip counts (module doc): each file it saves is compared with
+    its baseline's copy of the same file on one thread beside the export, at most one
+    file waiting (the bucket's tensors stay in memory until then). Without a baseline
+    the tensors are only counted. Nothing here fails the export."""
+
+    def __init__(self, baseline: Path | None) -> None:
+        self.tally = FlipTally()
+        self.baseline = baseline
+        self._pool = None if baseline is None else ThreadPoolExecutor(1, thread_name_prefix="yeto-release-flips")
+        self._pending: Future | None = None
+
+    def add(self, file_name: str, tensors: Mapping[str, Any]) -> None:
+        found = {name: tensor for name, tensor in tensors.items() if mxfp4_kind(name, tensor.dtype) is not None}
+        if not found:
+            return
+        if self._pool is None:
+            self.tally.add_file(found)
+            return
+        self._wait()
+        self._pending = self._pool.submit(self._compare, file_name, found)
+
+    def _compare(self, file_name: str, found: Mapping[str, Any]) -> None:
+        from safetensors import safe_open
+
+        source, handle = self.baseline / file_name, None
+        try:
+            if source.is_file():
+                handle = safe_open(str(source), framework="np")
+        except Exception:  # noqa: BLE001 - an unreadable copy is not compared
+            self.tally.errors += 1
+        names = set() if handle is None else set(handle.keys())
+        self.tally.add_file(found, None if handle is None else
+                            (lambda name: handle.get_tensor(name) if name in names else None))
+
+    def _wait(self) -> None:
+        if self._pending is not None:
+            pending, self._pending = self._pending, None
+            try:
+                pending.result()
+            except Exception:  # noqa: BLE001 - the tally catches its own; never fail the export
+                self.tally.errors += 1
+
+    def close(self) -> dict[str, Any]:
+        """Wait for the last comparison; the tally's report."""
+        self._wait()
+        if self._pool is not None:
+            self._pool.shutdown(wait=True)
+        return self.tally.report()
+
+
 def write_hf_shards_by_node(path: str | os.PathLike[str], buckets: Iterable[Sequence[tuple[str, Any]]], *,
                             base_checkpoint: str | os.PathLike[str] | None = None,
                             host: str | None = None, group: Any = None,
                             save_file: Callable[[dict[str, Any], str], None] | None = None,
                             finish: Callable[[Path], None] | None = None,
-                            completion_marker: str | None = COMPLETE_MARKER) -> dict[str, Any]:
+                            completion_marker: str | None = COMPLETE_MARKER,
+                            baseline: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Write a release into ``path`` on every node (collective; module doc).
 
     ``buckets``: the exporter's HF weight buckets (``[(name, tensor), ...]`` each,
     the same on every rank). ``base_checkpoint``: rank 0 copies its metadata files;
     ``finish(path)`` then runs on rank 0, before any writer lists its files.
     ``host``: this rank's node (default: the host name). ``group``: the CPU (gloo)
-    process group of the collectives (default: the world). Returns this rank's
-    ``{"rank", "host", "writer", "files"}``: ``files`` is ``{name: size}`` of what
-    the writer holds on its node (``{}`` for any other rank). Raises on every rank
+    process group of the collectives (default: the world). ``baseline``: the stamp
+    (``{"seq", "path"}``) of the published release a writer's baseline under
+    ``path.parent`` must hold to be compared against (``release_baseline.check_current``;
+    None: a writer drops any baseline). Returns this rank's
+    ``{"rank", "host", "writer", "files", "flips"}``: ``files`` is ``{name: size}`` of
+    what the writer holds on its node (``{}`` for any other rank), ``flips`` its
+    ``release_flips.FlipTally`` report (None for any other rank). Raises on every rank
     when any rank failed; the writers then remove their directory."""
     import torch.distributed as dist
 
@@ -136,11 +200,16 @@ def write_hf_shards_by_node(path: str | os.PathLike[str], buckets: Iterable[Sequ
     writers = node_writers(hosts)
     writer = rank in writers
     error = None
+    found = None
     if writer:
         try:
             _prepare(path)
         except Exception as exc:  # noqa: BLE001 - every rank raises it below
             error = exc
+        try:
+            found = release_baseline.check_current(path.parent, baseline)
+        except Exception:  # noqa: BLE001 - no baseline: nothing compared
+            found = None
     failed = [(r, e) for r, e in enumerate(gather(None if error is None else repr(error))) if e]
     if failed:
         raise PolicyReleaseError("release staging failed: " + "; ".join(
@@ -149,21 +218,26 @@ def write_hf_shards_by_node(path: str | os.PathLike[str], buckets: Iterable[Sequ
     weight_map: dict[str, tuple[int, str]] = {}  # tensor -> (bucket, file)
     total_size = 0
     index = 0
-    for bucket in buckets:
-        index += 1
-        if rank != shard_owner(index, writers) or error is not None:
-            continue  # every rank still runs the bucket's gather (the iterator is collective)
-        name = shard_name(index)
-        tensors = {}
-        for tensor_name, tensor in bucket:
-            tensors[tensor_name] = tensor.detach().to("cpu").contiguous()
-            weight_map[tensor_name] = (index, name)
-            total_size += tensors[tensor_name].numel() * tensors[tensor_name].element_size()
-        try:
-            save_file(tensors, str(path / name))
-        except Exception as exc:  # noqa: BLE001 - the peers finish their gathers first
-            error = exc
-        del tensors
+    compare = _BaselineCompare(None if found is None else found[0]) if writer else None
+    try:
+        for bucket in buckets:
+            index += 1
+            if rank != shard_owner(index, writers) or error is not None:
+                continue  # every rank still runs the bucket's gather (the iterator is collective)
+            name = shard_name(index)
+            tensors = {}
+            for tensor_name, tensor in bucket:
+                tensors[tensor_name] = tensor.detach().to("cpu").contiguous()
+                weight_map[tensor_name] = (index, name)
+                total_size += tensors[tensor_name].numel() * tensors[tensor_name].element_size()
+            try:
+                save_file(tensors, str(path / name))
+                compare.add(name, tensors)
+            except Exception as exc:  # noqa: BLE001 - the peers finish their gathers first
+                error = exc
+            del tensors
+    finally:
+        flips = None if compare is None else compare.close()
 
     reports = gather({"error": None if error is None else repr(error), "weight_map": weight_map,
                       "total_size": total_size, "buckets": index})
@@ -185,7 +259,8 @@ def write_hf_shards_by_node(path: str | os.PathLike[str], buckets: Iterable[Sequ
         raise PolicyReleaseError("release export by node failed: " + "; ".join(finals or problems))
     if rank == 0 and completion_marker:
         (path / completion_marker).touch()
-    return {"rank": rank, "host": host, "writer": writer, "files": local_files(path) if writer else {}}
+    return {"rank": rank, "host": host, "writer": writer, "files": local_files(path) if writer else {},
+            "flips": flips}
 
 
 def _write_index(path: Path, reports: Sequence[Mapping[str, Any]],
@@ -245,7 +320,9 @@ def upload_node_share(staged: str | os.PathLike[str], files: Mapping[str, int], 
     """On the node: upload ``files`` of ``staged`` as ``<key_prefix>/<name>`` and
     report ``{"sizes": {name: bytes on this disk}, "errors": {name: error}}``.
     Uses the object store's many-file upload when it has one (``write_files``:
-    parallel processes on an ``s3://`` store). ``remove``: drop ``staged`` after."""
+    parallel processes on an ``s3://`` store). ``remove``: drop ``staged`` after; else
+    it stays the node's pending copy, marked with the release ``key_prefix`` names
+    (``release_baseline.mark_pending``), until the head settles it."""
     staged = Path(staged)
     sizes: dict[str, int] = {}
     errors: dict[str, str] = {}
@@ -276,9 +353,31 @@ def upload_node_share(staged: str | os.PathLike[str], files: Mapping[str, int], 
     finally:
         if remove:
             shutil.rmtree(staged, ignore_errors=True)
+        else:
+            release_baseline.mark_pending(staged, release_baseline.BaselineStamp.from_key(key_prefix))
     for name in errors:
         sizes.pop(name, None)
     return {"sizes": sizes, "errors": errors}
+
+
+def settle_node_shares(shares: Sequence[NodeShare], staged: str | os.PathLike[str],
+                       stamp: release_baseline.BaselineStamp | None, keep: bool,
+                       run_on_node: Callable[..., list[Any]],
+                       log: Callable[[str], None] | None = None) -> dict[str, str]:
+    """Have every node settle its pending copy of a release (``release_baseline.settle``;
+    ``run_on_node(shares, staged, stamp, keep)``: each share's result, or the exception
+    its node raised, in order). Returns ``{host: what it did}``; a node that failed is
+    logged (its baseline is then gone: the next release compares nothing there)."""
+    say = log or (lambda line: print(line, flush=True))
+    results = run_on_node(shares, str(staged), stamp, bool(keep))
+    out: dict[str, str] = {}
+    for share, result in zip(shares, results, strict=True):
+        if isinstance(result, BaseException):
+            out[share.host] = f"failed: {type(result).__name__}: {result}"
+            say(f"[yeto-release] node {share.host}: baseline of {Path(staged).name} not settled: {out[share.host]}")
+        else:
+            out[share.host] = str(result)
+    return out
 
 
 def publish_node_shares(shares: Sequence[NodeShare], key_prefix: str, objects: Any,

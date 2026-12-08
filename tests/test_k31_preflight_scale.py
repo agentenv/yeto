@@ -190,14 +190,17 @@ def test_the_node_scratch_check_takes_the_plan_floor_unless_the_inventory_sets_o
                            island_env=[], modal_env=[])
     (island,) = parse_gpu_spec("ssh:16x8xb300")
     floor = launch_scratch_floor(args, island)
-    assert floor is not None and floor[0] == 2780.3 and "one cut stage" in floor[1]
+    # each node also keeps its share of the last published release (770 / 16 GiB, release_baseline)
+    assert floor is not None and floor[0] == 2833.2 and "one cut stage" in floor[1] and "node baseline" in floor[1]
+    off = launch_scratch_floor(SimpleNamespace(**vars(args), rl_release_no_flip_baseline=True), island)
+    assert off[0] == 2780.3 and "node baseline" not in off[1]
     assert launch_scratch_floor(SimpleNamespace(rl_model_recipe=None), island) is None
     base = dict(name="b300-0", host="ops@b300-0", device_family="cuda", cpu_arch="x86_64", card="B300",
                 cards_per_node=8, hbm_gib=288.0, host_memory_gib=2048.0, fabric="ib", interface="bond0",
                 address="192.0.2.10", runtime="docker", scratch="/mnt/nvme/yeto")
     node = Node(**base)
     df = str(2500 * 1024 * 1024)  # 2500 GiB free, in KiB
-    with pytest.raises(ssh_node_storage.ScratchError, match="2500 GiB free, the launch plan asks for .*2780 GiB"):
+    with pytest.raises(ssh_node_storage.ScratchError, match="2500 GiB free, the launch plan asks for .*2833 GiB"):
         ssh_node_storage.check_preflight(node, 0, df, plan_floor=floor)
     assert ssh_node_storage.check_preflight(node, 0, df) == pytest.approx(2500)  # no plan, no floor: as before
     explicit = Node(**base, scratch_min_free_gib=2000)
