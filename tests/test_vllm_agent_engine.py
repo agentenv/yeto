@@ -301,7 +301,8 @@ def test_a_refused_secret_and_no_answer_are_reported():
 def _pool_of_two():
     a0, v0, g0 = _engine(port=31000, agent_url="http://127.0.0.1:32000")
     a1, v1, g1 = _engine(port=31001, agent_url="http://127.0.0.1:32001")
-    pool = EnginePool({"e0": a0, "e1": a1}, threaded=False, health_failures=1, wait_limit_s=0.0)
+    pool = EnginePool({"e0": a0, "e1": a1}, threaded=False, health_failures=1, wait_limit_s=0.0,
+                      probe_interval_s=None)
     return pool, (a0, v0, g0), (a1, v1, g1)
 
 
@@ -328,6 +329,32 @@ def test_a_failed_agent_start_or_load_marks_the_engine_down_without_raising():
     # brings e0 back (its agent answers again and attaches)
     assert pool.probe() == {"e0": "up", "e1": "down"}
     assert a0.served_version() == 0
+
+
+def test_the_pool_hands_the_release_to_the_agents_and_a_failed_load_only_takes_one_out():
+    pool, (a0, _, g0), (a1, _, g1) = _pool_of_two()
+    pool.start(None, 0)
+    g1.load_answer = (422, {"error_kind": "not_loaded", "message": "probe", "reason": "check_failed:logprob_probe"})
+    report = pool.load(_release(2), 2)
+    assert g0.calls[-1][2]["record"]["seq"] == 2 and "e0" in report.detail["engines"]
+    assert pool.engine_states()["e1"]["state"] == "down" and pool.served_version() == 2
+
+
+def test_a_probe_during_the_adapters_own_load_keeps_the_engine_in():
+    pool, (a0, _, g0), _ = _pool_of_two()
+    pool.start(None, 0)
+    states = []
+
+    def loading(method, url, body, timeout, headers):
+        if url.endswith("/agent/load"):
+            g0.state = {**g0.state, "checked": False, "served": None}  # the agent mid-load
+            states.append(pool.probe()["e0"])
+        return _Agent.__call__(g0, method, url, body, timeout, headers)
+
+    a0._agent_http = loading
+    pool.load(_release(1), 1)
+    assert states == ["up"] and pool.engine_states()["e0"]["state"] == "up"
+    assert a0.served_version() == 1
 
 
 # ------------------------------------------------------------------ the spec

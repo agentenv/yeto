@@ -12,9 +12,19 @@ It is :class:`~.vllm_remote.VllmRemoteEngine` split in two planes:
   (``options.agent_secret_file``) in its header: ``start`` (``POST /agent/attach``,
   again while the release downloads), ``load`` (``POST /agent/load``),
   ``served_version`` (the agent's ``served.version`` while it reports ``checked``;
-  read at most every ``agent_state_ttl_s``), ``check_health`` (vLLM ``/health`` and
-  the agent's state answer) and ``healthy`` (also ``checked``, except while this
-  adapter's own load runs).
+  read at most every ``agent_state_ttl_s``; while this adapter's own load runs, the
+  version it served before), ``check_health`` (vLLM ``/health`` and the agent's
+  state answer) and ``healthy`` (also ``checked``, except while this adapter's own
+  load runs).
+
+An :class:`~yeto.rl.engine.engine_pool.EnginePool` takes an engine whose
+``served_version()`` is None out at its next probe, so an agent that reports
+``checked`` false is out of the routing; the probe of an engine that is out uses
+``check_health`` (answers, not fatal), so it is attached again (the agent restarts
+an unchecked engine on the release) once it answers. The server-restart detection
+of ``vllm-remote`` (``AttachedServer.server_identity``) is left off: the agent
+restarts vLLM itself on the release it was ordered to serve and reports what it
+serves, which is what the pool reads.
 
 ``start`` / ``load`` take the release (a :class:`~yeto.rl.engine.policy_release.PolicyRelease`,
 its record, or a handle with a ``release`` attribute), not a directory: the engine
@@ -214,6 +224,8 @@ class AgentEngine(VllmRemoteEngine):
         unchecked or not answering."""
         if self._process is None:
             return None
+        if self._agent_loading:
+            return self._version  # the agent reports unchecked until its load passes; the gate is closed
         try:
             state = self.agent_state()
         except SamplerEngineError:
