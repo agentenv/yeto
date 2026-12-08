@@ -289,6 +289,21 @@ def test_routing_keywords_reach_the_engine_and_none_are_added():
     assert seen == [{"affinity": "session-7"}, {}]
 
 
+def test_the_switch_passes_the_token_engine_check_by_its_class_members():
+    # Python 3.12 checks a runtime protocol with inspect.getattr_static: __getattr__ is
+    # invisible to it, so every TokenSamplerEngine member must be on the class
+    import inspect
+    import typing
+
+    from yeto.rl.engine.sampler_engine import TokenSamplerEngine
+
+    switch = TurnSwitch(_engine(), wait_s=1.0)
+    members = sorted(typing._get_protocol_attrs(TokenSamplerEngine))
+    missing = [m for m in members if not hasattr(inspect.getattr_static(switch, m, None), "__get__")
+               and inspect.getattr_static(switch, m, None) is None]
+    assert missing == [] and isinstance(switch, TokenSamplerEngine)
+
+
 def test_reloads_in_place_reads_the_engine():
     assert reloads_in_place(FakeEngine()) and not reloads_in_place(FakeEngine(in_place=False))
 

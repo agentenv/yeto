@@ -127,10 +127,45 @@ class TurnSwitch:
         self.aborted_total = 0
         self.resent_total = 0
 
-    def __getattr__(self, name: str) -> Any:  # the wrapped engine's attributes (identity, max_model_len ...)
+    def __getattr__(self, name: str) -> Any:  # the wrapped engine's other attributes
         if name == "engine":  # not set yet (a copy, or before __init__ ran)
             raise AttributeError(name)
         return getattr(self.engine, name)
+
+    # The TokenSamplerEngine members, defined on the class: on Python 3.12 a runtime
+    # protocol check reads members with inspect.getattr_static, which does not see
+    # __getattr__ (the records proxy refuses an engine that fails the check).
+    @property
+    def identity(self) -> Any:
+        return self.engine.identity
+
+    @property
+    def max_model_len(self) -> int:
+        return self.engine.max_model_len
+
+    def start(self, release_dir: Any, version: int) -> Any:
+        return self.engine.start(release_dir, version)
+
+    def load(self, release_dir: Any, version: int) -> Any:
+        return self.engine.load(release_dir, version)
+
+    def served_version(self) -> int | None:
+        return self.engine.served_version()
+
+    def generate(self, prompts: Sequence[str], sampling: Any) -> list[list[Any]]:
+        return self.engine.generate(prompts, sampling)
+
+    def score(self, prompt: str, continuation: str) -> list[float]:
+        return self.engine.score(prompt, continuation)
+
+    def loaded_expert_matrices(self) -> int | None:
+        return self.engine.loaded_expert_matrices()
+
+    def weight_gib_per_card(self) -> float | None:
+        return self.engine.weight_gib_per_card()
+
+    def stop(self) -> None:
+        self.engine.stop()
 
     # ------------------------------------------------------------------ state
     @property
