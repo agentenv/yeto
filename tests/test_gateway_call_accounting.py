@@ -2,7 +2,8 @@
 
 * sidecar calls (``x-claude-code-request-class`` compaction / auxiliary /
   subagent, ``x-yeto-call-class: sidecar``) are sampled and answered but leave
-  the chains and the records untouched, counted per class with their tokens;
+  the chains and the records untouched, counted per class with their tokens
+  (Claude Code's ``x-claude-1p-request-class`` is not read);
 * the engine sampler's round event sums the gateway's chain breaks by reason,
   the sidecar calls, and the policy tokens a rebase turned into context.
 
@@ -74,6 +75,21 @@ def test_sidecar_class_reads_the_claude_code_and_yeto_headers_case_insensitively
         assert sidecar_class(headers) is None
     assert set(SIDECAR_CLASSES) == set(ROUND_SIDECAR_CLASSES)  # the round's copy of the names
     assert {r.value for r in ChainBreakReason} == set(TITO_CHAIN_BREAK_REASONS)
+
+
+# Claude Code (2.1.339) sends a second class header whose value is not the call's
+# class: ``main`` on a compaction call, ``blocking-subagent`` on a subagent call.
+# Only x-claude-code-request-class marks a sidecar call; reading the 1p header
+# would record compaction calls as policy turns.
+CC_COMPACTION_HEADERS = {"x-claude-code-request-class": "compaction", "x-claude-1p-request-class": "main"}
+CC_SUBAGENT_HEADERS = {"x-claude-code-request-class": "subagent", "x-claude-1p-request-class": "blocking-subagent"}
+
+
+def test_sidecar_class_reads_the_claude_code_header_not_the_1p_request_class():
+    assert sidecar_class(CC_COMPACTION_HEADERS) == "compaction"
+    assert sidecar_class(CC_SUBAGENT_HEADERS) == "subagent"
+    for headers in (CC_COMPACTION_HEADERS, CC_SUBAGENT_HEADERS):  # whichever header comes first
+        assert sidecar_class(dict(reversed(headers.items()))) == headers["x-claude-code-request-class"]
 
 
 # ----------------------------------------------------------------- gateway core
@@ -305,6 +321,56 @@ def test_messages_entry_sidecar_calls_stream_with_pings_and_leave_the_claude_cod
     reference.open("chat")
     chat_loop(reference, "chat")
     assert stream_of(sample_of(proxy, tid)) == stream_of(sample_of(reference, "chat"))
+
+
+def test_claude_codes_1p_request_class_header_leaves_its_sidecar_calls_out_of_the_records(qwen):
+    """A Claude Code loop over /v1/messages whose compaction and subagent calls carry
+    both class headers, as Claude Code sends them: both are sidecar calls, so the
+    chain and the records stay as they were and only the counters move."""
+    pytest.importorskip("aiohttp")
+    from test_gateway_anthropic_messages import SCRIPT as CC_SCRIPT
+    from test_gateway_anthropic_messages import messages_body, post, sample_of, serve, tool_results
+
+    summary, found = assistant("", content="Summary: listed the files."), assistant("", content="a.txt")
+    engine = engine_for(ScriptedModel(qwen, copy.deepcopy([CC_SCRIPT[0], summary, found, *CC_SCRIPT[1:]])))
+    proxy = RecordsProxy(engine, qwen, model="policy", signed_sampling=SIGNED, max_chains=1)
+    tid = proxy.open("cc-1p-header")
+
+    def state() -> tuple[Any, ...]:
+        (chain,) = proxy.gateway.registry(tid).chains
+        return copy.deepcopy((chain.messages, chain.hashes, chain.generated)), _strip_sidecar(proxy.records(tid))
+
+    def calls(name: str) -> int:
+        return proxy.records(tid)["gateway"].get("sidecar_calls", {}).get(name, 0)
+
+    async def go(client: Any) -> None:
+        history: list[dict[str, Any]] = [{"role": "user", "content": [{"type": "text", "text": "read a.txt"}]}]
+        for turn in range(len(CC_SCRIPT)):
+            if turn == 1:
+                before, compactions = state(), calls("compaction")
+                # the full history plus the summary request, with the signed max_tokens and the tools:
+                # read as a policy turn, it would continue the chain and be recorded
+                body = messages_body(history + [{"role": "user", "content": "Summarize the conversation."}])
+                reply = await post(client, proxy, tid, body, headers=CC_COMPACTION_HEADERS)
+                assert reply.status == 200, await reply.text()
+                assert (await reply.json())["content"] == [{"type": "text", "text": "Summary: listed the files."}]
+                assert state() == before and calls("compaction") == compactions + 1
+                body = messages_body([{"role": "user", "content": "Find the file to read."}])
+                reply = await post(client, proxy, tid, body, headers=CC_SUBAGENT_HEADERS)
+                assert reply.status == 200, await reply.text()
+                assert state() == before and calls("subagent") == 1
+            reply = await post(client, proxy, tid, messages_body(history))
+            assert reply.status == 200, await reply.text()
+            message = await reply.json()
+            history.append({"role": "assistant", "content": message["content"]})
+            results = tool_results(message, turn)
+            if results is not None:
+                history.append(results)
+
+    serve(proxy, go)
+    assert len(sample_of(proxy, tid)["turns"]) == len(CC_SCRIPT)  # one chain, the policy turns only
+    snap = proxy.records(tid)["gateway"]
+    assert snap["sidecar_calls"] == {"compaction": 1, "subagent": 1} and snap["tito_chain_breaks"] == {}
 
 
 # ----------------------------------------------------------------- join: rebase loss
