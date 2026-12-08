@@ -71,6 +71,17 @@ utilization over its life, drain wait during it); ``rl_agentic_drain`` per
 drain; the round event per call (the groups it settled) with the ``agentic``
 fields above plus ``in_flight``, ``in_flight_utilization`` and ``drain_wait_s``.
 
+A lost trial's container keeps the only evidence of why it was lost, and a Modal
+container's ``/tmp`` goes with the container. So the group event also carries
+``lost_details``: per lost trial its reason, exception type and redacted message,
+how many model calls it recorded (0 = nothing of the policy's reached the gateway,
+so it failed around the agent rather than in a model call), its trial directory
+and the redacted tail of that directory's logs. Bounded per trial, per group
+(``lost_details_omitted`` counts the rest) and per island by
+:mod:`yeto.rl.agentic.diagnostics`, and absent when nothing was lost. The tape
+uploader copies it into the run store with the rest of the tape, so a group that
+lost every trial -- and wrote no group data at all -- is still attributable.
+
 Buffer sample (``engine_sampler.sample_record`` keys, so the trainer readers
 are unchanged): ``tokens`` = prompt ids + response ids of the joined stream,
 ``response_length``, ``rollout_log_probs`` (0 at mask-0 positions),
@@ -162,6 +173,11 @@ CLOSE_WAIT_S = 2.0  # close(): the longest wait for the cancelled trials to end
 LOOP_CLOSE_WAIT_S = 2.0  # LoopThread.close(): the longest wait for the loop's other tasks to end
 RETRY_EVENT = "rl_agentic_trial_retry"
 LOST_EVENT = "rl_agentic_trial_lost"  # one token_alignment loss: error, call, token window, trial_dir
+# ``rl_agentic_group`` carries one bounded, redacted diagnostic per lost trial
+# (``lost_details``: exception, model calls, trial log tail) for at most this many of
+# them; the rest are counted in ``lost_details_omitted``
+# (:mod:`yeto.rl.agentic.diagnostics` owns the collection and every size bound).
+LOST_DETAILS_PER_GROUP = 3
 DEFAULT_INFRA_RETRIES = 2  # per trial slot (spec agentic.infra_retries)
 # A slot run again after an infrastructure failure waits backoff_s * 2**(attempt - 1) first,
 # at most INFRA_RETRY_BACKOFF_MAX_S, less the time the failed trial already ran: a gateway
@@ -791,6 +807,25 @@ class AgenticRound(EngineRound):
         self._pending_ready = False
         self._outcomes_mark: dict[str, int] = {}
         self._last_rollout: int | None = None
+        # diagnostic bytes this island may still put on its tape (diagnostics.DetailBudget,
+        # built on the first lost trial: the agentic package is imported lazily here)
+        self._lost_budget: Any = None
+
+    def _lost_detail(self, result: Any, *, reason: str, trial: int) -> dict[str, Any] | None:
+        """One lost trial's bounded, redacted evidence for the group event, or None
+        (:func:`yeto.rl.agentic.diagnostics.lost_trial_detail`).
+
+        Never raises: this runs while a group is being settled, and a group that would
+        have trained must not be lost to the collection of a diagnostic about another."""
+        try:
+            from yeto.rl.agentic.diagnostics import DetailBudget, lost_trial_detail  # noqa: PLC0415
+
+            if self._lost_budget is None:
+                self._lost_budget = DetailBudget()
+            return lost_trial_detail(result, reason=reason, trial=trial, budget=self._lost_budget)
+        except Exception as exc:  # noqa: BLE001 - diagnosis never costs a group
+            logger.warning("lost trial %s (%s): no diagnostic, %r", trial, reason, exc)
+            return None
 
     def holds_weights(self) -> bool:
         """True while a group's trials run: the follower loads nothing then (drain)."""
@@ -1336,6 +1371,8 @@ class AgenticRound(EngineRound):
         kept: list[tuple[Any, int, int, int | None]] = []  # (finished, behavior, newest, start version)
         alignment_reports = rebased = 0  # rl_agentic_trial_lost events / kept trials whose stream restarted
         aborted = definition = unreachable = 0  # trials ABORTED / on the task's definition / no gateway
+        lost_details: list[dict[str, Any]] = []  # what the lost trials' containers knew (bounded, redacted)
+        details_omitted = 0
         for j, finished in enumerate(group.results):
             drained = self._drained_segments.pop(group.sessions[j], None)  # metrics: segments when a drain cut it
             if isinstance(finished, _Lost):
@@ -1346,12 +1383,20 @@ class AgenticRound(EngineRound):
                 aborted += 1
                 definition += int(definition_error(finished))
                 unreachable += int(gateway_unreachable(finished))
-                lost[str(finished.trajectory.reason).split(":", 1)[0] or "aborted"] += 1
-                tally.compaction.lose(finished, str(finished.trajectory.reason).split(":", 1)[0] or "aborted")
+                name = str(finished.trajectory.reason).split(":", 1)[0] or "aborted"
+                lost[name] += 1
+                tally.compaction.lose(finished, name)
                 if getattr(finished, "loss", None) is not None:  # token_alignment: what broke, for the tape
                     alignment_reports += 1
                     self.emit(LOST_EVENT, rollout_id=group.rollout_id, prompt_id=group.item.prompt_id,
                               trial=j, reason=str(finished.trajectory.reason), **finished.loss)
+                # the container is about to go: carry its evidence out with the group event
+                if len(lost_details) < LOST_DETAILS_PER_GROUP:
+                    detail = self._lost_detail(finished, reason=name, trial=j)
+                    if detail is not None:
+                        lost_details.append(detail)
+                else:
+                    details_omitted += 1
                 continue
             streams = [p.tokens for p in getattr(finished, "parts", ())] or [finished.segments]
             rebased += int(any(getattr(seg, "rebased_turns", 0) > 0 for seg in streams))
@@ -1463,7 +1508,11 @@ class AgenticRound(EngineRound):
                   infra_retries=list(group.retries), retry_reasons=list(group.retry_reasons),
                   retried_trials=len(group.retry_reasons), lost_trials=sum(lost.values()),
                   **({"definition_error_trials": definition} if definition else {}),
-                  **({"gateway_unreachable_trials": unreachable} if unreachable else {}))
+                  **({"gateway_unreachable_trials": unreachable} if unreachable else {}),
+                  # absent when no trial was lost with a result: a healthy group's event is
+                  # byte-for-byte the event it was before
+                  **({"lost_details": lost_details} if lost_details else {}),
+                  **({"lost_details_omitted": details_omitted} if details_omitted else {}))
         # the trials' arrays (R3 up to a whole segment per compaction segment) are in the buffer
         # now or never will be: a group object kept alive elsewhere does not keep them
         group.results = [r if isinstance(r, _Lost) else None for r in group.results]

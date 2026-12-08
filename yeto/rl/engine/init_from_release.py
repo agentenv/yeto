@@ -135,6 +135,24 @@ def redact_detail(text: Any, environ: Mapping[str, str] | None = None, *, limit:
     return text if len(text) <= limit else text[:limit - 3] + "..."
 
 
+LOG_TAIL_MAX = 4000  # characters of a log tail an event carries
+
+
+def redact_log_tail(text: Any, environ: Mapping[str, str] | None = None, *,
+                    limit: int = LOG_TAIL_MAX) -> tuple[str, bool]:
+    """``(tail, truncated)``: the last ``limit`` characters of ``text`` without credentials.
+
+    :func:`redact_text` plus the URL cut of :func:`redact_detail` (scheme and host only:
+    a path or query can hold a token), but the lines are kept -- this is a log excerpt,
+    not a one-line reason. The *end* is what is kept (the failure is there); ``truncated``
+    says the front was dropped, and the returned text then starts with ``...``."""
+    text = redact_text(str(text or ""), environ)
+    text = _URL_TAIL.sub(lambda m: m.group(1) + m.group(2).rpartition("@")[2], text)
+    if len(text) <= limit:
+        return text, False
+    return "..." + text[-max(0, limit - 3):], True
+
+
 class InitFromReleaseError(ValueError):
     pass
 
