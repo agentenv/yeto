@@ -11,10 +11,10 @@ a reverse tunnel to a sampler node.
 This module holds the section's shape, every refusal that can be decided
 before the host runs, and the engine section of each engine the host drives
 (:func:`agent_engine_spec`). The host runtime is the engine sampler itself in its
-host mode (:mod:`.engine_sampler_entry`, :mod:`.host_loader`); a host whose engines
-an engine pool registers (``engines.pool``) is refused at start
-(:func:`refuse_session_host_start`) until the pool's engine role lands. A spec
-without ``session_host`` is untouched by every function here.
+host mode (:mod:`.engine_sampler_entry`, :mod:`.host_loader`); the engines of a
+host whose engines an engine pool registers (``engines.pool``) come and go through
+the engine registry (:mod:`.engine_registry`). A spec without ``session_host`` is
+untouched by every function here.
 
 Spec section (top level of the sampler spec)::
 
@@ -79,8 +79,6 @@ DEFAULT_HEALTH_FAILURES = 3
 DEFAULT_PREFETCH_QUORUM_S = 600.0
 RECLAIM_MARKER_ENV = "YETO_SPOT_RECLAIM_MARKER"  # yeto.rl.engine.sampler_resume.RECLAIM_MARKER_ENV
 AGENT_ADAPTER = "vllm-agent"  # the adapter of each engine the host drives (an engine node's agent)
-POOL_PENDING = ("session_host.engines.pool: engines registered by an engine pool land with the pool's engine "
-                "role, which this yeto does not have yet; list the engines in engines.static")
 
 SECTION_KEYS = frozenset({"host", "docker_host", "proxy_listen", "tokenizer", "engines"})
 ENGINES_KEYS = frozenset({"static", "pool", "agent_secret", "wait_limit_s", "health_failures",
@@ -380,14 +378,11 @@ def refuse_session_host_start(spec: Mapping[str, Any], environ: Mapping[str, str
                               exists: Callable[[str], bool] = os.path.exists) -> SessionHostSpec | None:
     """The sampler's start with ``session_host``: the runtime refusals
     (:func:`check_session_host_runtime`), then what this host runtime cannot run:
-    ``engines.pool`` (:data:`POOL_PENDING`) and an engine whose vLLM server is
-    reached over https (the adapter speaks http). Returns the section; None (and
-    nothing checked) without ``session_host``."""
+    an engine whose vLLM server is reached over https (the adapter speaks http).
+    Returns the section; None (and nothing checked) without ``session_host``."""
     parsed = check_session_host_runtime(spec, environ, exists=exists)
     if parsed is None:
         return None
-    if parsed.pool is not None:
-        raise SessionHostError(POOL_PENDING)
     for entry in parsed.static:
         if urlsplit(entry.vllm).scheme != "http":
             raise SessionHostError(f"session_host.engines.static {entry.id}: vllm {entry.vllm} must be http:// (the "

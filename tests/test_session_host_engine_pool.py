@@ -1,0 +1,231 @@
+"""A session host whose engines an engine pool registers (``session_host.engines.pool``):
+the host builds its pool from the engine records in the member store
+(:class:`~yeto.rl.engine.engine_registry.EngineRegistry`), adds an engine that
+registers later and takes out one whose record left, over real HTTP (two engine
+agents over fake node engines, two fake vLLM servers, the ``vllm-agent`` adapters
+the spec's engine factory builds). CPU only."""
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import random
+import socket
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from yeto.rl.adapters.sampler_engines.fake import FakeEngine
+from yeto.rl.engine import engine_agent as ea
+from yeto.rl.engine import engine_agent_entry as agent_entry
+from yeto.rl.engine import engine_registry as reg
+from yeto.rl.engine import engine_sampler_entry as entry
+from yeto.rl.engine.host_loader import WAITING_EVENT, PoolReleaseLoader
+from yeto.rl.engine.policy_release import PolicyReleaseStore
+from yeto.rl.engine.resume import CheckpointStore, store_for
+from yeto.rl.engine.sampler_checks import PostLoadChecks
+from yeto.rl.engine.sampler_engine import SamplingParams
+from yeto.rl.engine.session_host import parse_session_host
+
+SECRET = "host-secret"
+SECRET_ENV = "YETO_TEST_POOL_AGENT_SECRET"
+
+
+def _pool_spec(vbase: int, abase: int, size: int = 2) -> dict:
+    server = dict(base_dir="/remote/models/base", card_model="MI355X", device_family="rocm",
+                  engine_version="k31-test", precision="bf16", quant_scheme="bf16", topology="tp8",
+                  max_model_len=32768, host="127.0.0.1", port=30000, in_place_reload=True,
+                  start_timeout_s=2.0, request_timeout_s=30.0)
+    return {"engine": {"factory": "yeto.rl.adapters.sampler_engines.from_spec:build", "adapter": "vllm-server",
+                       "platform": "rocm", "server": server,
+                       "options": {"tp": 8, "agent_state_ttl_s": 0.0, "agent_poll_s": 0.05}},
+            "session_host": {"host": "setup", "docker_host": "unix:///var/run/docker.sock",
+                             "proxy_listen": "127.0.0.1:18080", "tokenizer": "/srv/tokenizer",
+                             "engines": {"pool": {"vllm_ports": f"{vbase}-{vbase + size - 1}",
+                                                  "agent_ports": f"{abase}-{abase + size - 1}"},
+                                         "agent_secret": {"env": SECRET_ENV}, "wait_limit_s": 30,
+                                         "health_failures": 1, "prefetch_quorum_s": 30}}}
+
+
+def _port_blocks(size: int) -> tuple[int, int]:
+    """Two blocks of ``size`` free consecutive ports on 127.0.0.1 (vLLM, agents)."""
+    rng = random.Random()
+    for _ in range(200):
+        base = rng.randrange(20000, 60000 - 2 * size)
+        socks = []
+        try:
+            for port in range(base, base + 2 * size):
+                s = socket.socket()
+                socks.append(s)
+                s.bind(("127.0.0.1", port))
+        except OSError:
+            continue
+        finally:
+            for s in socks:
+                s.close()
+        return base, base + size
+    raise RuntimeError("no free port block")
+
+
+class _Vllm(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, port: int, name: str):
+        super().__init__(("127.0.0.1", port), _VllmHandler)
+        self.name = name
+        self.completions = 0
+        self.delay_s = 0.0
+
+    def complete(self, body: dict) -> dict:
+        time.sleep(self.delay_s)  # calls in flight together spread over the engines
+        self.completions += 1
+        ids = [7, 8, 9]
+        return {"choices": [{"index": i, "text": "", "finish_reason": "stop",
+                             "logprobs": {"tokens": [f"token_id:{t}" for t in ids],
+                                          "token_logprobs": [-0.5] * len(ids)}}
+                            for i, _ in enumerate(body["prompt"])]}
+
+
+class _VllmHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self._route("GET")
+
+    def do_POST(self):
+        self._route("POST")
+
+    def _route(self, method):
+        server: _Vllm = self.server  # type: ignore[assignment]
+        length = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(length) or b"{}") if length else {}
+        routes = {("GET", "/health"): lambda: {}, ("GET", "/version"): lambda: {"version": "0.33.0"},
+                  ("GET", "/v1/models"): lambda: {"data": [{"id": "yeto-policy", "max_model_len": 32768}]},
+                  ("POST", "/v1/completions"): lambda: server.complete(body),
+                  ("POST", "/pause?mode=abort"): lambda: {}, ("POST", "/resume"): lambda: {}}
+        handler = routes.get((method, self.path))
+        status, answer = (200, handler()) if handler else (404, {"error": self.path})
+        data = json.dumps(answer).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def _serve(server):
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def _wait(predicate, timeout=20.0):
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.02)
+
+
+@pytest.mark.timeout(120)
+def test_a_pool_host_finds_its_engines_in_the_member_store_and_routes_over_them(tmp_path, monkeypatch):
+    monkeypatch.setenv("YETO_RL_RELEASE_SPREAD_S", "0")
+    monkeypatch.setenv(SECRET_ENV, SECRET)
+    vbase, abase = _port_blocks(2)
+    member_store = store_for(str(tmp_path / "members"))
+    release_store = CheckpointStore(tmp_path / "releases")
+    host_releases = PolicyReleaseStore(release_store, keep=4)
+    host_releases.release(1, "h1", lambda d: (d / "model.safetensors").write_text("w"))
+    events: list[tuple[str, dict]] = []
+    emit = lambda name, **f: events.append((name, f))  # noqa: E731
+    servers, vllms, registrations = [], {}, {}
+    pool = None
+    try:
+        for k in range(2):
+            engine_id = f"e{k}"
+            vllms[engine_id] = _serve(_Vllm(vbase + k, engine_id))
+            agent = ea.EngineAgent(FakeEngine(expert_matrices=None),
+                                   PolicyReleaseStore(release_store, keep=4, cache_dir=tmp_path / f"cache{k}"),
+                                   engine_id=engine_id, incarnation=f"inc{k}", emit=lambda e, **f: None,
+                                   checks=PostLoadChecks(expected_expert_matrices=None, fixed_prompts=(),
+                                                         probe_pairs=(("Q", " 7"),)))
+            server = _serve(agent_entry.make_server(agent, port=abase + k, secret=SECRET))
+            agent.boot()
+            servers += [vllms[engine_id], server]
+            registrations[engine_id] = reg.EngineRegistration(
+                member_store, reg.RegisterSettings(vllm=f"http://127.0.0.1:{vbase + k}",
+                                                   agent=f"http://127.0.0.1:{abase + k}"),
+                engine_id=engine_id, incarnation=f"inc{k}", emit=emit)
+        assert registrations["e0"].join(beat_thread=False)  # only e0 is up when the host starts
+        spec = _pool_spec(vbase, abase)
+        host = parse_session_host(spec)
+        pool = entry.session_host_pool(spec, host, store=member_store, emit=emit,
+                                       registry_kw={"poll_s": 0.05, "retry_s": 0.05, "listeners": None},
+                                       heartbeat_s=0.05)
+        pool.poll_s, pool.probe_interval_s = 0.05, 0.1
+        assert sorted(pool.members()) == ["e0"] and pool.registry is not None
+        assert {type(m.engine).__name__ for m in pool.members().values()} == {"AgentEngine"}
+        PoolReleaseLoader(pool, emit, poll_s=0.05).start(None, 1, release=host_releases.latest())
+        assert pool.up_ids() == ["e0"]
+        # e1 registers later: the registry checks its agent's identity and adds it on the pool's release
+        # (an add whose release is still downloading on the node is tried again after retry_s)
+        assert registrations["e1"].join(beat_thread=False)
+        _wait(lambda: sorted(pool.up_ids()) == ["e0", "e1"])
+        assert pool.registry.admitted() == {"e0": "inc0", "e1": "inc1"}
+        for vllm in vllms.values():
+            vllm.delay_s = 0.3
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as calls:
+            routes = set(calls.map(lambda i: pool.generate_tokens_routed(
+                [[1, 2, 3]], SamplingParams(max_tokens=4), affinity=f"t{i}").route.engine_id, range(4)))
+        assert routes == {"e0", "e1"}
+        assert vllms["e0"].completions >= 1 and vllms["e1"].completions >= 1
+        added = [f["engine_id"] for name, f in events if name == reg.HOST_ADDED_EVENT]
+        assert added == ["e0", "e1"]
+        failed = [f for name, f in events if name == reg.HOST_ADD_FAILED_EVENT]
+        assert all(f["engine_id"] == "e1" and "not on the node's disk yet" in f["error"] for f in failed)
+        assert not [f for name, f in events if name == reg.HOST_REFUSED_EVENT]
+        # e0's agent leaves (lease end): its engine is removed, every call goes to e1
+        assert registrations["e0"].leave("lease end")
+        _wait(lambda: sorted(pool.members()) == ["e1"])
+        before = vllms["e0"].completions
+        routes = {pool.generate_tokens_routed([[4, 5]], SamplingParams(max_tokens=4), affinity=f"u{i}")
+                  .route.engine_id for i in range(3)}
+        assert routes == {"e1"} and vllms["e0"].completions == before
+        (down,) = [f for name, f in events if name == reg.HOST_DOWN_EVENT]
+        assert down["engine_id"] == "e0" and down["why"] == "left" and down["removed"] is True
+    finally:
+        if pool is not None:
+            pool.stop()
+            assert pool.registry._thread is not None and not pool.registry._thread.is_alive()
+        for server in servers:
+            server.shutdown()
+            server.server_close()
+
+
+def test_a_pool_host_waits_for_its_first_engine_and_a_stop_before_one_raises(tmp_path, monkeypatch):
+    monkeypatch.setenv(SECRET_ENV, SECRET)
+    spec = _pool_spec(31000, 32000)
+    events: list[tuple[str, dict]] = []
+    waits = lambda: sum(1 for name, _ in events if name == WAITING_EVENT)  # noqa: E731
+    with pytest.raises(entry.SamplerSpecError, match="stopped before any engine of the engine pool registered"):
+        entry.session_host_pool(spec, parse_session_host(spec), store=store_for(str(tmp_path / "m")),
+                                emit=lambda name, **f: events.append((name, f)), should_stop=lambda: waits() >= 3,
+                                registry_kw={"poll_s": 0.01, "listeners": None}, heartbeat_s=0.01)
+    assert waits() == 3
+    assert {f["reason"] for name, f in events if name == WAITING_EVENT} == {"engines"}
+    with pytest.raises(entry.SamplerSpecError, match="member store"):
+        entry.session_host_pool(spec, parse_session_host(spec), store=None)
+
+
+def test_the_host_reads_the_agent_secret_from_its_file_or_variable(tmp_path):
+    spec = _pool_spec(31000, 32000)
+    host = parse_session_host(spec)
+    assert entry.host_agent_secret(host, {SECRET_ENV: f" {SECRET}\n"}) == SECRET
+    with pytest.raises(entry.SamplerSpecError, match="is empty"):
+        entry.host_agent_secret(host, {})
+    secret = tmp_path / "agent.secret"
+    secret.write_text(SECRET + "\n")
+    spec["session_host"]["engines"]["agent_secret"] = {"path": str(secret)}
+    assert entry.host_agent_secret(parse_session_host(spec), {}) == SECRET

@@ -314,10 +314,13 @@ class HostEngine:
 
 class HostEnginePool(EnginePool):
     """The engine pool of a session host: an :class:`~.engine_pool.EnginePool` whose
-    members are :class:`HostEngine` wrappers sharing one :class:`ReleaseHold`."""
+    members are :class:`HostEngine` wrappers sharing one :class:`ReleaseHold`.
+    ``registry``: the :class:`~.engine_registry.EngineRegistry` that adds and takes
+    out its engines (``engines.pool``), stopped first by :meth:`stop`."""
 
     def __init__(self, engines: Mapping[str, Any] | Iterable[tuple[str, Any]], **kw: Any) -> None:
         self.hold = ReleaseHold()
+        self.registry: Any = None
         pairs = list(engines.items() if isinstance(engines, Mapping) else engines)
         wrapped = [(str(eid), e if isinstance(e, HostEngine) else HostEngine(e, str(eid), self.hold))
                    for eid, e in pairs]
@@ -329,6 +332,11 @@ class HostEnginePool(EnginePool):
         if not isinstance(engine, HostEngine):
             engine = HostEngine(engine, str(engine_id), self.hold)
         return super().add(engine_id, engine, start=start)
+
+    def stop(self) -> None:
+        if self.registry is not None:  # no engine is added while the pool stops
+            self.registry.stop()
+        super().stop()
 
 
 def build_host_pool(engines: Mapping[str, Any] | Iterable[tuple[str, Any]], **kw: Any) -> HostEnginePool:

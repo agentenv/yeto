@@ -182,6 +182,7 @@ class SamplerStartError(RuntimeError):
 
 START_ERROR_EXIT_CODE = 4
 START_ERROR_MARKER = "[engine-sampler] start failed (not the spec):"
+HOST_ENGINES_HEARTBEAT_S = 60.0  # a session host waiting for its engine pool's first engine says so this often
 
 
 def _require(doc: Mapping[str, Any], key: str, where: str = "spec") -> Any:
@@ -227,16 +228,68 @@ def build_engine(spec: Mapping[str, Any]) -> SamplerEngine:
     return built
 
 
-def session_host_pool(spec: Mapping[str, Any], host: Any) -> Any:
-    """The engine of a session host: a :class:`~.host_loader.HostEnginePool` of one
-    ``vllm-agent`` adapter per ``session_host.engines.static`` entry
-    (:func:`~.session_host.agent_engine_spec`, built by the spec's engine factory),
-    with the section's wait limit and health failures."""
-    from .host_loader import build_host_pool  # noqa: PLC0415
+def session_host_pool(spec: Mapping[str, Any], host: Any, *, store: Any = None,
+                      emit: Callable[..., None] | None = None, should_stop: Callable[[], bool] = lambda: False,
+                      environ: Mapping[str, str] | None = None, registry_kw: Mapping[str, Any] | None = None,
+                      heartbeat_s: float = HOST_ENGINES_HEARTBEAT_S) -> Any:
+    """The engine of a session host: a :class:`~.host_loader.HostEnginePool` of
+    ``vllm-agent`` adapters (:func:`~.session_host.agent_engine_spec`, built by the
+    spec's engine factory) with the section's wait limit and health failures: one
+    per ``session_host.engines.static`` entry, or, with ``engines.pool``, the
+    engines an engine pool registers in the member store ``store``
+    (:class:`~.engine_registry.EngineRegistry`: the first live ones build the pool,
+    then the registry adds and takes out engines as their records come and go until
+    the pool stops). The wait for the first engine has no limit but ``should_stop()``
+    (an ``rl_sampler_waiting reason=engines`` event every ``heartbeat_s``); a stop
+    before any engine registered raises :class:`SamplerSpecError`."""
+    from .host_loader import WAITING_EVENT, WAITING_FOR_ENGINES, build_host_pool  # noqa: PLC0415
     from .session_host import agent_engine_spec  # noqa: PLC0415
 
-    engines = [(entry.id, build_engine(agent_engine_spec(spec, host, entry))) for entry in host.static]
-    return build_host_pool(engines, wait_limit_s=host.wait_limit_s, health_failures=host.health_failures)
+    kw = {"wait_limit_s": host.wait_limit_s, "health_failures": host.health_failures}
+    if host.pool is None:
+        engines = [(entry.id, build_engine(agent_engine_spec(spec, host, entry))) for entry in host.static]
+        return build_host_pool(engines, **kw)
+    from .engine_registry import EngineRegistry, agent_identity_check  # noqa: PLC0415
+
+    if store is None:
+        raise SamplerSpecError("session_host.engines.pool: the host reads its engines' records from the member "
+                               "store, and none was given")
+    say = emit or (lambda event, **fields: None)
+    registry = EngineRegistry(store, lambda record: build_engine(agent_engine_spec(spec, host, record.entry)),
+                              ports=host.pool, verify=agent_identity_check(host_agent_secret(host, environ)),
+                              emit=say, **dict(registry_kw or {}))
+    began = time.monotonic()
+    while True:
+        engines = registry.first_engines(wait_s=heartbeat_s, should_stop=should_stop)
+        if engines:
+            break
+        if should_stop():
+            raise SamplerSpecError("session_host.engines.pool: stopped before any engine of the engine pool "
+                                   "registered")
+        say(WAITING_EVENT, reason=WAITING_FOR_ENGINES, waited_s=round(time.monotonic() - began, 1), engines={},
+            registry=f"{len(registry.admitted())} admitted")
+    pool = build_host_pool(engines, **kw)
+    registry.attach(pool)
+    pool.registry = registry  # stopped first by pool.stop()
+    registry.start()
+    return pool
+
+
+def host_agent_secret(host: Any, environ: Mapping[str, str] | None = None) -> str:
+    """The engine agents' shared secret of ``session_host.engines.agent_secret``: the
+    file's content or the variable's value, stripped (never printed)."""
+    how, ref = host.agent_secret
+    if how == "path":
+        try:
+            value = Path(os.path.expanduser(ref)).read_text(encoding="utf-8").strip()
+        except OSError as error:
+            raise SamplerSpecError(f"session_host.engines.agent_secret: cannot read {ref}: "
+                                   f"{error.strerror or error}") from None
+    else:
+        value = str((os.environ if environ is None else environ).get(ref) or "").strip()
+    if not value:
+        raise SamplerSpecError(f"session_host.engines.agent_secret: {ref} is empty")
+    return value
 
 
 def host_start_on_latest(releases: Any, config: Any, emit: Callable[..., None]) -> Any:
@@ -1551,7 +1604,9 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
         engine = build_engine(spec)
         check_score_centering(spec, engine, env)  # the environment the engine server inherits, too
     else:  # the engines' agents check their own environment and cards (engine_agent_entry)
-        engine = session_host_pool(spec, host)
+        engine = session_host_pool(spec, host, store=member_store, emit=emit, environ=env,
+                                   should_stop=lambda: (reclaimed() or fenced() or handed_off() or trainers_ended()
+                                                        or (stop is not None and stop())))
         engine.on_event = emit  # the pool's membership events and stats on this tape
     if resource_sampler is None:
         from .telemetry import ResourceSampler  # noqa: PLC0415

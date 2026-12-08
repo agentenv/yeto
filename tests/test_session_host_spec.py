@@ -235,13 +235,13 @@ def test_host_local_paths_are_checked_at_start():
                                                                 "/srv/tokenizers/kimi-k3.1-pro"))
 
 
-def test_a_static_session_host_passes_the_start_and_a_pool_or_https_engine_is_refused(tmp_path):
+def test_a_static_or_pool_session_host_passes_the_start_and_an_https_engine_is_refused(tmp_path):
     ok = _present("/var/run/docker.sock", "/srv/tokenizers/kimi-k3.1-pro", "/etc/yeto/agent.secret")
     parsed = sh.refuse_session_host_start(_spec(_section()), {}, exists=ok)
     assert parsed is not None and [e.id for e in parsed.static] == ["e0", "e1"]
-    with pytest.raises(sh.SessionHostError, match="session_host.engines.pool: engines registered by an engine pool"):
-        sh.refuse_session_host_start(_spec(_section(engines=copy.deepcopy(POOL))), {"AGENT_KEY": "k" * 32},
-                                     exists=ok)
+    pooled = sh.refuse_session_host_start(_spec(_section(engines=copy.deepcopy(POOL))), {"AGENT_KEY": "k" * 32},
+                                          exists=ok)
+    assert pooled is not None and pooled.static == () and pooled.pool.vllm_ports == (31000, 31015)
     https = copy.deepcopy(STATIC)
     https["static"][1]["vllm"] = "https://127.0.0.1:31001"
     with pytest.raises(sh.SessionHostError, match="e1: vllm https://127.0.0.1:31001 must be http://"):
