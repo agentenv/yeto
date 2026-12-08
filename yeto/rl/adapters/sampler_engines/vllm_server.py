@@ -1048,6 +1048,21 @@ class VllmServerEngine(ServerEngine):
         self._resume(cause=None)
         return result
 
+    def abort_generations(self) -> None:
+        """Abort every request the server runs or queues (the ``turn`` weight switch,
+        :class:`~yeto.rl.engine.turn_switch.TurnSwitch`, once the running calls
+        outlived its wait): ``POST /pause?mode=abort``, then ``/resume``. Each aborted
+        request returns ``finish_reason`` ``abort`` (with its partial tokens, which
+        :meth:`generate_tokens` refuses: nothing of it is recorded). The switch's gate
+        holds every new call meanwhile, so the server is resumed at once and a load that
+        fails later never leaves it paused. ``wait`` would not do: it drains only the
+        requests that hold KV, so a preempted one runs on after the reload, on two
+        versions. Needs the dev-mode routers (``in_place_reload``)."""
+        if not self.config.in_place_reload:
+            raise SamplerEngineError("vllm-server: abort_generations needs the dev-mode routers (in_place_reload)")
+        self.call("POST", "/pause?mode=abort")
+        self._resume(cause=None)
+
     def _resume(self, *, cause: BaseException | None) -> None:
         """``/resume``, retried. A server that cannot be resumed would stay paused
         (alive, healthy, never generating) without anybody noticing, so it is

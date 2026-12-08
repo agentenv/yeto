@@ -375,8 +375,7 @@ def compaction_switch_warnings(spec: dict[str, Any], args: Any | None, *, island
     if section.get("compaction") is None:
         return []
     out = []
-    switch = str(section.get("weight_switch", "auto"))
-    if not (switch == "live" or (switch == "auto" and ar.spec_live_engine(spec))):
+    if ar.spec_drains(spec):
         floor = float(ar.COMPACTION_DRAIN_FLOOR_S)  # the smallest drain cut suggested with agentic.compaction
         try:
             cut, _grace = ar.drain_settings(spec, drain=True)

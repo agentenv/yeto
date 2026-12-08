@@ -334,6 +334,14 @@ def pool_drain_s(engine: str | None, spec: dict[str, Any] | None) -> tuple[float
 
     if engine == "sglang" and ar.spec_live_engine(spec or {}):
         return 0.0, "live_update: no drain"
+    if isinstance((spec or {}).get("agentic"), dict) and spec["agentic"].get("weight_switch") == "turn":
+        try:
+            wait = ar.turn_settings(spec)
+        except Exception:  # noqa: BLE001 - the pool dry-run reports a bad turn setting
+            return None, "turn wait unreadable"
+        if wait is None:
+            return None, "turn: running calls are waited for (turn_wait_s null)"
+        return float(wait), f"turn: running calls end or are aborted after {_dur(float(wait))}, then the load"
     try:
         cut, _grace = ar.drain_settings(spec or {}, drain=True)
     except Exception:  # noqa: BLE001 - the pool dry-run reports a bad drain setting

@@ -64,6 +64,16 @@ engine with ``updates_during_generation``, else ``drain``):
   ``metadata.final_weight_version`` is the newest (the key the live engine
   round uses); the records proxy takes each turn's version from the engine's
   completion (first token) instead of refusing a turn a reload fell inside.
+* ``turn`` (an engine that reloads in place, :func:`~.turn_switch.reloads_in_place`):
+  the records proxy calls the engine through a :class:`~.turn_switch.TurnSwitch`
+  and the follower loads each release through it while the trials run: the gate
+  closes, the running model calls end (or are aborted after ``turn_wait_s`` and
+  sent again on the new weights), the release loads, the gate opens. A model
+  call is never served by two versions; a trial's turns may be, and it stays in
+  its group with its versions counted as in ``live`` (no trial is lost for its
+  version). ``holds_weights`` is False only while the gate is closed and no call
+  runs. Events: :data:`~.turn_switch.SWITCH_EVENT` per switch and
+  :data:`~.turn_switch.FIRST_CALLS_EVENT` after it.
 
 Events: ``rl_agentic_group`` per settled group (group seconds from its first
 trial's start, each trial's seconds, behavior version and lag, in-flight
@@ -148,6 +158,7 @@ from .sampler_breakers import trip
 from .sampler_engine import FINISH_LENGTH, FINISH_STOP, SamplerEngineError, updates_during_generation
 from .timeline import (COMPACTION_KEY, TITO_CHAIN_BREAK_REASONS, CompactionTally, compaction_config,
                        compaction_log_line, drained_fields, live_segments, segment_bucket)
+from .turn_switch import DEFAULT_TURN_S_PER_TOKEN, TurnSwitch, reloads_in_place
 
 logger = logging.getLogger(__name__)
 AGENT_TASK_KEY = "agent_task"
@@ -160,8 +171,11 @@ def resolve_weight_switch(switch: str, engine: Any) -> str:
 
 
 LOST_DRAIN = "drain_timeout"  # cancelled when a drain reached its timeout
+TURN_NEEDS_IN_PLACE = ("weight_switch turn needs an engine that loads a release into the running server "
+                       "(engine.server.in_place_reload true): a restart would end every running model call "
+                       "and hold the gate closed for the whole start")
 LOST_SESSION_COLLISION = "session_collision"  # its recorder session id was already open
-WEIGHT_SWITCHES = ("auto", "drain", "live")
+WEIGHT_SWITCHES = ("auto", "drain", "live", "turn")
 GROUP_EVENT = "rl_agentic_group"
 # after a drain's timeout cancelled its trials: the longest wait for a cancelled trial to
 # end before the drain stops waiting for it (a trial blocked in a sandbox tool call can
@@ -679,8 +693,9 @@ class AgenticRound(EngineRound):
     session is opened with (checked against the proxy's signed sampling).
 
     Streaming (module doc): ``weight_switch`` ``auto`` (default: ``live``
-    when the engine updates during a generation, else ``drain``), ``drain`` or
-    ``live``; ``drain_timeout_s``: the longest drain before the trials still
+    when the engine updates during a generation, else ``drain``), ``drain``,
+    ``live`` or ``turn`` (``turn_switch``: the :class:`~.turn_switch.TurnSwitch`
+    the recorder's proxy calls the engine through); ``drain_timeout_s``: the longest drain before the trials still
     running are cancelled (None: wait for them; each is capped by its
     ``AgentBudget``); ``release_poll_s``: how often a drain-mode call reads the
     pending release; ``wait_s``: the calling thread's wake-up period.
@@ -715,7 +730,7 @@ class AgenticRound(EngineRound):
                  infra_retries: int = DEFAULT_INFRA_RETRIES, infra_streak: Any = None,
                  infra_retry_backoff_s: float = 0.0, drop_zero_variance: bool = False,
                  clock: Callable[[], float] = time.monotonic,
-                 warmup_max_in_flight: int | None = None, **kwargs: Any) -> None:
+                 warmup_max_in_flight: int | None = None, turn_switch: Any = None, **kwargs: Any) -> None:
         kwargs.setdefault("reward", lambda item, completion: 0.0)  # the verifier's reward is used
         super().__init__(engine, writer, **kwargs)
         if int(min_samples) < 1 or int(min_samples) > int(self.sampling.n):
@@ -726,6 +741,13 @@ class AgenticRound(EngineRound):
         if weight_switch == "live" and not updates_during_generation(engine):
             raise ValueError("weight_switch live needs an engine that updates its weights during a "
                              "generation (updates_during_generation)")
+        if weight_switch == "turn":
+            if turn_switch is None:
+                raise ValueError("weight_switch turn needs the TurnSwitch the records proxy calls the engine through")
+            if not reloads_in_place(engine):
+                raise ValueError(TURN_NEEDS_IN_PLACE)
+            turn_switch.emit = self.emit
+        self.turn_switch = turn_switch if weight_switch == "turn" else None
         self.recorder = recorder
         self.harness = harness
         self.max_in_flight = int(max_in_flight)
@@ -755,6 +777,9 @@ class AgenticRound(EngineRound):
         self.trials = 0
         self.weight_switch = weight_switch
         self.live = weight_switch == "live"
+        # live / turn: releases load while trials run (the follower's live_update), no drain;
+        # a trial keeps its turns' versions (the oldest is its behavior version)
+        self.loads_in_round = weight_switch in ("live", "turn")
         self.drain_timeout_s = None if drain_timeout_s is None else float(drain_timeout_s)
         self.abandon_grace_s = float(abandon_grace_s)
         self._detached: set[asyncio.Task] = set()  # cancelled trials the drain stopped waiting for
@@ -859,7 +884,11 @@ class AgenticRound(EngineRound):
             return None
 
     def holds_weights(self) -> bool:
-        """True while a group's trials run: the follower loads nothing then (drain)."""
+        """``drain``: True while a group's trials run (the follower loads nothing then).
+        ``turn``: False only while the switch's gate is closed and no model call runs
+        on the engine (:meth:`~.turn_switch.TurnSwitch.holds_weights`)."""
+        if self.turn_switch is not None:
+            return self.turn_switch.holds_weights()
         return self._open_started > 0
 
     def close(self) -> int:
@@ -1300,7 +1329,7 @@ class AgenticRound(EngineRound):
                 if not self._unsettled or self.reclaimed():
                     return
             else:
-                seq = None if self.live else self._release_due()
+                seq = None if self.loads_in_round else self._release_due()
                 if seq is not None:
                     self._begin_drain(seq)
                     continue
@@ -1435,7 +1464,7 @@ class AgenticRound(EngineRound):
             tally.rebase_dropped += sum(int(getattr(seg, "rebase_dropped_tokens", 0)) for seg in streams)
             turns = [int(t.policy_version) for t in finished.turns if t.policy_version is not None]
             start = group.start_versions[j]
-            if self.live:  # the oldest version of any turn: the trainer's age gate and TIS see it
+            if self.loads_in_round:  # the oldest version of any turn: the trainer's age gate and TIS see it
                 seen = [v for v in (start, *turns) if v is not None]
                 if not seen:  # no version is known for any of its tokens
                     lost[LOST_VERSION] += 1
@@ -1468,7 +1497,7 @@ class AgenticRound(EngineRound):
             reason = "zero_variance"  # no GRPO advantage (spec drop_zero_variance_groups)
             tally.zero_variance += 1
             self.zero_variance_total += 1
-        elif (self.live and self.unchecked_in_flight()) or self._ran_on_unchecked(group):
+        elif (self.loads_in_round and self.unchecked_in_flight()) or self._ran_on_unchecked(group):
             reason = "unchecked_weights_in_flight"  # tokens of weights that failed a load or check
         else:  # reclaimed / fenced / dispense_lost; waits while the store cannot say (EngineRound)
             reason = self._write_refusal(group.spot)
@@ -1484,7 +1513,7 @@ class AgenticRound(EngineRound):
                 # one sample, or one per compaction segment: the trial's index and reward on each
                 trial = agentic_samples(group.item, finished, version=version, provenance=record,
                                         group_index=group.position, index=group.position * n + j,
-                                        versions=(version, top) if self.live else None,
+                                        versions=(version, top) if self.loads_in_round else None,
                                         engine_meta=self.engine_meta, start_version=start,
                                         max_model_len=engine_max_model_len(self.engine))
                 for sample in trial:
@@ -1661,7 +1690,7 @@ class AgenticRound(EngineRound):
             self._rounds[rollout_id] = _RoundState(cursor=cursor, open=len(groups))
             self._unsettled.extend(groups)
         self._paused = False  # a drain ended at the previous call; the loop loaded what it could
-        seq = None if self.live else self._release_due()
+        seq = None if self.loads_in_round else self._release_due()
         if seq is not None:  # before any of this round's groups start
             self._begin_drain(seq)
         self._on_loop(self._enqueue, groups)
@@ -1758,6 +1787,65 @@ def spec_live_engine(spec: Mapping[str, Any]) -> bool:
     return options.get("live_update") is True
 
 
+def spec_in_place_reload(spec: Mapping[str, Any]) -> bool:
+    """Whether the spec's engine loads a release into the running server, read from
+    the spec alone (an HTTP-server adapter: ``engine.server.in_place_reload``; the
+    ``fake`` adapter: its ``kwargs.in_place``, default true;
+    :func:`~.turn_switch.reloads_in_place` asks the engine itself)."""
+    engine = spec.get("engine") if isinstance(spec.get("engine"), Mapping) else {}
+    if engine.get("adapter") == "fake":
+        kwargs = engine.get("kwargs") if isinstance(engine.get("kwargs"), Mapping) else {}
+        return kwargs.get("in_place", True) is True
+    server = engine.get("server") if isinstance(engine.get("server"), Mapping) else {}
+    return server.get("in_place_reload") is True
+
+
+def spec_drains(spec: Mapping[str, Any]) -> bool:
+    """Whether the spec's agentic sampler switches weights by a drain: ``drain``, or
+    ``auto`` on an engine without live updates (``live`` and ``turn`` load while the
+    trials run)."""
+    section = spec.get("agentic") if isinstance(spec.get("agentic"), Mapping) else {}
+    switch = str(section.get("weight_switch", "auto"))
+    return not (switch in ("live", "turn") or (switch == "auto" and spec_live_engine(spec)))
+
+
+def turn_settings(spec: Mapping[str, Any]) -> float | None:
+    """Check the spec's weight switch and return ``turn_wait_s`` (None: not ``turn``).
+    ``agentic.weight_switch`` must be one of :data:`WEIGHT_SWITCHES`; ``turn`` needs
+    an engine that reloads in place (:func:`spec_in_place_reload`).
+    ``agentic.turn_wait_s``: the longest a running model call is waited for after a
+    switch closed the gate before it is aborted and sent again (a number >= 0;
+    ``null``: never aborted); absent: ``turn_max_tokens`` x
+    :data:`~.turn_switch.DEFAULT_TURN_S_PER_TOKEN`. A bad value is a
+    :class:`HarnessConfigError`."""
+    from yeto.rl.agentic import HarnessConfigError
+
+    section = spec.get("agentic") if isinstance(spec.get("agentic"), Mapping) else {}
+    switch = str(section.get("weight_switch", "auto"))
+    if switch not in WEIGHT_SWITCHES:
+        raise HarnessConfigError(f"spec agentic.weight_switch must be one of {WEIGHT_SWITCHES}, got {switch!r}")
+    if switch != "turn":
+        return None
+    if not spec_in_place_reload(spec):
+        raise HarnessConfigError(f"spec agentic.{TURN_NEEDS_IN_PLACE}")
+    if "turn_wait_s" not in section:
+        try:
+            return float(int(section["turn_max_tokens"]) * DEFAULT_TURN_S_PER_TOKEN)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise HarnessConfigError("spec agentic.turn_wait_s is unset and turn_max_tokens gives no default: "
+                                     f"{exc!r}") from exc
+    value = section["turn_wait_s"]
+    if value is None:
+        return None
+    try:
+        wait = None if isinstance(value, bool) else float(value)
+    except (TypeError, ValueError):
+        wait = None
+    if wait is None or not 0 <= wait < float("inf"):
+        raise HarnessConfigError(f"spec agentic.turn_wait_s must be a number >= 0 or null, got {value!r}")
+    return wait
+
+
 # drain_timeout_warning: the smallest drain cut suggested with agentic.compaction (not measured):
 # the uncompacted K3.1 trial p90 (about 980 s) + 3 compactions x about 380 s (a summary of
 # turn_max_tokens 8192 at 40 ms ITL, an uncached 262k prefill at about 5.8k tok/s, the next
@@ -1784,7 +1872,7 @@ def drain_timeout_warning(spec: Mapping[str, Any], *, live_engine: bool | None =
         return None
     switch = str(section.get("weight_switch", "auto"))
     live = spec_live_engine(spec) if live_engine is None else bool(live_engine)
-    if switch == "live" or (switch == "auto" and live):
+    if switch in ("live", "turn") or (switch == "auto" and live):
         return None
     cap = reload_max_defer_s(spec)
     if cap is None:
@@ -1890,7 +1978,9 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
       the full cap holds for good. The store is read on the sampler's calling
       thread, never on the trials' loop;
     * ``weight_switch``: ``auto`` (default: ``live`` on a live-update engine,
-      else ``drain``), ``drain`` or ``live``; ``drain_timeout_s``
+      else ``drain``), ``drain``, ``live`` or ``turn`` (an engine that reloads in
+      place; ``turn_wait_s``, :func:`turn_settings`: the records proxy calls the
+      engine through a :class:`~.turn_switch.TurnSwitch`); ``drain_timeout_s``
       (default None); in drain mode the drain is cut at
       min(``drain_timeout_s``, the spec's ``reload_max_defer_s``)
       (:func:`effective_drain_timeout`; a larger ``drain_timeout_s`` is logged
@@ -1979,7 +2069,13 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
                                           getattr(engine, "max_model_len", None))
         if length_note is not None:
             logger.info(length_note)
-    proxy = RecordsProxy(engine, template, model=model, signed_sampling=signed,
+    turn_wait_s = turn_settings(spec)  # a bad weight_switch / turn_wait_s: before anything starts
+    turn_switch = None
+    if switch == "turn":
+        if not reloads_in_place(engine):
+            raise HarnessConfigError(f"spec agentic.{TURN_NEEDS_IN_PLACE}")
+        turn_switch = TurnSwitch(engine, wait_s=turn_wait_s)
+    proxy = RecordsProxy(turn_switch or engine, template, model=model, signed_sampling=signed,
                          sampler_id=str(spec.get("sampler_id", "records-proxy")),
                          compaction=compaction,  # None (no agentic.compaction): as before
                          r3_response_len=max_response_len)  # R3 rows cut to the training window
@@ -2047,6 +2143,7 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
                             weight_switch=switch, drain_timeout_s=drain_timeout_s, loop=loop,
                             abandon_grace_s=abandon_grace_s,
                             infra_retries=infra_retries, infra_streak=InfraStreak.of(limits),
-                            infra_retry_backoff_s=float(backoff), warmup_max_in_flight=warmup, **kwargs)
+                            infra_retry_backoff_s=float(backoff), warmup_max_in_flight=warmup,
+                            **({"turn_switch": turn_switch} if turn_switch is not None else {}), **kwargs)
 
     return make

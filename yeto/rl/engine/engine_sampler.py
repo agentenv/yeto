@@ -595,8 +595,10 @@ def build_engine_sampler(config: EngineSamplerConfig, *, engine: SamplerEngine,
     builds the round instead of :class:`EngineRound` with the same arguments
     (:class:`~.agentic_round.AgenticRound`, bound to its own settings).
     A round with ``streams`` True (trials run across the loop's rounds)
-    sets the follower's ``live_update`` (its ``live``), holds loads while its
-    trials run (``holds_weights``) and reads pending releases (``release_pending``)."""
+    sets the follower's ``live_update`` (its ``loads_in_round``: ``live`` or
+    ``turn``), holds loads while its trials run (``holds_weights``), reads pending
+    releases (``release_pending``) and, in ``turn`` mode, has the follower load
+    through its switch (``follower.switch``)."""
     sampling = config.sampling.check()
     check_sampling_fits(sampling, engine, max_prompt_tokens=config.max_prompt_tokens)
     provenance = Provenance.of(engine.identity, sampler_id=config.sampler_id, sampling=sampling,
@@ -633,8 +635,12 @@ def build_engine_sampler(config: EngineSamplerConfig, *, engine: SamplerEngine,
     if config.drop_zero_variance_groups:
         engine_round.drop_zero_variance = True
     if getattr(engine_round, "streams", False):  # a streaming agentic round
-        follower.live_update = engine_round.live
+        # live / turn load while the trials run; turn loads through the round's switch
+        follower.live_update = getattr(engine_round, "loads_in_round", engine_round.live)
         follower.hold = engine_round.holds_weights
+        turn_switch = getattr(engine_round, "turn_switch", None)
+        if turn_switch is not None:
+            follower.switch = turn_switch.switch
         engine_round.release_pending = follower.pending_seq
         engine_round.release_ready = follower.prefetch
         engine_round.weights_state = loader.weights_state

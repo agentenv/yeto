@@ -1462,7 +1462,9 @@ class PolicyFollower:
     is loaded at the next refresh outside the round. ``hold()`` extends the rule
     past the round (a streaming agentic round keeps trials running between
     the loop's rounds; while it returns True and ``live_update`` is off, a
-    refresh loads nothing either).
+    refresh loads nothing either). ``switch`` (``turn`` mode,
+    :class:`~.turn_switch.TurnSwitch`): every load runs inside it, so the engine
+    loads between two model calls of each trajectory, never inside one.
 
     Deferral bound (``max_defer_s``): a streaming agentic round may always hold
     a group whose trials run for tens of minutes, so ``hold()`` alone can defer
@@ -1544,6 +1546,9 @@ class PolicyFollower:
         self.counters = FollowerCounters()
         self._in_flight = False
         self.hold: Callable[[], bool] = lambda: False  # generation in flight outside a round
+        # switch(load, seq=...): runs the engine load (turn mode: closes the gate, waits for the
+        # running calls, loads, opens it); None: the load runs as it is
+        self.switch: Callable[..., Any] | None = None
         self.timer = timer
         self.wall = wall
         self.seen_at: float | None = None
@@ -1782,7 +1787,10 @@ class PolicyFollower:
                 self._rebuild_failed(latest, error)
         self.rebuild_failures = 0
         with timer.phase("load_s"):
-            self._load(latest, directory)
+            if self.switch is None:
+                self._load(latest, directory)
+            else:  # turn mode: the gate's wait is part of load_s (the switch event splits it)
+                self.switch(lambda: self._load(latest, directory), seq=int(latest.seq))
         mark = getattr(self.releases, "mark_served", None)
         if callable(mark):  # loaded: the older downloads may go now
             mark(latest)
