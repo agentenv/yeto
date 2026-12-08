@@ -347,23 +347,16 @@ def tensor_files(directory: str | os.PathLike[str]) -> dict[str, Path]:
     return out
 
 
-class _Reader:
-    """Tensors of safetensors files read by name, one open handle a file (thread-safe)."""
+def _read(files: Mapping[str, Path], name: str | None) -> np.ndarray | None:
+    """Tensor ``name`` of the safetensors file ``files`` names for it (None: none). Each
+    read opens the file for itself: no file stays mapped while the measurement runs."""
+    from safetensors import safe_open
 
-    def __init__(self, files: Mapping[str, Path]) -> None:
-        self.files, self._open, self._lock = dict(files), {}, threading.Lock()
-
-    def get(self, name: str) -> np.ndarray | None:
-        from safetensors import safe_open
-
-        path = self.files.get(name)
-        if path is None:
-            return None
-        with self._lock:
-            handle = self._open.get(path)
-            if handle is None:
-                handle = self._open[path] = safe_open(str(path), framework="np")
-        return handle.get_tensor(name)
+    path = None if name is None else files.get(name)
+    if path is None:
+        return None
+    with safe_open(str(path), framework="np") as f:
+        return f.get_tensor(name)
 
 
 def _yield_cpu() -> None:
@@ -388,7 +381,7 @@ def measure_files(new: str | os.PathLike[str], old: str | os.PathLike[str], name
     from safetensors import safe_open
 
     new, started, tally = Path(new), time.perf_counter(), FlipTally()
-    reader = _Reader(tensor_files(old))
+    olds = tensor_files(old)
     paths = sorted(new.glob("*.safetensors")) if names is None else \
         [new / n for n in sorted(names) if n.endswith(".safetensors")]
     jobs: list[tuple[str, str | None]] = []  # (packed or lone scale, its scale)
@@ -401,14 +394,13 @@ def measure_files(new: str | os.PathLike[str], old: str | os.PathLike[str], name
         jobs += [(n, scale_name(n) if scale_name(n) in paired else None) for n in packed]
         jobs += [(n, None) for n, k in kinds.items() if k == E8M0 and n not in paired]
         news.update({n: path for n, k in kinds.items() if k is not None})
-    current = _Reader(news)
 
     def same(name: str | None) -> tuple[Any, Any]:
         """(new, previous) of a tensor; (None, None) without a previous copy of its shape."""
-        prev = None if name is None else reader.get(name)
+        prev = _read(olds, name)
         if prev is None:
             return None, None
-        cur = current.get(name)
+        cur = _read(news, name)
         return (cur, prev) if tuple(cur.shape) == tuple(prev.shape) else (None, None)
 
     def task(name: str, scale: str | None) -> tuple[Any, Any]:
