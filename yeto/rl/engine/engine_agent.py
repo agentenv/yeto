@@ -261,10 +261,17 @@ def engine_progress(engine: Any, timeout_s: float) -> float | None:
     url = getattr(getattr(engine, "config", None), "url", None)
     if not isinstance(url, str) or not url:
         return None
-    from yeto.rl.adapters.sampler_engines.server import httpx_get_text  # noqa: PLC0415 - no adapter import at load
+    import urllib.request  # noqa: PLC0415
 
-    status, text = httpx_get_text(f"{url}/metrics", float(timeout_s))
-    return metrics_generation_tokens(text) if status == 200 else None
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # the node's own server: no proxy
+    try:
+        with opener.open(f"{url}/metrics", timeout=float(timeout_s)) as response:
+            if response.status != 200:
+                return None
+            text = response.read().decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return None
+    return metrics_generation_tokens(text)
 
 
 def engine_resume(engine: Any, timeout_s: float) -> None:

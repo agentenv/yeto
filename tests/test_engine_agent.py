@@ -1309,3 +1309,29 @@ def test_the_progress_counter_is_read_from_vllm_metrics():
             'vllm:prompt_tokens_total{model_name="m"} 9.0\n')
     assert ea.metrics_generation_tokens(text) == 1234.0
     assert ea.metrics_generation_tokens("# nothing\n") is None
+
+
+def test_the_default_progress_reads_the_servers_metrics_endpoint():
+    import http.server
+    from types import SimpleNamespace
+
+    class Metrics(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b'vllm:generation_tokens_total{engine="0"} 42.0\n'
+            self.send_response(200 if self.path == "/metrics" else 404)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Metrics)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        engine = SimpleNamespace(config=SimpleNamespace(url=f"http://127.0.0.1:{server.server_address[1]}"))
+        assert ea.engine_progress(engine, 5.0) == 42.0
+    finally:
+        server.shutdown()
+    assert ea.engine_progress(SimpleNamespace(config=SimpleNamespace(url="http://127.0.0.1:9")), 1.0) is None
+    assert ea.engine_progress(CrashableEngine(), 1.0) is None
