@@ -472,6 +472,7 @@ class IslandPool(PoolMoves):
     _executor: Any = None
     state_path: Path | None = None  # saved right after every order
     _recheck: set[str] = field(default_factory=set)  # restored STARTING members: probe before a new start
+    _loaded_ops_state: Any = None  # the state's ops_state as loaded (kept by ops without the hooks)
     # member_unscheduled reports sent per ticket (not in the state file: a restored pool
     # rebuilds the count from the time the member has waited, see _unscheduled)
     _unscheduled_reports: dict[str, int] = field(default_factory=dict)
@@ -3353,12 +3354,14 @@ class IslandPool(PoolMoves):
 
     def _ops_state(self) -> dict[str, Any] | None:
         """``ops.ops_state()``: what the ops keep in the pool's state (an engine pool's port
-        slots); None without the hook (every other pool: its state file is unchanged)."""
+        slots, its run start). Ops without the hook (none, a read-only view: ``yeto run up``
+        restarting a stopped pool's state) keep the ``ops_state`` the state was loaded with
+        as it was; None when there was none (every other pool: its state file is unchanged)."""
         try:
             hook = getattr(self.ops, "ops_state", None)
         except Exception:  # noqa: BLE001 - a read-only view's ops answer nothing
-            return None
-        return hook() if callable(hook) else None
+            hook = None
+        return hook() if callable(hook) else self._loaded_ops_state
 
     def save(self, path: Path) -> None:
         tmp = path.with_suffix(path.suffix + ".tmp")
@@ -3407,8 +3410,12 @@ class IslandPool(PoolMoves):
         if pool.owner is None and isinstance(doc.get("owner"), dict):
             pool.owner = dict(doc["owner"])
         pool.load_moves(doc)
+        self._loaded_ops_state = doc.get("ops_state")  # kept as it is by ops without the hooks
         if doc.get("ops_state") is not None:  # the ops' own part of the state (``_ops_state``)
-            restore = getattr(ops, "restore_ops_state", None)
+            try:
+                restore = getattr(ops, "restore_ops_state", None)
+            except Exception:  # noqa: BLE001 - a read-only view's ops answer nothing
+                restore = None
             if callable(restore):
                 restore(doc["ops_state"])
         for m in pool.members:  # a start cut off by the restart: probed first (``_watch``)

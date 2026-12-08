@@ -297,6 +297,16 @@ def host_docker_host(parsed: Any, env: MutableMapping[str, str]) -> str | None:
     return None
 
 
+def stale_handoff_detail(host: Any, stale: Any) -> dict[str, Any]:
+    """The leave detail of a session host that took over a stale stop request at its join
+    (``join_check``): its identity, which the engine pool's run end then ignores
+    (``RunEndWatch``). Empty for any other sampler (its member record is unchanged) and
+    without such a request."""
+    if host is None or stale is None:
+        return {}
+    return {STALE_HANDOFF_DETAIL: list(stale)}
+
+
 def host_stopped_leave(stopped: HostStopped, *, reclaimed: bool, fenced: bool, lease: Any,
                        stop_reason: Callable[[], Any] | None, until: Any, trainers_ended: Any,
                        leave: Callable[..., None], emit: Callable[..., None], node: Any = None,
@@ -1284,6 +1294,9 @@ POOL_FENCE_PREFIX = "pool-fence:"  # yeto.launch.nc.elastic.FENCE_PREFIX: the le
 NOT_RUN_EVENT = "rl_sampler_not_run"
 HANDED_OFF_EVENT = "rl_sampler_handed_off"
 STALE_HANDOFF_EVENT = "rl_sampler_handoff_stale"
+# a session host's leave detail: the identity (successor, requested_at) of the stale stop
+# request it took over at its join (yeto.launch.nc.engine_role.RunEndWatch ignores it)
+STALE_HANDOFF_DETAIL = "stale_handoff"
 SHARD_HANDED_OFF = "shard_handed_off"
 SHARD_ENDED = "shard_ended"
 NOT_RUN_EXIT_CODE = 3
@@ -1662,6 +1675,7 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
 
     def leave(reason: LeaveReason, **detail: Any) -> None:
         version = None if island is None else island.follower.version
+        detail = {**detail, **stale_handoff_detail(host, stale_handoff[0])}
         membership.leave(reason.name, policy_version=version, buffer_end=len(buffer), **detail)
         if node is not None:
             node.left(reason.name, rounds=detail.get("rounds"), policy_version=version)

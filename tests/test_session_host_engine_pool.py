@@ -323,3 +323,73 @@ def test_without_session_host_docker_host_is_untouched(tmp_path, monkeypatch):
     env: dict[str, str] = {}
     assert entry.run(_sampler_spec(tmp_path), environ=env, resource_sampler=lambda emit: None) == 2
     assert "DOCKER_HOST" not in env
+
+
+def test_a_stopped_host_gives_its_dispenser_rows_back_once(host_run, monkeypatch):
+    real = entry.build_prompts
+    closes = []
+
+    class Counting:
+        def __init__(self, inner):
+            self.__dict__["_inner"] = inner
+
+        def __getattr__(self, name):
+            return getattr(self.__dict__["_inner"], name)
+
+        def close(self):
+            closes.append(1)
+            return {"returned": 2}
+
+    monkeypatch.setattr(entry, "build_prompts", lambda spec, env: Counting(real(spec, env)))
+    rounds, member, events, _seen = host_run(stop=lambda: True)
+    assert rounds == 0 and member["leave_reason"] == "FINISHED"
+    assert closes == [1] and events.count("rl_dispense_close") == 1
+
+
+def _stopped_leave(**over):
+    """``host_stopped_leave`` with recording fakes: ``(rounds, calls)``."""
+    from types import SimpleNamespace
+
+    calls = {"leave": [], "emit": [], "exit": [], "close": 0}
+
+    class Prompts:
+        def close(self):
+            calls["close"] += 1
+            return {"returned": 3}
+
+    kw = dict(reclaimed=False, fenced=False, stop_reason=None,
+              lease=SimpleNamespace(detail=lambda: {"fenced_by": "inc9"}), until=None,
+              trainers_ended=SimpleNamespace(seen=False),
+              leave=lambda reason, **detail: calls["leave"].append((reason.name, detail)),
+              emit=lambda event, **fields: calls["emit"].append(event),
+              node=SimpleNamespace(exit=lambda code, reason: calls["exit"].append((code, reason))),
+              prompts=Prompts())
+    kw.update(over)
+    return entry.host_stopped_leave(entry.HostStopped("stopped"), **kw), calls
+
+
+def test_a_fenced_host_stopped_before_its_first_engine_leaves_fenced():
+    rounds, calls = _stopped_leave(fenced=True)
+    assert rounds == 0 and calls["leave"][0][0] == "FENCED" and calls["leave"][0][1]["fenced_by"] == "inc9"
+    assert calls["close"] == 1 and calls["exit"] == [(0, "FENCED")] and FINALIZED_EVENT in calls["emit"]
+
+
+def test_a_reclaim_wins_over_a_fence_and_the_stop_reason():
+    _rounds, calls = _stopped_leave(reclaimed=True, fenced=True, stop_reason=lambda: 1 / 0)
+    assert calls["leave"][0][0] == "PREEMPTED" and calls["exit"] == [(entry.RECLAIM_EXIT_CODE, "PREEMPTED")]
+    assert calls["close"] == 1 and FINALIZED_EVENT not in calls["emit"]
+
+
+def test_the_callers_stop_reason_names_the_leave():
+    from yeto.rl.pool_client import LeaveReason
+
+    _rounds, calls = _stopped_leave(stop_reason=lambda: (LeaveReason.FENCED, {"fenced": "other run"}))
+    assert calls["leave"] == [("FENCED", {"rounds": 0, "dropped_groups": 0, "engines": "none registered",
+                                          "fenced": "other run"})]
+
+
+def test_only_a_session_hosts_leave_names_the_stale_request_it_took_over():
+    stale = ("ppu5", "20.0")
+    assert entry.stale_handoff_detail(object(), stale) == {entry.STALE_HANDOFF_DETAIL: ["ppu5", "20.0"]}
+    assert entry.stale_handoff_detail(None, stale) == {}  # any other sampler: its member record is unchanged
+    assert entry.stale_handoff_detail(object(), None) == {}

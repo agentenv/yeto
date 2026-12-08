@@ -703,6 +703,64 @@ def test_a_stale_handoff_request_does_not_hide_the_hosts_finish():
     assert "session host host-a finished" in watch()
 
 
+def test_a_stale_request_that_came_while_the_host_waited_for_engines_is_named_by_its_leave():
+    """The host's member record is made before it waits (no limit) for its first engine;
+    a request that came during that wait and that it took over as stale at its join is
+    named in its leave detail (``stale_handoff``) and hides nothing. The same request
+    unnamed (one that stopped it) still ends nothing."""
+    from yeto.rl.engine.engine_sampler_entry import STALE_HANDOFF_DETAIL
+    from yeto.rl.engine.sampler_resume import handoff_identity, read_handoff, request_handoff
+
+    store = EndStore()
+    request_handoff(store, "host-a", "host-b", clock=lambda: 20.0)  # joined_at 1.0: during the wait
+    identity = list(handoff_identity(read_handoff(store, "host-a")))
+    key, doc = _member_record("host-a", "i1", left_at=60.0)
+    store.put(key, doc)
+    watch = engine_role.RunEndWatch(lambda: store, host_sampler="host-a", poll_s=0, clock=Clock(), started_at=10.0)
+    assert watch() is None
+    doc["detail"] = {STALE_HANDOFF_DETAIL: identity}
+    store.put(key, doc)
+    assert "session host host-a finished" in watch()
+    request_handoff(store, "host-a", "host-c", clock=lambda: 30.0)  # another request, asked while it ran
+    later = engine_role.RunEndWatch(lambda: store, host_sampler="host-a", poll_s=0, clock=Clock(), started_at=10.0)
+    assert later() is None
+
+
+def test_a_pool_restored_without_ops_keeps_its_ops_state_and_a_sampler_pool_state_is_unchanged(tmp_path):
+    """``yeto run up`` restarting a stopped pool restores its state with no ops and saves
+    it again: the ``ops_state`` (port slots, run start) stays as it was; a pool state
+    without one is byte for byte the same; a read-only view's ops (every attribute
+    raises) restore too."""
+    from yeto.launch.pool.island_pool import IslandPool
+
+    clock = Clock()
+    cloud = Cloud(clock)
+    pool = _pool(clock, cloud, target=2, accounts=(1, 4, 5))
+    watch = engine_role.RunEndWatch(lambda: None, host_sampler="host-a", started_at=100.0)
+    pool.ops = engine_role.EngineRoleOps(cloud, slots=engine_role.EngineSlots(4), run_end=watch)
+    _run(pool, clock, 1800)
+    state = tmp_path / "pool-nc.json"
+    pool.save(state)
+    saved = json.loads(state.read_text())["ops_state"]
+    again = IslandPool.restore(state, pool.config, None)  # type: ignore[arg-type]
+    again.save(state)
+    assert json.loads(state.read_text())["ops_state"] == saved and saved["run_started_at"] == 100.0
+
+    class ReadOnly:
+        def __getattr__(self, name):
+            raise RuntimeError(f"read-only pool view: {name} is not available")
+
+    IslandPool.restore(state, pool.config, ReadOnly()).save(state)
+    assert json.loads(state.read_text())["ops_state"] == saved
+    plain = _pool(clock, Cloud(clock), target=2, accounts=(1, 4, 5))
+    _run(plain, clock, 1800)
+    plain_state = tmp_path / "plain.json"
+    plain.save(plain_state)
+    before = plain_state.read_bytes()
+    IslandPool.restore(plain_state, plain.config, None).save(plain_state)  # type: ignore[arg-type]
+    assert plain_state.read_bytes() == before and b"ops_state" not in before
+
+
 @pytest.mark.parametrize("record", [
     _member_record("host-a", "i1", left_at=150.0),
     ("sample-buffer/trainers-ended/0.json", {"trainer": "0", "ended_at": 150.0}),

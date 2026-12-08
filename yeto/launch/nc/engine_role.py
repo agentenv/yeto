@@ -124,6 +124,7 @@ SLOT_WAIT_S = 1800.0  # a start waits this long for a free port slot before it c
 TUNNEL_LABEL = "yeto.engine-tunnel"  # the tunnel container's label: a digest of its command
 RECOMMENDED_CLIENT_ALIVE = (15, 4)  # sshd ClientAliveInterval / ClientAliveCountMax of the tunnel user
 FINISHED = "FINISHED"  # yeto.rl.leave_code.LeaveReason.FINISHED.name: the session host ended its run
+STALE_HANDOFF_DETAIL = "stale_handoff"  # yeto.rl.engine.engine_sampler_entry.STALE_HANDOFF_DETAIL
 
 
 class EngineRoleError(ValueError):
@@ -829,9 +830,16 @@ class RunEndWatch:
     @staticmethod
     def _handed_off(handoff: Any, record: Mapping[str, Any], left_at: float) -> bool:
         """Whether the handoff request ``handoff`` stopped the incarnation of ``record``:
-        asked while it ran (after its join, before its leave). A request older than the
-        join is a stale one the incarnation took over (no stop: its FINISHED counts)."""
+        not the stale request the incarnation took over at its join (its leave detail
+        names it: ``stale_handoff``), and asked while it ran (after its join, before
+        its leave). A stale request does not stop it: its FINISHED counts."""
+        from yeto.rl.engine.sampler_resume import handoff_identity  # noqa: PLC0415
+
         if not isinstance(handoff, Mapping):
+            return False
+        detail = record.get("detail") if isinstance(record.get("detail"), Mapping) else {}
+        stale = detail.get(STALE_HANDOFF_DETAIL)
+        if isinstance(stale, (list, tuple)) and list(stale) == list(handoff_identity(handoff) or ()):
             return False
         try:
             asked = float(handoff.get("requested_at"))

@@ -715,3 +715,68 @@ def test_an_engine_whose_port_now_answers_as_another_agent_is_not_put_back(tmp_p
     pool.probe()
     assert pool.engine_states()["nc-0"]["state"] == UP
     pool.stop()
+
+
+def test_a_pool_stopped_while_an_engine_attaches_takes_it_back_out_and_stops_it():
+    from tests.test_session_host_loader import _AgentEngine, _pool
+    from yeto.rl.engine.engine_pool import PoolStopped
+
+    class Attaching(_AgentEngine):
+        def __init__(self, name):
+            super().__init__(name)
+            self.gate, self.entered, self.stops = threading.Event(), threading.Event(), 0
+
+        def start(self, release, version):
+            self.entered.set()
+            self.gate.wait(5)
+            return super().start(release, version)
+
+        def stop(self):
+            self.stops += 1
+            return super().stop()
+
+    pool, _engines = _pool("nc-0")
+    engine, refused = Attaching("nc-1"), []
+
+    def add():
+        try:
+            pool.add("nc-1", engine)
+        except PoolStopped as error:
+            refused.append(str(error))
+
+    adder = threading.Thread(target=add)
+    adder.start()
+    assert engine.entered.wait(5)
+    pool.stop()
+    engine.gate.set()
+    adder.join(10)
+    assert refused and "while engine nc-1 attached" in refused[0]
+    assert "nc-1" not in pool.members() and engine.stops >= 1
+
+
+def test_an_engine_whose_identity_cannot_be_read_stays_down_until_it_can(tmp_path):
+    from tests.test_session_host_loader import _pool
+
+    store = _store(tmp_path)
+    pool, engines = _pool("nc-0")
+    unread = {"now": False}
+
+    def verify(record):
+        if unread["now"]:
+            raise OSError("agent state timed out")
+        return None
+
+    registry, _clock, _wall, _events = _registry(store, verify=verify)
+    _put(store, _record())
+    assert [eid for eid, _ in registry.first_engines(wait_s=0)] == ["nc-0"]
+    registry.attach(pool)
+    pool.registry = registry
+    engines["nc-0"].up = False
+    pool.probe()
+    engines["nc-0"].up, unread["now"] = True, True
+    pool.probe()
+    assert pool.engine_states()["nc-0"]["state"] == DOWN  # no answer to who it is: not put back
+    unread["now"] = False
+    pool.probe()
+    assert pool.engine_states()["nc-0"]["state"] == UP
+    pool.stop()
