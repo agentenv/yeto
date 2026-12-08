@@ -6,8 +6,7 @@ It is :class:`~.vllm_remote.VllmRemoteEngine` split in two planes:
 
 * data plane, straight to the vLLM server at ``ServerConfig.url`` (as
   ``vllm-remote``): ``generate_tokens`` / ``generate`` / ``score`` and
-  ``abort_generations`` (``POST /pause?mode=abort`` then ``/resume``, the ``turn``
-  weight switch);
+  ``abort_generations`` (the ``turn`` weight switch);
 * control plane, to the agent at ``options.agent_url`` through the same HTTP call
   (:meth:`~.server.AttachedServer.send`) with the shared secret
   (``options.agent_secret_file``) in its header (only agent requests carry it; the
@@ -28,8 +27,12 @@ an unchecked engine on the release) once it answers. ``start`` attaches with
 The server-restart detection and the reload planning of ``vllm-remote``
 (``server_identity``, ``after_attach``) are left off: the agent restarts vLLM
 itself on the release it was ordered to serve and reports what it serves, which is
-what the pool reads. ``abort_generations`` uses the control-call timeout
-(``options.control_timeout_s``, as ``vllm-remote``).
+what the pool reads. The pool's readmission calls :meth:`rejoin`, which asks the
+agent what it serves and never blocks past ``options.agent_timeout_s``: a busy
+agent or a release still downloading fails it, and the next probe tries again.
+``abort_generations`` is vLLM's (``/pause?mode=abort`` then ``/resume``, within
+the control-call timeout ``options.control_timeout_s``; needs
+``server.in_place_reload``, i.e. the node's server runs the dev-mode routers).
 
 ``start`` / ``load`` take the release (a :class:`~yeto.rl.engine.policy_release.PolicyRelease`,
 its record, or a handle with a ``release`` attribute), not a directory: the engine
@@ -79,7 +82,13 @@ from yeto.rl.engine.policy_release import (
     ReleaseNotLoaded,
 )
 from yeto.rl.engine.release_delta import ReleaseDeltaError
-from yeto.rl.engine.sampler_engine import RELOAD_IN_PLACE, EngineUnavailable, LoadReport, SamplerEngineError
+from yeto.rl.engine.sampler_engine import (
+    RELOAD_IN_PLACE,
+    RELOAD_RESTART,
+    EngineUnavailable,
+    LoadReport,
+    SamplerEngineError,
+)
 
 from .server import ServerConfig
 from .vllm_remote import VllmRemoteEngine, VllmRemoteOptions
@@ -267,8 +276,61 @@ class AgentEngine(VllmRemoteEngine):
         self._version = int(version)
         report = answer.get("report") or {}
         detail["agent_report"] = report
+        # no report: the agent served it already (nothing reloaded, as an attach-only start)
+        mode = report.get("reload_mode") or (RELOAD_IN_PLACE if report else RELOAD_RESTART)
+        return LoadReport(reload_mode=str(mode), pause_s=self._clock() - began, detail=detail)
+
+    def rejoin(self, release_dir: Any, version: int) -> LoadReport:
+        """Serve ``release_dir`` again after the pool took the engine out (its
+        readmission, under the engine's op lock): the agent is asked, never assumed.
+        Bounded by ``options.agent_timeout_s`` instead of ``start_timeout_s``: an agent
+        that is busy (a load, an attach or its own restart of vLLM) or still downloads
+        the release fails it at once with :class:`EngineUnavailable`, and an attach that
+        does not answer in time goes on on the node; the pool's next probe tries again.
+        One ``POST /agent/attach`` (it answers at once when the agent already serves
+        the release, checked; else it loads it or restarts the unchecked engine on it),
+        then the adapter attaches to vLLM when it was detached."""
+        record = release_record(release_dir)
+        began = self._clock()
+        state = self.agent_state(fresh=True)
+        if state.get("fatal"):
+            raise EngineUnavailable(f"engine agent at {self.agent_url} is going down: {state['fatal']}", status=503)
+        if state.get("busy"):
+            raise EngineUnavailable(f"engine agent at {self.agent_url} is busy ({state['busy']}); "
+                                    "the next probe tries again", status=0)
+        timeout = float(self.options.agent_timeout_s)
+        try:
+            status, data = self.agent_call("POST", "/agent/attach", {"record": record, "version": int(version)},
+                                           timeout_s=timeout)
+        except EngineUnavailable as error:
+            raise EngineUnavailable(f"engine agent at {self.agent_url} did not finish the attach within {timeout:g} s "
+                                    f"(it goes on on the node; the next probe tries again): {error}",
+                                    status=error.status) from None
+        finally:
+            self._forget_state()
+        if status == 202:
+            ready = (data or {}).get("ready") if isinstance(data, Mapping) else None
+            raise EngineUnavailable(f"engine agent at {self.agent_url}: the release still downloads on the node "
+                                    f"({ready}); the next probe tries again", status=0)
+        if status != 200 or not isinstance(data, Mapping):
+            raise release_error(data, status=status, what=f"engine agent at {self.agent_url} rejoin")
+        served = ((data.get("state") or {}).get("served") or {}).get("version")
+        if served is None or int(served) != int(version):
+            raise SamplerEngineError(f"engine agent at {self.agent_url} serves v{served} after the attach, "
+                                     f"not v{int(version)}")
+        report = dict(data.get("report") or {})
+        detail: dict[str, Any] = {"agent": self.agent_url, "agent_report": report or None,
+                                  "rejoined": "serves it already" if not report else "the agent served it again"}
+        if self._process is None:
+            detail.update(self.attach_checked())
+        self._version = int(version)
         return LoadReport(reload_mode=str(report.get("reload_mode") or RELOAD_IN_PLACE),
                           pause_s=self._clock() - began, detail=detail)
+
+    def currently_serves(self) -> Path | None:
+        """Unknown on the host (the release files are on the engine node): the agent
+        reports what it serves (:meth:`rejoin`, :meth:`served_version`)."""
+        return None
 
     def server_identity(self) -> dict[str, float | None] | None:
         """No restart detection (module doc): the agent reports what the server serves."""
@@ -324,9 +386,3 @@ class AgentEngine(VllmRemoteEngine):
         raise SamplerEngineError("vllm-agent: the engine node's agent loads releases; the host never reloads "
                                  "the server itself")
 
-    # ------------------------------------------------------------------ data plane
-    def abort_generations(self) -> None:
-        """Abort every request the vLLM server runs or queues (``POST /pause?mode=abort``),
-        then ``/resume`` at once: the ``turn`` switch's gate holds new calls."""
-        self.call("POST", "/pause?mode=abort")
-        self._resume(cause=None)

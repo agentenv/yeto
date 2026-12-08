@@ -89,8 +89,9 @@ class _Agent:
 
     def __init__(self, url=AGENT):
         self.url, self.calls, self.down = url, [], False
+        self.timeouts: list[tuple[str, float]] = []
         self.state = {"engine_id": "e0", "served": {"seq": None, "version": 0, "policy_hash": None},
-                      "checked": True, "fatal": None}
+                      "checked": True, "fatal": None, "busy": None}
         self.attach_answers: list[tuple[int, dict]] = []
         self.load_answer: tuple[int, dict] | None = None
 
@@ -99,6 +100,7 @@ class _Agent:
         assert headers.get(ea.SECRET_HEADER) == SECRET
         path = url[len(self.url):]
         self.calls.append((method, path, body))
+        self.timeouts.append((path, timeout))
         if self.down:
             return 0, {"error": "connection refused"}
         if path == "/agent/state":
@@ -111,6 +113,8 @@ class _Agent:
             record = body["record"]
             served = ({"seq": None, "version": body["version"], "policy_hash": None} if record is None
                       else {"seq": record["seq"], "version": record["version"], "policy_hash": record["policy_hash"]})
+            if self.state.get("checked") and self.state.get("served") == served:  # the agent serves it already
+                return 200, {"attached": True, "report": None, "state": dict(self.state)}
             self.state = {**self.state, "served": served, "checked": True}
             return 200, {"attached": True, "report": {"reload_mode": "restart"}, "state": dict(self.state)}
         if path == "/agent/load":
@@ -182,7 +186,8 @@ def test_start_attaches_through_the_agent_then_to_vllm():
     report = engine.start(None, 0)
     assert agent.calls[0] == ("POST", "/agent/attach", {"record": None, "version": 0})
     assert vllm.paths() == ["/health", "/version", "/v1/models"]
-    assert report.detail["agent"] == AGENT and report.detail["agent_report"] == {"reload_mode": "restart"}
+    assert report.detail["agent"] == AGENT and report.detail["agent_report"] == {}  # it served v0 already
+    assert report.reload_mode == "restart"  # nothing reloaded: what the server started on
     assert engine.served_version() == 0 and engine.healthy()
 
 
@@ -326,12 +331,75 @@ def test_a_refused_secret_and_no_answer_are_reported():
     assert isinstance(release_error({"error_kind": "fatal"}, status=503), EngineUnavailable)
 
 
+# ------------------------------------------------------------------ rejoin (the pool's readmission)
+def test_rejoin_asks_the_agent_and_does_not_attach_vllm_again():
+    engine, vllm, agent = _engine()
+    engine.start(_release(1), 1)
+    vllm_before = list(vllm.calls)
+    report = engine.rejoin(_release(1), 1)
+    assert report.detail["rejoined"] == "serves it already" and engine.served_version() == 1
+    assert [c for c in agent.calls if c[0] == "POST"][-1] == \
+        ("POST", "/agent/attach", {"record": ea.record_of(_release(1)), "version": 1})
+    assert vllm.calls == vllm_before  # still attached: no new /health, /version, /v1/models
+    assert engine.currently_serves() is None  # the host never knows the node's directory
+
+
+def test_rejoin_of_a_detached_adapter_attaches_vllm_after_the_agent():
+    engine, vllm, agent = _engine()
+    engine.start(None, 0)
+    engine.stop()
+    assert engine.served_version() is None
+    report = engine.rejoin(_release(2), 2)
+    assert engine.served_version() == 2 and report.detail["attached"] == VLLM
+    assert vllm.paths()[-3:] == ["/health", "/version", "/v1/models"]
+
+
+def test_rejoin_fails_fast_while_the_release_downloads_or_the_agent_is_busy():
+    clock = _Clock()
+    engine, _, agent = _engine(clock=clock, agent_timeout_s=7.0)
+    engine.start(None, 0)
+    agent.attach_answers = [(202, {"attached": False, "ready": {"seq": 3, "downloading": True}})]
+    with pytest.raises(EngineUnavailable, match="still downloads on the node"):
+        engine.rejoin(_release(3), 3)
+    assert clock.now == 0.0 and agent.paths("POST").count("/agent/attach") == 2  # one try, no polling
+    assert agent.timeouts[-1] == ("/agent/attach", 7.0)  # agent_timeout_s, not start_timeout_s
+    attaches = agent.paths("POST").count("/agent/attach")
+    agent.state = {**agent.state, "busy": "heal"}  # the agent restarts vLLM itself
+    with pytest.raises(EngineUnavailable, match=r"busy \(heal\)"):
+        engine.rejoin(_release(3), 3)
+    assert agent.paths("POST").count("/agent/attach") == attaches  # not sent: it would wait on the agent
+    agent.state = {**agent.state, "busy": None}
+    agent.attach_answers = [(0, {"error": "timed out"})]  # a load longer than agent_timeout_s
+    with pytest.raises(EngineUnavailable, match="goes on on the node"):
+        engine.rejoin(_release(3), 3)
+    assert engine.served_version() == 0  # still what the agent reports
+    engine.rejoin(_release(3), 3)
+    assert engine.served_version() == 3
+
+
+def test_rejoin_raises_the_agents_release_errors():
+    engine, _, agent = _engine()
+    engine.start(None, 0)
+    agent.attach_answers = [(422, {"error_kind": "digest", "message": "sha mismatch", "file": "a.safetensors"})]
+    with pytest.raises(ReleaseDigestMismatch):
+        engine.rejoin(_release(4), 4)
+    agent.state = {**agent.state, "fatal": "load failures"}
+    with pytest.raises(EngineUnavailable, match="going down"):
+        engine.rejoin(_release(4), 4)
+
+
+def test_abort_is_vllms_shared_implementation():
+    from yeto.rl.adapters.sampler_engines.vllm_server import VllmServerEngine
+
+    assert AgentEngine.abort_generations is VllmServerEngine.abort_generations
+
+
 # ------------------------------------------------------------------ inside an EnginePool
 def _pool_of_two():
     a0, v0, g0 = _engine(port=31000, agent_url="http://127.0.0.1:32000")
     a1, v1, g1 = _engine(port=31001, agent_url="http://127.0.0.1:32001")
     pool = EnginePool({"e0": a0, "e1": a1}, threaded=False, health_failures=1, wait_limit_s=0.0,
-                      probe_interval_s=None)
+                      probe_interval_s=None, stop_wait_s=0.5)
     return pool, (a0, v0, g0), (a1, v1, g1)
 
 
@@ -367,6 +435,32 @@ def test_the_pool_hands_the_release_to_the_agents_and_a_failed_load_only_takes_o
     report = pool.load(_release(2), 2)
     assert g0.calls[-1][2]["record"]["seq"] == 2 and "e0" in report.detail["engines"]
     assert pool.engine_states()["e1"]["state"] == "down" and pool.served_version() == 2
+
+
+def test_a_readmission_while_the_release_downloads_does_not_hold_the_engine():
+    pool, (a0, _, g0), _ = _pool_of_two()
+    pool.start(None, 0)
+    g0.down = True
+    assert pool.probe()["e0"] == "down"
+    pool.load(_release(1), 1)  # e1 only
+    g0.down = False
+    g0.attach_answers = [(202, {"attached": False, "ready": {"seq": 1, "downloading": True}})]
+    assert pool.probe()["e0"] == "down"  # failed fast: stays down, the next probe tries again
+    entry = pool._entries["e0"]
+    assert not entry.op_lock.locked() and not entry.readmitting
+    assert pool.probe()["e0"] == "up" and a0.served_version() == 1
+    assert g0.paths("POST").count("/agent/attach") == 3  # start, the downloading try, the rejoin
+
+
+def test_a_stopped_pool_of_agents_starts_again():
+    pool, (a0, v0, g0), (a1, _, _) = _pool_of_two()
+    pool.start(None, 0)
+    pool.load(_release(1), 1)
+    pool.stop()
+    assert a0.served_version() is None and a1.served_version() is None  # detached; the agents keep serving
+    pool.start(_release(1), 1)
+    assert pool.engine_states()["e0"]["state"] == "up" and pool.served_version() == 1
+    assert g0.paths("POST").count("/agent/load") == 1  # the agent served v1 already: attached, not reloaded
 
 
 def test_a_probe_during_the_adapters_own_load_keeps_the_engine_in():
