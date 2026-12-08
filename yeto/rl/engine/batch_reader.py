@@ -66,7 +66,7 @@ from yeto.rl.engine.merged_release import (
 )
 from yeto.rl.engine.policy_age import age_floor
 from yeto.rl.engine.trainer_lifecycle import Selected
-from yeto.rl.engine.xhw_guard import source_key
+from yeto.rl.engine.xhw_guard import ENGINES, group_source, group_sources, split_tokens
 
 BUFFER_ROOT_ENV = "YETO_SAMPLE_BUFFER_ROOT"  # checkpoint store path holding sample-buffer/
 SAMPLER_ID_ENV = "YETO_SAMPLE_BUFFER_SAMPLER_ID"  # prefix of the sample ids a sampler writes
@@ -361,7 +361,7 @@ class TakeReport:
     stale_positions: list[int] = field(default_factory=list)
     # the version the max_policy_age gate compared against (not a metric)
     gate_version: int | None = None
-    # per-source (xhw_guard.source_key) groups and tokens of the trained groups, the
+    # per-source (xhw_guard.group_source; tokens: split_tokens) groups and tokens of the trained groups, the
     # source of each chosen buffer position, and the groups a quarantine passed over
     source_groups: dict[str, int] = field(default_factory=dict)
     source_tokens: dict[str, int] = field(default_factory=dict)
@@ -1033,6 +1033,9 @@ class BatchReader:
         self._taken: list[Any] = []
         self._retry: list[Any] = []
         self._entry_of: dict[int, Any] = {}  # position -> index entry of the take's reads
+        # position -> (provenance, shard) of a chosen group several engines generated: its
+        # tokens are split over its engines in the take's source_tokens (xhw_guard.split_tokens)
+        self._engine_split: dict[int, tuple[Any, str | None]] = {}
         self._damaged: list[dict[str, Any]] = []  # the take's damaged payloads
         self._floor: int | None = None  # the take's age floor
         self.max_damaged_run = int(max_damaged_run)
@@ -1136,6 +1139,38 @@ class BatchReader:
         action = self.xhw_actions.get(source) or {}
         until = action.get("until_round")
         return action.get("action") == "quarantine" and (until is None or rollout_id < int(until))
+
+    def _group_quarantined(self, item: Any, rollout_id: int) -> bool:
+        """Any source of the group is quarantined (xhw_guard.group_sources: one, or one
+        per engine of a group several engines generated)."""
+        sources = group_sources(item.entry.provenance, self._shard_at(item.position))
+        return any(self._quarantined(source, rollout_id) for source in sources)
+
+    def _note_engines(self, item: Any) -> None:
+        """A chosen group several engines generated: split its tokens at the report."""
+        provenance = item.entry.provenance
+        if isinstance(provenance, Mapping) and provenance.get(ENGINES):
+            self._engine_split[int(item.position)] = (provenance, self._shard_at(item.position))
+
+    def _split_engines(self, source_tokens: dict[str, int], position_sources: Mapping[int, str],
+                       accounted: Mapping[int, tuple[int, int]]) -> dict[str, int]:
+        """The take's tokens per source with each several-engine group's tokens moved
+        from its group source to its engines (xhw_guard.split_tokens); the same dict
+        values when no group has engines. Forgets the splits but the carried group's."""
+        out = dict(source_tokens)
+        for position, source in position_sources.items():
+            split = self._engine_split.get(int(position))
+            if split is None or int(position) not in accounted:
+                continue
+            tokens = int(accounted[int(position)][1])
+            out[source] = out.get(source, 0) - tokens
+            if out[source] == 0:
+                del out[source]
+            for key, part in split_tokens(split[0], tokens, split[1]).items():
+                out[key] = out.get(key, 0) + part
+        carried = None if self._carry is None else int(self._carry[0])
+        self._engine_split = {p: v for p, v in self._engine_split.items() if p == carried}
+        return out
 
     def _duplicate(self, entry: Any, position: int, *, unknown: Any = None) -> Any:
         """Whether an earlier group holds this entry's store-dispenser task; if so the
@@ -1578,8 +1613,8 @@ class BatchReader:
                 if verdict is not None:
                     fenced += 1  # a fenced incarnation's late write: never trained, never read
                     continue
-                source = source_key(item.entry.provenance, self._shard_at(item.position))
-                if self._quarantined(source, rollout_id):
+                source = group_source(item.entry.provenance, self._shard_at(item.position))
+                if self._group_quarantined(item, rollout_id):
                     quarantined += 1
                     continue
                 duplicate = self._duplicate(item.entry, item.position, unknown=_DEFER)
@@ -1592,6 +1627,7 @@ class BatchReader:
                 source_groups[source] = source_groups.get(source, 0) + 1
                 source_tokens[source] = source_tokens.get(source, 0) + int(item.entry.tokens or 0)
                 position_sources[int(item.position)] = source
+                self._note_engines(item)
                 ref = item.entry.payload_ref
                 read = ahead.pop(ref, None)
                 if read is not None and read.exception() is not None:
@@ -1740,7 +1776,8 @@ class BatchReader:
                                stale_positions=stale_positions,
                                gate_version=None if current_version is None else int(current_version),
                                source_groups=dict(sorted(source_groups.items())),
-                               source_tokens=dict(sorted(source_tokens.items())),
+                               source_tokens=dict(sorted(self._split_engines(source_tokens, position_sources,
+                                                                             accounted).items())),
                                position_sources=position_sources, quarantined_groups=quarantined,
                                stale_incarnation_groups=fenced, lease_deferred_groups=deferred_now,
                                incomplete_groups=incomplete,
@@ -1813,8 +1850,8 @@ class BatchReader:
             if verdict is not None:
                 skipped["fenced"] += 1
                 continue
-            source = source_key(item.entry.provenance, self._shard_at(item.position))
-            if self._quarantined(source, rollout_id):
+            source = group_source(item.entry.provenance, self._shard_at(item.position))
+            if self._group_quarantined(item, rollout_id):
                 skipped["quarantined"] += 1
                 continue
             duplicate = self._duplicate(item.entry, item.position, unknown=_DEFER)
@@ -1849,6 +1886,7 @@ class BatchReader:
             oldest = payload_oldest_version(group)
             if oldest is not None:  # what the next take's age gate compares if this group is carried over
                 version = min(int(version), oldest)
+            self._note_engines(item)
             if trials > missing:
                 # it holds its task when the next take chooses it
                 self._carry = (position, group, version, tokens, source, _dispense_position(item.entry),

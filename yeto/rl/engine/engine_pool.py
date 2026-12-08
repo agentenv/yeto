@@ -216,6 +216,9 @@ class EnginePool:
     thread (tests): an engine taken out while an attempt runs then does not cut it
     short."""
 
+    # sampler_engine.routes_calls: callers pass ``affinity`` and read each call's Route
+    routes_calls = True
+
     def __init__(self, engines: Mapping[str, Any] | Iterable[tuple[str, Any]], *,
                  wait_limit_s: float = DEFAULT_WAIT_LIMIT_S, poll_s: float = DEFAULT_POLL_S,
                  probe_interval_s: float | None = DEFAULT_PROBE_INTERVAL_S,

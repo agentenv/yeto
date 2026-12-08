@@ -110,7 +110,7 @@ from yeto.rl.engine.buffer_payload import (
 )
 
 from yeto.rl.engine.incarnation_lease import STALE_REASON
-from yeto.rl.engine.xhw_guard import source_key
+from yeto.rl.engine.xhw_guard import group_sources, split_tokens
 
 from .fully_async_translate import VerlTranslationError, VersionMap
 
@@ -385,8 +385,10 @@ class BufferFeed:
 
         ``xhw`` (``YETO_RL_XHW_GUARD`` set; default off, nothing changes): the
         feed counts each round's trained response tokens per source
-        (``xhw_guard.source_key``) for the driver's guard (:meth:`xhw_round`) and
-        drops the groups of a source the guard quarantined (:meth:`set_xhw_actions`)
+        (``xhw_guard.source_key``; a group several engines generated is split over
+        its engines, ``xhw_guard.split_tokens``) for the driver's guard
+        (:meth:`xhw_round`) and drops the groups of a source the guard quarantined
+        (:meth:`set_xhw_actions`; a several-engine group while any of its engines is)
         as ``xhw_quarantine`` until ``round_of()`` reaches its ``until_round``.
 
         The trainer breakers are the core reader's (``yeto.rl.engine.batch_reader``), with
@@ -562,7 +564,7 @@ class BufferFeed:
                 self.pulled_positions.append(int(item.position))
                 self._dropped(STALE_REASON, int(item.position), stale)
                 continue
-            if self.xhw and self._quarantined(self._source(item.entry, item.position)):
+            if self.xhw and any(self._quarantined(source) for source in self._sources(item.entry, item.position)):
                 detail = "source quarantined by the xhw guard"
                 self.record({"position": int(item.position), "sample_id": item.entry.sample_id,
                              "kept": False, "dropped": XHW_QUARANTINE_REASON, "detail": detail,
@@ -657,9 +659,13 @@ class BufferFeed:
         self._dropped(DAMAGED_PAYLOAD_REASON, position, reason)
         return None
 
-    def _source(self, entry: Any, position: int) -> str:
+    def _shard(self, position: int) -> str | None:
         shard_at = getattr(self.buffer, "shard_at", None)
-        return source_key(entry.provenance, shard_at(int(position)) if callable(shard_at) else None)
+        return shard_at(int(position)) if callable(shard_at) else None
+
+    def _sources(self, entry: Any, position: int) -> list[str]:
+        """Every source of the group (one per engine of a group several engines generated)."""
+        return group_sources(entry.provenance, self._shard(position))
 
     def _quarantined(self, source: str) -> bool:
         action = self.xhw_actions.get(source) or {}
@@ -815,8 +821,10 @@ class BufferFeed:
         if self.xhw:  # the kept groups (rechecked) of this round, per source
             tokens: dict[str, int] = {}
             for position, entry, record in self._kept_pending:
-                source = self._source(entry, position)
-                tokens[source] = tokens.get(source, 0) + int(record.get("response_tokens") or 0)
+                # split over the engines of a group several engines generated (xhw_guard.split_tokens)
+                for source, part in split_tokens(entry.provenance, int(record.get("response_tokens") or 0),
+                                                 self._shard(position)).items():
+                    tokens[source] = tokens.get(source, 0) + part
             self._xhw_last = {"buffer_source_tokens": tokens,
                               "buffer_xhw_quarantined": self._xhw_quarantined,
                               "buffer_xhw_downweighted": 0}

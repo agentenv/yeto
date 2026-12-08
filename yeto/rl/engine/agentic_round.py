@@ -128,6 +128,20 @@ step's tool output (``agentic.compaction_task_truncated`` /
 ``agentic.compaction_last_step_truncated``, likewise; ``metadata.compaction``
 then carries ``task_truncated`` / ``last_step_truncated``).
 
+Engine provenance (several engines behind an engine pool): the
+records proxy names the engine of each turn (its provenance ``engine_id``, and
+``migrated`` when the session moved to that engine for the call). A sample's
+``metadata.provenance`` (and its group's buffer entry ``provenance``) is then
+summed from its turns: the island's record plus ``engines`` {engine id:
+{``turns``, ``tokens`` (the generated tokens of its turns), and the engine's
+``device_family``, ``card_model``, ``engine``, ``engine_version``,
+``precision``}} and ``engine_migrations`` (turns that moved a session). The
+trainer side's per-source guard splits the group's tokens over these engines
+(:func:`~.xhw_guard.split_tokens`). R3 is unchanged: the rows of the last turn,
+whose prefill covers the whole stream (a turn on a new engine prefills it
+again there). With one engine no turn names an engine: the provenance is the
+island's record as before, with no more keys.
+
 The trials run on one event loop thread kept for the island's life (the
 recorder's HTTP server lives on that loop); the engine calls run in its
 executor, sized to the in-flight limit. Groups are written on the calling
@@ -159,6 +173,7 @@ from .sampler_engine import FINISH_LENGTH, FINISH_STOP, SamplerEngineError, upda
 from .timeline import (COMPACTION_KEY, TITO_CHAIN_BREAK_REASONS, CompactionTally, compaction_config,
                        compaction_log_line, drained_fields, live_segments, segment_bucket)
 from .turn_switch import DEFAULT_TURN_S_PER_TOKEN, TurnSwitch, reloads_in_place
+from .xhw_guard import ENGINE_MIGRATIONS, ENGINES, UNKNOWN
 
 logger = logging.getLogger(__name__)
 AGENT_TASK_KEY = "agent_task"
@@ -303,6 +318,61 @@ def session_id(*parts: Any) -> str:
     return _UNSAFE.sub("_", "-".join(str(p) for p in parts))[:180]
 
 
+# A turn's provenance keys behind an engine pool (records.TURN_ENGINE_ID / TURN_MIGRATED;
+# not imported: the gateway is optional).
+TURN_ENGINE_ID = "engine_id"
+TURN_MIGRATED = "migrated"
+# A turn record's hardware fields kept per engine in ``provenance.engines`` (module doc)
+ENGINE_FIELDS = ("device_family", "card_model", "engine", "engine_version", "precision")
+
+
+def turn_engines(turns: Sequence[Any]) -> tuple[dict[str, dict[str, Any]], int]:
+    """The engines that served ``turns`` (module doc, "Engine provenance"):
+    ``({engine_id: {"turns", "tokens", *ENGINE_FIELDS}}, migrations)``; empty when
+    no turn names its engine (one engine)."""
+    engines: dict[str, dict[str, Any]] = {}
+    migrations = 0
+    for turn in turns:
+        record = getattr(turn, "provenance", None) or {}
+        engine_id = record.get(TURN_ENGINE_ID)
+        if engine_id is None:
+            continue
+        entry = engines.setdefault(str(engine_id), {"turns": 0, "tokens": 0,
+                                                    **{k: str(record.get(k, UNKNOWN)) for k in ENGINE_FIELDS}})
+        entry["turns"] += 1
+        entry["tokens"] += len(getattr(turn, "completion_ids", ()) or ())
+        migrations += int(record.get(TURN_MIGRATED) == "true")
+    return engines, migrations
+
+
+def sample_provenance(provenance: Mapping[str, Any], turns: Sequence[Any]) -> dict[str, Any]:
+    """A sample's ``metadata.provenance``: the island's record, plus the engines of
+    its turns when an engine pool routed them (module doc)."""
+    engines, migrations = turn_engines(turns)
+    if not engines:
+        return dict(provenance)
+    return {**provenance, ENGINES: dict(sorted(engines.items())), ENGINE_MIGRATIONS: migrations}
+
+
+def group_provenance(provenance: Mapping[str, Any], samples: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """A group's buffer entry provenance: the island's record, plus the engines of
+    its samples summed (``turns``, ``tokens``, ``engine_migrations``) when any
+    sample has them; the island's record unchanged otherwise."""
+    engines: dict[str, dict[str, Any]] = {}
+    migrations = 0
+    for sample in samples:
+        record = (sample.get("metadata") or {}).get("provenance") or {}
+        for engine_id, one in (record.get(ENGINES) or {}).items():
+            entry = engines.setdefault(str(engine_id), {"turns": 0, "tokens": 0,
+                                                        **{k: one.get(k, UNKNOWN) for k in ENGINE_FIELDS}})
+            entry["turns"] += int(one.get("turns", 0))
+            entry["tokens"] += int(one.get("tokens", 0))
+        migrations += int(record.get(ENGINE_MIGRATIONS, 0))
+    if not engines:
+        return dict(provenance)
+    return {**provenance, ENGINES: dict(sorted(engines.items())), ENGINE_MIGRATIONS: migrations}
+
+
 def agentic_sample(item: PromptItem, finished: Any, *, version: int, provenance: Mapping[str, str],
                    group_index: int, index: int, versions: tuple[int, int] | None = None,
                    engine_meta: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -330,7 +400,7 @@ def agentic_sample(item: PromptItem, finished: Any, *, version: int, provenance:
                      "trajectory_id": trajectory.task.trajectory_id,
                      "weight_version": engine_weight_version(int(version)),
                      "finish_reason": FINISH_LENGTH if truncated else (last or FINISH_STOP),
-                     "prompt_tokens_known": True, "provenance": dict(provenance),
+                     "prompt_tokens_known": True, "provenance": sample_provenance(provenance, finished.turns),
                      "agent_turns": len(finished.turns),
                      "agent": {k: meta[k] for k in ("yeto_agent_outcome", "outcome_reason", "eval_report",
                                                     "agent_metrics", "trial_dir")},
@@ -1526,7 +1596,8 @@ class AgenticRound(EngineRound):
                 tally.lengths.append(sum(int(sum(sample["loss_mask"])) for sample in trial))
                 samples.extend(trial)
             try:
-                self._write_group(rid, group.item, samples, record=record, last=state.open == 0,
+                self._write_group(rid, group.item, samples, record=group_provenance(record, samples),
+                                  last=state.open == 0,
                                   cursor=state.cursor)
             except ShardFenced:  # the shard changed owner since the check: the write was refused
                 reason = "fenced"

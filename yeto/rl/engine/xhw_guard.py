@@ -7,7 +7,13 @@ whose numerics drift biases the update. Miles reports the mismatch only per step
 (``train_rollout_logprob_abs_diff``, ``train_rollout_kl``, ``sc_is_clipped``); this module
 
 * names each group's **source** (``sampler_id`` + engine + engine version + card, from
-  the buffer entry's provenance) -- :func:`source_key`;
+  the buffer entry's provenance) -- :func:`source_key`; a group whose turns an engine
+  pool routed (provenance ``engines``, ``agentic_round`` module doc) has one source per
+  engine (``<sampler_id>@<engine id>``, :func:`engine_source_key`) and its tokens are
+  split over them by the tokens each engine generated (:func:`split_tokens`): the
+  attribution below then solves per engine. Such a group is passed over while any of its
+  engines is quarantined; its other per-group bookkeeping (downweight, rollout-side
+  stats, group counts) goes to the engine that generated most of it (:func:`group_source`);
 * attributes the step values to the sources by their token share: a step from one
   source is exact; a mixed window is solved by least squares over the trailing steps
   (:class:`SourceAttribution`);
@@ -58,6 +64,11 @@ UNKNOWN = "unknown"
 METRICS = {"abs_diff": "train_rollout_logprob_abs_diff", "kl": "train_rollout_kl", "clip": "sc_is_clipped"}
 ACTIONS = ("warn", "quarantine", "downweight", "stop")
 SEP = "|"
+# Buffer entry provenance of a group several engines generated (agentic_round module doc):
+# {engine id: {"turns", "tokens", "device_family", "card_model", "engine", ...}}, and the
+# turns that moved a session to another engine.
+ENGINES = "engines"
+ENGINE_MIGRATIONS = "engine_migrations"
 # residual degrees of freedom a mixed (non-exact) estimate needs before it may act
 MIN_DOF = 2
 # floor of a mixed solve's per-step residual noise, as a fraction of the warn limit
@@ -109,6 +120,67 @@ def source_key(provenance: Mapping[str, Any] | None, shard: str | None = None) -
         sampler = shard or UNKNOWN
     parts = (sampler, p.get("engine"), p.get("engine_version"), p.get("card_model"))
     return SEP.join(str(x) if x not in (None, "") else UNKNOWN for x in parts)
+
+
+def _engine_tokens(provenance: Mapping[str, Any] | None) -> dict[str, int]:
+    """{engine id: generated tokens > 0} of a several-engine group (empty otherwise)."""
+    engines = (provenance or {}).get(ENGINES) if isinstance(provenance, Mapping) else None
+    if not isinstance(engines, Mapping):
+        return {}
+    out = {}
+    for engine_id, entry in engines.items():
+        try:
+            tokens = int((entry or {}).get("tokens", 0))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if tokens > 0:
+            out[str(engine_id)] = tokens
+    return out
+
+
+def engine_source_key(provenance: Mapping[str, Any] | None, engine_id: str, shard: str | None = None) -> str:
+    """The source of one engine of a several-engine group: :func:`source_key` with the
+    engine's own engine / engine version / card and ``<sampler_id>@<engine id>``."""
+    p = dict(provenance or {})
+    entry = (p.get(ENGINES) or {}).get(engine_id) or {}
+    p.update({k: entry[k] for k in ("engine", "engine_version", "card_model") if entry.get(k)})
+    sampler, rest = source_key(p, shard).split(SEP, 1)
+    return f"{sampler}@{str(engine_id).replace(SEP, '_')}{SEP}{rest}"
+
+
+def split_tokens(provenance: Mapping[str, Any] | None, tokens: int, shard: str | None = None) -> dict[str, int]:
+    """A group's ``tokens`` by source: all to :func:`source_key`, or for a several-engine
+    group split over its engines by the tokens each generated (whole tokens, largest
+    remainder; they add up to ``tokens``)."""
+    engines = _engine_tokens(provenance)
+    if not engines:
+        return {source_key(provenance, shard): int(tokens)}
+    total = sum(engines.values())
+    exact = {engine_id: int(tokens) * n / total for engine_id, n in sorted(engines.items())}
+    whole = {engine_id: math.floor(x) for engine_id, x in exact.items()}
+    rest = int(tokens) - sum(whole.values())
+    for engine_id in sorted(exact, key=lambda e: (whole[e] - exact[e], e))[:max(rest, 0)]:
+        whole[engine_id] += 1
+    return {engine_source_key(provenance, engine_id, shard): n for engine_id, n in whole.items()}
+
+
+def group_sources(provenance: Mapping[str, Any] | None, shard: str | None = None) -> list[str]:
+    """Every source of a group: its engines' (:func:`engine_source_key`), or its one
+    :func:`source_key`."""
+    engines = _engine_tokens(provenance)
+    if not engines:
+        return [source_key(provenance, shard)]
+    return [engine_source_key(provenance, engine_id, shard) for engine_id in sorted(engines)]
+
+
+def group_source(provenance: Mapping[str, Any] | None, shard: str | None = None) -> str:
+    """The one source a group's per-group bookkeeping goes to: :func:`source_key`, or
+    the engine that generated most of a several-engine group (ties: the lowest id)."""
+    engines = _engine_tokens(provenance)
+    if not engines:
+        return source_key(provenance, shard)
+    top = min(engines, key=lambda engine_id: (-engines[engine_id], engine_id))
+    return engine_source_key(provenance, top, shard)
 
 
 def source_fields(key: str) -> dict[str, str]:

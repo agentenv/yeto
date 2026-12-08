@@ -340,6 +340,17 @@ def updates_during_generation(engine: Any) -> bool:
     return getattr(engine, "updates_during_generation", False) is True
 
 
+def routes_calls(engine: Any) -> bool:
+    """Optional capability: the engine routes each call to one of several engines
+    (attribute ``routes_calls``, default False; :class:`~.engine_pool.EnginePool`).
+    Such an engine takes ``generate_tokens(..., affinity=<key>)`` (calls with one key
+    stay on one engine while it is up) and has ``generate_tokens_routed`` (the
+    completions with the :class:`~.engine_pool.Route` of the call) and
+    ``forget(key)``. Any other engine is called without these keywords: a single
+    engine's ``generate_tokens`` does not take them."""
+    return getattr(engine, "routes_calls", False) is True
+
+
 def returns_routed_experts(engine: Any) -> bool:
     """Optional capability: the engine returns the experts it routed each token
     to (R3; attribute ``returns_routed_experts``, default False). Declared by
