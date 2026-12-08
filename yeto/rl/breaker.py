@@ -335,23 +335,32 @@ def flip_checks(trainer: Sequence[Mapping[str, Any]],
     last = judged[-1] if judged else None
     upper = Check("flips", None if last is None else last[1], *LIMITS["flips"],
                   note="" if flips or last is None else f"{last[0]} {FLIPS_FIELD}")
-    floor, releases = FLIPS_FLOOR
+    return [upper, floor_check(rows, trained_lr(trainer))]
+
+
+def floor_check(rows: Sequence[tuple[str, float | None]], lr: float | None,
+                floor: tuple[float, int] = FLIPS_FLOOR) -> Check:
+    """``flips_floor`` over ``(release, fraction)`` rows in release order (:func:`release_flips`):
+    warns when each of the last ``floor[1]`` judged releases is below ``floor[0]``; its value is
+    the largest of them. A release with None is skipped: it neither counts nor breaks the run.
+    ``lr``: the learning rate the warning names (:func:`trained_lr`). The dashboard's alert of
+    the same entry calls this with the registry's params."""
+    judged = [(name, value) for name, value in rows if value is not None]
+    ratio, releases = floor
     tail = judged[-releases:] if len(judged) >= releases else []
-    lower = Check("flips_floor", max(v for _, v in tail) if tail else None, None, "min", floor)
-    if lower.level == "warn":
+    check = Check("flips_floor", max(v for _, v in tail) if tail else None, None, "min", ratio)
+    if check.level == "warn":
         streak = 0
         for _, value in reversed(judged):
-            if value >= floor:
+            if value >= ratio:
                 break
             streak += 1
-        first = judged[-streak][0]
-        lr = trained_lr(trainer)
-        lower.note = (f"{FLIPS_FLOOR_CAUSE} (lr={'unknown' if lr is None else f'{lr:g}'}); "
-                      f"{first}-{last[0]}: {streak} releases in a row below {floor:g}, "
+        check.note = (f"{FLIPS_FLOOR_CAUSE} (lr={'unknown' if lr is None else f'{lr:g}'}); "
+                      f"{judged[-streak][0]}-{judged[-1][0]}: {streak} releases in a row below {ratio:g}, "
                       f"the last {', '.join(f'{v:.2g}' for _, v in tail)}")
     elif judged and not tail:
-        lower.note = f"{len(judged)} of {releases} judged releases"
-    return [upper, lower]
+        check.note = f"{len(judged)} of {releases} judged releases"
+    return check
 
 
 def add_parser(sub: Any) -> argparse.ArgumentParser:

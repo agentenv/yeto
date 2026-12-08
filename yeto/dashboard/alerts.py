@@ -15,10 +15,13 @@ import statistics
 from typing import Any
 
 from yeto.breakers.layers import monitor as monitor_layer
+from yeto.rl import breaker as health
 
 # the numbers and their notes live in the breaker registry (monitor.dashboard_* entries):
 # one definition for this page, ``yeto run status`` and ``yeto breaker show``
 DEFAULT_THRESHOLDS: dict[str, float] = {p.name: p.default for b in monitor_layer.DASHBOARD for p in b.params}
+# the run breaker's MXFP4 flips floor, judged here as ``yeto breaker check`` judges it (flips_floor)
+FLIPS_FLOOR_ENTRY = next(b for b in monitor_layer.HEALTH if b.name == "monitor.health_flips_floor")
 
 
 def merged_thresholds(overrides: dict | None) -> dict:
@@ -556,6 +559,25 @@ def guard_drops(reducer, th: dict) -> list[dict]:
     return out
 
 
+def flips_floor(reducer) -> list[dict]:
+    """``monitor.health_flips_floor`` per trainer: each of its last ``releases_n`` judged releases
+    changed fewer than ``min_ratio`` of its decoded MXFP4 values. The run breaker's own merge
+    (``release_flips``: a release's follow-up wins, a seq counts once), judgment (``floor_check``:
+    a release with nothing compared is skipped) and learning rate (``trained_lr``), over the
+    records the fold kept; the params are the registry entry's."""
+    state = getattr(reducer, "async_", None)
+    floor = (FLIPS_FLOOR_ENTRY.param("min_ratio").default, FLIPS_FLOOR_ENTRY.param("releases_n").default)
+    out = []
+    for iid, t in sorted((state.trainer if state is not None else {}).items()):
+        if not t.get("flip_events"):
+            continue
+        check = health.floor_check(health.release_flips(t["flip_events"]), t.get("lr"), floor)
+        if check.level == "warn":
+            out.append(_alert(1, "flips_floor", f"trainer {iid}: released MXFP4 experts not changing", check.note,
+                              island=iid))
+    return out
+
+
 def _with_release(reducer, th: dict, now: float) -> list[dict]:
     stale = stale_read_position(reducer, th, now)
     return stale + release_stalled(reducer, th, now, stale)
@@ -570,7 +592,8 @@ def evaluate(reducer, *, now: float, rounds: list[dict], cost: dict, cards: list
               + quorum(rounds, th) + grad_norm(reducer, th) + clip_kl(reducer, th)
               + budget(cost, th) + blocked_pools(reducer) + degraded_pools(cost) + compaction(reducer, th) + trial_failures(reducer, th)
               + trainer_missing(reducer, th, now, cards) + trainer_failed(reducer, th, now)
-              + _with_release(reducer, th, now) + breakers(reducer, now) + guard_drops(reducer, th)
+              + _with_release(reducer, th, now) + flips_floor(reducer) + breakers(reducer, now)
+              + guard_drops(reducer, th)
               + source_lost(cards, torn_down=(reducer.operator_stop() or {}).get("cause") == "teardown")
               + alerts_diloco.evaluate(reducer, now, cards))
     # an alert whose monitor entry the run config switched off (``breakers.monitor.<entry>.enabled``)

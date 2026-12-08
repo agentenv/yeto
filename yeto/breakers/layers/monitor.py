@@ -164,6 +164,7 @@ DASHBOARD_RULES: dict[str, str] = {
     "stale_read_position": "monitor.dashboard_stale_read_position",
     "release_stalled": "monitor.dashboard_release_stalled",
     "guard_drops": "monitor.dashboard_guard_drops",
+    "flips_floor": "monitor.health_flips_floor",  # the run breaker's floor, judged on the page as well
 }
 
 
