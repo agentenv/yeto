@@ -50,6 +50,16 @@ const flipSvg = svgNodes.filter((n) => n.attrs["aria-label"] === "MXFP4 flips pe
 out.flip = { hidden: mk("aFlipBox").hidden, legend: mk("legFlip").innerHTML,
   marks: flipSvg ? flipSvg.children.map((c) => Object.assign({ text: c.textContent,
     tip: c.children.length ? c.children[0].textContent : "" }, c.attrs)) : null };
+// the Alerts panel; a flips_floor alert's link picks its trainer and scrolls to the flips chart
+out.alerts = mk("alertBox").innerHTML;
+const alertClick = (mk("alertBox").listeners.click || [])[0];
+if (alertClick && out.alerts.indexOf("data-flip=") >= 0) {
+  const jump = { scrolled: 0, prevented: false };
+  mk("aFlipBox").scrollIntoView = () => { jump.scrolled += 1; };
+  const id = out.alerts.match(/data-flip="([^"]*)"/)[1];
+  alertClick({ target: { getAttribute: (k) => (k === "data-flip" ? id : null) }, preventDefault() { jump.prevented = true; } });
+  out.flip_jump = jump;
+}
 // hover a timeline/duration segment with a mousemove handler -> tooltip
 const hov = svgNodes.find((n) => n.listeners.mousemove && n.attrs["class"] === "tseg");
 if (hov) { hov.listeners.mousemove[0]({ clientX: 10, clientY: 10 }); out.tip = mk("tip").innerHTML; }

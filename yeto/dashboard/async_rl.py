@@ -17,6 +17,8 @@ import math
 import re
 from typing import Any
 
+from yeto.rl import breaker as health
+
 POOL_PREFIX = "nc_elastic_"
 POOL_MAX = 2000
 ROUNDS_MAX = 5000
@@ -636,6 +638,16 @@ class AsyncState:
     def _fold_trainer(self, r: dict, iid: str, ts: float | None, ev: str) -> None:
         t = self._t(iid)
         rid = _int(r.get("rollout_id"))
+        if ev in (health.RELEASE_EVENT, health.FLIPS_EVENT) and health.FLIPS_FIELD in r:
+            # what the run breaker's flips_floor reads of a release, in tape order (alerts.flips_floor)
+            t.setdefault("flip_events", []).append(
+                {"event": ev, "seq": r.get("seq"), health.FLIPS_FIELD: r[health.FLIPS_FIELD]})
+            del t["flip_events"][:-FLIP_EVENTS_KEPT]
+        if ev == "rl_round_trained":
+            # the learning rate the breaker names (its last trained round that tells); the newest wins
+            lr = health.trained_lr([r])
+            if lr is not None and (ts or 0.0) >= t.get("lr_ts", float("-inf")):
+                t["lr"], t["lr_ts"] = lr, ts or 0.0
         if ev == "island_leave":
             leave = {"ts": ts, "reason": r.get("reason_name") or r.get("reason"),
                      "error_type": r.get("error_type"), "cause": root_cause(r.get("error"))}
@@ -1170,6 +1182,7 @@ class AsyncState:
         return [by_v[k] for k in sorted(by_v, key=lambda v: (v is None, v if isinstance(v, int) else 0))]
 
 
+FLIP_EVENTS_KEPT = 2000  # release / follow-up flip records kept per trainer for the flips_floor alert
 # MXFP4 flips of a release (yeto.rl.engine.release_flips.FLIP_FIELDS; the dashboard does not import
 # the engine): (row key, event field), from rl_policy_released or its rl_policy_flips. None = not
 # measured (the first release, no baseline, still pending)

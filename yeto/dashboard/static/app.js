@@ -113,9 +113,15 @@ function kpis(){
   $("kpis").innerHTML=cards.map(function(x){return '<div class="kpi'+(x[3]?" main":"")+'"><div class="k">'+x[0]+'</div><div class="v">'+x[1]+'</div><div class="s">'+esc(x[2])+'</div></div>'}).join("");
   // breaker trips and loud dependency checks stay up here, each linked to the Breakers panel at the bottom
   var al=O.alerts||[],brk=typeof YetoBrk!=="undefined"&&V&&V.breakers,extra=brk?YetoBrk.alertRows(V):"";$("alertBox").hidden=!al.length&&!extra;
-  $("alertBox").innerHTML="<h2>Alerts</h2>"+al.map(function(a){return '<div><span class="st '+(a.sev===0?"bd":a.sev===1?"wn":"mu")+'"><i></i>'+["critical","warning","info"][a.sev]+'</span> <b>'+esc(a.title)+'</b> <span class="note">'+esc(a.detail)+'</span>'+(brk&&(a.rule==="breaker"||a.rule==="guard_drops")?" "+YetoBrk.link():"")+'</div>'}).join("")+extra;
-  if(brk&&!alertBound){alertBound=true;$("alertBox").addEventListener("click",function(e){var t=e.target;if(t&&t.getAttribute&&t.getAttribute("data-brk"))YetoBrk.open()})}
+  $("alertBox").innerHTML="<h2>Alerts</h2>"+al.map(function(a){return '<div><span class="st '+(a.sev===0?"bd":a.sev===1?"wn":"mu")+'"><i></i>'+["critical","warning","info"][a.sev]+'</span> <b>'+esc(a.title)+'</b> <span class="note">'+esc(a.detail)+'</span>'+(brk&&(a.rule==="breaker"||a.rule==="guard_drops")?" "+YetoBrk.link():"")+
+    (a.rule==="flips_floor"&&a.island!=null?' <a href="#aFlipBox" class="brkjump" data-flip="'+esc(a.island)+'">MXFP4 flips ↓</a>':"")+'</div>'}).join("")+extra;
+  if(!alertBound){alertBound=true;$("alertBox").addEventListener("click",function(e){var t=e.target;if(!t||!t.getAttribute)return;
+    if(t.getAttribute("data-brk")&&typeof YetoBrk!=="undefined")YetoBrk.open();if(t.getAttribute("data-flip")!=null){e.preventDefault();jumpFlips(t.getAttribute("data-flip"))}})}
 }
+/* the flips_floor alert's link: pick its trainer in Details, then bring its MXFP4 flips chart into view */
+function jumpFlips(iid){var it=pickItems().filter(function(x){return x.tid===String(iid)})[0];
+  if(it&&it.key!==PICK){PICK=it.key;try{localStorage.setItem(pickStore(),PICK)}catch(e){}cur=null;render()}
+  var b=$("aFlipBox");if(b&&!b.hidden&&b.scrollIntoView)b.scrollIntoView({block:"center"})}
 /* a sampler without a fleet record: its platform from rl_sampler_start provenance (engine on device
    family; the cloud is not on its tape) and its reward from its last round with groups */
 function spOf(c){return c&&c.role==="sampler"?(((V.async||{}).samplers||{})[c.id]||null):null}
