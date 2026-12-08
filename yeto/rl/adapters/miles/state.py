@@ -347,6 +347,8 @@ class MilesFullParameterLocalPolicyState(MilesPolicyState):
     digest of every model parameter (each rank hashes its shard on the trainer,
     see ``state_plugin.export_full_digest``).  There is no LoRA export and no
     apply.  The layout hash is the full-parameter identity bound by run_miles.
+    ``earlier_identities``: ``(layout hash, config hash)`` pairs an earlier process of
+    the run may have hashed its round cuts with (:meth:`earlier_identity_hashes`).
     """
 
     supports_deferred_digest = False  # its export_digest hashes every rank's shard eagerly
@@ -356,7 +358,8 @@ class MilesFullParameterLocalPolicyState(MilesPolicyState):
 
     def __init__(self, *, actor_model: Any, base_model_revision: str, config_hash: str,
                  expected_layout_hash: str | None, policy_version: int = 0,
-                 runner: LoopRunner | None = None) -> None:
+                 runner: LoopRunner | None = None,
+                 earlier_identities: tuple[tuple[str, str], ...] = ()) -> None:
         from yeto.rl.engine.policy_digest import RESIDENT_LAYOUTS
         from yeto.rl.engine.trainable_state import LAYOUT_FRAGMENTS
 
@@ -366,6 +369,9 @@ class MilesFullParameterLocalPolicyState(MilesPolicyState):
                          config_hash=config_hash, expected_layout_hash=expected_layout_hash,
                          policy_version=policy_version, runner=runner)
         self.layout = require_supported_layout(LAYOUT_FRAGMENTS, RESIDENT_LAYOUTS)
+        self._earlier_identities = tuple((str(layout), str(config)) for layout, config in earlier_identities
+                                         if (str(layout), str(config)) != (expected_layout_hash, config_hash))
+        self._last_shards: tuple[str, tuple[str, ...]] | None = None  # (policy hash, rank shard hashes)
 
     def export(self, *, policy_version: int | None = None):
         return self.export_digest(policy_version=policy_version)
@@ -434,19 +440,16 @@ class MilesFullParameterLocalPolicyState(MilesPolicyState):
 
         import hashlib
 
-        from yeto.rl.engine.policy_digest import POLICY_TENSOR_PREFIX, PolicyDigest
+        from yeto.rl.engine.policy_digest import PolicyDigest
 
         if any(not isinstance(r, dict) or r.get("policy_version") != version for r in results):
             raise PolicyStateError("full-parameter digest: a rank returned no digest for this version")
         marks = [r["weights"] for r in results if r.get("weights")]
         if len(marks) != 1:
             raise PolicyStateError(f"expected exactly one main-rank weights version, got {len(marks)}")
-        policy = hashlib.sha256(POLICY_TENSOR_PREFIX)
-        for part in (self._revision, self._config_hash, self.layout_hash):
-            policy.update(part.encode("ascii"))
-        for rank, result in enumerate(results):
-            policy.update(f"{rank}:{result['shard_hash']}".encode("ascii"))
-        tensor_hash = policy.hexdigest()
+        shards = tuple(str(r["shard_hash"]) for r in results)
+        tensor_hash = self._combine(self._config_hash, self.layout_hash, shards)
+        self._last_shards = (tensor_hash, shards)
         payload_bytes = sum(int(r["shard_bytes"]) for r in results)
         digest = PolicyDigest(
             policy_tensor_hash=tensor_hash,
@@ -458,6 +461,30 @@ class MilesFullParameterLocalPolicyState(MilesPolicyState):
         print(f"[rl] full-parameter digest v{version}: ranks={len(results)} bytes={payload_bytes} "
               f"hash={digest.hash_seconds:.1f}s", flush=True)
         return digest, dict(marks[0])
+
+    def _combine(self, config_hash: str, layout_hash: str, shards: tuple[str, ...]) -> str:
+        """The policy hash of the rank shard digests ``shards`` under one identity."""
+        import hashlib
+
+        from yeto.rl.engine.policy_digest import POLICY_TENSOR_PREFIX
+
+        policy = hashlib.sha256(POLICY_TENSOR_PREFIX)
+        for part in (self._revision, config_hash, layout_hash):
+            policy.update(part.encode("ascii"))
+        for rank, shard in enumerate(shards):
+            policy.update(f"{rank}:{shard}".encode("ascii"))
+        return policy.hexdigest()
+
+    def earlier_identity_hashes(self, policy_hash: str) -> tuple[str, ...]:
+        """The policy hashes the weights last hashed as ``policy_hash`` have under the
+        identities an earlier process of the run may have bound (``earlier_identities``:
+        the legacy config identity of a trainer started from a release, whose round cuts
+        hash with it). ``RoundCutCheckpoint.resume`` accepts a cut that holds one of them;
+        () when there is none or the last digest is not of ``policy_hash``."""
+        last = self._last_shards
+        if last is None or last[0] != policy_hash:
+            return ()
+        return tuple(self._combine(config, layout, last[1]) for layout, config in self._earlier_identities)
 
     def apply(self, state: Any, *, optimizer: str, local_step: int) -> None:
         raise PolicyStateError("a no-sync full-parameter island never applies an outside policy")

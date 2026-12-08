@@ -2332,6 +2332,8 @@ def run_miles(
     # --rl-init-from-release: the loaded release (sampler_island._resume_single_trainer)
     miles_args.yeto_rl_init_release = getattr(args, "rl_init_release", None)
     miles_args.yeto_rl_init_from_release_dir = getattr(args, "rl_init_from_release_dir", None)
+    # what a lossless release whose hash differs from the loaded weights' does (LoadedReleaseCheck)
+    miles_args.yeto_rl_init_from_release_hash_check = getattr(args, "rl_init_from_release_hash_check", None)
     miles_args.yeto_rl_release_manifest = release_manifest(args, provider)
     if yeto_policy_sync:
         if full_parameter_sync:
@@ -2557,7 +2559,10 @@ def _bind_no_sync_full_parameter_identity(args, miles_args, model_path, paramete
     island loads unless ``--rl-init-from-release`` swapped it for a release). An island
     that hashes with that identity declares it in every release's manifest
     (``policy_digest``: scheme, export format, parallel layout), so a trainer that later
-    loads the release can check the weights it loaded against the release's hash."""
+    loads the release can check the weights it loaded against the release's hash. An
+    island that may restore a round cut also keeps the legacy identity of the loaded
+    directory (``yeto_rl_legacy_policy_identity``): a cut an earlier process hashed with
+    it still restores, and the island hashes with the base's from then on."""
     from yeto.rl.engine.cut_interval import round_cuts_off
     from yeto.rl.engine.full_parameter_identity import (
         POLICY_DIGEST_KEY,
@@ -2577,6 +2582,9 @@ def _bind_no_sync_full_parameter_identity(args, miles_args, model_path, paramete
     miles_args.yeto_rl_parameter_mode = parameter_mode
     miles_args.yeto_rl_layout_hash, miles_args.yeto_rl_lora_config_hash = (
         _full_parameter_identity(identity.sha256))
+    if identity.legacy_sha256 is not None:
+        # (layout hash, config hash) of the legacy rule (entry._policy_state_for)
+        miles_args.yeto_rl_legacy_policy_identity = _full_parameter_identity(identity.legacy_sha256)
     if identity.scheme is None:
         return  # the legacy identity: its releases declare nothing (never compared)
     block = policy_digest_block(export=release_export_format(args, miles_args, base or model_path),

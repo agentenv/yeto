@@ -739,6 +739,8 @@ injection and are omitted here.
 | `--rl-cut-keep` | — | newest cuts kept (default 2) |
 | `--rl-stop-after-rounds` | — | stop after N rounds with a final cut |
 | `--rl-resume-allow-config-change` | off | resume a cut although the configuration differs (differences are recorded) |
+| `--rl-init-from-release` | — | trainer relaunched over a store that holds releases: load the store's newest release (`latest`, or its `r<seq>-v<version>` / version) instead of the base checkpoint; the optimizer state starts fresh and the version numbers continue after it. A full-parameter trainer checks the weights it loaded against the release's policy hash at its first publication, before it trains (`rl_trainer_init_from_release` carries both hashes) |
+| `--rl-init-from-release-hash-check` | `refuse` | what that check does when the hashes differ although the release is a lossless bf16 export hashed the same way in the same parallel layout: `refuse` stops the trainer before the weights reach the engines or the store; `warn` prints a warning, marks the event `mismatch_allowed: true` and trains from the loaded weights. Lossy releases (Kimi-K3.1 MXFP4) and releases of an earlier yeto are reported, never refused |
 | `--rl-code-pack` | `auto` | ship code to islands: `auto`, `off`, `git-patch`, `release` |
 | `--rl-peer-recovery` / `--no-rl-peer-recovery` | — | full-parameter async: restore a relaunched island from a peer |
 | `--rl-export-hf-rounds` | — | with `--rl-checkpoint-store` (full parameter): write each island's model as an HF directory into the store at the given rounds |

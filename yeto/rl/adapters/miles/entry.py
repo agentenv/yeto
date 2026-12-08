@@ -769,9 +769,13 @@ def _is_full_parameter_sync(sync: Any) -> bool:
     return isinstance(sync, FullParameterSync)
 
 
-def _policy_state_for(sync: Any, *, full_parameter: bool = False, **lora: Any) -> Any:
+def _policy_state_for(sync: Any, *, full_parameter: bool = False,
+                      legacy_identity: tuple[str, str] | None = None, **lora: Any) -> Any:
     """The full-parameter actor cut for a FullParameterSync island; a trainer-side
-    full-parameter digest for a no-sync full-parameter island; else LoRA state."""
+    full-parameter digest for a no-sync full-parameter island; else LoRA state.
+    ``legacy_identity``: ``(layout hash, config hash)`` a round cut of an earlier process
+    of a no-sync full-parameter island may have been hashed with
+    (``island_entry._bind_no_sync_full_parameter_identity``)."""
 
     from .full_parameter.session import MilesFullParameterPolicyState
     from .state import MilesFullParameterLocalPolicyState, MilesPolicyState
@@ -782,7 +786,7 @@ def _policy_state_for(sync: Any, *, full_parameter: bool = False, **lora: Any) -
         return MilesFullParameterLocalPolicyState(
             actor_model=lora["actor_model"], base_model_revision=lora["base_model_revision"],
             config_hash=lora["config_hash"], expected_layout_hash=lora["expected_layout_hash"],
-            runner=lora.get("runner"))
+            runner=lora.get("runner"), earlier_identities=() if legacy_identity is None else (legacy_identity,))
     return MilesPolicyState(**lora)
 
 
@@ -858,6 +862,7 @@ def compose_island(
     policy_state = _policy_state_for(
         sync,
         full_parameter=full_parameter,
+        legacy_identity=getattr(miles_args, "yeto_rl_legacy_policy_identity", None),
         actor_model=actor_model,
         base_model_revision=base_model_revision,
         config_hash=lora_config_hash,

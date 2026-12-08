@@ -106,6 +106,18 @@ _MODEL = (
                 help="island side of --rl-init-from-release: the "
                 "prepared directory (INIT_RELEASE.json)"),
     shared_flag(
+        "--rl-init-from-release-hash-check",
+        choices=["refuse", "warn"],
+        default="refuse",
+        help="full-parameter trainer started from a release (--rl-init-from-release): what "
+        "it does when the policy hash of the weights it loaded differs from the release's, "
+        "although the release is a lossless bf16 export hashed the same way in the same "
+        "parallel layout. refuse (default): stop before the weights reach the engines or "
+        "the store; warn: print a warning, record both hashes in rl_trainer_init_from_release "
+        "(mismatch_allowed true) and train from the loaded weights. Lossy releases "
+        "(Kimi-K3.1 MXFP4) are never refused",
+    ),
+    shared_flag(
         "--rl-routed-expert-qat",
         choices=["mxfp4"],
         default=None,

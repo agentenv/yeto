@@ -264,6 +264,17 @@ def test_the_launcher_prepares_the_newest_release_on_every_off_trainer_node(_fak
     assert "--release r1-v1" in named and "--if-released" not in named
 
 
+def test_the_release_hash_check_reaches_the_island_only_when_set(_fake_sky, _no_modal_listing):
+    def learner(extra):
+        return str(_trainer_task(("--rl-round-cuts", "off", *extra)).run).split(
+            "-m yeto.rl.adapters.miles.island_entry", 1)[1]
+
+    # the default (refuse) is the island's own: the argv stays the same
+    assert "--rl-init-from-release-hash-check" not in learner(())
+    assert learner(()) == learner(("--rl-init-from-release-hash-check", "refuse"))
+    assert "--rl-init-from-release-hash-check warn" in learner(("--rl-init-from-release-hash-check", "warn"))
+
+
 @pytest.mark.parametrize("fields,adds", [
     (dict(rl_round_cuts="off", tuning="full", rl_sample_role="trainer"), True),
     (dict(rl_round_cuts="off", tuning="full", rl_sample_role="both"), True),

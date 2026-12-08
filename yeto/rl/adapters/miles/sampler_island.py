@@ -1256,7 +1256,8 @@ def wire_policy_releases(driver: Any, *, miles_args: Any, actor_model: Any, runn
         synced = _resume_single_trainer(driver, release_store(config, environ),
                                         init_release=getattr(miles_args, "yeto_rl_init_release", None),
                                         round_cuts_off=getattr(miles_args, "yeto_rl_round_cuts", None) == "off",
-                                        trainer_digest=trainer_policy_digest(miles_args))
+                                        trainer_digest=trainer_policy_digest(miles_args),
+                                        hash_check=getattr(miles_args, "yeto_rl_init_from_release_hash_check", None))
 
     lora = lora_mode(miles_args)
     # module doc: a trainer island stages its full releases unless --rl-release-inline
@@ -1573,15 +1574,18 @@ class LoadedReleaseCheck:
     any round; their policy hash is checked against the release's
     (``init_from_release.check_loaded_release``) and reported in
     ``rl_trainer_init_from_release``. A lossless release whose hash differs stops the
-    trainer (the error names both hashes and the release)."""
+    trainer (the error names both hashes and the release); with ``hash_check`` ``warn``
+    (``--rl-init-from-release-hash-check``) it prints a warning and the trainer goes on."""
 
     def __init__(self, record: Mapping[str, Any], emit: Callable[..., None], *,
                  trainer_digest: Mapping[str, Any] | None,
-                 cut_restored: Callable[[], bool] = lambda: False) -> None:
+                 cut_restored: Callable[[], bool] = lambda: False,
+                 hash_check: str | None = None) -> None:
         self.record = dict(record)
         self.emit = emit
         self.trainer_digest = None if trainer_digest is None else dict(trainer_digest)
         self.cut_restored = cut_restored
+        self.hash_check = hash_check
 
     def __call__(self, state: Any) -> None:
         from yeto.rl.engine.init_from_release import check_loaded_release
@@ -1589,8 +1593,13 @@ class LoadedReleaseCheck:
         fields, error = check_loaded_release(
             self.record, state.policy_tensor_hash(), version=int(state.policy_version),
             trainer_digest=self.trainer_digest, verified=getattr(state, "verified", True) is not False,
-            cut_restored=bool(self.cut_restored()))
+            cut_restored=bool(self.cut_restored()), hash_check=self.hash_check)
         self.emit("rl_trainer_init_from_release", **fields)
+        if fields.get("mismatch_allowed"):
+            print(f"[rl] WARNING: release {fields['release']} (seq {fields['seq']}, v{fields['version']}): "
+                  f"the loaded weights hash to {fields['loaded_policy_hash']}, the release records "
+                  f"{fields['policy_hash']} (a lossless {fields['release_export']} export hashed the same "
+                  "way); --rl-init-from-release-hash-check warn: training from the loaded weights", flush=True)
         if error is not None:
             raise error
 
@@ -1605,7 +1614,8 @@ def _round_cut_restored(driver: Any) -> bool:
 def _resume_single_trainer(driver: Any, releases: PolicyReleaseStore,
                            init_release: dict[str, Any] | None = None, *,
                            round_cuts_off: bool = False,
-                           trainer_digest: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                           trainer_digest: Mapping[str, Any] | None = None,
+                           hash_check: str | None = None) -> dict[str, Any]:
     """A single trainer relaunched over a store that holds releases (module doc,
     relaunch): its account continues at the highest release vK, and the versions
     below it are restored with the hashes the store recorded. Returns the
@@ -1613,7 +1623,7 @@ def _resume_single_trainer(driver: Any, releases: PolicyReleaseStore,
     ``init_release``: the record of the release the trainer loaded
     (``--rl-init-from-release``); vK must be that release, and the first publication
     checks the loaded weights against it (:class:`LoadedReleaseCheck`; ``trainer_digest``:
-    :func:`trainer_policy_digest`)."""
+    :func:`trainer_policy_digest`; ``hash_check``: ``--rl-init-from-release-hash-check``)."""
     limit = getattr(driver, "_max_policy_age", None)
     resumed = resumed_releases(releases, int(limit()) if callable(limit) else 0)
     loaded: dict[str, Any] = {}
@@ -1623,7 +1633,8 @@ def _resume_single_trainer(driver: Any, releases: PolicyReleaseStore,
         check_resumed(init_release, None if resumed is None else resumed.base_version,
                       () if resumed is None else resumed.history())
         loaded["loaded_release"] = LoadedReleaseCheck(init_release, driver.emit, trainer_digest=trainer_digest,
-                                                      cut_restored=lambda: _round_cut_restored(driver))
+                                                      cut_restored=lambda: _round_cut_restored(driver),
+                                                      hash_check=hash_check)
     if resumed is None:
         return {}
     if round_cuts_off and init_release is None:

@@ -852,7 +852,9 @@ class RoundCutCheckpoint:
     def resume(self, driver: Any) -> dict[str, Any] | None:
         """Load the pointed cut into the freshly built trainer and set the driver's local
         step. Returns the pointer (``next_rollout_id`` = where the run continues), or None
-        when this island never cut (fresh run). Raises on any inconsistency."""
+        when this island never cut (fresh run). Raises on any inconsistency. The restored
+        weights hash to the pointer's policy hash, or to it under an identity an earlier
+        process of the run bound (:func:`_earlier_identity_hashes`)."""
         import time
 
         from yeto.rl.engine.cut import RestoreExpectation
@@ -910,9 +912,16 @@ class RoundCutCheckpoint:
         if manifest.progress.policy_hash != info["policy_hash"] or manifest.progress.next_rollout_id != rid:
             raise RoundCutError(f"round cut {info['cut_id']} manifest disagrees with its pointer")
         restored = driver.export_local().policy_tensor_hash()
-        if restored != info["policy_hash"]:
+        if restored == info["policy_hash"]:
+            checks["policy_hash"] = "same"
+        elif info["policy_hash"] in _earlier_identity_hashes(driver, restored):
+            # the same weights, hashed by an earlier process under another identity
+            # (MilesFullParameterLocalPolicyState.earlier_identity_hashes); this process
+            # hashes them with its own from here on
+            checks["policy_hash"] = {"result": "same_under_earlier_identity", "cut": info["policy_hash"],
+                                     "restored": restored}
+        else:
             raise RoundCutError(f"restored trainer holds {restored}, round cut holds {info['policy_hash']}")
-        checks["policy_hash"] = "same"
         checks["policy_version"] = int(info["policy_version"])
         in_flight = self._restore_in_flight(driver, manifest, rid)
         if in_flight is not None:
@@ -1005,6 +1014,15 @@ class RoundCutCheckpoint:
                     ok=problem is None, allowed=problem is not None and self.allow_config_change)
         if problem is not None and not self.allow_config_change:
             raise RoundCutError(problem)
+
+
+def _earlier_identity_hashes(driver: Any, policy_hash: str) -> tuple[str, ...]:
+    """The hashes the weights the driver's policy state last hashed as ``policy_hash``
+    have under the identities an earlier process of the run may have bound (a policy
+    state with ``earlier_identity_hashes``: the Miles no-sync full-parameter island
+    started from a release); () for every other policy state."""
+    earlier = getattr(getattr(driver, "policy_state", None), "earlier_identity_hashes", None)
+    return tuple(earlier(policy_hash)) if callable(earlier) else ()
 
 
 def _cut_data_cursor(manifest: Any) -> dict[str, int] | None:
