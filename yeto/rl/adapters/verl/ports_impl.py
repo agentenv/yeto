@@ -7,7 +7,8 @@ Miles path:
 
 * ``VerlRolloutPool.generate``  -- verl steps 1-3 of ``_step_once``: submit the
   prompts, sample the replay buffer (vLLM generates), rule reward, balance;
-  the KVBatchMeta stays in verl (``payload``), yeto reads metadata only.
+  the KVBatchMeta stays in verl (``payload``), yeto reads metadata only (and the
+  gateway call accounting of agentic rows, :func:`round_call_accounting`).
 * ``VerlTrainerGroup.train_step`` -- steps 4-9: old log-prob recompute (+ the
   yeto mismatch criteria in the Miles convention), GRPO advantage,
   actor update; returns the receipt; ``step_metrics`` gives grad_norm/lr.
@@ -449,6 +450,7 @@ class VerlRolloutPool:
         # The dispensed rows of the groups the trainer gets wait for the commit
         data_rows = (None if self.dispense is None else
                      self.dispense.kept_round(rollout_id, {uid: len(idx) for uid, idx in groups.items()}))
+        agentic = round_call_accounting(batch, padding)
         lens = sorted(lengths)
         summary = {"resp_len_mean": float(np.mean(lengths)) if lengths else None,
                    "resp_len_p95": float(lens[int(0.95 * (len(lens) - 1))]) if lens else None,
@@ -466,7 +468,7 @@ class VerlRolloutPool:
             rollout_id=rollout_id, policy_version=version, policy_hash=digest,
             groups=tuple(metas), completed=len(metas), aborted=0, payload=batch,
             batch_summary=summary, data_cursor=self.data_cursor(),
-            backend="verl", round_data_rows=data_rows,
+            backend="verl", round_data_rows=data_rows, agentic=agentic,
         )
 
     def abort(self) -> None:
@@ -876,6 +878,34 @@ def _row_field(kv_batch, name: str) -> tuple[list | None, str]:
     if all(v is None for v in rows):
         return None, f"missing: no {name!r} in extra_fields"
     return rows, "ok"
+
+
+def round_call_accounting(kv_batch, padding: list[bool]) -> dict | None:
+    """The gateway call accounting of the round's agentic trials, taped as
+    ``rl_round_trained.agentic``: the per-sample records ``HarborAgentLoop`` puts in
+    ``extra_fields`` (``timeline.CALL_ACCOUNTING_KEY``) summed over every row of the
+    batch, ABORTED placeholders included (as the engine sampler's round event counts
+    every trial it settled), except verl's padding rows (``padding``, in row order:
+    copies of a real row's fields). None when no row carries one: a round without
+    agentic samples keeps its field set. A failed read is logged and gives None (the
+    round trains)."""
+    from yeto.rl.engine.timeline import CALL_ACCOUNTING_KEY, CallTally
+
+    rows, read = _row_field(kv_batch, CALL_ACCOUNTING_KEY)
+    if rows is None:
+        if not read.startswith(f"missing: no {CALL_ACCOUNTING_KEY!r}"):
+            print(f"[yeto-verl] gateway call accounting not read: {read}", flush=True)
+        return None
+    if len(rows) != len(padding):
+        print(f"[yeto-verl] gateway call accounting not read: {len(rows)} rows for {len(padding)} tags",
+              flush=True)
+        return None
+    tally, seen = CallTally(), False
+    for record, pad in zip(rows, padding):
+        if not pad and isinstance(record, Mapping):
+            tally.add_fields(record)
+            seen = True
+    return tally.fields() if seen else None
 
 
 def extra_field_values(records: list, name: str) -> list:

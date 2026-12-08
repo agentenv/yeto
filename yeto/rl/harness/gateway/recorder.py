@@ -1,21 +1,27 @@
 """The records proxy as a :class:`~yeto.rl.agentic.TokenRecorder`.
 
-verl's ``HarborAgentLoop`` asks a token recorder for one OpenAI base URL per
-sample and, after the trial, for the sample's model calls.
-:class:`ProxyTokenRecorder` is that recorder in front of a sampler engine: it
-serves a :class:`~.proxy.RecordsProxy` over HTTP in the worker process (the
-sandboxed agent calls ``<base>/t/<session>/<token>/v1``, the token random per
-session) and turns the proxy's records into :class:`~yeto.rl.agentic.TokenTurn`
-values.  Only the model routes are served: records and close are in-process
-calls, so no sandbox can read, close or write another session (proxy doc).
+Three callers ask a token recorder for one OpenAI base URL per trial and, after
+the trial, for its model calls (:func:`~yeto.rl.agentic.finish.finish_sample`):
+verl's ``HarborAgentLoop``, Miles' ``records_generate`` (the Miles Harbor path
+with the records proxy) and the engine sampler's ``AgenticRound``.  Miles' own
+Harbor example records through Miles' session server instead and does not use
+this recorder.  :class:`ProxyTokenRecorder` is that recorder in front of a
+sampler engine: it serves a :class:`~.proxy.RecordsProxy` over HTTP in the
+worker process (the sandboxed agent calls ``<base>/t/<session>/<token>/v1``,
+the token random per session) and turns the proxy's records into
+:class:`~yeto.rl.agentic.TokenTurn` values.  Only the model routes are served:
+records and close are in-process calls, so no sandbox can read, close or write
+another session (proxy doc).
 
 One recorder per process, not per sample: verl builds a new agent loop for
-every sample, so ``HarborAgentLoop`` keeps the recorder per event loop
-(:class:`~yeto.rl.agentic.loop_local.LoopLocal`) and calls the
+every sample and Miles calls the generate function once per sample, so
+``HarborAgentLoop`` and ``records_generate`` keep the recorder per event loop
+(:class:`~yeto.rl.agentic.loop_local.LoopLocal`) and call the
 ``YETO_AGENTIC_RECORDER`` callable once per loop.  :func:`recorder_from_env`
-is that callable for this recorder; it builds the proxy with the deployment's
-own ``module:callable`` (the engine and the chat template are deployment
-facts, not code here).
+is that callable for this recorder (``records_generate``'s default); it builds
+the proxy with the deployment's own ``module:callable`` (the engine and the
+chat template are deployment facts, not code here).  The engine sampler's
+agentic round builds its recorder from its spec.
 
 Sampling: the proxy signs its sampling settings once (gateway config).  A
 session whose trainer sampling parameters differ from them is refused
@@ -23,10 +29,21 @@ session whose trainer sampling parameters differ from them is refused
 settings than the trainer assumes.
 
 Call accounting: closing a session keeps the gateway's chain breaks by reason
-and its sidecar calls per class (:func:`call_accounting`, an invalidated
-trajectory's too) until :meth:`ProxyTokenRecorder.take_call_accounting`;
+and its sidecar calls and their tokens per class (:func:`call_accounting`, an
+invalidated trajectory's too) until :meth:`ProxyTokenRecorder.take_call_accounting`;
 :func:`~yeto.rl.agentic.finish.finish_sample` takes it into the finished
-sample, and the engine sampler's round event sums it.
+sample (``FinishedSample.calls``) and every caller sums it, with the rebases of
+the joined streams, into its round event's ``agentic`` fields
+(``timeline.CallTally``, the same keys on all three paths):
+
+* engine sampler: ``AgenticRound`` sums the trials it settles into the round
+  event (``rl_sampler_engine_round``);
+* Miles ``records_generate``: each sample's metadata carries its trial's
+  (``gateway_calls``); the rollout metadata hook sums the round's samples and
+  the driver tapes them as ``rl_round_trained.agentic``;
+* verl ``HarborAgentLoop``: each sample's ``extra_fields`` carries its trial's
+  (``gateway_calls``); the verl rollout port sums the round's rows and the
+  driver tapes them as ``rl_round_trained.agentic``.
 
 CompactionRL: a records backend built with a ``compaction`` config writes one
 training sample per compaction segment.  A verl agent-loop sample is one token
@@ -36,9 +53,6 @@ recorder refuses such a proxy at construction (the default, and what
 sampler's agentic round writes one buffer sample per segment: it builds the
 recorder with ``allow_compaction=True`` and reads the calls per segment
 (:meth:`ProxyTokenRecorder.close_segments`).
-
-Miles does not use this recorder: its Harbor path records through Miles'
-own session server (GOAL §9).
 
 Environment of :func:`recorder_from_env`:
   YETO_RECORDS_PROXY              ``module:callable`` returning a RecordsProxy (required)

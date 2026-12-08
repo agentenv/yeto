@@ -926,8 +926,10 @@ SIDECAR_CLASSES = ("compaction", "auxiliary", "subagent", "sidecar")
 # field -> the keys it always has (0 when none)
 CALL_ACCOUNTING = {"chain_breaks": TITO_CHAIN_BREAK_REASONS, "sidecar_calls": SIDECAR_CLASSES,
                    "sidecar_prompt_tokens": SIDECAR_CLASSES, "sidecar_completion_tokens": SIDECAR_CLASSES}
-# Per-sample metadata of a Miles ``records_generate`` trial: its :meth:`CallTally.fields`
-# (one trial), summed into the round's ``rl_round_trained.agentic`` by the rollout metadata hook.
+# Per-sample record of one trial's :meth:`CallTally.fields` (:func:`trial_call_accounting`):
+# the metadata of a Miles ``records_generate`` sample (summed by the rollout metadata hook) and
+# the ``extra_fields`` of a verl ``HarborAgentLoop`` sample (summed by the verl rollout port);
+# both reach the round's ``rl_round_trained.agentic``.
 CALL_ACCOUNTING_KEY = "gateway_calls"
 
 
@@ -941,7 +943,8 @@ class CallTally:
     known key (0 when none), ``rebase_trials`` (trials whose joined stream a rebase
     restarted) and ``rebase_dropped_trainable_tokens`` (the policy tokens those rebases
     turned into context: sampled, never trained). ``add_fields``: another tally's
-    ``fields`` (the per-sample records of Miles ``records_generate``)."""
+    ``fields`` (the per-sample records of Miles ``records_generate`` and verl
+    ``HarborAgentLoop``, :data:`CALL_ACCOUNTING_KEY`)."""
 
     def __init__(self) -> None:
         self.calls: dict[str, Counter[str]] = {name: Counter() for name in CALL_ACCOUNTING}
@@ -977,3 +980,13 @@ class CallTally:
         return {**{name: {key: self.calls[name][key] for key in sorted({*known, *self.calls[name]})}
                    for name, known in CALL_ACCOUNTING.items()},
                 "rebase_trials": self.rebase_trials, "rebase_dropped_trainable_tokens": self.rebase_dropped}
+
+
+def trial_call_accounting(calls: Any, streams: Iterable[Any] = ()) -> dict[str, Any]:
+    """One trial's :meth:`CallTally.fields`, the per-sample record of :data:`CALL_ACCOUNTING_KEY`:
+    its gateway counts (``FinishedSample.calls``, an ABORTED trial's too) and the rebases
+    of its joined streams (none for an ABORTED trial, which has no stream)."""
+    tally = CallTally()
+    tally.add_calls(calls)
+    tally.add_rebases(streams)
+    return tally.fields()

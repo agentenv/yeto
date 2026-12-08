@@ -209,8 +209,9 @@ class RolloutBatchHandle:
     # None = no compaction in the round (the default field set).
     compaction: Mapping[str, Any] | None = field(default=None, compare=False)
     buffer_stale_by_segments: Mapping[str, int] | None = field(default=None, compare=False)
-    # Gateway call accounting of the round's records-proxy trials (Miles ``records_generate``:
-    # ``timeline.CallTally`` fields, taped as ``rl_round_trained.agentic``). None = not reported.
+    # Gateway call accounting of the round's records-proxy trials (Miles ``records_generate``,
+    # verl ``HarborAgentLoop``: ``timeline.CallTally`` fields, taped as ``rl_round_trained.agentic``).
+    # None = not reported.
     agentic: Mapping[str, Any] | None = field(default=None, compare=False)
     # The engine backend that built
     # this batch ("miles", "verl", ...), set by the adapter; it labels the

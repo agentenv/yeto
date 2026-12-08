@@ -14,8 +14,18 @@ Per sample, ``run``:
    ``trajectory_id`` plus a per-sample suffix: verl repeats a row ``n`` times);
 3. runs one Harbor ``Trial`` through ``run_agent_task``;
 4. joins the recorded calls into prompt / response / mask / logprobs
-   (``join_turns``: a call that does not extend the stream is ABORTED, so the
-   trained tokens are always the generated ones).
+   (:func:`~yeto.rl.agentic.finish.finish_sample`, as in Miles'
+   ``records_generate`` and the engine sampler: a call that re-rendered the
+   history restarts the stream, one that does not even repeat the first prompt
+   is ABORTED, so the trained tokens are always the generated ones).
+
+Gateway call accounting: each sample's ``extra_fields`` carries its trial's
+(``gateway_calls``, :func:`~yeto.rl.engine.timeline.trial_call_accounting`, an
+ABORTED trial's too: chain breaks by reason, sidecar calls and their tokens per
+class, the rebase of its joined stream; the counts the recorder keeps, the
+records proxy's); the verl rollout port sums them over the round's rows
+(``ports_impl.round_call_accounting``) into ``rl_round_trained.agentic``, the
+fields of the engine sampler's round event.
 
 Calls aborted by verl's fully-async rollouter at a weight update are sent
 again after a back-off (``rollout_engine`` module doc); the trial
@@ -87,6 +97,7 @@ from yeto.rl.agentic.suspend import SuspendLedger, after_suspension
 from yeto.rl.agentic.types import TokenTurn
 from yeto.rl.engine.engine_provenance import PER_TURN_KEYS, sample_provenance
 from yeto.rl.engine.sampler_engine import FINISH_LENGTH
+from yeto.rl.engine.timeline import CALL_ACCOUNTING_KEY, trial_call_accounting
 from yeto.rl.harness.harbor import HarborHarness, HarborSettings, build_trial_config
 from yeto.rl.harness.harbor.agentenv_client import check_in_flight_cap as check_agentenv_cap
 from yeto.rl.harness.harbor.boat_client import check_in_flight_cap
@@ -222,10 +233,13 @@ class HarborAgentLoop(AgentLoopBase):
                                        max_response_len=self.response_length,
                                        max_prompt_len=self.prompt_length)
         trajectory, segments, turns = finished.trajectory, finished.segments, finished.turns
-        return self._output(trajectory, segments, turns, steps=weight_steps(recorder, session))
+        calls = trial_call_accounting(finished.calls, [segments])
+        return self._output(trajectory, segments, turns, steps=weight_steps(recorder, session), calls=calls)
 
     def _output(self, trajectory: AgentTrajectory, segments: TokenSegments | None,
-                turns: Sequence[TokenTurn], *, steps: tuple[int, int] | None = None) -> AgentLoopOutput:
+                turns: Sequence[TokenTurn], *, steps: tuple[int, int] | None = None,
+                calls: Mapping[str, Any] | None = None) -> AgentLoopOutput:
+        """``calls``: the trial's gateway call accounting (module doc)."""
         if segments is None:
             segments = self._placeholder()
         metadata = trajectory.to_metadata()
@@ -253,6 +267,7 @@ class HarborAgentLoop(AgentLoopBase):
                 "provenance": turn_provenance(turns),
                 # verl V1 reads both for its staleness metrics; recorders without verl's rollout leave them out
                 **({"min_global_steps": steps[0], "max_global_steps": steps[1]} if steps else {}),
+                **({CALL_ACCOUNTING_KEY: dict(calls)} if calls is not None else {}),
             },
         )
 

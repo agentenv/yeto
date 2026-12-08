@@ -74,7 +74,7 @@ from yeto.rl.engine.sampler_engine import (
     SamplerEngineError,
     SamplingParams,
 )
-from yeto.rl.engine.timeline import CALL_ACCOUNTING_KEY, CallTally
+from yeto.rl.engine.timeline import CALL_ACCOUNTING_KEY, trial_call_accounting
 from yeto.rl.harness.harbor import HarborHarness, HarborSettings, build_trial_config
 from yeto.rl.harness.harbor.trial import provider_import_path, registered_providers
 
@@ -263,13 +263,10 @@ def fill_sample(sample: Any, trajectory: AgentTrajectory, segments: Any, turns: 
                 calls: Any = None) -> Any:
     """``calls``: the gateway's call accounting of the trial (``FinishedSample.calls``)."""
     status = _status()
-    tally = CallTally()  # this trial's gateway call accounting (module doc)
-    tally.add_calls(calls)
-    if segments is not None:
-        tally.add_rebases([segments])
     metadata = {**(sample.metadata or {}), **trajectory.to_metadata(),
                 "length_capped_turns": sum(t.finish_reason == FINISH_LENGTH for t in turns),
-                "model_calls": len(turns), CALL_ACCOUNTING_KEY: tally.fields()}
+                "model_calls": len(turns),
+                CALL_ACCOUNTING_KEY: trial_call_accounting(calls, [segments])}  # module doc
     if segments is None:  # ABORTED: one masked placeholder token, never trained
         sample.tokens, sample.response_length = [0, 0], 1
         sample.loss_mask, sample.rollout_log_probs = [0], [0.0]
