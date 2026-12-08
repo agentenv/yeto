@@ -843,6 +843,7 @@ class AgenticRound(EngineRound):
         # and the stream hands back at once (settle_stopped then settles the started groups). Read on
         # the loop thread: keep it a flag read
         self.stops_new_groups: Callable[[], bool] = lambda: False
+        self._left_unstarted = False
         self._wake = threading.Event()
         self._error: BaseException | None = None
         self._dependency_streak = 0  # trials in a row that could not import their provider's module
@@ -1374,6 +1375,8 @@ class AgenticRound(EngineRound):
                     self._end_drain()
                     return
             elif final:
+                if self.stops_new_groups() and not self._left_unstarted:
+                    self._leave_unstarted()  # a signal during the flush: the unstarted groups never start
                 if not self._unsettled or self.reclaimed():
                     return
             else:
@@ -1757,10 +1760,19 @@ class AgenticRound(EngineRound):
         stays partial for the resume point), and the started groups run their trials to
         the end and settle as after the last round (:meth:`flush`; a reclaim, or the
         second signal, cuts that short). Returns the groups left unrun."""
+        unrun = self._leave_unstarted()
+        if self.reclaimed():  # the second signal: nothing is written, close() cancels what runs
+            return unrun
+        self.flush()
+        return unrun
+
+    def _leave_unstarted(self) -> int:
+        """Calling thread: take the groups that never started out of the stream (their
+        rows go back with the next dispenser report: neither written nor kept)."""
+        self._left_unstarted = True  # no round call follows: no group is queued after this
         unrun = self._on_loop(self._drop_unstarted)
         if unrun:
             print(f"[agentic-round] stopping: {unrun} group(s) that never started are left unrun", flush=True)
-        self.flush()
         return unrun
 
     def _drop_unstarted(self) -> int:
@@ -1773,6 +1785,8 @@ class AgenticRound(EngineRound):
 
     def flush(self) -> None:
         """After the last round (the sampler loop): settle every group still in the stream."""
+        if self.stops_new_groups():  # those would never start: the stream could not end
+            self._leave_unstarted()
         if not self._unsettled:
             return
         started, busy, drain = self.clock(), self._busy_now(), self._drain_now()

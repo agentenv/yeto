@@ -542,6 +542,12 @@ engines that come up later are added. A practical order:
     an engine; calls on an engine are untouched;
   - so the stop lasts as long as the longest started trial still has to run on
     an engine.
+  - a signal during the last round writes no data end (that would end the run):
+    the round's started groups settle as above and the host leaves `STOPPED`.
+    The next incarnation finds no round left, writes the data end and leaves
+    `FINISHED`. The groups of that round that never started are not run again
+    with round prompts (the round stays partial, as after a reclaim); with the
+    task dispenser their rows go back and are dispensed again.
 
   A **second signal** cuts that short as a reclaim would: the trials still
   running are cancelled and their groups are not written (their rows go back),
@@ -559,8 +565,8 @@ engines that come up later are added. A practical order:
 - **To end the run**, let it end as any sampler run ends: the island's stop
   (its `num_rollouts`, the end of its data, a stop of its data path) or the end
   of the trainers (`until_trainers_end`). The host then leaves `FINISHED`, also
-  when a signal came while the run ended anyway (during its last round, after
-  its data ended, with the trainers ended), and an engine pool stops by itself once
+  when a signal came after the run ended (after its data end was written, with
+  the trainers ended), and an engine pool stops by itself once
   the host left `FINISHED` (with `until_trainers_end`, once the trainers ended
   too). To end it earlier, stop the host with SIGTERM and then the engines:
   `pool-stop` for an engine pool, SIGTERM for static agents (they exit 0 and

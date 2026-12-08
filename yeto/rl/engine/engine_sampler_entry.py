@@ -125,9 +125,12 @@ STOPPED with ``signal`` in the leave detail (no ``rl_learner_finalized``: the ne
 host incarnation continues), gives its dispensed rows back, stops its engine
 registry and its side of the pool (the engines keep running and registered), and
 exits 0. An engine pool's run end counts only FINISHED, so the engines stay for the
-host that comes back. A run that ended anyway (its last round, the end of its data,
-the island's stop, the trainers' end) leaves FINISHED, signal or not. Every other
-sampler's signal handling is unchanged.
+host that comes back. A signal during the last round stops the loop before its
+flush and its data end (the queued groups would never start): the round's started
+groups settle, the host leaves STOPPED, and the next incarnation, with no round
+left, writes the data end and leaves FINISHED. A run that ended before the signal
+(the data end written, the island's stop, the trainers' end) leaves FINISHED. Every
+other sampler's signal handling is unchanged.
 
 Nothing here was run on a PPU or NPU node.
 """
@@ -305,11 +308,11 @@ class HostStopSignals:
     island's stop) and :meth:`reason_with` (the leave: STOPPED, which an engine pool's
     run end does not count, so the engines stay for the next host incarnation), and
     :meth:`restore` puts the earlier handlers back. ``run_ended()``: whether the run
-    itself ended anyway (the loop ended on its own: its last round, the end of the
-    data; the caller's stop, the data path's, the trainers' end); then the leave is
-    FINISHED as without a signal (:meth:`stops_host`). The first signal stops new
-    groups (``stopping``: the island's stop, the agentic round's ``stops_new_groups``,
-    the engine pool's ``stop_waiting``); the second (``abandoning``) gives up the
+    itself ended (the loop wrote the data end before the signal; the caller's stop,
+    the data path's, the trainers' end); then the leave is FINISHED as without a
+    signal (:meth:`stops_host`). The first signal stops new groups (``stopping``: the
+    island's stop, the loop's ``stopped_before_end``, the agentic round's
+    ``stops_new_groups``, the engine pool's ``stop_waiting``); the second (``abandoning``) gives up the
     trials still running, as a reclaim does, and the host leaves at once (still
     STOPPED, exit 0)."""
 
@@ -1908,8 +1911,10 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
                                       data_cursor=getattr(prompts, "cursor", None), make_round=make_round,
                                       **({} if loader is None else {"loader": loader}))
         island.round.write_defer_max_s = limits.get("sampler.write_defer.limit_s")
-        if host_signals is not None and hasattr(island.round, "stops_new_groups"):  # an agentic round
-            island.round.stops_new_groups = host_signals.stopping
+        if host_signals is not None:  # a loop that ran its last round writes no data end after a signal
+            island.loop.stopped_before_end = host_signals.stopping
+            if hasattr(island.round, "stops_new_groups"):  # an agentic round
+                island.round.stops_new_groups = host_signals.stopping
         island.loop.max_read_outage_s = limits.get("sampler.store_read_outage.limit_s")
         island.loop.max_damaged_latest_reads = limits.get("sampler.store_read_outage.max_damaged_latest_n")
         latest = releases.latest()
@@ -1980,6 +1985,9 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
         dispense_fence = None
         try:
             rounds = 0 if buffer.data_ended or unclaimed or not_run is not None else island.run(start)
+            settle = getattr(island.round, "settle_stopped", None)
+            if host_signals is not None and callable(settle) and host_signals.stops_host():
+                settle()  # the loop stopped for the signal: the started groups run out and settle
         except BaseException as error:
             dispense_fence = dispense_fence_detail(error)
             if dispense_fence is None:
@@ -1990,9 +1998,6 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
             print(f"[engine-sampler] the task dispenser fenced this incarnation: {error}", flush=True)
             emit("rl_sampler_dispense_fenced", **dispense_fence)
             rounds = int(getattr(island.loop, "rounds_done", 0))
-        settle = getattr(island.round, "settle_stopped", None)
-        if host_signals is not None and dispense_fence is None and callable(settle) and host_signals.stops_host():
-            settle()  # the loop stopped for the signal: the started groups run out and settle
         if lease is not None and not lease.fenced:
             lease.poll()  # a fenced incarnation does not end the shard: its owner may still write
         if until and trainers_ended.seen and not reclaimed():

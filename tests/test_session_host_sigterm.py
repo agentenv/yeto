@@ -249,11 +249,11 @@ def test_a_sampler_without_session_host_keeps_its_signal_handling(tmp_path):
 # ------------------------------------------------------------------ in process: when the signal comes
 
 def _host_run(tmp_path, monkeypatch, *, num_rollouts, signals_on_call=None, signal_on_event=None,
-              on_event=None, **over):
+              on_event=None, incarnation="inc1", on_island=None, **over):
     """``run`` of a pool session host in this process (fake engine pool): the signal
     handler is called as the kernel would, ``signals_on_call[n]`` times in the n-th
     engine call, once at the tape event ``signal_on_event``; ``on_event`` sees every
-    event too. ``(rounds, member, tape)``."""
+    event too, ``on_island`` the island the run built. ``(rounds, member, tape)``."""
     from tests.test_session_host_engine_pool import _pool_spec
     from tests.test_stage1_gaps import _sampler_spec
     from yeto.rl.engine import session_host as sh
@@ -289,6 +289,16 @@ def _host_run(tmp_path, monkeypatch, *, num_rollouts, signals_on_call=None, sign
         return built
 
     monkeypatch.setattr(entry, "session_host_pool", pool)
+    if on_island is not None:
+        build = entry.build_engine_sampler
+
+        def built_island(*a, **k):
+            island = build(*a, **k)
+            on_island(island)
+            return island
+
+        monkeypatch.setattr(entry, "build_engine_sampler", built_island)
+
     def seen(event, **fields):
         if event == signal_on_event:
             deliver()
@@ -296,25 +306,43 @@ def _host_run(tmp_path, monkeypatch, *, num_rollouts, signals_on_call=None, sign
             on_event(event, **fields)
 
     try:
-        rounds = entry.run(spec, environ={}, incarnation="inc1", resource_sampler=lambda emit: None,
+        rounds = entry.run(spec, environ={}, incarnation=incarnation, resource_sampler=lambda emit: None,
                            on_event=seen)
     finally:
         for sig, handler in handlers.items():
             signal.signal(sig, handler)
-    member = json.loads((tmp_path / "store" / "sample-buffer" / "members" / "ppu4" / "inc1.json").read_text())
-    tape = [json.loads(line) for line in (tmp_path / "tape" / "events.inc1.jsonl").read_text().splitlines()]
+    member = json.loads((tmp_path / "store" / "sample-buffer" / "members" / "ppu4" / f"{incarnation}.json")
+                        .read_text())
+    tape = [json.loads(line) for line in (tmp_path / "tape" / f"events.{incarnation}.jsonl").read_text().splitlines()]
     return rounds, member, tape
 
 
-@pytest.mark.parametrize("when", [{"signals_on_call": {2: 1}}, {"signal_on_event": "rl_sampler_data_end"}],
-                         ids=["in_the_last_round", "after_the_data_end"])
-def test_a_signal_while_the_run_ends_on_its_own_leaves_finished_and_ends_the_run(tmp_path, monkeypatch, when):
-    """The run reached its ``num_rollouts`` (its data ended) as the signal came: the run
-    ended, not only the host. FINISHED, ``rl_learner_finalized``, the engine pool's run end."""
-    rounds, member, tape = _host_run(tmp_path, monkeypatch, num_rollouts=2, **when)
+def test_a_signal_after_the_data_end_leaves_finished_and_ends_the_run(tmp_path, monkeypatch):
+    """The loop wrote its data end (the run reached ``num_rollouts``) before the signal
+    came: the run ended, not only the host. FINISHED, ``rl_learner_finalized``, the
+    engine pool's run end."""
+    rounds, member, tape = _host_run(tmp_path, monkeypatch, num_rollouts=2, signal_on_event="rl_sampler_data_end")
     names = [e["event"] for e in tape]
     assert rounds == 2 and member["leave_reason"] == "FINISHED" and "signal" not in member["detail"]
     assert "rl_learner_finalized" in names and "rl_sampler_data_end" in names
+    assert _run_ended(tmp_path) is not None
+
+
+def test_a_signal_in_the_last_round_leaves_stopped_and_the_next_incarnation_ends_the_data(tmp_path, monkeypatch):
+    """A signal during the last round: the round runs out and is written, but the loop
+    writes no data end (that would end the run for a host that was only stopped). The
+    host leaves STOPPED; the next incarnation has no round left, writes the data end
+    and leaves FINISHED, which ends the run."""
+    rounds, member, tape = _host_run(tmp_path, monkeypatch, num_rollouts=2, signals_on_call={2: 1})
+    names = [e["event"] for e in tape]
+    assert rounds == 2 and member["leave_reason"] == "STOPPED" and member["detail"]["signal"] == "SIGTERM"
+    assert member["detail"]["buffer_end"] == GROUPS_PER_ROUND * 2  # the last round was written
+    assert "rl_sampler_stopped" in names and "rl_sampler_data_end" not in names
+    assert "rl_learner_finalized" not in names and _run_ended(tmp_path) is None
+    rounds, member, tape = _host_run(tmp_path, monkeypatch, num_rollouts=2, incarnation="inc2")
+    names = [e["event"] for e in tape]
+    assert rounds == 0 and member["leave_reason"] == "FINISHED"
+    assert "rl_sampler_data_end" in names and "rl_learner_finalized" in names
     assert _run_ended(tmp_path) is not None
 
 
@@ -350,3 +378,21 @@ def test_trainers_that_ended_after_the_loops_last_poll_still_make_the_leave_fini
                                       signals_on_call={2: 1}, on_event=trainer_ends)
     assert member["leave_reason"] == "FINISHED"
     assert "rl_learner_finalized" in [e["event"] for e in tape]
+
+
+def test_a_dispenser_fence_while_the_stopped_host_settles_leaves_fenced(tmp_path, monkeypatch):
+    """The settle after a signal reports to the task dispenser too: a fence there
+    (WorkContract superseded, the store ledger's end) is the dispenser's verdict, as in
+    the loop. The host leaves FENCED and ``run`` returns (exit 0), not INFRA_FAILED."""
+    from yeto.rl.engine.task_dispense import DispenseFencedEnd
+
+    def fenced_settle(island):
+        def settle():
+            raise DispenseFencedEnd("this incarnation was fenced")
+
+        island.round.settle_stopped = settle
+
+    rounds, member, tape = _host_run(tmp_path, monkeypatch, num_rollouts=100, signals_on_call={2: 1},
+                                     on_island=fenced_settle)
+    assert rounds == 2 and member["leave_reason"] == "FENCED" and member["detail"]["fenced"] == "dispenser"
+    assert "rl_sampler_dispense_fenced" in [e["event"] for e in tape] and _run_ended(tmp_path) is None
