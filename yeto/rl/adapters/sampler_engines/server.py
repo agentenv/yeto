@@ -496,7 +496,11 @@ class AttachedServer:
       attaches again on the release. An identity that could not be read at attach is
       read again at every health check (the first reading is the baseline);
     * the abort and resume control calls (``/pause?mode=abort``, ``/resume``) time
-      out after ``CONTROL_TIMEOUT_S`` (30 s), not ``request_timeout_s``.
+      out after ``CONTROL_TIMEOUT_S`` (30 s), not ``request_timeout_s``; ``/resume``
+      is sent also when the adapter detached during the reload (e.g. a stop), so the
+      server is not left paused;
+    * :meth:`rejoin`: back on a release after the router took the engine out without
+      a detach, without attaching again (it keeps what it knows the server serves).
 
     ``release_dir`` / ``base_dir`` are paths on the machine the server runs on: the
     reload RPC passes them to the server as they are."""
@@ -507,6 +511,9 @@ class AttachedServer:
     # (request_timeout_s) on a server that does not answer
     CONTROL_TIMEOUT_S = 30.0
     CONTROL_PATHS = ("/pause?mode=abort", "/resume")
+    # sent whenever the address is known, attached or not: a reload the adapter detached
+    # from in the middle (e.g. a stop) must not leave its server paused
+    UNGUARDED_PATHS = ("/resume",)
     WEIGHT_PATHS = ("/collective_rpc",)  # the requests of a reload that may write weights
 
     def __init__(self, *args: Any, **kw: Any) -> None:
@@ -518,6 +525,7 @@ class AttachedServer:
         self._server_identity: dict[str, float | None] | None = None
         self._loading = False
         self._weights_touched = False  # a reload sent a weight-writing request
+        self._model_dir: Path | None = None  # what the last start / load left the server serving
         self.detached: dict[str, Any] | None = None  # why the adapter detached itself (None: it did not)
         self.attached_info: dict[str, Any] = {}
 
@@ -537,11 +545,12 @@ class AttachedServer:
 
     def call(self, method: str, path: str, body: Any = None, timeout_s: float | None = None,
              headers: Mapping[str, str] | None = None) -> Any:
-        self._check_alive()
+        if path not in self.UNGUARDED_PATHS:
+            self._check_alive()
         timeout = float(timeout_s or self.config.request_timeout_s)
         if path in self.CONTROL_PATHS:
             timeout = min(timeout, float(self.CONTROL_TIMEOUT_S))
-        if self._loading and path in self.WEIGHT_PATHS:
+        if self._loading and self.writes_weights(path, body):
             self._weights_touched = True  # set before sending: an unanswered write may have landed
         status, data = self.send(method, f"{self.config.url}{path}", body, timeout, headers)
         if status == 0 or status >= 500:
@@ -551,6 +560,12 @@ class AttachedServer:
         if status != 200:
             raise SamplerEngineError(f"{self.ENGINE} {method} {path}: HTTP {status}: {str(data)[:300]}")
         return data
+
+    def writes_weights(self, path: str, body: Any) -> bool:
+        """Whether a request of a reload may write weights (adapter hook; default:
+        every ``WEIGHT_PATHS`` request): a reload that fails after one leaves the
+        served weights unknown (:meth:`reload_failed`)."""
+        return path in self.WEIGHT_PATHS
 
     def _check_alive(self) -> None:
         if self._process is None:
@@ -615,6 +630,11 @@ class AttachedServer:
         serves is unknown (adapter hook). A reload refused or failed before that
         leaves the served weights as they were."""
 
+    def currently_serves(self) -> Path | None:
+        """What the attached server serves now as far as the adapter knows (adapter
+        hook; None: unknown): the directory of the last start / load."""
+        return self._model_dir
+
     def restart_detection(self) -> str:
         """How a restart behind the adapter's back is told (the start report):
         ``process_start_time``, ``counter-weak`` (only a counter that grows within one
@@ -661,9 +681,35 @@ class AttachedServer:
         except BaseException:
             self._version = None
             raise
-        self._version = int(version)
+        self._model_dir = model_dir
+        self._version = int(version) if self._process is not None else None  # detached meanwhile (a stop)
         return LoadReport(reload_mode=reload_mode, pause_s=self._clock() - began,
                           detail={"model_dir": str(model_dir), **detail})
+
+    def rejoin(self, release_dir: Path | None, version: int) -> LoadReport:
+        """Serve ``release_dir`` again after the router took the engine out on its own
+        (a failed call or health check) without the adapter detaching: the adapter has
+        kept watching the same server, so it does not attach again (that would forget
+        what the server serves): one health check (which also compares the server
+        identity), then nothing when the server already serves ``release_dir``, else
+        the in-place reload from what it serves. A detached adapter, or a server that
+        restarted, attaches again (:meth:`start`)."""
+        if self._process is None:
+            return self.start(release_dir, version)
+        try:
+            self.check_health()
+        except EngineUnavailable:
+            if self._process is None:  # it restarted behind the adapter's back
+                return self.start(release_dir, version)
+            raise
+        model_dir = Path(release_dir) if release_dir is not None else Path(self.config.base_dir)
+        if model_dir == self.currently_serves():
+            self._version = int(version)
+            return LoadReport(reload_mode=RELOAD_IN_PLACE, pause_s=0.0,
+                              detail={"model_dir": str(model_dir), "rejoined": "serves it already"})
+        report = self.load(model_dir, version)
+        return LoadReport(reload_mode=report.reload_mode, pause_s=report.pause_s,
+                          detail={**report.detail, "rejoined": "reloaded in place"})
 
     def attach_checked(self) -> dict[str, Any]:
         """Attach to the configured server and check it, without reloading: wait for
@@ -690,7 +736,8 @@ class AttachedServer:
             return self.start(release_dir, version)
         began = self._clock()
         detail = self._reload(Path(release_dir), int(version))
-        self._version = int(version)
+        self._model_dir = Path(release_dir)
+        self._version = int(version) if self._process is not None else None  # detached meanwhile (a stop)
         return LoadReport(reload_mode=RELOAD_IN_PLACE, pause_s=self._clock() - began,
                           detail={"model_dir": str(release_dir), **detail})
 
@@ -705,6 +752,7 @@ class AttachedServer:
             return dict(self.reload_in_place(model_dir, version) or {})
         except BaseException:
             if self._weights_touched:
+                self._model_dir = None
                 self.reload_failed()
             raise
         finally:

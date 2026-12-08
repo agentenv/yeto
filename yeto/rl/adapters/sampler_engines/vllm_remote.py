@@ -43,14 +43,23 @@ What differs from ``vllm-server``:
   check than the old one had, likely right after an attach); ``unavailable`` (read
   again at every health check). Between the restart and the next health check the
   server answers with its start weights;
-* attaching again (after a detach, e.g. a transient failure the pool took the
-  engine out for): when the server is the same process as when the adapter last
-  loaded a release into it (same ``process_start_time``), the update is planned from
-  that release; when it restarted (another start time, or the counter went down),
-  from ``base_dir``; when it cannot tell (no start time, or a reload failed part
-  way), from ``base_dir`` with a full reload: ``reload_weights`` (and the tied
-  reload) reload every tensor, the expert overlay and linear reloads patch only some
-  and are refused then (restart the server);
+* what the server serves (``_serving``: ``base_dir``, a release, or unknown) is what
+  every reload is planned from. It is unknown at the first attach of a new adapter
+  (the server may still serve a release of an earlier run) unless
+  ``options.first_attach_serves_base`` gives the operator's word that it was started
+  fresh on ``base_dir``, and after a reload that failed once it had sent a
+  weight-writing RPC. Unknown is cleared only by a reload that succeeds and
+  reloads every tensor: ``reload_weights`` (and the tied reload) do; the expert
+  overlay and linear reloads patch only some, so they are refused while it is
+  unknown. Attach-only engines with expert / linear reload therefore need a server
+  started fresh on ``base_dir`` (``options.first_attach_serves_base``) or the engine
+  agent (``vllm-agent``);
+* attaching again (after a detach): the identity read now is compared with the one
+  recorded at the last attach / load (the record moves to the current identity on
+  every attach). The same ``process_start_time``: it still serves what it served;
+  restarted (another start time, or the counter went down): ``base_dir``; cannot
+  tell (no start time): unknown. An engine the pool took out without a detach comes
+  back through :meth:`~.server.AttachedServer.rejoin` without attaching again;
 * the adapter is a pool member (``pool_member``): an
   :class:`~yeto.rl.engine.engine_pool.EnginePool` can route around it.
 """
@@ -66,7 +75,7 @@ from yeto.rl.engine.sampler_engine import SamplerEngineError
 
 from .server import AttachedServer, ServerConfig
 from .sglang_server import dense_layer_count, moe_layer_count
-from . import vllm_tied_reload
+from . import vllm_expert_reload, vllm_linear_reload, vllm_tied_reload
 from .vllm_server import VllmOptions, VllmServerEngine
 
 
@@ -77,9 +86,15 @@ class VllmRemoteOptions(VllmOptions):
     dense_layers: int | None = None
     # timeout of the abort / resume control calls (AttachedServer.CONTROL_TIMEOUT_S)
     control_timeout_s: float = 30.0
+    # the operator's word that the server was started fresh on base_dir and nothing has
+    # reloaded it before this adapter's first attach (module doc); False: unknown then
+    first_attach_serves_base: bool = False
 
 
 UNKNOWN = "unknown"  # VllmRemoteEngine._serving after a reload that failed part way
+# the collective RPCs that write weights (a reload that fails after one leaves them unknown)
+WRITE_METHODS = frozenset({"reload_weights", vllm_expert_reload.RELOAD_METHOD, vllm_linear_reload.RELOAD_METHOD,
+                           vllm_tied_reload.SYNC_METHOD})
 START_TIME_METRIC = "process_start_time_seconds"
 COUNTER_METRIC = "vllm:prompt_tokens_total"
 _SAMPLE = re.compile(r"^([A-Za-z_:][A-Za-z0-9_:]*)(\{[^}]*\})?\s+([-+0-9.eEinfNa]+)")
@@ -134,9 +149,10 @@ class VllmRemoteEngine(AttachedServer, VllmServerEngine):
         self.CONTROL_TIMEOUT_S = float(options.control_timeout_s)
         # what the server is known to serve beyond base_dir: None (base_dir), a release
         # directory, or UNKNOWN (a reload failed part way); and the server identity then
-        self._serving: Path | str | None = None
+        self._serving: Path | str | None = UNKNOWN
         self._serving_identity: dict[str, float | None] | None = None
         self._full_reload = False  # the next reload must reload every tensor (module doc)
+        self._attached_before = False
 
     # ------------------------------------------------------------------ start
     def preflight(self, model_dir: Path) -> None:
@@ -192,22 +208,21 @@ class VllmRemoteEngine(AttachedServer, VllmServerEngine):
         is reloaded onto it."""
         base = Path(self.config.base_dir)
         known, now = self._serving_identity, self._server_identity
-        served: Path | None = base
-        self._full_reload = False
-        if self._serving is None:
-            basis = "base_dir"
+        first, self._attached_before = not self._attached_before, True
+        if first and self.options.first_attach_serves_base:
+            self._serving, basis = None, "first attach: base_dir (options.first_attach_serves_base)"
+        elif self._serving == UNKNOWN:  # only a successful full reload clears it, no identity reading
+            basis = ("first attach: unknown weights, full reload" if first
+                     else "unknown weights (a reload failed part way): full reload")
         elif known and now and known.get("start_time") is not None and known.get("start_time") == now.get("start_time"):
-            if self._serving == UNKNOWN:
-                basis, self._full_reload = "same process, unknown weights after a failed reload: full reload", True
-            else:
-                served = Path(self._serving)
-                basis = f"same process: still serves {served}"
+            basis = f"same process: still serves {self._serving or base}"
         elif known and now and self.restarted(known, now):
-            basis = "restarted: base_dir"
-            self._serving = None
+            self._serving, basis = None, "restarted: base_dir"
         else:
-            basis, self._full_reload = "cannot tell whether the server restarted: base_dir, full reload", True
-        self._served_dir = served
+            self._serving, basis = UNKNOWN, "cannot tell whether the server restarted: unknown weights, full reload"
+        self._serving_identity = dict(now) if now else None  # every attach: the identity it serves this under
+        self._full_reload = self._serving == UNKNOWN
+        self._served_dir = None if self._full_reload else Path(self._serving or base)
         self._log_tie(base)
         return {"attached_serves": basis}
 
@@ -216,6 +231,15 @@ class VllmRemoteEngine(AttachedServer, VllmServerEngine):
 
     def reload_failed(self) -> None:
         self._serving, self._served_dir, self._full_reload = UNKNOWN, None, True
+        self._serving_identity = dict(self._server_identity) if self._server_identity else None
+
+    def currently_serves(self) -> Path | None:
+        return self.attached_serves()
+
+    def writes_weights(self, path: str, body: Any) -> bool:
+        """Only the RPCs that write weights (not e.g. the memory guard's cache release
+        or the tied state read)."""
+        return path in self.WEIGHT_PATHS and isinstance(body, dict) and body.get("method") in WRITE_METHODS
 
     def _remember(self, model_dir: Path) -> None:
         base = Path(self.config.base_dir)
@@ -244,10 +268,11 @@ class VllmRemoteEngine(AttachedServer, VllmServerEngine):
         refused for the variants that patch only some tensors (module doc)."""
         if self._full_reload and (self.options.expert_reload or self._linear_reload()):
             variant = "options.expert_reload" if self.options.expert_reload else "the model preset's linear reload"
-            raise SamplerEngineError(f"vllm-remote at {self.config.url}: cannot tell which weights the server serves "
-                                     f"(it may have restarted, or a reload failed part way), and {variant} only "
-                                     "patches the tensors a release changes; restart the server so it serves "
-                                     "base_dir, then attach again")
+            raise SamplerEngineError(f"vllm-remote at {self.config.url}: the weights the server serves are unknown "
+                                     f"(first attach, a restart it cannot tell, or a reload that failed part way), "
+                                     f"and {variant} only patches the tensors a release changes. Attach-only engines "
+                                     "with expert/linear reload need a server freshly started on base_dir "
+                                     "(options.first_attach_serves_base), or the engine agent (vllm-agent)")
         if self._tied_layout is None and vllm_tied_reload.config_ties(model_dir) \
                 and not _visible(Path(self.config.base_dir)):
             raise SamplerEngineError(f"vllm-remote: {model_dir} ties its word embeddings, but "

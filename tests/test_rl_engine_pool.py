@@ -722,6 +722,117 @@ def test_an_engine_with_attempts_still_running_after_its_abort_is_aborted_again(
     assert engines["e1"].aborts == 2 and engines["e2"].aborts == 1
 
 
+def test_a_second_abort_that_fails_or_hangs_is_reported_and_takes_the_engine_out():
+    for second, expect in ((SamplerEngineError("HTTP 500"), "aborted; second abort failed"),
+                           ("hang", "aborted; second abort timed out")):
+        engines = {"e1": _Abortable(1), "e2": _Abortable(2)}
+        pool = EnginePool(engines, probe_interval_s=None, abort_timeout_s=0.2)
+        pool.start(None, 5)
+        late, hung = threading.Event(), threading.Event()
+        engines["e1"].gate = late  # the first abort does not end the attempt in flight
+
+        def abort(engine=engines["e1"], second=second, hung=hung):
+            engine.aborts += 1
+            if engine.aborts == 2:
+                if second == "hang":
+                    hung.wait(10)
+                else:
+                    raise second
+
+        engines["e1"].abort_generations = abort
+        caller, out = _in_thread(lambda pool=pool: pool.generate_tokens(PROMPT, SAMPLING, affinity="t1"))
+        assert engines["e1"].entered.wait(10)
+        result = pool.abort_generations()
+        caller.join(10)
+        late.set()
+        hung.set()
+        assert result["e1"].startswith(expect) and result["e2"] == "aborted"
+        states = pool.engine_states()
+        assert states["e1"]["state"] == "down" and states["e1"]["down_by"] == "call"
+        assert states["e2"]["state"] == "up" and isinstance(out["error"], CallAborted)
+
+
+# ------------------------------------------------------------------ stop and start again (review round 5)
+def test_an_engine_that_fails_its_start_after_a_stop_comes_back_through_the_probes():
+    pool, engines = _pool(1, 2)
+    pool.stop()
+
+    def refuse(release, version):
+        raise SamplerEngineError("not ready yet")
+
+    engines["e2"].on_start = refuse
+    pool.start(None, 6)
+    states = pool.engine_states()
+    assert states["e1"]["state"] == "up"
+    assert states["e2"]["state"] == "down" and states["e2"]["down_by"] == "load"
+    engines["e2"].on_start = None
+    assert pool.probe()["e2"] == "up" and engines["e2"].served_version() == 6
+
+
+def test_a_pool_whose_every_start_after_a_stop_fails_recovers():
+    pool, engines = _pool(1)
+    pool.stop()
+    engines["e1"].on_start = lambda release, version: (_ for _ in ()).throw(SamplerEngineError("not ready"))
+    with pytest.raises(SamplerEngineError):
+        pool.start(None, 6)
+    engines["e1"].on_start = None
+    assert pool.probe()["e1"] == "up"
+
+
+def test_stop_keeps_an_engine_the_lifecycle_manager_took_out_out():
+    pool, engines = _pool(1, 2)
+    pool.mark_down("e2", "node reclaimed")
+    pool.stop()
+    assert pool.engine_states()["e2"]["down_by"] == "external"
+    pool.start(None, 6)
+    states = pool.engine_states()
+    assert states["e2"]["state"] == "down" and states["e2"]["down_by"] == "external"
+    pool.mark_up("e2")
+    assert pool.engine_states()["e2"]["state"] == "up"
+
+
+class _SlowLoad(_Engine):
+    """A load that blocks on ``load_gate`` and records the order of load and stop."""
+
+    def __init__(self, mark, **kw):
+        super().__init__(mark, **kw)
+        self.load_gate, self.loading, self.events = threading.Event(), threading.Event(), []
+
+    def load(self, release_dir, version):
+        self.loading.set()
+        assert self.load_gate.wait(10)
+        self.events.append("load done")
+        return super().load(release_dir, version)
+
+    def stop(self):
+        self.events.append("stop")
+        return super().stop()
+
+
+def test_stop_waits_for_a_load_in_flight_before_it_detaches_the_engine():
+    pool, engines = _pool(1, engine_cls=_SlowLoad)
+    loader, _ = _in_thread(lambda: pool.load(_Release(), 7))
+    assert engines["e1"].loading.wait(10)
+    stopper, _ = _in_thread(pool.stop)
+    stopper.join(0.2)
+    assert stopper.is_alive() and engines["e1"].events == []  # not detached in the middle of the reload
+    engines["e1"].load_gate.set()
+    stopper.join(10)
+    loader.join(10)
+    assert engines["e1"].events == ["load done", "stop"]
+
+
+def test_stop_gives_up_on_a_load_that_does_not_end_and_says_so(capsys):
+    pool, engines = _pool(1, engine_cls=_SlowLoad, stop_wait_s=0.1)
+    loader, _ = _in_thread(lambda: pool.load(_Release(), 7))
+    assert engines["e1"].loading.wait(10)
+    pool.stop()
+    assert engines["e1"].events == ["stop"]
+    assert "may be left paused" in capsys.readouterr().out
+    engines["e1"].load_gate.set()
+    loader.join(10)
+
+
 # ------------------------------------------------------------------ interface
 class _CountingVersion(_Engine):
     """``served_version()`` is one request for some adapters (an agent RPC): counted."""

@@ -18,6 +18,7 @@ from yeto.rl.engine.sampler_engine import EngineUnavailable, SamplerEngineError,
 URL = "http://192.0.2.7:8000"
 REMOTE_BASE = "/remote/models/base"  # paths on the engine's node: not on this host
 REMOTE_RELEASE = "/remote/releases/v1"
+REMOTE_RELEASE_2 = "/remote/releases/v2"
 
 
 class _Http:
@@ -112,6 +113,9 @@ def _engine(routes=None, *, clock=None, config=None, metrics=None, **options):
     clock = clock or _Clock()
     options.setdefault("platform", "rocm")
     options.setdefault("tp", 8)
+    # the operator's word that the server was started fresh on base_dir (most tests); the
+    # default (unknown at the first attach: a full reload) has its own tests below
+    options.setdefault("first_attach_serves_base", True)
     engine = VllmRemoteEngine(ServerConfig(**_server(**config)), VllmRemoteOptions(**options),
                               http=http, http_text=metrics or _Metrics(), clock=clock, sleep=clock.sleep)
     return engine, http
@@ -390,7 +394,7 @@ def test_attaching_again_when_it_cannot_tell_does_a_full_reload_or_refuses_a_par
     overlay.start(None, 0)
     overlay._serving = Path(REMOTE_RELEASE)  # it had served a release before the detach
     _detach(overlay)
-    with pytest.raises(SamplerEngineError, match="cannot tell which weights the server serves"):
+    with pytest.raises(SamplerEngineError, match="the weights the server serves are unknown"):
         overlay.start(REMOTE_RELEASE, 1)
 
 
@@ -405,7 +409,7 @@ def test_a_reload_that_failed_part_way_makes_the_next_one_full():
         engine.load(REMOTE_RELEASE, 1)
     assert engine._serving == "unknown" and engine.attached_serves() is None
     engine.options.expert_reload = True
-    with pytest.raises(SamplerEngineError, match="cannot tell which weights"):
+    with pytest.raises(SamplerEngineError, match="the weights the server serves are unknown"):
         engine.load(REMOTE_RELEASE, 1)
     engine.options.expert_reload = False
     state["rpc"] = {"results": [None]}
@@ -456,6 +460,101 @@ def test_a_tied_release_with_the_base_config_unreadable_here_says_so(tmp_path):
     with pytest.raises(SamplerEngineError, match="config.json is not readable on this host"):
         engine.load(release, 1)
     assert "/pause?mode=wait" not in http.paths()
+
+
+# ------------------------------------------------------------------ review round 5
+def _rpc_methods(http):
+    return [b["method"] for m, p, b in http.calls if p == "/collective_rpc"]
+
+
+def test_a_reload_that_fails_after_a_restart_stays_unknown_at_the_next_attach():
+    metrics = _Metrics(_metrics(start=100.0, prompt_tokens=10.0))
+    state = {"rpc": {"results": [None]}}
+    engine, http = _engine({("POST", "/collective_rpc"): lambda b: state["rpc"]}, metrics=metrics)
+    engine.start(REMOTE_RELEASE, 1)
+    _detach(engine)
+    metrics.text = _metrics(start=200.0, prompt_tokens=0.0)  # restarted on base_dir
+    state["rpc"] = (500, {"error": "died part way"})
+    with pytest.raises(SamplerEngineError):
+        engine.start(REMOTE_RELEASE, 1)  # restarted: base_dir, then the reload fails after its write
+    _detach(engine)
+    state["rpc"] = {"results": [None]}
+    report = engine.start(REMOTE_RELEASE, 1)  # the same (new) process: its weights are unknown
+    assert not report.detail["attached_serves"].startswith("restarted")
+    assert "unknown" in report.detail["attached_serves"] and engine._serving == Path(REMOTE_RELEASE)
+
+
+def test_a_detach_during_a_reload_still_resumes_the_server():
+    engine, http = None, None
+
+    def rpc(body):
+        engine.stop()  # e.g. the pool stopping while the reload runs
+        return {"results": [None]}
+
+    engine, http = _engine({("POST", "/collective_rpc"): rpc})
+    engine.start(None, 0)
+    engine.load(REMOTE_RELEASE, 1)
+    assert http.paths("POST")[-3:] == ["/pause?mode=wait", "/collective_rpc", "/resume"]
+    assert http.paths("POST").count("/resume") == 1
+    assert engine.served_version() is None and engine._serving == Path(REMOTE_RELEASE)  # detached, weights known
+
+
+def test_an_engine_the_pool_took_out_without_a_detach_rejoins_without_attaching_again():
+    metrics = _Metrics(_metrics(prompt_tokens=10.0))  # counter only: a re-attach could not tell
+    a, http_a = _engine(metrics=metrics)
+    b, _ = _engine(config={"host": "192.0.2.8"})
+    pool = EnginePool({"a": a, "b": b}, probe_interval_s=None)
+    pool.start(None, 0)
+    pool.load(REMOTE_RELEASE, 1)
+    pool._down("a", "call", "a call found it unhealthy")
+    metrics.text = _metrics(prompt_tokens=40.0)  # the same process kept serving
+    http_a.calls.clear()
+    assert pool.probe()["a"] == "up" and a.served_version() == 1
+    assert "/v1/models" not in http_a.paths() and "/collective_rpc" not in http_a.paths()
+    pool.load(REMOTE_RELEASE_2, 2)  # and it catches up from what it serves
+    assert a.served_version() == 2 and a._serving == Path(REMOTE_RELEASE_2)
+
+
+def test_a_rejoin_after_a_restart_attaches_again():
+    metrics = _Metrics(_metrics(start=100.0))
+    engine, http = _engine(metrics=metrics)
+    engine.start(REMOTE_RELEASE, 1)
+    metrics.text = _metrics(start=200.0)
+    http.calls.clear()
+    report = engine.rejoin(REMOTE_RELEASE, 1)
+    assert report.detail["attached_serves"] == "restarted: base_dir" and "/v1/models" in http.paths()
+    assert _rpc_methods(http) == ["reload_weights"] and engine.served_version() == 1
+
+
+def test_a_fresh_adapter_does_not_take_the_server_to_serve_base_dir():
+    engine, http = _engine(first_attach_serves_base=False)
+    report = engine.start(None, 0)  # the server may still serve a release of an earlier run
+    assert "unknown" in report.detail["attached_serves"]
+    assert [b for m, p, b in http.calls if p == "/collective_rpc"] == [
+        {"method": "reload_weights", "kwargs": {"weights_path": REMOTE_BASE}}]
+    overlay, overlay_http = _engine(first_attach_serves_base=False, expert_reload=True)
+    with pytest.raises(SamplerEngineError, match="vllm-agent"):
+        overlay.start(None, 0)
+    assert "/pause?mode=wait" not in overlay_http.paths()
+    trusted, trusted_http = _engine(first_attach_serves_base=True, expert_reload=True)
+    trusted.start(None, 0)
+    assert "/collective_rpc" not in trusted_http.paths()
+
+
+def test_only_a_weight_writing_rpc_makes_a_failed_reload_unknown():
+    from yeto.rl.adapters.sampler_engines import vllm_expert_reload  # noqa: PLC0415
+
+    engine, http = _engine()
+    engine.start(REMOTE_RELEASE, 1)
+
+    def cache_then_fail(model_dir, version):
+        engine.call("POST", "/collective_rpc", {"method": vllm_expert_reload.RELEASE_CACHE_METHOD, "kwargs": {}})
+        raise SamplerEngineError("the memory guard refused")
+
+    engine.reload_in_place = cache_then_fail
+    with pytest.raises(SamplerEngineError, match="memory guard"):
+        engine.load(REMOTE_RELEASE_2, 2)
+    assert engine._serving == Path(REMOTE_RELEASE) and engine.attached_serves() == Path(REMOTE_RELEASE)
 
 
 # ------------------------------------------------------------------ interface for adapters built on it
