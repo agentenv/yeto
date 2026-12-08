@@ -37,6 +37,7 @@ from yeto.rl.engine import engine_sampler_entry as entry
 from yeto.rl.engine.agentic_round import AgenticRound
 from yeto.rl.engine.buffer_payload import decode_group
 from yeto.rl.engine.engine_pool import CallAborted, EnginePool, NoHealthyEngine
+from yeto.rl.engine.engine_provenance import TURN_ENGINE_ID
 from yeto.rl.engine.engine_sampler import EngineSamplerConfig, PromptItem, build_engine_sampler
 from yeto.rl.engine.host_loader import WAITING_EVENT, AgentResolvingReleases, PoolReleaseLoader, build_host_pool
 from yeto.rl.engine.policy_release import PolicyReleaseStore
@@ -332,19 +333,21 @@ def test_a_call_the_turn_switch_aborts_is_sent_again_and_never_reaches_the_proxy
     """The switch closes the gate, gives the running call no time (wait_s 0) and
     aborts it on the pool: the pool ends it with CallAborted, the switch sends it
     again after the load, and the proxy records one turn at the new version. The
-    call carries its trajectory as the pool's affinity, on the records executor."""
+    call carries its session's affinity key and runs on the records executor."""
     pool, member = _member_pool(qwen)
     switch = TurnSwitch(pool, wait_s=0.0)
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="records-engine")
     proxy = RecordsProxy(switch, qwen, model="policy", signed_sampling=SIGNED, engine_executor=executor)
     callers: list[str] = []
-    inner = switch.generate_tokens
+    inner = switch.generate_tokens_routed
+    keys: list = []
 
     def recording(*args, **kw):
         callers.append(threading.current_thread().name)
+        keys.append(kw.get("affinity"))
         return inner(*args, **kw)
 
-    switch.generate_tokens = recording
+    switch.generate_tokens_routed = recording
     member.gate = threading.Event()
     out: dict = {}
 
@@ -364,9 +367,11 @@ def test_a_call_the_turn_switch_aborts_is_sent_again_and_never_reaches_the_proxy
     assert out["response"]["status"] == "completed"
     assert pool.stats()["aborted"] == 1 and switch.aborted_total == 1 and switch.resent_total == 1
     records = proxy.records("traj-a")
-    versions = [t["policy_version"] for s in records["sessions"] for seg in s["samples"] for t in seg["turns"]]
-    assert versions == [6]
-    assert pool.last_route("traj-a") is not None and pool.last_route("traj-a").engine_id == "e0"
+    turns = [t for s in records["sessions"] for seg in s["samples"] for t in seg["turns"]]
+    assert [t["policy_version"] for t in turns] == [6]
+    assert [t["provenance"][TURN_ENGINE_ID] for t in turns] == ["e0"]
+    assert keys and all(key is not None and key.startswith("traj-a/") for key in keys)
+    assert pool.last_route(keys[0]).engine_id == "e0"
     assert callers and all(name.startswith("records-engine") for name in callers)
     pool.stop()
     executor.shutdown(wait=False)
