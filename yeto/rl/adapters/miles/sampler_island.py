@@ -22,7 +22,10 @@
   node); the record follows once the driver checked every object
   (:mod:`yeto.rl.engine.release_nodes`, :func:`staged_export_by_all_ranks`;
   ``YETO_RL_RELEASE_EXPORT=miles``: rank 0 writes and node 0 uploads, as before).
-  The next release waits for that
+  Each writing node may keep its files of the last published release as its baseline
+  (:mod:`yeto.rl.engine.release_baseline`: promoted once the release is published,
+  discarded when it fails); the MXFP4 flips of each release against it go into
+  ``rl_policy_released`` (:mod:`yeto.rl.engine.release_flips`). The next release waits for that
   upload, so releases stay in order and at most one is in flight; the driver
   waits for the last one before the run ends (``drain_releases``). The release
   records the trainer's buffer read position after the weights are uploaded, so
@@ -111,6 +114,7 @@ from yeto.rl.engine.merged_release import (
     resumed_releases,
 )
 from yeto.rl.engine.policy_versions import engine_weight_version
+from yeto.rl.engine.release_baseline import ReleaseBaselines
 from yeto.rl.engine.release_delta import DeltaMirror, default_mirror
 from yeto.rl.engine.sample_roles import CONVERTIBLE, SAMPLER, TRAINER
 from yeto.rl.quant.schemes import BF16, FP8_FFN_CHANNEL, release_dir_for
@@ -790,6 +794,7 @@ class ReleasingPublisher:
                  read_positions: Callable[[], tuple[int, dict[str, int] | None] | None] | None = None,
                  base_fingerprint: str | None = None,
                  uploader: Callable[[Path], Callable[[str], dict[str, int]] | None] | None = None,
+                 baselines: ReleaseBaselines | None = None,
                  ) -> None:
         """``read_positions()``: ``(read position, per shard)`` in one read, callable
         from any thread without the rollout executor (module doc, staged full releases;
@@ -820,7 +825,10 @@ class ReleasingPublisher:
         single trainer releases nothing for v0 (``skip_base``).
         ``uploader(staged)``: called on the caller's thread after each staged export;
         a callable it returns uploads that release by node
-        (``PolicyReleaseStore.release_staged(uploader=...)``), None: one put."""
+        (``PolicyReleaseStore.release_staged(uploader=...)``), None: one put.
+        ``baselines``: the node baselines of staged releases (default: on the staging
+        directory, kept with a delta chain or for an MXFP4 release); each staged release
+        is settled through it once its upload ended and carries its flips."""
         if (staging is None) != (releaser is None):
             raise ValueError("staging and releaser go together")
         if int(release_every) < 1:
@@ -858,6 +866,9 @@ class ReleasingPublisher:
         self.timer = timer
         self.manifest = None if manifest is None else dict(manifest)
         self.uploader = uploader
+        if baselines is None and self.staging is not None:
+            baselines = ReleaseBaselines(self.staging, delta=delta is not None)
+        self.baselines = baselines
 
     def _engine_checksum(self) -> str | None:
         checksums = getattr(self.inner, "last_engine_checksums", None)
@@ -943,7 +954,7 @@ class ReleasingPublisher:
             self.export(version, staged)
             by_node = None if self.uploader is None else self.uploader(staged)
         except BaseException:
-            shutil.rmtree(staged, ignore_errors=True)
+            self.baselines.finish(staged, None, None)  # nothing published: every pending copy goes
             raise
         stage = {"wait_previous_s": waited_s, "stage_export_s": round(self.timer() - export_started, 3)}
 
@@ -951,9 +962,11 @@ class ReleasingPublisher:
             return self._positions(self.read_position_from_thread, self.read_shards_from_thread)
 
         base = None if self.delta is None else self.delta.base()
+        baseline = self.baselines.stamp  # the release this one's flips are counted against
 
         def upload() -> None:
-            kept = False
+            measuring = self.baselines.measure_flips(staged)  # the census now, the flips beside the upload
+            release = None
             try:
                 # The full releases of a delta chain carry each file's sha256
                 release = self.releases.release_staged(version, policy_hash, staged,
@@ -961,15 +974,18 @@ class ReleasingPublisher:
                                                        digest_full=self.delta is not None,
                                                        **({"uploader": by_node} if by_node is not None else {}),
                                                        **fields)
-                kept = self.delta is not None and self.delta.advance(release, staged)
             finally:
-                if not kept:
-                    shutil.rmtree(staged, ignore_errors=True)
+                flips = measuring.collect()  # never waits: a measurement still running is late
+                # published: the copies become the baselines; else they go (release_baseline)
+                kept = self.baselines.finish(staged, release, measuring.census)
+                if self.delta is not None and kept is not None:
+                    self.delta.advance(release, kept)  # a single writer's delta base is its baseline
             delta = None if release is None else release.delta
             self._emit_released(release, {**event, "staged": True,
                                           "visible_at": self.releases.last_visible_at,
                                           "delta_base_seq": None if delta is None else delta["base_seq"],
-                                          "delta_ratio": None if delta is None else delta["ratio"]},
+                                          "delta_ratio": None if delta is None else delta["ratio"],
+                                          **self.baselines.flip_fields(flips, baseline)},
                                 {**stage, **self.releases.last_timings})
 
         self.releaser.submit(upload, label=f"v{version}")
@@ -1211,11 +1227,19 @@ def wire_policy_releases(driver: Any, *, miles_args: Any, actor_model: Any, runn
     if staged and nodes > 1:
         driver.emit("rl_policy_release_writers", nodes=nodes, by_node=by_node, reason=blocker)
 
+    staging = baselines = None
+    if staged:
+        staging = Path(env.get(STAGING_ENV) or Path(tempfile.gettempdir()) / "yeto-release-staging")
+        # each writing node's files of the last published release (release_baseline): kept
+        # with a delta chain, or to count an MXFP4 release's flips unless the run turned it off
+        baselines = ReleaseBaselines(staging, delta=bool(delta_every),
+                                     measure=bool(getattr(config, "release_flip_baseline", True)))
+        start_baselines(baselines, publisher_releases)  # an earlier process's pending copies go
     # local disk: every rank writes a share of the files (one node), each node's first
     # rank a share on its own disk (several nodes, release_nodes), else rank 0 all of them
     write_full = full_checkpoint_writer(actor_model, runner, all_ranks=all_ranks_write,
                                         base_dir=_local_dir(getattr(miles_args, "hf_checkpoint", None)),
-                                        by_node=by_node)
+                                        by_node=by_node, baseline=None if baselines is None else baselines.expected)
     exported: dict[str, Any] = {}  # the last by-node export's shares, for its upload
 
     def export(version: int, directory: Path) -> None:
@@ -1224,18 +1248,20 @@ def wire_policy_releases(driver: Any, *, miles_args: Any, actor_model: Any, runn
             return
         results = write_full(version, directory)
         if by_node:
-            from yeto.rl.engine.release_nodes import node_shares
+            from yeto.rl.engine.release_nodes import node_shares, settle_node_shares
 
-            exported["shares"] = node_shares(results or ())
+            shares = exported["shares"] = node_shares(results or ())
+            baselines.note_nodes(directory, results or (), lambda stamp, keep: settle_node_shares(
+                shares, directory, stamp, keep, ray_settle_shares))
 
     def node_uploader(staged_dir: Path) -> Callable[[str], dict[str, int]]:
+        # a node keeps its copy after its upload when the head keeps this release's copies,
+        # and measures its flips beside the upload (release_baseline)
         return node_share_uploader(exported.pop("shares"), staged_dir, publisher_releases.store,
-                                   str(config.store))
+                                   str(config.store), remove=not baselines.keeps_export(staged_dir),
+                                   measure=baselines.node_measure(staged_dir),
+                                   on_results=lambda results: baselines.note_upload(staged_dir, results))
 
-    staging = None
-    if staged:
-        staging = Path(env.get(STAGING_ENV) or Path(tempfile.gettempdir()) / "yeto-release-staging")
-        shutil.rmtree(staging, ignore_errors=True)  # an earlier process's partial stages
     # the upload thread may not drive the driver's event loop (it may be running)
     from_thread = getattr(driver.rollout, "_in_executor_from_thread", None) or in_executor
     # module doc (staged full releases): the reader's position as of its last finished
@@ -1260,11 +1286,24 @@ def wire_policy_releases(driver: Any, *, miles_args: Any, actor_model: Any, runn
                                    # base checkpoint when this process loaded that checkpoint
                                    base_fingerprint=base_checkpoint_fingerprint(miles_args, lora=lora, lane=lane),
                                    uploader=node_uploader if by_node else None,
+                                   baselines=baselines,
                                    **synced)
     driver.publisher = publisher
     if _quant_tier(miles_args) == TIER_TRAINER_FP8:
         start_trainer_releaser(miles_args, config, environ)
     return publisher
+
+
+def start_baselines(baselines: ReleaseBaselines, releases: PolicyReleaseStore) -> None:
+    """Process start of the node baselines (``ReleaseBaselines.start``) against the
+    store's ``LATEST``; a store that cannot be read keeps no baseline."""
+    try:
+        latest = releases.latest()
+    except Exception as error:  # noqa: BLE001 - no baseline is a full comparison later, never a failure
+        print(f"[sampler-island] LATEST not read for the node baselines: {type(error).__name__}: {error}",
+              flush=True)
+        latest = None
+    baselines.start(latest)
 
 
 def staged_export_by_all_ranks(miles_args: Any, env: Mapping[str, str], *, staged: bool,
@@ -1303,23 +1342,31 @@ def release_by_node_blocker(miles_args: Any, env: Mapping[str, str], store: Any,
 
 
 def node_share_uploader(shares: Any, staged: Path, store: Any, store_path: str,
-                        run_on_node: Callable[..., list[Any]] | None = None) -> Callable[[str], dict[str, int]]:
+                        run_on_node: Callable[..., list[Any]] | None = None, *,
+                        remove: bool = True, measure: dict[str, Any] | None = None,
+                        on_results: Callable[[list[Any]], None] | None = None) -> Callable[[str], dict[str, int]]:
     """``PolicyReleaseStore.release_staged(uploader=...)`` of a by-node export: every
     node uploads its share of ``staged`` (a Ray task pinned to it,
     :func:`ray_upload_shares`), then the driver checks the objects
-    (``release_nodes.publish_node_shares``)."""
+    (``release_nodes.publish_node_shares``). ``remove``: each node drops its copy after
+    its upload; else it keeps it for the head to settle (``release_baseline``).
+    ``measure``: each node measures its flips beside its upload
+    (``release_nodes.upload_node_share``); ``on_results``: sees the nodes' results."""
     from yeto.rl.engine.release_nodes import publish_node_shares
 
     run = run_on_node or ray_upload_shares
 
     def upload(prefix: str) -> dict[str, int]:
         return publish_node_shares(shares, prefix, store.objects,
-                                   lambda items: run(items, str(staged), prefix, store_path))
+                                   lambda items: run(items, str(staged), prefix, store_path, remove=remove,
+                                                     measure=measure),
+                                   on_results=on_results)
 
     return upload
 
 
-def ray_upload_shares(shares: Any, staged: str, prefix: str, store_path: str) -> list[Any]:
+def ray_upload_shares(shares: Any, staged: str, prefix: str, store_path: str, *,
+                      remove: bool = True, measure: dict[str, Any] | None = None) -> list[Any]:
     """Each share's ``release_nodes.upload_node_share`` on its own node (a Ray task
     pinned there, ``NodeAffinitySchedulingStrategy``); the node opens the island's
     store itself (``store_for``). A failed task's exception takes its place."""
@@ -1327,19 +1374,45 @@ def ray_upload_shares(shares: Any, staged: str, prefix: str, store_path: str) ->
     from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
     @ray.remote(num_cpus=0, num_gpus=0)
-    def _upload(directory: str, files: dict[str, int], key_prefix: str, path: str) -> dict[str, Any]:
+    def _upload(directory: str, files: dict[str, int], key_prefix: str, path: str, drop: bool,
+                flips: dict[str, Any] | None) -> dict[str, Any]:
         from yeto.rl.engine.release_nodes import upload_node_share
         from yeto.rl.engine.resume import store_for
 
-        return upload_node_share(directory, files, key_prefix, store_for(path).objects)
+        return upload_node_share(directory, files, key_prefix, store_for(path).objects, remove=drop, measure=flips)
 
     refs = [_upload.options(scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=share.node, soft=False))
-            .remote(staged, dict(share.files), prefix, store_path) for share in shares]
+            .remote(staged, dict(share.files), prefix, store_path, bool(remove), measure) for share in shares]
     out: list[Any] = []
     for ref in refs:
         try:
             out.append(ray.get(ref))
         except Exception as error:  # noqa: BLE001 - publish_node_shares names the node
+            out.append(error)
+    return out
+
+
+def ray_settle_shares(shares: Any, staged: str, stamp: Any, keep: bool) -> list[Any]:
+    """Each share's ``release_baseline.settle`` on its own node (a Ray task pinned
+    there), one node after the other: a staging directory two writers share is promoted
+    once. A failed task's exception takes its place."""
+    import ray
+    from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+
+    @ray.remote(num_cpus=0, num_gpus=0)
+    def _settle(directory: str, stamp_json: dict[str, Any] | None, kept: bool) -> str:
+        from yeto.rl.engine.release_baseline import settle
+
+        return settle(directory, stamp_json, keep=kept)
+
+    stamp_json = None if stamp is None else stamp.to_json()
+    out: list[Any] = []
+    for share in shares:
+        try:
+            out.append(ray.get(_settle.options(
+                scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=share.node, soft=False))
+                .remote(staged, stamp_json, bool(keep))))
+        except Exception as error:  # noqa: BLE001 - settle_node_shares names the node
             out.append(error)
     return out
 

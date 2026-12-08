@@ -162,6 +162,10 @@ class SampleBufferConfig:
     version / skip a release while the previous upload is in flight
     (``--rl-release-every``, ``--rl-release-skip-busy``; ``sampler_island``
     ``ReleasingPublisher``);
+    ``release_flip_baseline``: trainer with staged releases, measure each MXFP4
+    release's flips against each writing node's files of the last published release,
+    kept for that (``release_baseline``; off with ``--rl-release-no-flip-baseline``; a
+    delta chain keeps the files as its base all the same);
     ``release_keep``: trainer or convertible node, the releases its store keeps
     (``policy_release.release_keep`` of ``--rl-max-policy-age`` and
     ``--rl-release-every``);
@@ -183,6 +187,7 @@ class SampleBufferConfig:
     release_delta_full_every: int = 0
     release_every: int = 1
     release_skip_busy: bool = False
+    release_flip_baseline: bool = True
     release_keep: int = 2
     until_trainers_end: int = 0
     feeds_learner: int | None = None
@@ -1056,6 +1061,7 @@ def island_args(args: Any, island: int, num_islands: int) -> Any:
         out.rl_release_delta_full_every = 0
         out.rl_release_every = 1
         out.rl_release_skip_busy = False
+        out.rl_release_no_flip_baseline = False
     return out
 
 
@@ -1100,6 +1106,7 @@ def _synced_group_island_args(args: Any, island: int, num_islands: int, roles: d
     out.rl_release_delta_full_every = 0
     out.rl_release_every = 1
     out.rl_release_skip_busy = False
+    out.rl_release_no_flip_baseline = False
     out.rl_sampler_until_trainers_end = sampler_stop_trainers(args, num_islands).get(island, 0)
     if out.rl_sample_substore is not None:
         out.rl_checkpoint_store = substore_uri(args.rl_checkpoint_store, out.rl_sample_substore)
@@ -1418,6 +1425,8 @@ def check_launch(args: Any) -> None:
             raise ValueError("--rl-release-delta-full-every needs --rl-sample-role trainer")
         if _release_every(args) != 1 or getattr(args, "rl_release_skip_busy", False):
             raise ValueError("--rl-release-every / --rl-release-skip-busy need --rl-sample-role trainer")
+        if getattr(args, "rl_release_no_flip_baseline", False):
+            raise ValueError("--rl-release-no-flip-baseline needs --rl-sample-role trainer")
         return
     if not getattr(args, "rl_single_island_no_sync", False) and role != TRAINER:
         raise ValueError(f"--rl-sample-role {role} needs --rl-single-island-no-sync: a sampler "
@@ -1568,6 +1577,24 @@ def _launch_env(args: Any) -> dict[str, str]:
     return island_env_view(args)
 
 
+def release_writer_reason(args: Any, nodes: int) -> str | None:
+    """Why a trainer of ``nodes`` nodes writes and uploads its staged releases from node 0
+    alone; None when every node writes and uploads its share (release_nodes: several
+    nodes, an object store, no delta chain, ``YETO_RL_RELEASE_EXPORT`` not ``miles``)."""
+    from yeto.launch.storage import is_object_store_uri
+
+    store = str(getattr(args, "rl_checkpoint_store", None) or "")
+    if int(nodes) < 2:
+        return "one trainer node"
+    if _launch_env(args).get("YETO_RL_RELEASE_EXPORT", "") == "miles":
+        return "YETO_RL_RELEASE_EXPORT=miles"
+    if int(getattr(args, "rl_release_delta_full_every", 0) or 0) > 0:
+        return "delta releases (--rl-release-delta-full-every) are written and uploaded by node 0"
+    if not (is_object_store_uri(store) or store.startswith("oss://")):
+        return "the store has no object API: node 0 uploads"
+    return None
+
+
 def k31_release_lag(args: Any, k31_full: Mapping[str, Any] | None, specs: Any) -> dict[str, Any] | None:
     """The release lag estimate of a Kimi-K3.1 ``--tuning full`` buffer trainer
     (``--rl-sample-role trainer --rl-single-island-no-sync``; :func:`release_lag`; the
@@ -1583,7 +1610,6 @@ def k31_release_lag(args: Any, k31_full: Mapping[str, Any] | None, specs: Any) -
             or sample_role(args) != TRAINER or not getattr(args, "rl_single_island_no_sync", False)
             or not k31_full or not k31_full.get("expert_selection")):
         return None  # synced trainers count a sample's age in merged versions, not in steps
-    from yeto.launch.storage import is_object_store_uri
     from yeto.launch.topology import rl_trainer_shape
     from yeto.launch_preflight import PreflightError, memory_config
 
@@ -1595,16 +1621,7 @@ def k31_release_lag(args: Any, k31_full: Mapping[str, Any] | None, specs: Any) -
     specs = list(specs or ())
     nodes = int(rl_trainer_shape(args, specs[0])[0]) if specs else 1
     delta = int(getattr(args, "rl_release_delta_full_every", 0) or 0) > 0
-    store = str(getattr(args, "rl_checkpoint_store", None) or "")
-    reason = None
-    if nodes < 2:
-        reason = "one trainer node"
-    elif _launch_env(args).get("YETO_RL_RELEASE_EXPORT", "") == "miles":
-        reason = "YETO_RL_RELEASE_EXPORT=miles"
-    elif delta:
-        reason = "delta releases (--rl-release-delta-full-every) are written and uploaded by node 0"
-    elif not (is_object_store_uri(store) or store.startswith("oss://")):
-        reason = "the store has no object API: node 0 uploads"
+    reason = release_writer_reason(args, nodes)
     upload_nodes = nodes if reason is None else 1
     given = {"upload_mbps": getattr(args, "rl_release_upload_mbps", None),
              "download_mbps": getattr(args, "rl_release_download_mbps", None),
@@ -1824,6 +1841,8 @@ def resolve(args: Any, *, groups_per_round: int) -> SampleBufferConfig | None:
                                   if role == TRAINER else 0),
         release_every=_release_every(args) if role == TRAINER else 1,
         release_skip_busy=role == TRAINER and bool(getattr(args, "rl_release_skip_busy", False)),
+        release_flip_baseline=not (role == TRAINER
+                                   and bool(getattr(args, "rl_release_no_flip_baseline", False))),
         release_keep=(release_keep(getattr(args, "rl_max_policy_age", 0), _release_every(args))
                       if role in (TRAINER, CONVERTIBLE) else DEFAULT_KEEP),
         until_trainers_end=(int(getattr(args, "rl_sampler_until_trainers_end", 0) or 0)
@@ -1872,6 +1891,8 @@ def island_flags(args: Any) -> str:
         flags += f" --rl-release-every {_release_every(args)}"
     if role == TRAINER and getattr(args, "rl_release_skip_busy", False):
         flags += " --rl-release-skip-busy"
+    if role == TRAINER and getattr(args, "rl_release_no_flip_baseline", False):
+        flags += " --rl-release-no-flip-baseline"
     if getattr(args, "rl_sampler_node", None):
         flags += f" --rl-sampler-node {args.rl_sampler_node}"
     if getattr(args, "rl_buffer_shards", None):

@@ -695,6 +695,7 @@ function asyncPanel(){
   var nRel=fin(ctx.relTotal)?ctx.relTotal:ctx.rel.length;
   $("aRelNote").textContent=ctx.fleet?(fin(x.latest)?"latest v"+x.latest+" · ":"")+nRel+" on this island":nRel?nRel+" in total":"";
   $("aRelTable").innerHTML=ctx.rel.length?relTable(ctx.rel,ctx.sids,tags,"releases"+ctx.key,ctx.relTotal):'<div class="nodata">no release yet</div>';
+  aFlipChart(ctx);
   $("aSamplers").innerHTML=spTable(ctx);
   blChart($("aBacklog"),$("legBacklog"),ctx.backlog);
   aRelChart(ctx,tags);aComp(A,ctx);
@@ -818,6 +819,59 @@ function aRelChart(ctx,tags){
   tAxis(s,t0,t1,sx,H);
   $("legRel").innerHTML='<span><i class="sw" style="background:var(--P)"></i>release → load done</span>'+(rows.some(function(r){return !fin(r.released_at)})?'<span><i class="sw" style="background:transparent;border:1.5px solid var(--P);border-radius:50%"></i>started on the version</span>':"")+
     (pool.length?'<span><i class="sw" style="background:var(--warn)"></i>NC pool event</span><span><i class="sw" style="background:var(--bad)"></i>NC pool failure (evicted / lost / crash loop)</span>':"");
+}
+/* MXFP4 flips of the picked island's releases against the previous release (rl_policy_released fp4_value_changed_frac,
+   ...; hidden for a release without MXFP4 weights): one point per version. The FP4 values line is the policy change
+   (+0 and -0 equal) with its per-tensor p50-p99 band; FP4 codes (a zero's sign flip not counted) and E8M0 scales grown /
+   shrunk beside it. Log axis with a 0 row under it. A version without a measurement (the first release, a node that
+   lost its baseline) breaks the lines and gets a dashed column */
+function flipPct(v){if(!fin(v))return "n/a";if(v===0)return "0";var p=v*100;return (p>=1?p.toFixed(p>=10?0:1):p.toPrecision(2))+"%"}
+function aFlipChart(ctx){
+  var box=$("aFlip"),leg=$("legFlip"),rows=(ctx.rel||[]).filter(function(r){return r.flips&&fin(r.policy_version)}).slice()
+    .sort(function(a,b){return a.policy_version-b.policy_version});
+  if(rows.every(function(r){return r.flips.status==="off"}))rows=[]; // --rl-release-no-flip-baseline: nothing to draw
+  $("aFlipBox").hidden=!rows.length;box.innerHTML="";leg.innerHTML="";if(!rows.length)return;
+  var WHY={late:"the measurement was still running when the upload ended (late)",error:"the measurement failed",off:"the measurement is off",
+    no_baseline:"no previous release on the nodes: the first release, or a node lost its baseline"};
+  var F=function(r,k){var v=r.flips[k];return fin(v)?v:null},pos=[];
+  // [key, color, dash, width]: the values line drawn last, on top
+  var SER=[["code","var(--ink2)","4 3",1.5],["up","var(--P)",null,1.5],["down","var(--R)",null,1.5],["value","var(--T)",null,2.25]];
+  rows.forEach(function(r){["value","value_p50","value_p99","code","up","down"].forEach(function(k){var v=F(r,k);if(v>0)pos.push(v)})});
+  var lo=pos.length?Math.floor(Math.log10(Math.min.apply(null,pos))):-4,hi=pos.length?Math.ceil(Math.log10(Math.max.apply(null,pos))):-2;
+  hi=Math.min(hi,0);if(hi-lo<2)lo=hi-2;
+  // a 0 row under the decades only when some fraction is exactly 0 (a frozen policy reads 0, not "small")
+  var zero=rows.some(function(r){return ["value","code","up","down"].some(function(k){return F(r,k)===0})});
+  var tick=function(d){var e=d+2;return e>=0?Math.pow(10,e)+"%":e>=-4?Math.pow(10,e).toFixed(-e)+"%":"1e"+e+"%"},step=Math.max(1,Math.ceil((hi-lo)/4)),ticks=[];
+  for(var d=hi;d>=lo;d-=step)ticks.push(d);
+  var W=boxW(box,460),H=210,m={l:12+6.6*Math.max.apply(null,ticks.map(function(d){return tick(d).length})),r:14,t:10,b:26},ZG=zero?16:0,
+    v0=rows[0].policy_version,v1=rows[rows.length-1].policy_version,y0=H-m.b;
+  var sx=function(v){return m.l+(v1===v0?(W-m.l-m.r)/2:(v-v0)*(W-m.l-m.r)/(v1-v0))},
+    sy=function(v){if(!(v>0))return y0;var l=Math.min(hi,Math.max(lo,Math.log10(v)));return m.t+(hi-l)/(hi-lo)*(y0-ZG-m.t)};
+  var s=el("svg",{viewBox:"0 0 "+W+" "+H,role:"img","aria-label":"MXFP4 flips per release"},box),g=el("g",{"class":"grid"},s);
+  ticks.forEach(function(d){var y=sy(Math.pow(10,d));el("line",{x1:m.l,x2:W-m.r,y1:y,y2:y},g);el("text",{x:m.l-6,y:y+4,"text-anchor":"end"},s).textContent=tick(d)});
+  if(zero){el("line",{x1:m.l,x2:W-m.r,y1:y0,y2:y0},g);el("text",{x:m.l-6,y:y0+4,"text-anchor":"end"},s).textContent="0"}
+  var gap=rows.length>1?(sx(v1)-sx(v0))/(rows.length-1):W,missing=rows.filter(function(r){return SER.every(function(se){return F(r,se[0])==null})});
+  missing.forEach(function(r){var x=sx(r.policy_version);el("line",{x1:x,x2:x,y1:m.t,y2:y0,stroke:"var(--ink2)","stroke-dasharray":"2 3",opacity:.7},s)});
+  // runs of consecutive measured versions: a band and lines inside a run, a gap between runs
+  function runs(get){var out=[],cur=[];rows.forEach(function(r){var p=get(r);if(p==null){if(cur.length)out.push(cur);cur=[]}else cur.push(p)});if(cur.length)out.push(cur);return out}
+  runs(function(r){var a=F(r,"value_p50"),b=F(r,"value_p99");return a==null||b==null?null:[r.policy_version,a,b]}).forEach(function(rn){
+    if(rn.length<2){el("line",{x1:sx(rn[0][0]),x2:sx(rn[0][0]),y1:sy(rn[0][2]),y2:sy(rn[0][1]),stroke:"var(--band)","stroke-width":8,"stroke-linecap":"round"},s);return}
+    el("path",{d:"M"+rn.map(function(p){return sx(p[0])+","+sy(p[2])}).join("L")+"L"+rn.slice().reverse().map(function(p){return sx(p[0])+","+sy(p[1])}).join("L")+"Z",fill:"var(--band)"},s)});
+  var dots=rows.length<=60;
+  SER.forEach(function(se){runs(function(r){var v=F(r,se[0]);return v==null?null:[r.policy_version,v]}).forEach(function(rn){
+    if(rn.length>1){var a={d:"M"+rn.map(function(p){return sx(p[0])+","+sy(p[1])}).join("L"),fill:"none",stroke:se[1],"stroke-width":se[3],"stroke-linejoin":"round"};if(se[2])a["stroke-dasharray"]=se[2];el("path",a,s)}
+    rn.forEach(function(p){if(rn.length===1||(dots&&se[0]==="value"))el("circle",{cx:sx(p[0]),cy:sy(p[1]),r:se[0]==="value"?3.25:2.5,fill:se[1],stroke:"var(--panel)","stroke-width":1.25},s)})})});
+  rows.forEach(function(r){var x=sx(r.policy_version),fl=r.flips,w=Math.max(6,Math.min(gap,40));
+    var tip=SER.every(function(se){return F(r,se[0])==null})?"v"+r.policy_version+": not measured ("+(WHY[fl.status]||WHY.no_baseline)+")":
+      "v"+r.policy_version+": FP4 values "+flipPct(fl.value)+" (per tensor p50 "+flipPct(fl.value_p50)+", p99 "+flipPct(fl.value_p99)+") · FP4 codes "+flipPct(fl.code)+
+      " · E8M0 scales up "+flipPct(fl.up)+", down "+flipPct(fl.down)+(fin(fl.compared)&&fin(fl.tensors)?" · "+fl.compared+" of "+fl.tensors+" FP4 tensors compared":"")+
+      (fin(fl.baseline_seq)?" · against release r"+fl.baseline_seq:"");
+    el("title",{},el("rect",{x:x-w/2,y:m.t,width:w,height:y0-m.t,fill:"transparent"},s)).textContent=tip});
+  relLabels(rows.map(function(r){return {v:r.policy_version,x:sx(r.policy_version)}}),W).forEach(function(q){el("text",{x:q.x,y:H-6,"text-anchor":"middle"},s).textContent="v"+q.v});
+  var sw=function(c,line){return '<i class="sw" style="'+(line?"width:14px;height:0;border-radius:0;background:transparent;border-top:"+line+" "+c+";vertical-align:3px":"background:"+c)+'"></i>'};
+  leg.innerHTML='<span>'+sw("var(--T)")+'FP4 values</span><span>'+sw("var(--band)")+'per tensor p50–p99</span>'+
+    '<span>'+sw("var(--ink2)","2px dashed")+'FP4 codes (±0 flips not counted)</span><span>'+sw("var(--P)")+'E8M0 scales up</span><span>'+sw("var(--R)")+'E8M0 scales down</span>'+
+    (missing.length?'<span>'+sw("var(--ink2)","1.5px dotted")+'not measured</span>':"");
 }
 /* "Fleet": one row per island of the fleet (the summary each island block opens with); a setting the island
    does not override and no tape names is the fleet's shared trainer flag */
