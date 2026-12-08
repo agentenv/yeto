@@ -11,7 +11,15 @@ import time
 import pytest
 
 from yeto.rl.adapters.sampler_engines.fake import FakeEngine, fake_identity
-from yeto.rl.engine.engine_pool import CallAborted, EnginePool, NoEngineToLoad, NoHealthyEngine, PoolStopped, Route
+from yeto.rl.engine.engine_pool import (
+    CallAborted,
+    CallForgotten,
+    EnginePool,
+    NoEngineToLoad,
+    NoHealthyEngine,
+    PoolStopped,
+    Route,
+)
 from yeto.rl.engine.sampler_engine import EngineUnavailable, SamplerEngineError, SamplingParams
 
 SAMPLING = SamplingParams(max_tokens=4)
@@ -296,6 +304,51 @@ def test_the_public_membership_and_target_interface():
     assert pool.up_ids() == ["e1", "e2"] and engines["e1"].starts[-1] == (None, 5)
     pool.retarget(("/remote/releases/v4", 4))
     assert pool.served_version() == 4 and pool.target() == ("/remote/releases/v4", 4)
+
+
+def test_a_load_with_a_fallback_that_no_engine_serves_leaves_the_pool_on_the_fallback():
+    pool, engines = _pool(1, 2, wait_limit_s=900.0)
+    for name, engine in engines.items():
+        def fail(release, version, name=name):
+            raise EngineUnavailable(f"{name}: no answer", status=0)
+        engine.load = fail
+    with pytest.raises(NoEngineToLoad):
+        pool.load("/remote/releases/v6", 6, fallback=(None, 5))
+    assert pool.target() == (None, 5) and pool.served_version() == 5 and pool.up_ids() == []
+    pool.probe()  # the engines come back on the fallback, never on v6
+    assert pool.up_ids() == ["e1", "e2"] and {e.starts[-1] for e in engines.values()} == {(None, 5)}
+    pool.mark_down("e1", "x")
+    pool.mark_down("e2", "x")
+    with pytest.raises(NoEngineToLoad, match="attach to the fallback"):
+        pool.load("/remote/releases/v7", 7, fallback=(None, 5))
+    assert pool.target() == (None, 5)
+
+
+def test_a_load_with_a_fallback_stands_when_an_engine_attached_it_meanwhile():
+    """Every engine up failed the load, but one brought back during it attached the
+    release: the load stands and the fallback is not used."""
+    pool, engines = _pool(1, 2, wait_limit_s=900.0)
+    pool.mark_down("e2", "x")
+    pool._entries["e2"].down_by = "health"
+
+    def fail(release, version):
+        pool.probe()  # e2 is readmitted while e1's load runs: it attaches the load's release
+        raise EngineUnavailable("e1: no answer", status=0)
+
+    engines["e1"].load = fail
+    report = pool.load("/remote/releases/v6", 6, fallback=(None, 5))
+    assert report.detail["engines"] == {"e2": {"attached_on_return": True}}
+    assert pool.target() == ("/remote/releases/v6", 6) and engines["e2"].starts[-1] == ("/remote/releases/v6", 6)
+
+
+def test_a_call_waiting_for_an_engine_gives_up_when_its_affinity_is_forgotten():
+    clock = _Clock()
+    pool, engines = _pool(1, clock=clock, wait_limit_s=900.0, poll_s=1.0)
+    pool.mark_down("e1", "replaced")
+    clock.on_sleep = lambda now: pool.forget("traj-a/rec0") if now >= 3.0 else None
+    with pytest.raises(CallForgotten, match="traj-a/rec0"):
+        pool.generate_tokens_routed(PROMPT, SAMPLING, affinity="traj-a/rec0")
+    assert clock.now < 10.0 and engines["e1"].calls == 0
 
 
 # ------------------------------------------------------------------ failed calls

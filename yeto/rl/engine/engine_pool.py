@@ -38,10 +38,15 @@ same call again elsewhere:
   :meth:`add`;
 * a load with no engine up (:meth:`EnginePool.load`) does not wait for one: the
   release becomes the target engines are brought back on and the load raises
-  :class:`NoEngineToLoad` (the ``turn`` switch's gate opens again at once);
+  :class:`NoEngineToLoad` (the ``turn`` switch's gate opens again at once). With a
+  ``fallback`` target the pool serves that one again instead, decided under its
+  lock (an engine brought back during the load that attached the release keeps the
+  load standing);
 * no engine up: the call waits for one and raises :class:`NoHealthyEngine` after
   ``wait_limit_s`` (default 900 s: one node replacement, measured at 9-12 minutes)
-  of waiting in that call. ``served_version()`` is the version of the release the
+  of waiting in that call; a call whose affinity key is forgotten while it waits
+  (:meth:`EnginePool.forget`: its trajectory ended) gives up with
+  :class:`CallForgotten`. ``served_version()`` is the version of the release the
   pool serves (the last start / load) even then: an engine is put back only once it
   serves that release, so it is the version of whatever a waiting call returns;
 * one operation at a time per engine: a start, load or readmission holds the
@@ -140,10 +145,18 @@ class NoHealthyEngine(SamplerEngineError):
     the call, not of the request)."""
 
 
+_NO_FALLBACK = object()  # EnginePool.load: no fallback target
+
+
 class NoEngineToLoad(SamplerEngineError):
     """A load found no engine up (or every engine up failed it and none came back
     meanwhile): the release is the pool's target all the same, so an engine brought
     back attaches to it; the load does not wait for one."""
+
+
+class CallForgotten(SamplerEngineError):
+    """The call's affinity key was forgotten (:meth:`EnginePool.forget`: its trajectory
+    ended) while it waited for an engine: it gives up instead of holding its thread."""
 
 
 class CallAborted(SamplerEngineError):
@@ -748,7 +761,7 @@ class EnginePool:
             self._prober.start()
         return report
 
-    def load(self, release: Any, version: int) -> LoadReport:
+    def load(self, release: Any, version: int, *, fallback: Any = _NO_FALLBACK) -> LoadReport:
         """Load the release on every engine up; an engine that fails is taken out
         (it comes back on the current release through the probes). The release is the
         pool's target from here on: an engine being brought back meanwhile attaches to
@@ -756,15 +769,27 @@ class EnginePool:
         load and none back meanwhile, raises :class:`NoEngineToLoad` at once (the
         target stays: engines brought back later attach to it, and a call waits for
         one in :meth:`generate_tokens` within ``wait_limit_s``). The load never waits
-        for an engine itself: the ``turn`` switch holds every call while it runs."""
+        for an engine itself: the ``turn`` switch holds every call while it runs.
+
+        ``fallback`` (a :meth:`target` read before the load): when no engine serves the
+        release, the pool serves ``fallback`` again instead, decided under the pool's
+        lock together with whether an engine brought back meanwhile attached to the
+        release (then the load stands). The move voids every readmission in flight
+        (it attaches ``fallback`` before it is put back), so no engine is put back on
+        the release while the pool stamps ``fallback``'s version."""
         with self._cond:
-            self._current, self._generation = (release, int(version)), self._generation + 1
-            generation = self._generation
             targets = [(eid, e) for eid, e in sorted(self._entries.items(), key=lambda kv: kv[1].order)
                        if e.state == UP]
+            if targets or fallback is _NO_FALLBACK:
+                self._current, self._generation = (release, int(version)), self._generation + 1
+            else:  # nothing to load it on: the pool stays on the fallback
+                self._current, self._generation = fallback, self._generation + 1
+                self._cond.notify_all()
+            generation = self._generation
         if not targets:
+            back = "it" if fallback is _NO_FALLBACK else "the fallback"
             raise NoEngineToLoad(f"engine pool: no engine up for the load of v{int(version)}; engines brought "
-                                 f"back attach to it: {self.engine_states()}")
+                                 f"back attach to {back}: {self.engine_states()}")
         began = self._clock()
         try:
             return self._fan_out("load", release, int(version), targets)
@@ -772,6 +797,9 @@ class EnginePool:
             with self._cond:  # an engine brought back meanwhile attached to this release
                 up = [eid for eid, e in self._entries.items() if e.state == UP]
                 newer = self._generation != generation
+                if not up and not newer and fallback is not _NO_FALLBACK:
+                    self._current, self._generation = fallback, self._generation + 1
+                    self._cond.notify_all()
             if up and not newer:
                 return LoadReport(reload_mode=RELOAD_IN_PLACE, pause_s=self._clock() - began,
                                   detail={"engines": {eid: {"attached_on_return": True} for eid in up},
@@ -986,6 +1014,11 @@ class EnginePool:
                         while len(self._affinity) > self._affinity_capacity:
                             self._affinity.popitem(last=False)
             if engine_id is None:
+                with self._cond:
+                    gone = key is not None and self._forgotten.get(key) != forgotten
+                if gone:  # its trajectory ended while it waited: no engine, no thread held for it
+                    raise CallForgotten(f"engine pool: the call's trajectory ended (affinity {key!r} forgotten) "
+                                        "while it waited for an engine")
                 now = self._clock()
                 if waiting_since is None:
                     waiting_since = now
