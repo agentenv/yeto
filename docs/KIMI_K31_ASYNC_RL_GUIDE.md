@@ -880,10 +880,17 @@ is the sum). Bare-metal details:
 and in the launch log, and the dry-run plan lists it under
 `kimi_k31_full.advisories`: at such a learning rate the released MXFP4 experts
 are expected to stay unchanged for many steps. The advisory is information only
-and never stops the launch. Each release's `fp4_value_changed_frac` in
-`rl_policy_released` (the dashboard's MXFP4 flips chart) is the fraction of
-decoded MXFP4 values that changed, and the `monitor.health_flips_floor` alert
-(`yeto breaker check`) warns when several releases in a row changed almost none.
+and never stops the launch. Each release's `fp4_value_changed_frac` (the
+dashboard's MXFP4 flips chart) is the fraction of decoded MXFP4 values that
+changed, and the `monitor.health_flips_floor` alert (`yeto breaker check`) warns
+when several releases in a row changed almost none. It is in
+`rl_policy_released` when the measurement ends within the upload. A delta
+release uploads in well under a minute, so its measurement usually ends after
+the release is published: `rl_policy_released` then says `fp4_measure:
+pending`, each node finishes the measurement before its copy becomes the next
+baseline (waiting up to 600 s, then `late`), and `rl_policy_flips` reports the
+fractions for the same `seq`, with `flips_wait_s`. The chart and the breakers
+read both events.
 
 **4 h lease.** An NC node is released at its 4 h lease end. A pool with only
 one account has no replacement and the node is simply gone (*measured*). For

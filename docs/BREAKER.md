@@ -40,7 +40,7 @@ yeto breaker check --trainer-log ~/.yeto/runs/<run>/launcher.log \
 | `stale` | stale groups / (stale + trained) | > 0.30 |
 | `aborted` | agentic trials lost / trials (last 3 x window sampler rounds) | > 0.20 |
 | `zero_call` | agentic trials retried before any model call / trials | > 0.05 |
-| `flips` | `fp4_value_changed_frac` of the last judged `rl_policy_released`: decoded MXFP4 values changed against the previous release (`--flips`, `{release: {changed, total}}`, replaces the events) | > 0.01 |
+| `flips` | `fp4_value_changed_frac` of the last judged release: decoded MXFP4 values changed against the previous release, from `rl_policy_released`, or from the `rl_policy_flips` report of the same seq when the measurement outlasted the upload (`--flips`, `{release: {changed, total}}`, replaces the events) | > 0.01 |
 | `flips_floor` | the largest `fp4_value_changed_frac` of the last 3 judged releases (a release with nothing compared is skipped and does not break the run) | never; warns < 1e-05 with the release range and the trainer's lr |
 | `nan_skip_consecutive` | rounds skipped in a row for a non-finite grad norm | > 2 |
 | `nan_skip_fraction` | skipped / trained rounds (judged from 20 trained rounds on) | > 0.05 |

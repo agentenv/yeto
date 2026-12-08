@@ -904,13 +904,15 @@ _RESUME = (
                 "ceil(download_s / step_s) + backlog_groups / groups_per_step"),
     shared_flag("--rl-release-no-flip-baseline", action="store_true", default=False,
                 help="--rl-sample-role trainer with staged full-weight releases: do not measure the "
-                "MXFP4 flips of each release (rl_policy_released fp4_value_changed_frac, "
-                "fp4_code_changed_frac, e8m0_scale_up_frac, e8m0_scale_down_frac; fp4_measure=off), "
+                "MXFP4 flips of each release (fp4_value_changed_frac, fp4_code_changed_frac, "
+                "e8m0_scale_up_frac, e8m0_scale_down_frac in rl_policy_released, or in rl_policy_flips "
+                "when the measurement outlasts the upload; fp4_measure=off), "
                 "and do not keep each writing node's copy of its files of the last published release "
                 "for them (about one node's share of a release on its local disk; a single writer "
                 "holds the whole release). With --rl-release-delta-full-every the copy stays, as the "
-                "delta encoding's base, and only the measurement is off. Default: measure, beside "
-                "the upload, when the release has MXFP4 weights"),
+                "delta encoding's base, and only the measurement is off. Default: measure beside "
+                "the upload when the release has MXFP4 weights, finishing before the copy is settled "
+                "(after the release is published)"),
     cli_flag("--rl-release-upload-mbps", type=float, default=None, metavar="MB/S",
              help="Kimi-K3.1 full-parameter trainer: the release upload rate of one trainer node in "
              "MB/s for the launch's release lag estimate (default 270, measured; every node uploads "

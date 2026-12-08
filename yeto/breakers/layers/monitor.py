@@ -188,7 +188,8 @@ HEALTH: tuple[Breaker, ...] = (
     _health("is_weight", "sc_importance_weight, mean over the window"),
     _health("stale", "stale groups / (stale + trained)"),
     _health("flips", "decoded MXFP4 values changed / compared by the last judged release (rl_policy_released "
-                     "fp4_value_changed_frac, or --flips)"),
+                     "fp4_value_changed_frac, or rl_policy_flips when the measurement outlasted the upload; "
+                     "or --flips)"),
     # warn only: stored Kimi-K3.1 releases at lr <= 1e-5 changed exactly 0 values, the smallest
     # unfrozen change measured was 9.4e-4 (offline, 2026-12-08); the floor sits between them
     _alert("health_flips_floor", (
