@@ -10,7 +10,12 @@ signed sampling. This backend replaces the session server behind it:
   ids of the new messages after the tokens the engine generated, so the
   recorded ids are the ids the engine saw and sampled;
 * per token: id, loss mask (1 = sampled by the policy), log-probability, and
-  per turn the policy version and the source (:class:`Provenance`);
+  per turn the policy version and the source (:class:`Provenance`). The turn's
+  version is the one served across the call (a reload inside it fails the turn
+  closed); a live-update engine's completion version; behind a turn switch
+  (:mod:`yeto.rl.engine.turn_switch`, where a call may wait at the closed gate
+  through a load) the version the switch stamped on the completion, refused
+  when it changed inside the call;
 * Drift check: each turn compares the stream with a fresh tokenization of
   the full rendering and records the first differing position. The stream is
   what trains; a drift means the template does not reproduce the generated
@@ -73,6 +78,7 @@ from yeto.rl.engine.sampler_engine import (
     completion_version,
     updates_during_generation,
 )
+from yeto.rl.engine.turn_switch import turn_switched
 from yeto.rl.harness.chat_templates import ChatTemplate, TemplateError, first_difference
 
 from .core import GatewayError
@@ -649,6 +655,12 @@ class RecordingBackend:
         completion = group[0]
         if updates_during_generation(self.engine):  # a live reload may fall inside the call
             version = completion_version(completion, version, live=True)  # its first token's version
+        elif turn_switched(self.engine):  # turn: the call may have waited at the gate through a load
+            if completion.final_weight_version not in (None, completion.weight_version):
+                raise RecordsMismatch(f"served version changed from {completion.weight_version} to "
+                                      f"{completion.final_weight_version} during the turn; one generation "
+                                      "must come from one version")
+            version = completion_version(completion, version, live=True)  # the version the switch stamped
         elif self.engine.served_version() != version:  # a reload during the call: version unknown
             raise RecordsMismatch(f"served version changed from {version} during the turn; "
                                   "the turn's behavior version is unknown")
