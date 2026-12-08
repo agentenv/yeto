@@ -725,6 +725,7 @@ injection and are omitted here.
 | `--rl-spot-subscribers` | `0` | receive-only spot sampler subscribers on the syncer |
 | `--rl-release-delta-full-every` | `0` | upload releases as bf16 deltas, with a full release every N |
 | `--rl-release-no-node-delta` | off | trainer on several nodes with a delta chain: rank 0 writes each release and node 0 encodes and uploads it (default: each node encodes and uploads the delta of its own files) |
+| `--rl-release-encode-mbps` | — | Kimi-K3.1 release lag estimate of a delta release: MB/s at which one writing node reads and encodes its share before it uploads it (default 1770 for delta format v1, 520 for v2; measured on CPU, 8 threads) |
 | `--rl-sample-wait-s` | — | trainer: max seconds without a new group while a round fills (default 3600) |
 
 **Checkpoints, recovery and resume**
