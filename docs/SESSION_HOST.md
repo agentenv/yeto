@@ -547,7 +547,9 @@ engines that come up later are added. A practical order:
     The next incarnation finds no round left, writes the data end and leaves
     `FINISHED`. The groups of that round that never started are not run again
     with round prompts (the round stays partial, as after a reclaim); with the
-    task dispenser their rows go back and are dispensed again.
+    task dispenser their rows go back to the dispenser; this host dispenses
+    them again only while it has rounds left (for example with
+    `until_trainers_end`), otherwise they are left to the other shards.
 
   A **second signal** cuts that short as a reclaim would: the trials still
   running are cancelled and their groups are not written (their rows go back),
