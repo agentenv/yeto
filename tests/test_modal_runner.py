@@ -750,6 +750,17 @@ def test_container_guard_trips_only_on_a_different_id():
     assert g.tripped and len(seen) == 1 and "ta-A -> ta-C" in seen[0]
 
 
+def test_container_guard_trips_on_a_rerun_in_the_same_container():
+    seen = []
+    g = mr.ContainerIdGuard(on_change=seen.append)
+    g.feed("[modal-island 0] rank 0 container ta-A attempt a1")
+    g.feed("[modal-island 0] rank 0 container ta-A attempt a1")  # stream replay
+    assert not g.tripped
+    g.feed("[modal-island 0] rank 0 container ta-A attempt b2")
+    g.feed("[modal-island 0] rank 0 container ta-A attempt b2")  # the call stream and the container log
+    assert len(seen) == 1 and "same container ta-A: attempt a1 -> b2" in seen[0]
+
+
 def test_tail_modal_feeds_the_guard():
     import yeto.launcher as launcher
 
@@ -761,6 +772,87 @@ def test_tail_modal_feeds_the_guard():
     g = mr.ContainerIdGuard()
     launcher._tail_modal(Ops(), "fc-1", "x", None, g)
     assert g.tripped
+
+
+def _event(name: str) -> str:
+    return 'YETO_RL_EVENT {"event":"%s","island_id":0,"time_unix":1.0}' % name
+
+
+class _RerunOps:
+    """The first attempt fails, Modal re-runs the call in the same container; the call
+    stream ends without the re-run's lines, which only the container's own log has."""
+
+    def __init__(self, first_attempt, status="RUNNING"):
+        self.first_attempt, self._status, self.followed = first_attempt, status, []
+
+    def stream_logs(self, call_id):
+        yield from self.first_attempt
+
+    def status(self, call_id):
+        return self._status
+
+    def stream_container_logs(self, cid):
+        self.followed.append(cid)
+        yield from ("[modal-island 0] rank 0 container ta-A\n", _event("rl_publication") + "\n",
+                    _event("rl_learner_finalized") + "\n")
+
+
+def test_tail_modal_follows_a_rerun_in_the_same_container(tmp_path, capsys):
+    import yeto.launcher as launcher
+    from yeto.launch.tapes import EventCollector
+
+    # an island of an older code pack prints no "attempt failed" line: the stream just ends
+    ops = _RerunOps(["[modal-island 0] rank 0 container ta-A", _event("rl_local_round"),
+                     "RuntimeError: island 0 rank 0 exited with 1"])
+    tape, guard = EventCollector(tmp_path / "t.jsonl"), mr.ContainerIdGuard()
+    launcher._tail_modal(ops, "fc-1", "isl", tape, guard)
+    assert ops.followed == ["ta-A"] and tape.finalized and tape.count == 3 and not guard.tripped
+    out = capsys.readouterr().out
+    assert "ended while the call runs" in out and "[isl] " + _event("rl_publication") in out
+
+
+def test_tail_modal_follows_the_container_on_a_failed_attempt_line(tmp_path):
+    import threading
+
+    import yeto.launcher as launcher
+    from yeto.launch.tapes import EventCollector
+
+    done = threading.Event()
+
+    class Ops(_RerunOps):
+        def stream_logs(self, call_id):  # stays open without the re-run's lines
+            yield "[modal-island 0] rank 0 container ta-A attempt a1"
+            yield "[modal-island 0] rank 0 attempt failed: RuntimeError: island 0 rank 0 exited with 1"
+            done.wait(timeout=10)
+            self._status = "SUCCEEDED"
+
+        def stream_container_logs(self, cid):
+            self.followed.append(cid)
+            yield "[modal-island 0] rank 0 container ta-A attempt b2\n"
+            yield _event("rl_learner_finalized") + "\n"
+            done.set()
+
+    ops, tape, guard = Ops([]), EventCollector(tmp_path / "t.jsonl"), mr.ContainerIdGuard()
+    launcher._tail_modal(ops, "fc-1", "isl", tape, guard)
+    assert done.is_set() and ops.followed == ["ta-A"] and tape.finalized
+    assert guard.tripped and "same container ta-A" in guard.changes[0]  # the launcher judges the re-run
+
+
+def test_tail_modal_ends_with_a_finished_call():
+    import yeto.launcher as launcher
+
+    ops = _RerunOps(["[modal-island 0] rank 0 container ta-A"], status="SUCCEEDED")
+    launcher._tail_modal(ops, "fc-1", "isl", None, None)
+    assert ops.followed == []
+
+
+def test_island_main_prints_a_failed_attempt(monkeypatch, capsys):
+    monkeypatch.setattr(mr.subprocess, "call", lambda cmd, env=None: 1)
+    with pytest.raises(RuntimeError, match="exited with 1"):
+        mr.island_main(_cfg().to_json())
+    out = capsys.readouterr().out
+    assert "[modal-island 1] rank 0 attempt failed: RuntimeError" in out
+    assert mr.ATTEMPT_TOKEN_RE.search(out)  # the container line carries the attempt token
 
 
 def test_container_change_exit_code_is_registered_and_unique():

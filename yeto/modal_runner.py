@@ -1167,9 +1167,10 @@ def island_main(cfg_json: str) -> int:
     env["YETO_MODAL_SYSPATH"] = os.pathsep.join(p for p in sys.path if p)
     print(f"[modal-island {cfg.learner_id}] rank {rank}/{len(ips)} starting (node ips {ips})", flush=True)
     # The launcher watches this line: a second, different id on the same call means Modal
-    # moved the island to a new container (preemption / reschedule) and re-ran the script.
-    print(f"[modal-island {cfg.learner_id}] rank {rank} container {os.environ.get('MODAL_TASK_ID', 'unknown')}",
-          flush=True)
+    # moved the island to a new container (preemption / reschedule) and re-ran the script;
+    # a second attempt token with the same id means Modal re-ran it in this container.
+    print(f"[modal-island {cfg.learner_id}] rank {rank} container {os.environ.get('MODAL_TASK_ID', 'unknown')} "
+          f"attempt {secrets.token_hex(4)}", flush=True)
     tape = None
     if cfg.tape_volume_name and cfg.tape_subdir:
         os.makedirs(TAPE_SOURCE_DIR, exist_ok=True)
@@ -1203,6 +1204,10 @@ def island_main(cfg_json: str) -> int:
         with harbor_relay_tunnel(cfg, rank, env):
             return _island_body(cfg, rank, ips, all_ips, env, tape, peers=peers)
     except Exception as exc:
+        # the launcher watches this line: Modal may re-run the input (function retries)
+        # in this same container, and the call's log stream may not carry that run
+        print(f"[modal-island {cfg.learner_id}] rank {rank} attempt failed: {type(exc).__name__}: {exc}",
+              flush=True)
         if cfg.num_nodes > 1 and rank > 0 and ips:
             # rank 0 holds the island's Modal call: without this it keeps starting
             # (Ray head, placement group, model load) until an outside timeout
@@ -2088,6 +2093,8 @@ def _pending_start(row: dict) -> bool:
 
 
 CONTAINER_LINE_RE = re.compile(r"\[modal-island (\d+)\] rank (\d+) container (\S+)")
+ATTEMPT_FAILED_RE = re.compile(r"\[modal-island (\d+)\] rank (\d+) attempt failed")
+ATTEMPT_TOKEN_RE = re.compile(r"\[modal-island \d+\] rank \d+ container \S+ attempt (\S+)")
 
 
 class ContainerIdGuard:
@@ -2096,10 +2103,14 @@ class ContainerIdGuard:
     `--modal-retries 0` does not stop Modal from re-running the function in a new
     container after a preemption/reschedule (double billing, mixed state). The island
     prints its MODAL_TASK_ID; the first id per (island, rank) is remembered and a later
-    different one trips the guard. ``on_change(message)`` is called once per change."""
+    different one trips the guard. The function's retries may re-run a failed input in
+    the same container: the island prints a token per attempt next to the id, and a
+    later different token with the same id trips it too (a stream replay repeats the
+    same id and token). ``on_change(message)`` is called once per change."""
 
     def __init__(self, on_change=None) -> None:
         self.first: dict[tuple[str, str], str] = {}
+        self.first_attempt: dict[tuple[str, str], str] = {}
         self.changes: list[str] = []
         self.on_change = on_change
 
@@ -2114,12 +2125,21 @@ class ContainerIdGuard:
                 continue
             key, cid = (m.group(1), m.group(2)), m.group(3)
             seen = self.first.setdefault(key, cid)
+            token = ATTEMPT_TOKEN_RE.search(part)
+            first = self.first_attempt.setdefault(key, token.group(1)) if token else None
             if seen != cid:
                 msg = (f"Modal container changed for island {key[0]} rank {key[1]}: "
                        f"{seen} -> {cid} (the run script was re-run in a new container)")
-                self.changes.append(msg)
-                if self.on_change is not None:
-                    self.on_change(msg)
+            elif token and first != token.group(1):
+                msg = (f"Modal re-ran island {key[0]} rank {key[1]} in the same container {cid}: "
+                       f"attempt {first} -> {token.group(1)} (the function's retries re-ran the script)")
+            else:
+                continue
+            if msg in self.changes:  # the same line again (a replay, or a second log source)
+                continue
+            self.changes.append(msg)
+            if self.on_change is not None:
+                self.on_change(msg)
 
 
 # How long extra containers may stay listed while every claimed container is still
@@ -2339,6 +2359,76 @@ class ContainerLogFollower:
 
     def stop(self) -> None:
         self._stop.set()
+
+
+class RerunLogFollow:
+    """One island's call log stream, plus its re-run in the same container.
+
+    With the function's ``retries`` Modal re-runs a failed input, often in the same
+    container. The call's stream does not carry that run: the client stops it once
+    FunctionCallGetInfo counts every input terminal, which a failed attempt does (the stream
+    ends seconds after the failure while the call still runs), and no new container appears
+    for :class:`ContainerLogFollower`. The island's ``attempt failed``
+    line, or the stream's end while ``status(call)`` reads RUNNING, makes ``emit`` /
+    ``stream_ended`` follow the containers the island printed (``stream_container_logs``)
+    into the same label, collector and guard; ``stream_ended`` returns when their logs end."""
+
+    def __init__(self, ops, call_id: str, prefix: str, collector=None, guard=None) -> None:
+        self.ops, self.call_id, self.prefix = ops, call_id, prefix
+        self.collector, self.guard = collector, guard
+        self.containers: dict[str, str] = {}  # rank -> the container id it printed last
+        self.followed: set[str] = set()
+        self.threads: list[threading.Thread] = []
+        self._lock = threading.RLock()
+
+    def emit(self, line) -> None:
+        text = str(line)
+        with self._lock:
+            for part in text.rstrip("\n").split("\n"):
+                print(f"[{self.prefix}] {part.rstrip()}", flush=True)
+            for sink in (self.collector, self.guard):
+                if sink is not None:
+                    sink.feed(line)
+            for part in text.split("\n"):
+                if m := CONTAINER_LINE_RE.search(part):
+                    self.containers[m.group(2)] = m.group(3)
+                if m := ATTEMPT_FAILED_RE.search(part):
+                    self.follow([self.containers.get(m.group(2))], f"rank {m.group(2)} attempt failed")
+
+    def follow(self, cids, why: str) -> None:
+        stream = getattr(self.ops, "stream_container_logs", None)
+        with self._lock:
+            for cid in cids:
+                if not callable(stream) or not cid or cid in self.followed:
+                    continue
+                self.followed.add(cid)
+                print(f"[launcher] WARNING: {self.prefix}: {why}; Modal may re-run call {self.call_id} "
+                      f"in container {cid} (function retries): following its log, which starts with "
+                      "the container's earlier lines", flush=True)
+                thread = threading.Thread(target=self._follow_one, args=(stream, cid), daemon=True,
+                                          name=f"modal-rerun-log-{cid}")
+                thread.start()
+                self.threads.append(thread)
+
+    def _follow_one(self, stream, cid: str) -> None:
+        end = "no more lines from it"
+        try:
+            for line in stream(cid):
+                self.emit(line)
+        except Exception as exc:  # noqa: BLE001 - the run goes on without this log
+            end = str(exc)
+        print(f"[launcher] {self.prefix}: log of container {cid} ended ({end})", flush=True)
+
+    def stream_ended(self) -> None:
+        status = getattr(self.ops, "status", None)
+        try:
+            running = callable(status) and status(self.call_id) == "RUNNING"
+        except Exception:  # noqa: BLE001 - unknown: the stream's end stands
+            running = False
+        if running:
+            self.follow(sorted(set(self.containers.values())), "the call's log stream ended while the call runs")
+        for thread in list(self.threads):
+            thread.join()
 
 
 class _JobStatus:
