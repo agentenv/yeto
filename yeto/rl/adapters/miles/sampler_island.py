@@ -25,7 +25,9 @@
   Each writing node may keep its files of the last published release as its baseline
   (:mod:`yeto.rl.engine.release_baseline`: promoted once the release is published,
   discarded when it fails); the MXFP4 flips of each release against it go into
-  ``rl_policy_released`` (:mod:`yeto.rl.engine.release_flips`). With a delta chain
+  ``rl_policy_released`` (:mod:`yeto.rl.engine.release_flips`), or, when the measurement
+  is still running at the release, into ``rl_policy_flips`` once the background
+  releaser's settlement of the copies ended it (after ``LATEST``). With a delta chain
   each node uploads the delta of its files against that baseline (a file without a
   good copy goes whole; ``--rl-release-no-node-delta``: one writer, as before), and
   ``rl_policy_released`` counts the files sent as deltas and whole
@@ -122,6 +124,7 @@ from yeto.rl.engine.merged_release import (
 from yeto.rl.engine.policy_versions import engine_weight_version
 from yeto.rl.engine.release_baseline import CURRENT, ReleaseBaselines
 from yeto.rl.engine.release_delta import DeltaMirror, default_mirror, delta_files
+from yeto.rl.engine.release_flips import FLIPS_EVENT
 from yeto.rl.engine.sample_roles import CONVERTIBLE, NO_NODE_DELTA_REASON, SAMPLER, TRAINER
 from yeto.rl.quant.schemes import BF16, FP8_FFN_CHANNEL, release_dir_for
 from yeto.rl.quant.scope import QuantScopeError
@@ -835,7 +838,9 @@ class ReleasingPublisher:
         (``PolicyReleaseStore.release_staged(uploader=...)``), None: one put.
         ``baselines``: the node baselines of staged releases (default: on the staging
         directory, kept with a delta chain or for an MXFP4 release); each staged release
-        is settled through it once its upload ended and carries its flips.
+        is settled through it once ``rl_policy_released`` is out and carries its flips, or
+        reports them in ``rl_policy_flips`` after the settlement when the measurement was
+        still running (``release_baseline``).
         ``loaded_release(state)``: called with the first published state, before it reaches
         the engines or the store (a trainer that loaded a release checks its weights
         against it, :class:`LoadedReleaseCheck`); it raises to stop the trainer."""
@@ -988,26 +993,31 @@ class ReleasingPublisher:
                                                        digest_full=self.delta is not None,
                                                        **({"uploader": by_node} if by_node is not None else {}),
                                                        **fields)
+                if release is not None:
+                    flips = measuring.collect()  # never waits: a measurement still running is pending
+                    delta = release.delta
+                    nodes = getattr(self.releases, "last_node_upload", None) if by_node is not None else None
+                    self._emit_released(release, {**event, "staged": True,
+                                                  "visible_at": self.releases.last_visible_at,
+                                                  "delta_base_seq": None if delta is None else delta["base_seq"],
+                                                  "delta_ratio": None if delta is None else delta["ratio"],
+                                                  "delta_files": None if delta is None else delta_files(delta["files"]),
+                                                  **({"node_uploads": nodes} if nodes else {}),
+                                                  **self.baselines.flip_fields(flips, baseline)},
+                                        {**stage, **self.releases.last_timings})
             finally:
-                flips = measuring.collect()  # never waits: a measurement still running is late
-                # published: the copies become the baselines; else they go (release_baseline)
-                kept = self.baselines.finish(staged, release, measuring.census)
+                # after LATEST: a pending measurement ends first (waited for, bounded; stopped when
+                # nothing was published), then the copies become the baselines or go (release_baseline)
+                kept = self.baselines.finish(staged, release, measuring.census, measuring)
                 if self.delta is not None and kept is not None:
                     self.delta.advance(release, kept)  # a single writer's delta base is its baseline
                 elif self.delta is not None and by_node is not None and release is not None:
                     # each node's delta base is its own baseline: a node that holds no copy
                     # of this release sends its files whole (release_nodes)
                     self.delta.advance(release, self.baselines.root / CURRENT)
-            delta = None if release is None else release.delta
-            nodes = getattr(self.releases, "last_node_upload", None) if by_node is not None else None
-            self._emit_released(release, {**event, "staged": True,
-                                          "visible_at": self.releases.last_visible_at,
-                                          "delta_base_seq": None if delta is None else delta["base_seq"],
-                                          "delta_ratio": None if delta is None else delta["ratio"],
-                                          "delta_files": None if delta is None else delta_files(delta["files"]),
-                                          **({"node_uploads": nodes} if nodes else {}),
-                                          **self.baselines.flip_fields(flips, baseline)},
-                                {**stage, **self.releases.last_timings})
+            if release is not None and measuring.final is not None:
+                self._emit_flips(release, self.baselines.flip_fields(measuring.final, baseline),
+                                 measuring.waited_s)
 
         self.releaser.submit(upload, label=f"v{version}")
         return
@@ -1048,6 +1058,14 @@ class ReleasingPublisher:
                   # directories of stopped uploads this release pruned (policy_release module doc)
                   orphans_removed=list(getattr(self.releases, "last_orphans_removed", None) or []),
                   **event)
+
+    def _emit_flips(self, release: PolicyRelease, fields: dict[str, Any], waited_s: float | None) -> None:
+        """The flips of ``release`` whose measurement was still running at its release
+        (``rl_policy_released`` said pending): the same fields, by seq. ``flips_wait_s``: how
+        long the settlement of its copies waited for it."""
+        if fields:
+            self.emit(FLIPS_EVENT, seq=release.seq, path=release.path, policy_version=release.version,
+                      flips_wait_s=waited_s, **fields)
 
     def drain_releases(self) -> None:
         """Release the last version a cadence skipped (the trained policy always
@@ -1274,8 +1292,8 @@ def wire_policy_releases(driver: Any, *, miles_args: Any, actor_model: Any, runn
             from yeto.rl.engine.release_nodes import node_shares, settle_node_shares
 
             shares = exported["shares"] = node_shares(results or ())
-            baselines.note_nodes(directory, results or (), lambda stamp, keep: settle_node_shares(
-                shares, directory, stamp, keep, ray_settle_shares))
+            baselines.note_nodes(directory, results or (), lambda stamp, keep, wait_s=0.0: settle_node_shares(
+                shares, directory, stamp, keep, ray_settle_shares, wait_s=wait_s))
 
     def node_uploader(staged_dir: Path) -> Callable[..., Any]:
         # a node keeps its copy after its upload when the head keeps this release's copies,
@@ -1423,26 +1441,45 @@ def ray_upload_shares(shares: Any, staged: str, prefix: str, store_path: str, *,
     return out
 
 
-def ray_settle_shares(shares: Any, staged: str, stamp: Any, keep: bool) -> list[Any]:
-    """Each share's ``release_baseline.settle`` on its own node (a Ray task pinned
+def ray_settle_shares(shares: Any, staged: str, stamp: Any, keep: bool, *, wait_s: float = 0.0) -> list[Any]:
+    """Each share's ``release_baseline.settle_measured`` on its own node (a Ray task pinned
     there), one node after the other: a staging directory two writers share is promoted
-    once. A failed task's exception takes its place."""
+    once. A published release's measurements still running on the nodes are waited for on
+    every node at once first, up to ``wait_s`` (``release_flips.join_held``, the waits do
+    not add up); each result is ``{"settled", "flips"}``. A failed task's exception takes
+    its place."""
     import ray
     from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
     @ray.remote(num_cpus=0, num_gpus=0)
-    def _settle(directory: str, stamp_json: dict[str, Any] | None, kept: bool) -> str:
-        from yeto.rl.engine.release_baseline import settle
+    def _join(directory: str, wait: float) -> list[dict[str, Any]]:
+        from yeto.rl.engine.release_flips import join_held
 
-        return settle(directory, stamp_json, keep=kept)
+        return join_held(directory, wait)
+
+    @ray.remote(num_cpus=0, num_gpus=0)
+    def _settle(directory: str, stamp_json: dict[str, Any] | None, kept: bool) -> dict[str, Any]:
+        from yeto.rl.engine.release_baseline import settle_measured
+
+        return settle_measured(directory, stamp_json, keep=kept)  # what the joins left: stopped
+
+    def pinned(share: Any) -> NodeAffinitySchedulingStrategy:
+        return NodeAffinitySchedulingStrategy(node_id=share.node, soft=False)
 
     stamp_json = None if stamp is None else stamp.to_json()
+    joined: list[list[dict[str, Any]]] = [[] for _ in shares]
+    if stamp is not None and float(wait_s) > 0:
+        refs = [_join.options(scheduling_strategy=pinned(share)).remote(staged, float(wait_s)) for share in shares]
+        for i, ref in enumerate(refs):
+            try:
+                joined[i] = list(ray.get(ref))
+            except Exception:  # noqa: BLE001 - its outcomes are missing: the head reports an error
+                pass
     out: list[Any] = []
-    for share in shares:
+    for share, flips in zip(shares, joined, strict=True):
         try:
-            out.append(ray.get(_settle.options(
-                scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=share.node, soft=False))
-                .remote(staged, stamp_json, bool(keep))))
+            result = ray.get(_settle.options(scheduling_strategy=pinned(share)).remote(staged, stamp_json, bool(keep)))
+            out.append({**result, "flips": [*flips, *(result.get("flips") or [])]})
         except Exception as error:  # noqa: BLE001 - settle_node_shares names the node
             out.append(error)
     return out

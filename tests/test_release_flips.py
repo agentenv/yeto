@@ -6,8 +6,10 @@ changes neither the value nor the code count, a doubled scale changes the values
 block, a tensor without a previous copy is counted but not compared, and nothing compared
 reads as missing (None), never as 0. The fast comparison (:func:`compare_weight`) must
 match a plain one (every nibble unpacked, every value decoded) field by field on random
-weights, dense and sparse. A measurement runs beside the upload and is never waited for:
-still running when the upload ends, it is late. The by-node writer
+weights, dense and sparse. A measurement runs beside the upload and the upload never
+waits for it: still running when the upload ends, it goes on (pending); a bounded wait
+stops it (late). On a node it is held in its pending copy and the settlement, in any
+process of the node, waits on its outcome there, once per measurement. The by-node writer
 (``release_nodes.write_hf_shards_by_node``) takes the census of what it wrote on 2 CPU
 gloo ranks standing for 2 nodes, and each node measures its files against its baseline
 (``release_baseline``) beside its upload (``release_nodes.upload_node_share``)."""
@@ -16,8 +18,11 @@ from __future__ import annotations
 
 import json
 import os
+import socket
+import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -383,30 +388,136 @@ def test_the_comparison_threads_yield_the_cpu(tmp_path, monkeypatch):
     assert seen == [19] and os.getpriority(os.PRIO_PROCESS, threading.get_native_id()) == mine
 
 
-def test_a_measurement_still_running_when_the_upload_ends_is_late(tmp_path, monkeypatch):
+def test_a_measurement_still_running_when_the_upload_ends_goes_on_and_a_wait_bounds_it(tmp_path, monkeypatch):
     release, seen = threading.Event(), {}
 
     def slow(new, old, names=None, *, cancel=None, workers=None):
         release.wait(30)
         seen["cancelled"] = cancel.is_set()
-        return {"counts": {}, "fracs": {}, "seconds": 0.0, "errors": 0}
+        return {"counts": {"fp4_tensors_compared": 1}, "fracs": {}, "seconds": 0.0, "errors": 0}
 
     monkeypatch.setattr(rf, "measure_files", slow)
     running = rf.start_measure(tmp_path, tmp_path)
-    assert running.collect() == (rf.LATE, None, None) and running.cancel.is_set()  # no wait
+    assert running.poll() is None and not running.cancel.is_set()  # no wait, and it goes on
     release.set()
-    running._thread.join(5)  # noqa: SLF001 - the stopped measurement ends on its own
+    assert running.poll(5) == (rf.MEASURED, {"counts": {"fp4_tensors_compared": 1}, "fracs": {}, "seconds": 0.0,
+                                             "errors": 0}, None)
+    assert seen["cancelled"] is False
+    release.clear()
+    late = rf.start_measure(tmp_path, tmp_path)
+    assert late.wait(0.05) == (rf.LATE, None, None) and late.cancel.is_set()  # past its wait: stopped
+    release.set()
+    late._thread.join(5)  # noqa: SLF001 - the stopped measurement ends on its own
     assert seen["cancelled"]
 
     def broken(new, old, names=None, *, cancel=None, workers=None):
         raise OSError("baseline unreadable")
 
     monkeypatch.setattr(rf, "measure_files", broken)
-    monkeypatch.setattr(rf, "LATE_AFTER_S", 5.0)
-    assert rf.start_measure(tmp_path, tmp_path).collect() == (rf.ERROR, None, "OSError: baseline unreadable")
+    assert rf.start_measure(tmp_path, tmp_path).wait(5) == (rf.ERROR, None, "OSError: baseline unreadable")
+
+
+def _held(tmp_path, monkeypatch, gate):
+    """A node's measurement of ``tmp_path / "v2-x"`` held in it, ending once ``gate`` is set
+    (unless stopped first): (copy, measurement, what it saw)."""
+    copy = tmp_path / "v2-x"
+    copy.mkdir(exist_ok=True)
+    seen = {}
+
+    def slow(new, old, names=None, *, cancel=None, workers=None):
+        while not gate.is_set() and not cancel.is_set():
+            gate.wait(0.01)
+        seen["stopped"] = cancel.is_set()
+        return {"counts": {"fp4_tensors": 1, "fp4_tensors_compared": 1, "fp4_codes": 4, "fp4_codes_changed": 1},
+                "fracs": {"code": [0.25]}, "seconds": 1.5, "errors": 0}
+
+    monkeypatch.setattr(rf, "measure_files", slow)
+    running = rf.start_measure(copy, tmp_path, holder=copy)
+    assert running.poll() is None
+    running.hold()
+    return copy, running, seen
+
+
+def test_a_held_measurement_reports_to_the_settlement_through_its_copy(tmp_path, monkeypatch):
+    gate = threading.Event()
+    copy, running, seen = _held(tmp_path, monkeypatch, gate)
+    assert [p.suffix for p in copy.glob(".flips-*")] == [".held"]
+    threading.Timer(0.3, gate.set).start()  # it ends while the settlement waits
+    (outcome,) = rf.join_held(copy, 30, poll_s=0.02)
+    assert outcome["status"] == rf.MEASURED and outcome["report"]["counts"]["fp4_codes_changed"] == 1
+    assert seen["stopped"] is False and not list(copy.glob(".flips-*"))  # claimed and cleaned
+    assert rf.join_held(copy, 30) == []  # once only
+
+
+def test_a_held_measurement_past_the_wait_stops_and_is_late(tmp_path, monkeypatch):
+    gate = threading.Event()
+    copy, running, seen = _held(tmp_path, monkeypatch, gate)
+    assert rf.join_held(copy, 0.2, poll_s=0.02) == [{"status": rf.LATE, "report": None}]
+    running._thread.join(5)  # noqa: SLF001 - it stops on the stop file another process could have written
+    assert seen["stopped"] is True and not list(copy.glob(".flips-*.done"))
+
+
+def test_a_held_measurement_of_a_release_not_published_stops_and_reports_nothing(tmp_path, monkeypatch):
+    gate = threading.Event()
+    copy, running, seen = _held(tmp_path, monkeypatch, gate)
+    started = time.monotonic()
+    assert rf.join_held(copy, None) == [] and time.monotonic() - started < 5
+    running._thread.join(5)  # noqa: SLF001
+    assert seen["stopped"] is True
+
+
+def test_a_held_measurement_stops_when_its_copy_goes(tmp_path, monkeypatch):
+    gate = threading.Event()
+    copy, running, seen = _held(tmp_path, monkeypatch, gate)
+    copy.rename(tmp_path / "current")  # promoted without waiting for it
+    running._thread.join(5)  # noqa: SLF001
+    assert seen["stopped"] is True and not list((tmp_path / "current").glob(".flips-*.done"))
+
+
+def test_a_measurement_that_ends_before_its_hold_still_reports(tmp_path, monkeypatch):
+    copy = tmp_path / "v2-x"
+    copy.mkdir()
     monkeypatch.setattr(rf, "measure_files", lambda *a, **k: {"counts": {"fp4_tensors_compared": 1}})
-    assert rf.start_measure(tmp_path, tmp_path).collect() == (rf.MEASURED, {"counts": {"fp4_tensors_compared": 1}},
-                                                              None)
+    running = rf.start_measure(copy, tmp_path, holder=copy)
+    running._thread.join(5)  # noqa: SLF001 - it ended between the end of the upload and the hold
+    running.hold()
+    assert rf.join_held(copy, 0) == [{"status": rf.MEASURED, "report": {"counts": {"fp4_tensors_compared": 1}}}]
+
+
+def test_a_held_measurement_whose_process_is_gone_fails_at_once(tmp_path):
+    copy = tmp_path / "v2-x"
+    copy.mkdir()
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])
+    gone.wait()
+    (copy / ".flips-other.held").write_text(json.dumps({"host": socket.gethostname(), "pid": gone.pid}))
+    (copy / ".flips-elsewhere.held").write_text(json.dumps({"host": "another-node", "pid": gone.pid}))
+    started = time.monotonic()
+    out = rf.join_held(copy, 0.5, poll_s=0.02)
+    assert time.monotonic() - started < 5
+    assert [o["status"] for o in out] == [rf.LATE, rf.ERROR]  # another node's: waited for (sorted by name)
+    assert "ended without a result" in out[1]["error"]
+
+
+def test_two_settlements_of_a_shared_copy_claim_each_measurement_once(tmp_path, monkeypatch):
+    gate = threading.Event()
+    copy, running, seen = _held(tmp_path, monkeypatch, gate)
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(rf.join_held(copy, 30, poll_s=0.02))) for _ in range(2)]
+    for t in threads:
+        t.start()
+    threading.Timer(0.2, gate.set).start()
+    for t in threads:
+        t.join(30)
+    assert sorted(len(r) for r in results) == [0, 1]
+    assert next(r for r in results if r)[0]["status"] == rf.MEASURED
+
+
+def test_pending_is_missing_and_says_so():
+    report = rf.merge_reports([{"counts": {"fp4_tensors": 2, "fp4_tensors_compared": 2, "fp4_values": 8,
+                                           "fp4_values_changed": 1}, "fracs": {"value": [0.1, 0.2]}}])
+    fields = rf.event_fields(report, baseline_seq=3, status=rf.PENDING, nodes=2)
+    assert fields[rf.MEASURE_FIELD] == rf.PENDING and all(fields[name] is None for name in rf.FLIP_FIELDS)
+    assert fields["mxfp4_flips"]["baseline_seq"] is None and fields["mxfp4_flips"]["nodes"] == 2
 
 
 # ---------------------------------------------------------------- the by-node writer
@@ -446,7 +557,7 @@ def _write_and_upload(node_root: Path, name: str, version: int, rank: int, objec
 
 
 def _writer(rank: int, init: str, root: str) -> None:
-    rf.LATE_AFTER_S = 60.0  # the test reads every measurement
+    rf.UPLOAD_WAIT_S = 60.0  # the test reads every measurement with its upload
     dist.init_process_group("gloo", init_method=init, rank=rank, world_size=WORLD)
     node_root = Path(root) / f"node{rank}"
     objects = DirectoryObjectStore(Path(root) / "store")

@@ -29,12 +29,17 @@ delta chain, or when the release's census counts MXFP4 tensors and ``measure`` i
 (``--rl-release-no-flip-baseline`` turns that off: no flips, and without a delta chain
 no disk); otherwise every node discards its pending copy, as before. The measurement
 runs beside the upload (on the driver for a single writer, on each node beside its
-upload otherwise) and is never waited for: one still running when the upload ends is
-stopped and the release reports it late; one that fails keeps the copies all the same.
+upload otherwise) and the release never waits for it: one still running when the upload
+ends is pending (``release_flips``). It reads the pending copy and the baseline by path,
+so the settlement, which runs after the release is published, ends it first
+(:func:`settle_measured`): waited for up to ``release_flips.SETTLE_WAIT_S`` (then
+stopped, late) before a promotion, stopped at once when nothing was published. The head
+then reports its result in ``rl_policy_flips``. One that fails keeps the copies all the
+same.
 
 Node-side interface (also the base of per-node deltas): :func:`current` (directory and
 stamp), :func:`check_current`, :func:`mark_pending`, :func:`promote`, :func:`discard`,
-:func:`settle`, :func:`clean_start`.
+:func:`settle`, :func:`settle_measured`, :func:`clean_start`.
 """
 
 from __future__ import annotations
@@ -44,6 +49,7 @@ import os
 import re
 import shutil
 import threading
+import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -227,6 +233,24 @@ def settle(pending: str | os.PathLike[str], stamp: BaselineStamp | Mapping[str, 
     return DISCARDED
 
 
+def settle_measured(pending: str | os.PathLike[str], stamp: BaselineStamp | Mapping[str, Any] | None, *,
+                    keep: bool, wait_s: float = 0.0) -> dict[str, Any]:
+    """:func:`settle` on a node once the measurements held in its pending copy (still running
+    when its upload ended, ``release_flips.join_held``) are over: they read the copy and the
+    baseline by path, which a promotion renames. ``stamp`` (published): waited for up to
+    ``wait_s``, then stopped (late); None: stopped at once. Returns ``{"settled": what
+    settle did, "flips": the outcomes of those measurements}``."""
+    stamp = BaselineStamp.coerce(stamp)
+    try:
+        flips = release_flips.join_held(pending, None if stamp is None else wait_s)
+    except Exception as error:  # noqa: BLE001 - a measurement never holds the baseline back
+        flips = [{"status": release_flips.ERROR, "report": None, "error": f"{type(error).__name__}: {error}"}]
+    settled = settle(pending, stamp, keep=keep)
+    if settled == PROMOTED:
+        release_flips.clear_held(Path(pending).parent / CURRENT)
+    return {"settled": settled, "flips": flips}
+
+
 def stamp_of(release: Any) -> BaselineStamp | None:
     """The stamp of a ``PolicyRelease``, a stamp or its JSON form (None: None)."""
     if release is None or isinstance(release, BaselineStamp | Mapping):
@@ -252,30 +276,100 @@ def clean_start(root: str | os.PathLike[str], latest: Any = None) -> BaselineSta
 
 
 # ---------------------------------------------------------------- the head
+def _node_flips(results: Sequence[Any] | None) -> list[Mapping[str, Any]]:
+    """The ``flips`` of the nodes' upload results of a by-node export."""
+    rows = [r for r in (results or []) if isinstance(r, Mapping)]
+    return [r["flips"] for r in rows if isinstance(r.get("flips"), Mapping)]
+
+
+def _status(flips: Sequence[Mapping[str, Any]]) -> str | None:
+    """The release's status of its nodes' measurements: late or failed on any node leaves
+    its fractions missing, else pending while any node's is still running."""
+    statuses = {f.get("status") for f in flips}
+    return next((s for s in (release_flips.LATE, release_flips.ERROR, release_flips.PENDING) if s in statuses), None)
+
+
 class _Measure:
     """One staged release's census and its measurement beside the upload: running here
     (a single writer, ``release_flips.Measurement``), coming back with the nodes' upload
-    results (by node), or a fixed status (off, nothing to compare against)."""
+    results (by node: the export's entry in ``ReleaseBaselines._nodes``), or a fixed status
+    (off, nothing to compare against). :meth:`collect` never waits: a measurement still
+    running is pending (:attr:`pending`). The settlement of the copies
+    (:meth:`ReleaseBaselines.finish`) then ends it: :attr:`final` is its result, for
+    ``rl_policy_flips``, and :attr:`waited_s` how long the settlement waited for it."""
 
     def __init__(self, census: dict[str, Any] | None, *, status: str | None = None,
-                 running: release_flips.Measurement | None = None,
-                 nodes: Callable[[], tuple[str | None, list[Any], int]] | None = None,
+                 running: release_flips.Measurement | None = None, nodes: list[Any] | None = None,
                  log: Callable[[str], None] | None = None) -> None:
         self.census, self._status, self._running, self._nodes, self._log = census, status, running, nodes, log
+        self.pending = False
+        self.final: tuple[str | None, dict[str, Any] | None, int] | None = None
+        self.waited_s: float | None = None
+
+    def _failed(self, error: str | None) -> None:
+        if error is not None and self._log is not None:
+            self._log(f"[yeto-release] MXFP4 flip measurement failed: {error}")
 
     def collect(self) -> tuple[str | None, dict[str, Any] | None, int]:
         """``(status, census merged with the measurement, writing nodes)``; never waits
-        (``release_flips.Measurement.collect``)."""
+        (``release_flips.UPLOAD_WAIT_S``)."""
         if self._nodes is not None:
-            status, measured, nodes = self._nodes()
+            flips = _node_flips(self._nodes[2])
+            status, measured, nodes = _status(flips), [f.get("report") for f in flips], self._nodes[3]
         elif self._running is not None:
-            status, report, error = self._running.collect()
-            measured, nodes = [report], 1
-            if error is not None and self._log is not None:
-                self._log(f"[yeto-release] MXFP4 flip measurement failed: {error}")
+            outcome = self._running.poll(release_flips.UPLOAD_WAIT_S)
+            if outcome is None:
+                status, measured, nodes = release_flips.PENDING, [], 1
+            else:
+                status, report, error = outcome
+                measured, nodes = [report], 1
+                self._failed(error)
         else:
             status, measured, nodes = self._status, [], 1
+        self.pending = status == release_flips.PENDING
         return status, release_flips.merge_reports([self.census, *measured]), nodes
+
+    def join(self, wait_s: float | None) -> None:
+        """A single writer's measurement, before its copy is settled: a pending one is waited
+        for up to ``wait_s`` (None: nothing was published, it stops at once, as any other)."""
+        if self._running is None:
+            return
+        if wait_s is None or not self.pending:
+            self._running.stop()  # ended already, or nobody reads it
+            return
+        started = time.perf_counter()
+        status, report, error = self._running.wait(wait_s)
+        self.waited_s = round(time.perf_counter() - started, 3)
+        self._failed(error)
+        self.final = (status, release_flips.merge_reports([self.census, report]), 1)
+
+    def node_settled(self, settled: Mapping[str, Any] | None, waited_s: float) -> None:
+        """A by-node export's pending measurements, from the nodes' settlement
+        (``release_nodes.settle_node_shares``: the outcomes of the measurements the nodes
+        held). A node whose outcome did not come back fails the release's fractions."""
+        if self._nodes is None:
+            return
+        flips = _node_flips(self._nodes[2])
+        held = sum(1 for f in flips if f.get("status") == release_flips.PENDING)
+        outcomes = [f for f in ((settled or {}).get("flips") or ()) if isinstance(f, Mapping)]
+        missing = held - len(outcomes)
+        if missing > 0:
+            outcomes.append({"status": release_flips.ERROR, "report": None})
+            if self._log is not None:
+                self._log(f"[yeto-release] MXFP4 flip measurement: {missing} of {held} node measurement(s) "
+                          "did not come back from the settlement")
+        for outcome in outcomes:
+            self._failed(outcome.get("error"))
+        rows = [f for f in flips if f.get("status") != release_flips.PENDING] + outcomes
+        self.waited_s = round(float(waited_s), 3)
+        self.final = (_status(rows), release_flips.merge_reports([self.census, *(f.get("report") for f in rows)]),
+                      self._nodes[3])
+
+    def settled(self) -> None:
+        """After the settlement: a pending measurement it did not end (the settlement
+        failed) reports an error."""
+        if self.pending and self.final is None:
+            self.final = (release_flips.ERROR, self.census, 1 if self._nodes is None else self._nodes[3])
 
 
 class ReleaseBaselines:
@@ -318,10 +412,11 @@ class ReleaseBaselines:
         return self.delta or (self.measure and release_flips.has_mxfp4(census))
 
     def note_nodes(self, staged: str | os.PathLike[str], reports: Sequence[Mapping[str, Any] | None],
-                   settle_nodes: Callable[[BaselineStamp | None, bool], Any]) -> None:
+                   settle_nodes: Callable[[BaselineStamp | None, bool, float], Any]) -> None:
         """An export written by node (:mod:`.release_nodes`): the ranks' reports (each
-        writer's ``census``) and ``settle_nodes(stamp, keep)``, which runs :func:`settle`
-        on every writing node."""
+        writer's ``census``) and ``settle_nodes(stamp, keep, wait_s)``, which runs
+        :func:`settle_measured` on every writing node and returns
+        ``release_nodes.settle_node_shares``' result."""
         census = release_flips.merge_reports((row or {}).get("census") for row in reports)
         writers = sum(1 for row in reports if (row or {}).get("writer"))
         self._nodes[Path(staged)] = [census, settle_nodes, None, max(1, writers)]
@@ -363,7 +458,7 @@ class ReleaseBaselines:
         if noted is not None:
             if not self.measure:
                 return _Measure(noted[0], status=release_flips.OFF)
-            return _Measure(noted[0], nodes=lambda: self._node_flips(noted))
+            return _Measure(noted[0], nodes=noted, log=self.log)
         try:
             census = release_flips.census_files(staged)
         except Exception as error:  # noqa: BLE001 - a census never fails a release
@@ -382,40 +477,44 @@ class ReleaseBaselines:
             return _Measure(census, status=release_flips.ERROR)
         return _Measure(census, running=running, log=self.log)
 
-    @staticmethod
-    def _node_flips(noted: list[Any]) -> tuple[str | None, list[Any], int]:
-        """(status, the nodes' measurements, writing nodes) of a by-node export's uploads:
-        late or failed on any node leaves the release's fractions missing."""
-        rows = [r for r in (noted[2] or []) if isinstance(r, Mapping)]
-        flips = [r.get("flips") for r in rows if isinstance(r.get("flips"), Mapping)]
-        statuses = {f.get("status") for f in flips}
-        status = next((s for s in (release_flips.LATE, release_flips.ERROR) if s in statuses), None)
-        return status, [f.get("report") for f in flips], noted[3]
-
     def finish(self, staged: str | os.PathLike[str], release: Any,
-               census: Mapping[str, Any] | None) -> Path | None:
+               census: Mapping[str, Any] | None, measuring: _Measure | None = None) -> Path | None:
         """Settle the export in ``staged`` (``release``: what the store now holds, None
         when nothing was published; ``census``: its MXFP4 census, which decides whether
         the copies are kept, whatever became of the measurement); returns this node's
         new baseline directory when the copy here was promoted (a single writer), else
         None. A by-node export whose copies are not kept settles nothing on the nodes:
-        each dropped its copy after its upload."""
+        each dropped its copy after its upload. ``measuring``: the export's
+        :meth:`measure_flips`; a measurement it left pending ends first (module doc), on
+        every node at once: waited for up to ``release_flips.SETTLE_WAIT_S`` when the
+        release was published (its result in ``measuring.final``), stopped otherwise."""
         staged = Path(staged)
         stamp = None if release is None else BaselineStamp.of(release)
         nodes = self._nodes.pop(staged, None)
         if nodes is not None:
             census = nodes[0]
         keep = stamp is not None and self.keeps(census)
+        waiting = measuring is not None and measuring.pending and stamp is not None
+        wait_s = float(release_flips.SETTLE_WAIT_S) if waiting else 0.0
         kept = None
         try:
             if nodes is not None:
                 if self.keeps(census):
-                    nodes[1](stamp, keep)
-            elif settle(staged, stamp, keep=keep) == PROMOTED:
-                kept = self.root / CURRENT
+                    started = time.perf_counter()
+                    settled = nodes[1](stamp, keep, wait_s)
+                    if waiting:
+                        measuring.node_settled(settled if isinstance(settled, Mapping) else None,
+                                               time.perf_counter() - started)
+            else:
+                if measuring is not None:  # before the rename: it reads the copy by path
+                    measuring.join(wait_s if stamp is not None else None)
+                if settle(staged, stamp, keep=keep) == PROMOTED:
+                    kept = self.root / CURRENT
         except Exception as error:  # noqa: BLE001 - the release is settled; a lost baseline is a full copy later
             self.log(f"[yeto-release] node baseline of {staged.name} not kept: {type(error).__name__}: {error}")
         finally:
+            if measuring is not None:
+                measuring.settled()
             discard(staged)  # what is left of it here (a promoted copy is gone from here)
         if stamp is not None:
             self.stamp = stamp
@@ -423,8 +522,8 @@ class ReleaseBaselines:
 
     def flip_fields(self, measured: tuple[str | None, dict[str, Any] | None, int],
                     baseline: BaselineStamp | None) -> dict[str, Any]:
-        """The ``rl_policy_released`` fields of a :meth:`_Measure.collect` result
-        (:func:`.release_flips.event_fields`)."""
+        """The ``rl_policy_released`` fields of a :meth:`_Measure.collect` result, or the
+        ``rl_policy_flips`` ones of its :attr:`_Measure.final` (:func:`.release_flips.event_fields`)."""
         status, report, nodes = measured
         return release_flips.event_fields(report, baseline_seq=None if baseline is None else baseline.seq,
                                           status=status, nodes=nodes)
@@ -432,4 +531,4 @@ class ReleaseBaselines:
 
 __all__ = ["CURRENT", "PENDING_STAMP_FILE", "RETIRED_PREFIX", "STAMP_FILE", "BaselineError", "BaselineStamp",
            "ReleaseBaselines", "check_current", "clean_start", "current", "discard", "drop_current", "mark_pending",
-           "promote", "read_stamp", "settle", "stamp_of"]
+           "promote", "read_stamp", "settle", "settle_measured", "stamp_of"]

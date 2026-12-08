@@ -8,9 +8,13 @@ staged releases (``sampler_island.ReleasingPublisher``) and a two-node trainer
 (``wire_policy_releases`` with the per-node upload faked), each with a release whose
 upload fails: the next published release counts its MXFP4 flips against the last
 published one, and ``rl_policy_released`` carries them (missing for the first). The
-measurement runs beside the upload and nothing waits for it: late or failed, the release
-goes out as usual, its fractions are missing with the reason, and the copies stay. Two
-nodes promoting the same copy of a shared staging directory at once both succeed."""
+measurement runs beside the upload and the release never waits for it: still running, the
+release goes out with it pending and ``rl_policy_flips`` reports it once the settlement
+(after the release, before the copies are promoted) ended it; past the settlement's wait
+it is late, a failed release stops it at once, and the next export waits for that
+settlement. Late or failed, the fractions are missing with the reason, and the copies
+stay. Two nodes promoting the same copy of a shared staging directory at once both
+succeed."""
 
 from __future__ import annotations
 
@@ -42,9 +46,11 @@ S7, S8 = rb.BaselineStamp(7, "r7-v7"), rb.BaselineStamp(8, "r8-v8")
 
 @pytest.fixture(autouse=True)
 def _read_every_measurement(monkeypatch):
-    """The tests read each measurement's counts: the end of an upload waits for it here
-    (in a run it never does: still running, it is late)."""
-    monkeypatch.setattr(rf, "LATE_AFTER_S", 30.0)
+    """The tests read each measurement's counts in rl_policy_released: the end of an upload
+    waits for it here (in a run it never does: still running, it is pending and reported in
+    rl_policy_flips once the settlement ended it)."""
+    monkeypatch.setattr(rf, "UPLOAD_WAIT_S", 30.0)
+    monkeypatch.setattr(rf, "SETTLE_WAIT_S", 30.0)  # a test that holds a measurement never hangs for long
 
 
 def _pending(root: Path, name: str, payload: bytes = b"w") -> Path:
@@ -372,29 +378,127 @@ def _single_writer(tmp_path, events, store):
                                  staging=tmp_path / "staging", releaser=BackgroundReleaser())
 
 
-def test_a_late_measurement_never_holds_the_release_back(tmp_path, monkeypatch):
+def _flips_events(events):
+    return {f["seq"]: f for e, f in events if e == rf.FLIPS_EVENT}
+
+
+def _gated(monkeypatch, gate, when=lambda new: True, seen=None):
+    """measure_files waits for ``gate`` (or its stop) where ``when(new)``; ``seen``: each gated
+    measurement's directory and whether it was stopped."""
+    real = rf.measure_files
+
+    def gated(new, old, names=None, *, cancel=None, workers=None):
+        if when(Path(new)):
+            while not gate.is_set() and not (cancel is not None and cancel.is_set()):
+                gate.wait(0.01)
+            if seen is not None:
+                seen.append((Path(new).name, cancel is not None and cancel.is_set()))
+        return real(new, old, names, cancel=cancel, workers=workers)
+
+    monkeypatch.setattr(rf, "measure_files", gated)
+    return real
+
+
+def test_a_slow_measurement_never_holds_the_release_back_and_reports_after_it(tmp_path, monkeypatch):
+    events, store = [], PolicyReleaseStore(CheckpointStore(tmp_path / "store"))
+    gate = threading.Event()
+
+    def emit(event, **fields):
+        events.append((event, fields))
+        if event == "rl_policy_released":
+            gate.set()  # the measurement ends only once the release is out
+
+    publisher = si.ReleasingPublisher(SimpleNamespace(publish=lambda state: None), store,
+                                      lambda version, directory: _write_release(directory, version),
+                                      read_position=lambda: 0, emit=emit, staging=tmp_path / "staging",
+                                      releaser=BackgroundReleaser())
+    publisher.publish(_State(1))
+    publisher.drain_releases()
+    monkeypatch.setattr(rf, "UPLOAD_WAIT_S", 0.0)  # as in a run
+    gate.clear()
+    _gated(monkeypatch, gate)
+    publisher.publish(_State(2))
+    publisher.drain_releases()
+    two = _released(events)[2]
+    assert two[rf.MEASURE_FIELD] == rf.PENDING and all(two[field] is None for field in rf.FLIP_FIELDS)
+    assert two["mxfp4_flips"]["fp4_tensors"] == 2 and two["mxfp4_flips"]["baseline_seq"] is None
+    followed = _flips_events(events)[two["seq"]]
+    names = [e for e, _ in events]
+    assert names.index(rf.FLIPS_EVENT) > len(names) - 1 - names[::-1].index("rl_policy_released")  # after it
+    assert followed["path"] == store.latest().path and followed["policy_version"] == 2
+    assert followed[rf.MEASURE_FIELD] == rf.MEASURED and _counts(followed) == _flips(1, 2)
+    assert followed["mxfp4_flips"]["baseline_seq"] == _released(events)[1]["seq"]
+    assert followed["fp4_value_changed_frac"] == pytest.approx(_flips(1, 2)["fp4_values_changed"] / (2 * ROWS * COLS),
+                                                               rel=1e-5)
+    assert set(rf.FLIP_FIELDS) <= set(followed) and followed["flips_wait_s"] is not None
+    assert store.latest().version == 2 and rb.current(tmp_path / "staging")[1].seq == two["seq"]
+    assert sorted(p.name for p in (tmp_path / "staging").iterdir()) == [rb.CURRENT]
+    publisher.publish(_State(3))  # the next one counts against v2 (with its upload or after it)
+    publisher.drain_releases()
+    three = _flips_events(events).get(_released(events)[3]["seq"]) or _released(events)[3]
+    assert three[rf.MEASURE_FIELD] == rf.MEASURED and _counts(three) == _flips(2, 3)
+    assert three["mxfp4_flips"]["baseline_seq"] == two["seq"]
+
+
+def test_a_measurement_past_the_settle_wait_is_late_and_the_copy_stays(tmp_path, monkeypatch):
     events, store = [], PolicyReleaseStore(CheckpointStore(tmp_path / "store"))
     publisher = _single_writer(tmp_path, events, store)
     publisher.publish(_State(1))
     publisher.drain_releases()
-    monkeypatch.setattr(rf, "LATE_AFTER_S", 0.0)  # as in a run
-    hold, real = threading.Event(), rf.measure_files
-    monkeypatch.setattr(rf, "measure_files", lambda *a, **k: (hold.wait(60), real(*a, **k))[1])
+    monkeypatch.setattr(rf, "UPLOAD_WAIT_S", 0.0)
+    monkeypatch.setattr(rf, "SETTLE_WAIT_S", 0.3)
+    gate, seen = threading.Event(), []
+    real = _gated(monkeypatch, gate, seen=seen)
     started = time.monotonic()
     publisher.publish(_State(2))
     publisher.drain_releases()
-    assert time.monotonic() - started < 30  # the release did not wait for the measurement
-    hold.set()
+    assert time.monotonic() - started < 30
     two = _released(events)[2]
-    assert two[rf.MEASURE_FIELD] == rf.LATE and all(two[field] is None for field in rf.FLIP_FIELDS)
-    assert two["mxfp4_flips"]["fp4_tensors"] == 2 and two["mxfp4_flips"]["baseline_seq"] is None
-    assert store.latest().version == 2 and rb.current(tmp_path / "staging")[1].seq == two["seq"]  # kept
+    late = _flips_events(events)[two["seq"]]
+    assert two[rf.MEASURE_FIELD] == rf.PENDING and late[rf.MEASURE_FIELD] == rf.LATE
+    assert all(late[field] is None for field in rf.FLIP_FIELDS) and late["mxfp4_flips"]["baseline_seq"] is None
+    assert late["flips_wait_s"] >= 0.3
+    assert rb.current(tmp_path / "staging")[1].seq == two["seq"]  # promoted all the same
+    for _ in range(500):
+        if seen:
+            break
+        time.sleep(0.01)
+    assert seen == [(seen[0][0], True)]  # stopped
     monkeypatch.setattr(rf, "measure_files", real)
-    monkeypatch.setattr(rf, "LATE_AFTER_S", 30.0)
+    monkeypatch.setattr(rf, "UPLOAD_WAIT_S", 30.0)
     publisher.publish(_State(3))
     publisher.drain_releases()
     three = _released(events)[3]
     assert three[rf.MEASURE_FIELD] == rf.MEASURED and _counts(three) == _flips(2, 3)
+
+
+def test_a_failed_release_stops_its_measurement_at_once(tmp_path, monkeypatch):
+    events, store = [], PolicyReleaseStore(CheckpointStore(tmp_path / "store"))
+    publisher = _single_writer(tmp_path, events, store)
+    publisher.publish(_State(1))
+    publisher.drain_releases()
+    gate, seen = threading.Event(), []
+    _gated(monkeypatch, gate, seen=seen)
+    real = store.release_staged
+
+    def failing(version, *args, **kwargs):
+        if version == 2:
+            raise OSError("store unreachable")
+        return real(version, *args, **kwargs)
+
+    monkeypatch.setattr(store, "release_staged", failing)
+    started = time.monotonic()
+    publisher.publish(_State(2))
+    with pytest.raises(Exception, match="store unreachable"):
+        publisher.drain_releases()
+    assert time.monotonic() - started < 5  # no wait (SETTLE_WAIT_S is 30 here): stopped
+    for _ in range(500):
+        if seen:
+            break
+        time.sleep(0.01)
+    assert seen and seen[0][1] is True
+    assert 2 not in _released(events) and not _flips_events(events)
+    assert rb.current(tmp_path / "staging")[1] == rb.BaselineStamp.of(store.latest())  # still v1
 
 
 def test_a_failed_measurement_keeps_the_copy(tmp_path, monkeypatch):
@@ -502,8 +606,9 @@ class _TwoNodes:
                                             remove=remove, measure=measure))
         return out
 
-    def ray_settle(self, shares, staged, stamp, keep):
-        return [rb.settle(self.node_dir(share.node, staged), None if stamp is None else stamp.to_json(), keep=keep)
+    def ray_settle(self, shares, staged, stamp, keep, wait_s=0.0):
+        return [rb.settle_measured(self.node_dir(share.node, staged), None if stamp is None else stamp.to_json(),
+                                   keep=keep, wait_s=wait_s)
                 for share in shares]
 
 
@@ -555,11 +660,6 @@ def test_two_nodes_v8_fails_and_v9_counts_against_v7(tmp_path, monkeypatch):
     assert not (nodes.remote / rb.CURRENT / rn.shard_name(1)).exists()
 
 
-class _Late:
-    def collect(self):
-        return rf.LATE, None, None
-
-
 @pytest.mark.parametrize("trouble", [rf.LATE, rf.ERROR])
 def test_two_nodes_a_late_or_failed_measurement_on_one_node(tmp_path, monkeypatch, trouble):
     nodes, events = _TwoNodes(tmp_path), []
@@ -567,25 +667,131 @@ def test_two_nodes_a_late_or_failed_measurement_on_one_node(tmp_path, monkeypatc
     wired.publish(_State(1))
     wired.drain_releases()
     real = rf.start_measure
-
-    def troubled(new, old, names=None):
-        if nodes.remote in Path(new).parents:  # node 1
-            if trouble == rf.ERROR:
+    gate = threading.Event()
+    if trouble == rf.LATE:  # node 1's is still running when its upload ends and past the settlement's wait
+        monkeypatch.setattr(rf, "UPLOAD_WAIT_S", 0.0)
+        monkeypatch.setattr(rf, "SETTLE_WAIT_S", 0.3)
+        restore = _gated(monkeypatch, gate, when=lambda new: nodes.remote in new.parents)
+    else:
+        def troubled(new, old, names=None, **kwargs):
+            if nodes.remote in Path(new).parents:  # node 1
                 raise OSError("baseline unreadable")
-            return _Late()  # still running when its upload ended
-        return real(new, old, names)
+            return real(new, old, names, **kwargs)
 
-    monkeypatch.setattr(rf, "start_measure", troubled)
+        monkeypatch.setattr(rf, "start_measure", troubled)
     wired.publish(_State(2))
     wired.drain_releases()
     two = _released(events)[2]
+    if trouble == rf.LATE:
+        assert two[rf.MEASURE_FIELD] == rf.PENDING and all(two[field] is None for field in rf.FLIP_FIELDS)
+        two = _flips_events(events)[two["seq"]]
+    else:
+        assert not _flips_events(events)  # failed with the upload: nothing follows
     assert two[rf.MEASURE_FIELD] == trouble and all(two[field] is None for field in rf.FLIP_FIELDS)
     assert two["mxfp4_flips"]["nodes"] == 2 and two["mxfp4_flips"]["baseline_seq"] is None
     for root in (tmp_path / "staging", nodes.remote):  # both copies stayed
         assert rb.current(root)[1].seq == two["seq"]
+        assert not list((root / rb.CURRENT).glob(".flips-*"))  # nothing of the measurement went with the copy
+    gate.set()
+    if trouble == rf.LATE:
+        monkeypatch.setattr(rf, "measure_files", restore)
     monkeypatch.setattr(rf, "start_measure", real)
+    monkeypatch.setattr(rf, "UPLOAD_WAIT_S", 30.0)
     wired.publish(_State(3))
     wired.drain_releases()
     three = _released(events)[3]
     assert three[rf.MEASURE_FIELD] == rf.MEASURED and three["mxfp4_flips"]["nodes_compared"] == 2
     assert _counts(three) == _flips(2, 3) and three["mxfp4_flips"]["baseline_seq"] == two["seq"]
+
+
+def test_two_nodes_slow_measurements_report_after_the_release(tmp_path, monkeypatch):
+    """Delta-sized uploads: every node's measurement outlasts its upload; the nodes hold them
+    and their settlement brings them back after the release (here node 1's only once the
+    release is out); rl_policy_flips carries both nodes' counts."""
+    nodes, events = _TwoNodes(tmp_path), []
+    wired = _wire(tmp_path, nodes, events, monkeypatch)
+    wired.publish(_State(1))
+    wired.drain_releases()
+    monkeypatch.setattr(rf, "UPLOAD_WAIT_S", 0.0)
+    gate = threading.Event()
+    wired.emit = lambda event, **fields: (events.append((event, fields)),
+                                          gate.set() if event == "rl_policy_released" else None)
+    _gated(monkeypatch, gate, when=lambda new: nodes.remote in new.parents)
+    wired.publish(_State(2))
+    wired.drain_releases()
+    two = _released(events)[2]
+    assert two[rf.MEASURE_FIELD] == rf.PENDING and two["mxfp4_flips"]["nodes"] == 2
+    followed = _flips_events(events)[two["seq"]]
+    assert followed[rf.MEASURE_FIELD] == rf.MEASURED and _counts(followed) == _flips(1, 2)
+    assert followed["mxfp4_flips"]["nodes_compared"] == 2 and followed["mxfp4_flips"]["nodes"] == 2
+    assert followed["mxfp4_flips"]["baseline_seq"] == _released(events)[1]["seq"]
+    for root in (tmp_path / "staging", nodes.remote):
+        assert rb.current(root)[1].seq == two["seq"] and not list((root / rb.CURRENT).glob(".flips-*"))
+
+
+def test_the_next_export_waits_for_the_settlement_of_a_pending_measurement(tmp_path, monkeypatch):
+    """The settlement waits on the background releaser after LATEST; the trainer's next
+    release starts its export only once that job ended (``_release`` waits for the
+    releaser), so the export never removes the pending copy being measured
+    (``release_nodes._prepare``) and writes against the baseline of the settled release."""
+    nodes, events, order = _TwoNodes(tmp_path), [], []
+    plugin = nodes.run_plugin
+
+    def run_plugin(fn_path, kwargs):
+        order.append(("export", kwargs["rollout_id"]))
+        return plugin(fn_path, kwargs)
+
+    nodes.run_plugin = run_plugin
+    wired = _wire(tmp_path, nodes, events, monkeypatch)
+    wired.emit = lambda event, **fields: (events.append((event, fields)), order.append((event, fields.get("seq"))))
+    wired.publish(_State(1))
+    wired.drain_releases()
+    monkeypatch.setattr(rf, "UPLOAD_WAIT_S", 0.0)
+    gate = threading.Event()
+    _gated(monkeypatch, gate, when=lambda new: nodes.remote in new.parents)
+    wired.publish(_State(2))
+    for _ in range(3000):  # v2 is out, its node-1 measurement held
+        if 2 in _released(events):
+            break
+        time.sleep(0.01)
+    pending_copy = next(p for p in nodes.remote.iterdir() if p.name.startswith("v2-"))
+    assert list(pending_copy.glob(".flips-*"))  # node 1 holds its measurement there (claimed by the settlement)
+    nxt = threading.Thread(target=wired.publish, args=(_State(3),), daemon=True)
+    nxt.start()
+    try:
+        nxt.join(0.5)
+        assert nxt.is_alive() and ("export", 3) not in order  # the trainer's next release waits
+        assert pending_copy.is_dir()  # not removed by a next export
+    finally:
+        gate.set()
+    nxt.join(60)
+    wired.drain_releases()
+    two = _released(events)[2]
+    followed = _flips_events(events)[two["seq"]]
+    assert order.index((rf.FLIPS_EVENT, two["seq"])) < order.index(("export", 3))
+    assert followed[rf.MEASURE_FIELD] == rf.MEASURED and _counts(followed) == _flips(1, 2)
+    assert nodes.baselines[-1] == {"seq": two["seq"], "path": followed["path"]}  # v3 checked against v2
+    three = _flips_events(events).get(_released(events)[3]["seq"]) or _released(events)[3]
+    assert _counts(three) == _flips(2, 3) and three["mxfp4_flips"]["baseline_seq"] == two["seq"]
+
+
+def test_a_failed_two_node_release_stops_the_held_measurements(tmp_path, monkeypatch):
+    nodes, events = _TwoNodes(tmp_path, fail_version=2), []
+    wired = _wire(tmp_path, nodes, events, monkeypatch)
+    wired.publish(_State(1))
+    wired.drain_releases()
+    monkeypatch.setattr(rf, "UPLOAD_WAIT_S", 0.0)
+    gate, seen = threading.Event(), []
+    _gated(monkeypatch, gate, when=lambda new: nodes.remote not in new.parents, seen=seen)  # node 0 measures
+    started = time.monotonic()
+    wired.publish(_State(2))
+    with pytest.raises(Exception, match="node h1: upload failed"):
+        wired.drain_releases()
+    assert time.monotonic() - started < 5  # no wait (SETTLE_WAIT_S is 30 here)
+    for _ in range(500):
+        if seen:
+            break
+        time.sleep(0.01)
+    assert seen and all(stopped for _name, stopped in seen)
+    assert not _flips_events(events) and 2 not in _released(events)
+    assert rb.current(tmp_path / "staging")[1].seq == _released(events)[1]["seq"]

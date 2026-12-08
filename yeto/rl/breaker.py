@@ -24,8 +24,11 @@ The MXFP4 flips of the releases (``flips``, ``flips_floor``) come from the train
 ``rl_policy_released`` events: ``fp4_value_changed_frac``, the share of decoded FP4 values
 the release changed against the previous one (:mod:`yeto.rl.engine.release_flips`), or from
 ``--flips`` (``{release: {changed, total}}``), which replaces the events when given. A
-release whose fraction is None (nothing compared: the first release, a lost baseline) is
-not judged: it neither counts toward nor breaks a run of low releases. ``flips`` trips
+release whose measurement was still running when it went out (``fp4_measure`` pending)
+gets its fraction from its follow-up ``rl_policy_flips`` of the same seq, which wins over
+the release event. A release whose fraction is None (nothing compared: the first release,
+a lost baseline; pending without its follow-up yet) is not judged: it neither counts
+toward nor breaks a run of low releases. ``flips`` trips
 above its limit on the last judged release; ``flips_floor`` only warns, when each of the
 last :data:`FLIPS_FLOOR` judged releases changed less than the floor: the MXFP4 grid holds
 the released experts and the samplers keep sampling the same policy.
@@ -64,6 +67,8 @@ NAN_SKIP_MIN_ROUNDS = 20
 # of an unfrozen release was 9.4e-4 (one step at lr 2.5e-5); the floor sits between them.
 FLIPS_FLOOR: tuple[float, int] = (1e-5, 3)
 FLIPS_FIELD = "fp4_value_changed_frac"  # rl_policy_released (yeto.rl.engine.release_flips.FP4_VALUE_FRAC)
+RELEASE_EVENT = "rl_policy_released"
+FLIPS_EVENT = "rl_policy_flips"  # a pending release's flips, by seq (yeto.rl.engine.release_flips.FLIPS_EVENT)
 FLIPS_FLOOR_CAUSE = ("MXFP4 grid holds the released experts: fp32 master updates have not crossed a "
                      "rounding boundary")
 
@@ -282,15 +287,20 @@ def evaluate(trainer: Sequence[Mapping[str, Any]], sampler: Sequence[Mapping[str
 
 
 def release_flips(trainer: Sequence[Mapping[str, Any]]) -> list[tuple[str, float | None]]:
-    """``(v<seq>, fp4_value_changed_frac)`` of every ``rl_policy_released`` that carries the
-    field, by release seq (a seq written twice: its last record); a release of a model
-    without MXFP4 weights carries no field and is not listed."""
-    by_seq: dict[int, float | None] = {}
+    """``(v<seq>, fp4_value_changed_frac)`` of every release that carries the field, by
+    release seq: its ``rl_policy_flips`` when there is one, else its ``rl_policy_released``
+    (a seq written twice: its last record of each); a release of a model without MXFP4
+    weights carries no field and is not listed."""
+    released: dict[int, float | None] = {}
+    followed: dict[int, float | None] = {}
     for d in trainer:
-        if d.get("event") != "rl_policy_released" or FLIPS_FIELD not in d or not isinstance(d.get("seq"), int):
+        event = d.get("event")
+        if event not in (RELEASE_EVENT, FLIPS_EVENT) or FLIPS_FIELD not in d or not isinstance(d.get("seq"), int):
             continue
         value = d[FLIPS_FIELD]
-        by_seq[d["seq"]] = float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+        (followed if event == FLIPS_EVENT else released)[d["seq"]] = (
+            float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None)
+    by_seq = {**released, **followed}
     return [(f"v{seq}", by_seq[seq]) for seq in sorted(by_seq)]
 
 

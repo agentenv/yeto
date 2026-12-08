@@ -299,6 +299,43 @@ def test_unmeasured_releases_neither_count_nor_break_the_run():
     assert c["value"] is None and c["note"] == "2 of 3 judged releases"
 
 
+def _followed(seq, value, status="measured"):
+    """The rl_policy_flips record of a release whose measurement was still running when it went out."""
+    return {"event": "rl_policy_flips", "seq": seq, "path": f"r{seq}-v{seq}", "fp4_measure": status,
+            "fp4_value_changed_frac": value, "fp4_code_changed_frac": None if value is None else 10 * value}
+
+
+def test_a_pending_release_is_judged_by_its_follow_up():
+    from yeto.rl.engine import release_flips
+
+    assert (breaker.FLIPS_EVENT, breaker.RELEASE_EVENT) == (release_flips.FLIPS_EVENT, "rl_policy_released")
+    pending = lambda seq: _released(seq, None, fp4_measure="pending")  # noqa: E731
+    # the full release v1 measured with its upload, the deltas v2-v4 after it: three in a row at 0
+    trainer = [_lr_round(0, 1e-6), _released(1, 0.004), pending(2), _followed(2, 0.0), pending(3), _followed(3, 0.0),
+               pending(4), _followed(4, 0.0)]
+    c = _checks(breaker.evaluate(trainer, []))
+    assert c["flips_floor"]["level"] == "warn" and "v2-v4: 3 releases in a row" in c["flips_floor"]["note"]
+    assert c["flips"]["value"] == 0.0 and c["flips"]["note"] == "v4 fp4_value_changed_frac"
+    # without the follow-ups only v1 is judged: pending is missing
+    alone = [d for d in trainer if d["event"] != "rl_policy_flips"]
+    c = _checks(breaker.evaluate(alone, []))
+    assert c["flips"]["value"] == 0.004 and c["flips"]["note"] == "v1 fp4_value_changed_frac"
+    assert c["flips_floor"]["level"] == "ok" and c["flips_floor"]["note"] == "1 of 3 judged releases"
+    # a pending release whose follow-up has not come yet neither counts nor breaks the run
+    c = _checks(breaker.evaluate([*trainer, pending(5)], []))
+    assert c["flips_floor"]["level"] == "warn" and c["flips"]["note"] == "v4 fp4_value_changed_frac"
+    # the follow-up wins whatever the order, and its value trips the upper limit as any other
+    out = breaker.evaluate([_followed(6, 0.02), *trainer, pending(6)], [])
+    assert out["tripped"] == ["flips"] and _checks(out)["flips"]["note"] == "v6 fp4_value_changed_frac"
+    # a follow-up that came late (past the settlement's wait) is missing too, and breaks nothing
+    c = _checks(breaker.evaluate([*trainer, pending(5), _followed(5, None, "late"), pending(6),
+                                  _followed(6, 0.0)], []))
+    assert c["flips_floor"]["level"] == "warn" and "v2-v6: 4 releases in a row" in c["flips_floor"]["note"]
+    # a follow-up's value above the floor resets the count
+    c = _checks(breaker.evaluate([*trainer, pending(5), _followed(5, 9.4e-4)], []))["flips_floor"]
+    assert c["level"] == "ok" and c["value"] == 9.4e-4
+
+
 def test_the_lr_comes_from_the_last_trained_round():
     assert breaker.trained_lr([_lr_round(0, 3e-4), _lr_round(1, 1e-6)]) == 1e-6
     logged = {"event": "rl_round_trained", "rollout_id": 2, "train_metrics": {"train/lr-pg_0": 2.5e-5}}

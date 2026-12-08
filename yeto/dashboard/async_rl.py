@@ -50,7 +50,7 @@ TURN_RECENT_KEYS = ("ts", "seq", "from_version", "to_version", "loaded", "pause_
 WRITES_BUCKET_S = 60.0  # the per-sampler group-write series the time charts read: one point per minute
 TRAINER_EVENTS = frozenset({"rl_round_trained", "rl_driver_start", "rl_group_policies",
                             "rl_buffer_stale_skipped", "rl_policy_released", "rl_policy_release_skipped",
-                            "rl_buffer_unidentified_policy_skipped"})
+                            "rl_buffer_unidentified_policy_skipped", "rl_policy_flips"})
 # sampler-reported reward/length summary keys (rl_sampler_engine_round)
 # the sample-buffer reader's short-group handling per round (rl_buffer_stale_skipped)
 FILL_KEYS = ("incomplete_groups", "dropped_small_groups", "carried_over_groups", "padded_samples")
@@ -270,6 +270,9 @@ class AsyncState:
         self.sampler: dict[str, dict] = {}
         self.trainer: dict[str, dict] = {}
         self.releases: list[dict] = []
+        # (trainer, seq) -> the flips of a release that came after it (rl_policy_flips: its
+        # measurement was still running when it went out); they win over the release's own
+        self.followed_flips: dict[tuple, dict | None] = {}
         self.loads: list[dict] = []
         self.drains: list[dict] = []  # rl_agentic_drain: the weight switch's wait for in-flight trials
         # rl_agentic_turn_switch, keyed by (sampler, seq, closed_at, opened_at) so a record read twice
@@ -668,6 +671,10 @@ class AsyncState:
                                   "bytes": r.get("release_bytes"), "upload_s": _f(timings.get("upload_s")),
                                   "origin": origin.get("kind"), "buffer_selected": r.get("buffer_selected"),
                                   "flips": flip_row(r)})
+            return
+        if ev == "rl_policy_flips":
+            if _int(r.get("seq")) is not None:
+                self.followed_flips[(iid, _int(r.get("seq")))] = flip_row(r)
             return
         if ev in ("rl_round_phases", "rl_round_wall"):
             w = _f(r.get("wall_seconds")) if ev == "rl_round_phases" else _f(r.get("round_seconds"))
@@ -1124,8 +1131,11 @@ class AsyncState:
                 continue
             row = by_v.setdefault(key(v, rel["trainer"]), new(v, rel["trainer"]))
             row.update({k: rel[k] for k in ("trainer", "released_at", "upload_s", "bytes", "origin", "local_version")})
-            if rel.get("flips") is not None:
-                row["flips"] = rel["flips"]
+            flips = self.followed_flips.get((rel["trainer"], _int(rel.get("seq"))))
+            if flips is None:
+                flips = rel.get("flips")
+            if flips is not None:
+                row["flips"] = flips
         turns_of: dict[str, list[dict]] = {}
         for t in self.turns.values():
             turns_of.setdefault(t["sampler"], []).append(t)
@@ -1161,7 +1171,8 @@ class AsyncState:
 
 
 # MXFP4 flips of a release (yeto.rl.engine.release_flips.FLIP_FIELDS; the dashboard does not import
-# the engine): (row key, event field). None = not measured (the first release, no baseline)
+# the engine): (row key, event field), from rl_policy_released or its rl_policy_flips. None = not
+# measured (the first release, no baseline, still pending)
 FLIP_KEYS = tuple((f"{key}{tail}", f"{field}{tail}")
                   for key, field in (("value", "fp4_value_changed_frac"), ("code", "fp4_code_changed_frac"),
                                      ("up", "e8m0_scale_up_frac"), ("down", "e8m0_scale_down_frac"))
@@ -1178,7 +1189,7 @@ def flip_row(r: dict) -> dict | None:
     out["compared"] = _int(counts.get("fp4_tensors_compared"))
     out["tensors"] = _int(counts.get("fp4_tensors"))
     out["baseline_seq"] = _int(counts.get("baseline_seq"))
-    # why the fractions are missing: no_baseline, late, error or off (release_flips.MEASURE_FIELD)
+    # why the fractions are missing: no_baseline, pending, late, error or off (release_flips.MEASURE_FIELD)
     out["status"] = r.get("fp4_measure") if isinstance(r.get("fp4_measure"), str) else None
     return out
 

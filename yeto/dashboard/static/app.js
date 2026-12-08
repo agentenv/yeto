@@ -823,15 +823,17 @@ function aRelChart(ctx,tags){
 /* MXFP4 flips of the picked island's releases against the previous release (rl_policy_released fp4_value_changed_frac,
    ...; hidden for a release without MXFP4 weights): one point per version. The FP4 values line is the policy change
    (+0 and -0 equal) with its per-tensor p50-p99 band; FP4 codes (a zero's sign flip not counted) and E8M0 scales grown /
-   shrunk beside it. Log axis with a 0 row under it. A version without a measurement (the first release, a node that
-   lost its baseline) breaks the lines and gets a dashed column */
+   shrunk beside it. Log axis with a 0 row under it. A release measured after it went out reads its rl_policy_flips
+   (the fold merges them by seq). A version without a measurement (the first release, a node that lost its baseline,
+   one still pending) breaks the lines and gets a dashed column */
 function flipPct(v){if(!fin(v))return "n/a";if(v===0)return "0";var p=v*100;return (p>=1?p.toFixed(p>=10?0:1):p.toPrecision(2))+"%"}
 function aFlipChart(ctx){
   var box=$("aFlip"),leg=$("legFlip"),rows=(ctx.rel||[]).filter(function(r){return r.flips&&fin(r.policy_version)}).slice()
     .sort(function(a,b){return a.policy_version-b.policy_version});
   if(rows.every(function(r){return r.flips.status==="off"}))rows=[]; // --rl-release-no-flip-baseline: nothing to draw
   $("aFlipBox").hidden=!rows.length;box.innerHTML="";leg.innerHTML="";if(!rows.length)return;
-  var WHY={late:"the measurement was still running when the upload ended (late)",error:"the measurement failed",off:"the measurement is off",
+  var WHY={late:"the measurement did not end within its wait after the release (late)",error:"the measurement failed",off:"the measurement is off",
+    pending:"the measurement was still running when the release went out and its result has not come in (pending)",
     no_baseline:"no previous release on the nodes: the first release, or a node lost its baseline"};
   var F=function(r,k){var v=r.flips[k];return fin(v)?v:null},pos=[];
   // [key, color, dash, width]: the values line drawn last, on top

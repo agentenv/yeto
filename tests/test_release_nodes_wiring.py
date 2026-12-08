@@ -98,10 +98,11 @@ class _TwoNodes:
                                      measure=measure)
                 for share in shares]
 
-    def ray_settle(self, shares, staged, stamp, keep):
-        from yeto.rl.engine.release_baseline import settle
+    def ray_settle(self, shares, staged, stamp, keep, wait_s=0.0):
+        from yeto.rl.engine.release_baseline import settle_measured
 
-        return [settle(self.node_dir(share.node, staged), None if stamp is None else stamp.to_json(), keep=keep)
+        return [settle_measured(self.node_dir(share.node, staged), None if stamp is None else stamp.to_json(),
+                                keep=keep, wait_s=wait_s)
                 for share in shares]
 
 
