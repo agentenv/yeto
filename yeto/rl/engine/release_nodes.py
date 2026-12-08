@@ -408,6 +408,12 @@ def upload_node_share(staged: str | os.PathLike[str], files: Mapping[str, int], 
         if running is not None:
             outcome = running.poll(release_flips.UPLOAD_WAIT_S)  # never waits for it
             if outcome is None:
+                # The measurement thread outlives this task in the worker process. Ray (2.56 and
+                # 2.58, num_workers_soft_limit -1) ends idle workers only while a node has more
+                # workers idle past 1 s than free CPU slots, the oldest idle first. A trainer node
+                # keeps most of its slots free (one per GPU, three controllers), so the worker
+                # stays. On a node with every slot taken the worker ends about 1 s after the task
+                # returns. The settlement then reports error at once (join_held: process gone).
                 try:
                     running.hold()  # the settlement waits for it before the copy is renamed
                     flips = {"status": release_flips.PENDING, "report": None}
