@@ -642,12 +642,19 @@ release becomes a node's baseline only after its record and `LATEST.json` are
 written; when the release fails, every node drops its new copy and the next
 delta goes against the last published release. At a start the head node keeps
 its copy only when it holds the store's `LATEST`, and every other node drops a
-copy of any other release before it writes. On each node this is one share of a
-release (about 35 GB for 128 experts on 6 nodes) plus, during an upload, the
-deltas of its files. The deltas it keeps take at most half of its share; while it
-encodes, use runs briefly higher, because a delta that turns out above half its
-file is written out in full (up to about 1.06 times that file) before it is
-dropped. The scratch floor counts the copy (`scratch.node_copy_gib` in the
+copy of any other release before it writes. A relaunched trainer continues the
+delta chain from `LATEST` over the copies the nodes kept: its first release is a
+delta (each node checks its copy's stamp and each file's sha256 against
+`LATEST`, and a file without a good copy goes in full), and the every-N-th full
+release keeps counting across the relaunch. `rl_policy_release_delta_base` says
+what the trainer continued from (`adopted`, `base_seq`, `since_full`), or why it
+starts with a full release (`reason`: no release yet, a record without each
+file's sha256, or, with one writer, no copy of `LATEST` on its node). On each
+node this is one share of a release (about 35 GB for 128 experts on 6 nodes)
+plus, during an upload, the deltas of its files. The deltas it keeps take at
+most half of its share; while it encodes, use runs briefly higher, because a
+delta that turns out above half its file is written out in full (up to about
+1.06 times that file) before it is dropped. The scratch floor counts the copy (`scratch.node_copy_gib` in the
 dry-run plan).
 
 **Switches.** `--rl-release-no-node-delta` keeps a delta chain on one writer:

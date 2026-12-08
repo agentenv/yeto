@@ -459,12 +459,16 @@ def encode_one(name: str, target: Path, base: Path | None, out: Path, *, fmt: in
 
 def encode_directory(base: Path, target: Path, out: Path, *, skip: Callable[[str], bool] = lambda n: False,
                      workers: int = DEFAULT_WORKERS, fmt: int | None = None,
-                     max_ratio: float | None = None) -> DirectoryDelta:
+                     max_ratio: float | None = None,
+                     base_sha256: Mapping[str, str] | None = None) -> DirectoryDelta:
     """Write the delta of every file of ``target`` against ``base`` into ``out``
     (created; module doc, :func:`encode_one`). ``skip(name)``: files left out of
     the release (its record). ``fmt``: the delta file format (default
     :func:`delta_format`). ``max_ratio``: a file whose delta is larger than this
-    share of it is copied whole. Files run in parallel threads (numpy, hashlib
+    share of it is copied whole. ``base_sha256``: {name: the digest the base copy
+    of that file must have} (a base this process did not write itself); a file
+    whose copy has another digest, or that it names no digest for, is copied
+    whole. None: not checked. Files run in parallel threads (numpy, hashlib
     and zstd release the GIL)."""
     base, target, out = Path(base), Path(target), Path(out)
     fmt = delta_format() if fmt is None else int(fmt)
@@ -473,7 +477,13 @@ def encode_directory(base: Path, target: Path, out: Path, *, skip: Callable[[str
 
     def one(item: tuple[str, Path]) -> tuple[str, FileEntry, int]:
         name, path = item
-        entry, stored, _why = encode_one(name, path, bases.get(name), out, fmt=fmt, max_ratio=max_ratio)
+        copy, expected = bases.get(name), None
+        if base_sha256 is not None:
+            expected = base_sha256.get(name)
+            if expected is None:  # the base release holds no such file
+                copy = None
+        entry, stored, _why = encode_one(name, path, copy, out, fmt=fmt, max_ratio=max_ratio,
+                                         base_sha256=expected)
         return name, entry, stored.stat().st_size
 
     with ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:

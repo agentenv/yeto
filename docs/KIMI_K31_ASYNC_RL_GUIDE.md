@@ -862,7 +862,9 @@ previous release (a restarted or replaced node) or when its delta is above half
 the file. Each node keeps one share of a release as that copy (`current/` in the
 release staging, about 35 GB per node for 128 experts on 6 nodes); a release
 becomes the copy only once it is published, so a failed upload leaves every node
-on the last published release. `rl_policy_released` reports `delta_ratio`,
+on the last published release. A relaunched trainer continues from those copies:
+its first release is a delta too, and the every-N-th full release keeps counting
+(`rl_policy_release_delta_base`). `rl_policy_released` reports `delta_ratio`,
 `delta_files` (files sent as deltas and in full) and `node_uploads` (per node:
 why files went in full, encoding and upload seconds). `--rl-release-no-node-delta`
 keeps the deltas on one writer (node 0 encodes and uploads the whole release);

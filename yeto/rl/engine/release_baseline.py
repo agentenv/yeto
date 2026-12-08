@@ -24,7 +24,9 @@ copies when its next export starts (``release_nodes``).
 
 The copy serves the MXFP4 flips of the next release (:mod:`.release_flips`) and, with
 a delta chain, its base (a single writer's delta base is this ``current``; by node, each
-node encodes its files against its own, ``release_nodes``). The head keeps it with a
+node encodes its files against its own, ``release_nodes``), also the first release of a
+relaunched trainer: its chain continues from ``LATEST`` over the copies kept at its start
+(``policy_release.DeltaChain.adopt``). The head keeps it with a
 delta chain, or when the release's census counts MXFP4 tensors and ``measure`` is on
 (``--rl-release-no-flip-baseline`` turns that off: no flips, and without a delta chain
 no disk); otherwise every node discards its pending copy, as before. The measurement
