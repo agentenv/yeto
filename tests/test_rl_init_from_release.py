@@ -124,9 +124,16 @@ def test_resume_single_trainer_checks_and_reports_the_loaded_release(tmp_path, s
     record = prepare(store, "latest", _base(tmp_path), tmp_path / "init", expected_selection_sha256=SEL)
     events = []
     driver = SimpleNamespace(_max_policy_age=lambda: 2, emit=lambda name, **kw: events.append((name, kw)))
-    assert _resume_single_trainer(driver, store, init_release=record) == {"resumed_base": 3}
+    synced = _resume_single_trainer(driver, store, init_release=record)
+    assert synced["resumed_base"] == 3 and set(synced) == {"resumed_base", "loaded_release"}
+    assert not [e for e in events if e[0] == "rl_trainer_init_from_release"]  # at the first publication
+    # the first publication (vK, the weights the trainer loaded) reports both hashes; this
+    # release declares no hash scheme (written before the check): reported, not compared
+    synced["loaded_release"](SimpleNamespace(policy_version=3, policy_tensor_hash=lambda: "loaded"))
     assert ("rl_trainer_init_from_release",
-            {"release": "r3-v3", "version": 3, "policy_hash": "hash-3-v3"}) in events
+            {"release": "r3-v3", "seq": 3, "version": 3, "policy_hash": "hash-3-v3",
+             "loaded_policy_hash": "loaded", "hash_compared": False, "hash_match": None,
+             "not_compared_reason": "release_declares_no_hash_scheme", "release_export": None}) in events
     _release(store, 4, "v4")  # another trainer released meanwhile: v4 is not what was loaded
     with pytest.raises(InitFromReleaseError):
         _resume_single_trainer(driver, store, init_release=record)

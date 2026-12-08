@@ -56,7 +56,9 @@
   is behind vK (``LocalOnlySync.start``, ``rl_round_cut_behind_releases``). Its
   first publication is vK and releases nothing (``resumed_base_version``); the
   first trained round releases vK+1. A version number never names two sets of
-  weights and ``LATEST`` never goes back to an older version.
+  weights and ``LATEST`` never goes back to an older version. A trainer that loaded
+  vK (``--rl-init-from-release``) checks the weights of that first publication
+  against vK's policy hash before it trains (:class:`LoadedReleaseCheck`).
 
 Engine weight load (the order of the publisher, ``publish.MilesPublisher``):
 under the controller's update lock, every engine loads the release, then the
@@ -799,6 +801,7 @@ class ReleasingPublisher:
                  base_fingerprint: str | None = None,
                  uploader: Callable[[Path], Callable[..., Any] | None] | None = None,
                  baselines: ReleaseBaselines | None = None,
+                 loaded_release: Callable[[Any], None] | None = None,
                  ) -> None:
         """``read_positions()``: ``(read position, per shard)`` in one read, callable
         from any thread without the rollout executor (module doc, staged full releases;
@@ -832,7 +835,10 @@ class ReleasingPublisher:
         (``PolicyReleaseStore.release_staged(uploader=...)``), None: one put.
         ``baselines``: the node baselines of staged releases (default: on the staging
         directory, kept with a delta chain or for an MXFP4 release); each staged release
-        is settled through it once its upload ended and carries its flips."""
+        is settled through it once its upload ended and carries its flips.
+        ``loaded_release(state)``: called with the first published state, before it reaches
+        the engines or the store (a trainer that loaded a release checks its weights
+        against it, :class:`LoadedReleaseCheck`); it raises to stop the trainer."""
         if (staging is None) != (releaser is None):
             raise ValueError("staging and releaser go together")
         if int(release_every) < 1:
@@ -873,6 +879,7 @@ class ReleasingPublisher:
         if baselines is None and self.staging is not None:
             baselines = ReleaseBaselines(self.staging, delta=delta is not None)
         self.baselines = baselines
+        self.loaded_release = loaded_release
 
     def _engine_checksum(self) -> str | None:
         checksums = getattr(self.inner, "last_engine_checksums", None)
@@ -881,6 +888,9 @@ class ReleasingPublisher:
         return weight_view_digest(list(checksums.values()), lora=self.weights == LORA)
 
     def publish(self, state: Any, **kwargs: Any) -> Any:
+        if self.loaded_release is not None:  # the first publication: the weights the trainer loaded
+            check, self.loaded_release = self.loaded_release, None
+            check(state)
         if self.releaser is not None and not self.releaser.busy:
             # A staged upload that already failed stops the trainer here, at every
             # publish: a cadence skip (release_every) never waits for the releaser,
@@ -1222,7 +1232,8 @@ def wire_policy_releases(driver: Any, *, miles_args: Any, actor_model: Any, runn
             driver.data_cursor_optional = "sample_buffer"
         synced = _resume_single_trainer(driver, release_store(config, environ),
                                         init_release=getattr(miles_args, "yeto_rl_init_release", None),
-                                        round_cuts_off=getattr(miles_args, "yeto_rl_round_cuts", None) == "off")
+                                        round_cuts_off=getattr(miles_args, "yeto_rl_round_cuts", None) == "off",
+                                        trainer_digest=trainer_policy_digest(miles_args))
 
     lora = lora_mode(miles_args)
     # module doc: a trainer island stages its full releases unless --rl-release-inline
@@ -1460,24 +1471,72 @@ class RoundCutsOffRestartError(SampleBufferRolloutError):
     """``--rl-round-cuts off`` over a store that holds releases, without the release loaded."""
 
 
+def trainer_policy_digest(miles_args: Any) -> dict[str, Any] | None:
+    """How this trainer hashes its policy (``PolicyRelease.manifest`` block
+    ``policy_digest``, set by the island entry on a no-sync full-parameter island that
+    hashes with the scheme-2 identity); None otherwise."""
+    from yeto.rl.engine.full_parameter_identity import POLICY_DIGEST_KEY
+
+    return (getattr(miles_args, "yeto_rl_release_manifest", None) or {}).get(POLICY_DIGEST_KEY)
+
+
+class LoadedReleaseCheck:
+    """``ReleasingPublisher(loaded_release=...)`` of a trainer that loaded a release
+    (``--rl-init-from-release``): its first publication is the weights it loaded, before
+    any round; their policy hash is checked against the release's
+    (``init_from_release.check_loaded_release``) and reported in
+    ``rl_trainer_init_from_release``. A lossless release whose hash differs stops the
+    trainer (the error names both hashes and the release)."""
+
+    def __init__(self, record: Mapping[str, Any], emit: Callable[..., None], *,
+                 trainer_digest: Mapping[str, Any] | None,
+                 cut_restored: Callable[[], bool] = lambda: False) -> None:
+        self.record = dict(record)
+        self.emit = emit
+        self.trainer_digest = None if trainer_digest is None else dict(trainer_digest)
+        self.cut_restored = cut_restored
+
+    def __call__(self, state: Any) -> None:
+        from yeto.rl.engine.init_from_release import check_loaded_release
+
+        fields, error = check_loaded_release(
+            self.record, state.policy_tensor_hash(), version=int(state.policy_version),
+            trainer_digest=self.trainer_digest, verified=getattr(state, "verified", True) is not False,
+            cut_restored=bool(self.cut_restored()))
+        self.emit("rl_trainer_init_from_release", **fields)
+        if error is not None:
+            raise error
+
+
+def _round_cut_restored(driver: Any) -> bool:
+    """The driver's sync restored a round cut (``RoundCutCheckpoint.resumed``): the
+    trainer holds that cut's weights, not the release it loaded first."""
+    cuts = getattr(getattr(driver, "sync", None), "round_cuts", None)
+    return getattr(cuts, "resumed", None) is not None
+
+
 def _resume_single_trainer(driver: Any, releases: PolicyReleaseStore,
                            init_release: dict[str, Any] | None = None, *,
-                           round_cuts_off: bool = False) -> dict[str, Any]:
+                           round_cuts_off: bool = False,
+                           trainer_digest: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """A single trainer relaunched over a store that holds releases (module doc,
     relaunch): its account continues at the highest release vK, and the versions
     below it are restored with the hashes the store recorded. Returns the
     ``ReleasingPublisher`` keywords ({} for a store without releases).
     ``init_release``: the record of the release the trainer loaded
-    (``--rl-init-from-release``); vK must be that release."""
+    (``--rl-init-from-release``); vK must be that release, and the first publication
+    checks the loaded weights against it (:class:`LoadedReleaseCheck`; ``trainer_digest``:
+    :func:`trainer_policy_digest`)."""
     limit = getattr(driver, "_max_policy_age", None)
     resumed = resumed_releases(releases, int(limit()) if callable(limit) else 0)
+    loaded: dict[str, Any] = {}
     if init_release is not None:
         from yeto.rl.engine.init_from_release import check_resumed
 
         check_resumed(init_release, None if resumed is None else resumed.base_version,
                       () if resumed is None else resumed.history())
-        driver.emit("rl_trainer_init_from_release", release=init_release["path"],
-                    version=int(init_release["version"]), policy_hash=init_release["policy_hash"])
+        loaded["loaded_release"] = LoadedReleaseCheck(init_release, driver.emit, trainer_digest=trainer_digest,
+                                                      cut_restored=lambda: _round_cut_restored(driver))
     if resumed is None:
         return {}
     if round_cuts_off and init_release is None:
@@ -1521,7 +1580,7 @@ def _resume_single_trainer(driver: Any, releases: PolicyReleaseStore,
                 start_version=resumed.start_version, account_resumed=callable(resume_at),
                 known_versions=list(resumed.known_versions()),
                 buffer_trained=resumed.buffer_trained)
-    return {"resumed_base": resumed.base_version}
+    return {"resumed_base": resumed.base_version, **loaded}
 
 
 def _start_buffer_at(driver: Any, start_buffer: Any, position: int) -> None:
