@@ -341,6 +341,29 @@ def test_a_load_with_a_fallback_stands_when_an_engine_attached_it_meanwhile():
     assert pool.target() == ("/remote/releases/v6", 6) and engines["e2"].starts[-1] == ("/remote/releases/v6", 6)
 
 
+def test_a_call_whose_affinity_was_forgotten_before_it_was_sent_gives_up_at_once_with_no_engine_up():
+    clock = _Clock()
+    pool, engines = _pool(1, clock=clock, wait_limit_s=900.0, poll_s=1.0)
+    pool.mark_down("e1", "replaced")
+    pool.forget("traj-a/rec0")
+    with pytest.raises(CallForgotten):
+        pool.generate_tokens_routed(PROMPT, SAMPLING, affinity="traj-a/rec0")
+    assert clock.now == 0.0
+    # a sidecar call (no affinity) still waits for an engine as before
+    with pytest.raises(NoHealthyEngine):
+        pool.generate_tokens_routed(PROMPT, SAMPLING)
+    assert clock.now >= 900.0
+
+
+def test_a_fallback_load_with_no_engine_up_does_not_move_the_generation():
+    pool, engines = _pool(1, wait_limit_s=900.0)
+    pool.mark_down("e1", "x")
+    before = pool._generation
+    with pytest.raises(NoEngineToLoad) as error:
+        pool.load("/remote/releases/v6", 6, fallback=(None, 5))
+    assert pool._generation == before and pool.target() == (None, 5) and error.value.targets == ()
+
+
 def test_a_call_waiting_for_an_engine_gives_up_when_its_affinity_is_forgotten():
     clock = _Clock()
     pool, engines = _pool(1, clock=clock, wait_limit_s=900.0, poll_s=1.0)
