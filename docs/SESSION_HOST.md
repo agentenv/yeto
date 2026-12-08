@@ -110,9 +110,12 @@ an engine failure is rare and the restart is cheap.
 - **Docker.** The docker daemon and the docker CLI with the compose plugin.
   The host process's user must be able to use the daemon's socket
   (`session_host.docker_host`, default `unix:///var/run/docker.sock`). Harbor's
-  `remote-docker` environment reads the daemon from `DOCKER_HOST`: set
-  `DOCKER_HOST` to the same socket in the host's `--env-file`. A
-  `docker_host` in `HARBOR_ENV_KWARGS`, if you set one, must be the same value.
+  `remote-docker` environment reads the daemon from `DOCKER_HOST`; the host sets
+  it for you: with `DOCKER_HOST` unset it starts with `DOCKER_HOST` set to
+  `session_host.docker_host` (and logs that), with `DOCKER_HOST` already that
+  socket it changes nothing, and with `DOCKER_HOST` naming another daemon it
+  refuses to start (exit 2: a session host drives its own machine's daemon).
+  A `docker_host` in `HARBOR_ENV_KWARGS`, if you set one, must be the same value.
 - **Local files.** The model's tokenizer directory (`session_host.tokenizer`;
   only the tokenizer files, no weights), the task directories
   (`HARBOR_TASKS_DIR`) and the records proxy's path secret file
@@ -332,7 +335,8 @@ three):
 How ports are given out. An engine takes a **port slot** `k`: the `k`-th port
 (after the spec's `shard_offset`) of `vllm_ports` and of `agent_ports`. A
 member takes the lowest slot no live member holds, keeps it across restarts
-(the slot map is saved in the pool's state) and frees it when it is gone.
+(the slot map is saved in the pool's state file under `ops_state`,
+`engine_slots`) and frees it when it is gone.
 Shard numbers only grow with each order, but slots are reused, so the ports
 never cap how many replacements the pool orders. `pool-scale` refuses a target
 that leaves no free slot.
@@ -362,10 +366,29 @@ or vanished record removes it. A record is refused unless both endpoints are
 holds that slot. An agent whose registration cannot be written at start exits
 1 (the pool restarts it) instead of serving an engine the host never hears of.
 
+Identity checks. Before it admits an engine, and again before its health probe
+puts back an engine that went down, the host asks the agent behind the
+record's port who it is (`GET /agent/state` with the secret): it must still be
+the engine id and incarnation of the record it was admitted by. A port slot
+reused under a stale record, or an agent that restarted as another
+incarnation, is refused (`rl_session_host_engine_record_refused` with a reason
+that starts `identity:`); an answer that cannot be read keeps the engine down
+until the next probe. Such an engine comes back only through its new
+registration.
+
 The engine pool ends with the run: when the session host leaves `FINISHED`
 (its member record), and, when the spec sets `until_trainers_end`, also when
 that many trainers wrote their end record. The pool then drains every node
-(as on `pool-stop`).
+(as on `pool-stop`). Only records written after the pool's first start count
+(`ops_state`, `run_started_at` in the pool's state file, kept across restarts
+of the pool process, so an earlier run under the same prefix ends nothing). A
+`FINISHED` record with a `not_run` leave, or one whose incarnation was stopped
+by a handoff request asked while it ran, ends nothing either; a stale stop
+request the host took over at its join does not count against it (the host's
+leave detail names it, `stale_handoff`). If the pool cannot read the sampler
+spec when it starts (the file moved or broke after the dry run), the run end is
+off (`engine_run_end_off` in the pool's event file): the pool still drains and
+releases its nodes on `pool-stop`, but it no longer stops by itself.
 
 Engine pools run on the National Compute SSH + docker route only, and
 `yeto run up` does not run them yet: use the pool CLI ([section 4](#4-start-order-and-commands)).
@@ -413,8 +436,9 @@ engine without `in_place_reload`.
 ## 4. Start order and commands
 
 The order does not matter: a host that starts before any engine waits for the
-first one (`rl_sampler_waiting` with `reason` `engines` every 60 s, no limit),
-and engines that come up later are added. A practical order:
+first one (`rl_sampler_waiting` with `reason` `engines` every 60 s, no limit;
+see [section 5.2](#52-every-engine-fails) for a stop during that wait), and
+engines that come up later are added. A practical order:
 
 **Static engines**
 
@@ -453,9 +477,9 @@ and engines that come up later are added. A practical order:
    to run in the foreground). Other options: `--run-dir`, `--yeto-dir`,
    `--python`, `--log`, `--pip-install`; arguments after `--` go to the
    sampler. Both env files are `KEY=VALUE` lines, mode 0600 or 0400; the host
-   env file holds `DOCKER_HOST`, the `HARBOR_*` settings,
-   `YETO_RECORDS_PROXY_SECRET_FILE`, and the agent secret variable when
-   `agent_secret` is `{"env"}`. Exit codes: 0 started, 2 spec refused,
+   env file holds the `HARBOR_*` settings, `YETO_RECORDS_PROXY_SECRET_FILE`,
+   and the agent secret variable when `agent_secret` is `{"env"}`
+   (`DOCKER_HOST` is not needed: the host sets it, [section 2.1](#21-the-session-host-machine)). Exit codes: 0 started, 2 spec refused,
    64 unknown arguments, 66 a file is missing, 69 a module is missing,
    77 an env file with group or other permission bits.
 
@@ -517,9 +541,12 @@ exit 0 and stop their vLLM).
   stays on its new engine. A session's first call is never a migration.
 - **Coming back.** An engine taken out by a failure comes back by itself once
   it answers its health probe again, attached to the release the pool serves
-  (a load that comes meanwhile is applied before it is put back). An engine
-  taken out by its node's lifecycle (an engine pool's registration) comes back
-  only as a new admission.
+  (a load that comes meanwhile is applied before it is put back). Behind an
+  engine pool the host first checks that the agent on that port is still the
+  engine id and incarnation it admitted; if not, the engine stays down and
+  comes back only through its new registration ([section 3.2](#32-engines-from-an-engine-pool)).
+  An engine taken out by its node's lifecycle (a registration that stopped
+  beating or left) comes back only as a new admission.
 - **With the `turn` switch.** A call that was aborted by a switch, or that was
   waiting for an engine when the switch aborted, is sent again by the switch
   after the gate opens; the pool does not resend it and takes no engine out for
@@ -544,6 +571,36 @@ exit 0 and stop their vLLM).
   whole time, however long the outage lasts.
 - A release load with no engine up is not counted as a failed load; the
   engines that come back are attached to the release the pool serves.
+- **A stop while the host waits for its first engine** (`engines.pool`: no
+  engine registered yet) ends the host as an island stopped before its first
+  round: a spot reclaim leaves `PREEMPTED` and the process exits 75 (the
+  reclaim exit code), a fence leaves `FENCED`, a stop with a reason of its own
+  leaves with that reason, and the end of the trainers or a plain stop leaves
+  `FINISHED` (with `rl_sampler_trainers_ended` when the trainers ended, and
+  `rl_learner_finalized`). The leave detail says `rounds` 0 and `engines`
+  `none registered`; the dispensed rows it held go back
+  (`rl_dispense_close`).
+
+**Choosing `wait_limit_s`.** The default of 900 s suits small models, whose
+engine restarts in a minute or two. With a single engine, the limit must cover
+the engine's recovery, or every call in flight ends as an infrastructure
+failure while the engine comes back. Kimi K3.1 on MI355X (measured on MI355X;
+the fault-injection figures will be added after the hardware run): the engine
+agent heals its engine on the same node in about 7 min (`engine.options.k31_preset`
+`amd-article`; about 21 min with `rl-precision`), and a replacement node takes
+27-28 min from the order to a serving engine. So:
+
+- set `wait_limit_s` to at least 1.5 x the self-healing time (about 630 s with
+  `amd-article`, about 1890 s with `rl-precision`);
+- if recovery relies on a node replacement (the agent went fatal, the node was
+  reclaimed), set it higher still, at least 1.5 x the replacement time;
+- several engines need less: calls move to the engines that are up, and only
+  a call that finds no engine at all waits;
+- keep the wait below the agent's own idle timeout: a call that waits for an
+  engine and then generates its turn must return within pi's HTTP idle timeout
+  (`http_idle_timeout_s`, default 1800 s, 3600 s with `agentic.compaction`),
+  or pi gives up on it and sends it again, which forks the trajectory's token
+  chain. A `wait_limit_s` above that timeout needs a longer agent timeout.
 
 ### 5.3 A bad release
 
@@ -683,7 +740,32 @@ sampler tapes); the agent events are on each agent's tape.
 `rl_session_host_engine_down`, `rl_session_host_engine_record_refused`,
 `rl_session_host_engine_records_unread`, `rl_session_host_engine_record_expired`,
 `rl_session_host_engine_port_exposed` (an engine port listening off
-`127.0.0.1`) and `rl_session_host_listeners_unread`.
+`127.0.0.1`) and `rl_session_host_listeners_unread`. A failed identity check
+([section 3.2](#32-engines-from-an-engine-pool)) is a
+`rl_session_host_engine_record_refused` whose `reason` starts `identity:`.
+
+**Host: member record**
+
+The host's member record (`sample-buffer/members/<sampler_id>/`) is what an
+engine pool's run end reads. Its leave detail carries `stale_handoff` (the
+identity of the stale stop request it took over at its join) when there was
+one; the run end ignores that request. A host stopped while it waited for its
+first engine leaves with `rounds` 0 and `engines` `none registered`
+([section 5.2](#52-every-engine-fails)); a reclaim then exits 75.
+
+**Engine pool (the pool's event file)**
+
+| Event | Meaning |
+|---|---|
+| `run_end_unread` | the pool could not ask whether the run ended; it goes on |
+| `engine_run_end_unread` | the run store could not be read for the run end (the first failure and every 10th after it are written) |
+| `engine_run_end_record_unread` | one member or trainer end record could not be read; it is skipped |
+| `engine_run_end_off` | the sampler spec could not be read at start (`spec`, `error`): the pool does not stop by itself; stop it with `pool-stop` |
+| `engine_slot_state_repaired` | the saved port slots (`ops_state`) had a problem that was repaired (`problem`) |
+
+The pool's state file keeps `ops_state` with `engine_slots` (the port slot of
+each member) and `run_started_at` (the pool's first start, which bounds the
+run end records it counts).
 
 **Engine agents**
 
