@@ -37,6 +37,10 @@ Each finished call says which engine served it (:class:`Route`: engine id, its
 (:meth:`EnginePool.stats`): affinity hits, migrations, resends, waits and wait
 seconds, engines taken out. Events are the caller's.
 
+For the ``turn`` weight switch the pool says whether every engine reloads in place
+(``reloads_in_place``) and fans ``abort_generations()`` out to its engines (None
+when none can abort).
+
 Every engine must have the same identity, ``max_model_len`` and capabilities
 (R3, top-K, fp32 head): the samples of one pool are one source. Thread safe: the
 records proxy calls ``generate_tokens`` from many threads at once. Each attempt
@@ -126,6 +130,19 @@ class _Attempt:
     done: bool = False
     value: Any = None
     error: BaseException | None = None
+
+
+def reloads_in_place(engine: Any) -> bool:
+    """Whether ``engine`` loads a release into the running server: attribute
+    ``reloads_in_place``, else ``config.in_place_reload`` of a server engine, else
+    ``in_place`` of the fake engine."""
+    declared = getattr(engine, "reloads_in_place", None)
+    if isinstance(declared, bool):
+        return declared
+    config = getattr(engine, "config", None)
+    if isinstance(getattr(config, "in_place_reload", None), bool):
+        return bool(config.in_place_reload)
+    return getattr(engine, "in_place", False) is True
 
 
 def _capabilities(engine: Any) -> dict[str, Any]:
@@ -369,6 +386,66 @@ class EnginePool:
     @property
     def updates_during_generation(self) -> bool:
         return bool(self._caps and self._caps["updates_during_generation"])
+
+    @property
+    def reloads_in_place(self) -> bool:
+        """Every engine loads a release into its running server (:func:`reloads_in_place`):
+        the ``turn`` weight switch needs that of the whole pool."""
+        with self._cond:
+            engines = [e.engine for e in self._entries.values()]
+        return bool(engines) and all(reloads_in_place(engine) for engine in engines)
+
+    @property
+    def abort_generations(self) -> Callable[[], dict[str, str]] | None:
+        """Abort the running calls of every engine up (the ``turn`` weight switch once
+        the calls outlived its wait); None when no engine of the pool can abort, so a
+        caller that checks ``callable(pool.abort_generations)`` waits the calls out
+        instead. See :meth:`_abort_generations`."""
+        with self._cond:
+            engines = [e.engine for e in self._entries.values()]
+        if not any(callable(getattr(engine, "abort_generations", None)) for engine in engines):
+            return None
+        return self._abort_generations
+
+    def _abort_generations(self) -> dict[str, str]:
+        """``abort_generations()`` on every engine up that has it; returns
+        ``{engine_id: "aborted" | "skipped" | "failed: ..."}``. A failure never fails
+        the whole call: an engine that does not answer (:class:`EngineUnavailable`)
+        counts as a failed call (taken out on no answer, as a generation would be);
+        any other error is only logged. The aborted calls fail on their engine with a
+        plain :class:`SamplerEngineError`, which the pool raises as is (no resend):
+        the caller that aborted them sends them again once the weights are loaded."""
+        with self._cond:
+            targets = [(eid, e) for eid, e in sorted(self._entries.items(), key=lambda kv: kv[1].order)
+                       if e.state == UP]
+        out: dict[str, str] = {}
+
+        def run(engine_id: str, entry: _Entry) -> None:
+            abort = getattr(entry.engine, "abort_generations", None)
+            if not callable(abort):
+                out[engine_id] = "skipped"
+                return
+            try:
+                abort()
+            except Exception as error:  # noqa: BLE001 - one engine never fails the whole abort
+                out[engine_id] = f"failed: {type(error).__name__}: {error}"[:300]
+                print(f"[engine-pool] abort on {engine_id} failed: {error}"[:400], flush=True)
+                if isinstance(error, EngineUnavailable):
+                    self._count_failure(engine_id, entry, error)
+                return
+            out[engine_id] = "aborted"
+
+        if self._threaded and len(targets) > 1:
+            threads = [threading.Thread(target=run, args=t, daemon=True, name=f"engine-pool-abort-{t[0]}")
+                       for t in targets]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        else:
+            for target in targets:
+                run(*target)
+        return {eid: out[eid] for eid, _ in targets}
 
     def start(self, release_dir: Path | None, version: int) -> LoadReport:
         """Start (attach) every engine on the release; an engine that fails is taken

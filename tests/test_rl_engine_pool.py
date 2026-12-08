@@ -36,10 +36,11 @@ class _Engine(FakeEngine):
     def generate_tokens(self, prompts, sampling, *, stop_token_ids=()):
         with self._lock:
             self.calls += 1
-            fault = self.faults.pop(0) if self.faults else None
         self.entered.set()
         if self.gate is not None:
             assert self.gate.wait(10)
+        with self._lock:
+            fault = self.faults.pop(0) if self.faults else None
         if fault is not None:
             raise fault
         return super().generate_tokens(prompts, sampling, stop_token_ids=stop_token_ids)
@@ -285,3 +286,76 @@ def test_served_version_is_the_lowest_of_the_engines_up():
     assert pool.served_version() == 6
     pool.mark_down("e2", "reclaimed")
     assert pool.served_version() is None
+
+
+# ------------------------------------------------------------------ turn weight switch
+class _Abortable(_Engine):
+    """An engine whose ``abort_generations`` ends the call in flight the way vLLM's
+    ``/pause?mode=abort`` does: the call fails with a plain SamplerEngineError."""
+
+    def __init__(self, mark, abort_error=None, **kw):
+        super().__init__(mark, **kw)
+        self.aborts, self.abort_error = 0, abort_error
+
+    def abort_generations(self):
+        self.aborts += 1
+        if self.abort_error is not None:
+            raise self.abort_error
+        self.faults.insert(0, SamplerEngineError("vllm finish_reason 'abort'"))
+        if self.gate is not None:
+            self.gate.set()
+
+
+def test_the_pool_reloads_in_place_only_when_every_engine_does():
+    pool, _ = _pool(1, 2)
+    assert pool.reloads_in_place is True
+    pool.add("e3", _Engine(3, in_place=False), start=False)
+    assert pool.reloads_in_place is False
+    declared = _Engine(4, in_place=False)
+    declared.reloads_in_place = True  # the attribute wins over in_place
+    assert EnginePool({"a": declared}).reloads_in_place is True
+
+
+def test_without_an_engine_that_aborts_the_pool_has_no_abort():
+    pool, _ = _pool(1, 2)
+    assert pool.abort_generations is None and not callable(getattr(pool, "abort_generations", None))
+
+
+def test_abort_fans_out_to_the_engines_up_and_one_failure_does_not_fail_it():
+    engines = {"a": _Abortable(1), "b": _Abortable(2, abort_error=SamplerEngineError("HTTP 404")),
+               "c": _Abortable(3, abort_error=EngineUnavailable("no answer", status=0)), "d": _Engine(4),
+               "e": _Abortable(5)}
+    clock = _Clock()
+    pool = EnginePool(engines, clock=clock, sleep=clock.sleep)
+    pool.start(None, 5)
+    pool.mark_down("e", "reclaimed")
+    assert callable(pool.abort_generations)
+    result = pool.abort_generations()
+    assert result["a"] == "aborted" and result["d"] == "skipped" and "e" not in result
+    assert result["b"].startswith("failed: SamplerEngineError") and result["c"].startswith("failed: EngineUnavailable")
+    states = pool.engine_states()
+    assert states["b"]["state"] == "up" and states["c"]["down_by"] == "call" and engines["e"].aborts == 0
+
+
+def test_an_aborted_call_is_raised_as_is_not_resent_on_another_engine():
+    engines = {"e1": _Abortable(1), "e2": _Abortable(2)}
+    clock = _Clock()
+    pool = EnginePool(engines, clock=clock, sleep=clock.sleep)
+    pool.start(None, 5)
+    engines["e1"].gate = threading.Event()
+    out = {}
+
+    def caller():
+        try:
+            pool.generate_tokens(PROMPT, SAMPLING, affinity="t1")
+        except SamplerEngineError as error:
+            out["error"] = error
+
+    thread = threading.Thread(target=caller)
+    thread.start()
+    assert engines["e1"].entered.wait(10)
+    pool.abort_generations()
+    thread.join(10)
+    assert type(out["error"]) is SamplerEngineError and "abort" in str(out["error"])
+    assert pool.resends == 0 and engines["e2"].calls == 0
+    assert pool.engine_states()["e1"]["state"] == "up" and pool.engine_states()["e1"]["failures"] == 0

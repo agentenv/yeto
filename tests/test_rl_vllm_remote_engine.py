@@ -279,3 +279,9 @@ def test_vllm_server_spec_parsing_and_lifecycle_are_unchanged(tmp_path):
     assert type(engine.options) is VllmOptions and engine.served_version() is None
     with pytest.raises(SamplerEngineError, match="is not running"):  # the spawning adapter's own rule
         engine.generate_tokens([[1]], SamplingParams(max_tokens=2))
+
+
+def test_the_remote_adapter_reloads_in_place_for_the_turn_switch():
+    a, _ = _engine()
+    b, _ = _engine(config={"host": "192.0.2.8"})
+    assert EnginePool({"a": a, "b": b}).reloads_in_place is True
