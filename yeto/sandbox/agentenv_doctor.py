@@ -20,6 +20,19 @@ passes when every create succeeded. Each microVM carries owner labels
 whatever a timed-out create leaves is deleted once it answers and by a labelled sweep
 at the end. A single-node gateway has nothing to check.
 
+Where the microVMs landed (``spread``) is read from the gateway's per-node
+``sandboxCount`` before and after, because AgentENV (0.2.5) answers no node for a
+sandbox: ``clientID`` is deprecated and always empty, and ``GET /nodes`` gives counts
+only. Those counts are every workload's total on that node, as of the node's last
+report to the gateway (seconds old), so their increment is the doctor's own creates
+only while nothing else on the gateway creates or deletes microVMs. The doctor reads
+``/nodes`` again while its microVMs are held, up to :data:`SPREAD_SETTLE_READS` times,
+until the increments add up to its own creates (:func:`_spread_accounts_for`,
+``spread_trusted``); only then does ``warning`` say the microVMs landed on one node.
+When they never add up the per-node numbers are advisory (``spread_note``) and no
+warning is raised: measured 12-07, a concurrent e2e run creating and deleting
+sandboxes made a passing two-node check claim ``w2:2 / w3:0``.
+
 ``validate --gateway`` runs it first (:func:`preflight`) when the gateway has more than
 one node and a published image is known, and stops when it fails; ``prepare --gateway``
 runs it too but only warns (prepare is how images get into a newly shared repository);
@@ -30,6 +43,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -43,6 +57,10 @@ DEFAULT_PER_NODE = 2
 DEFAULT_TIMEOUT_S = 300.0
 DOCTOR_TTL_S = 600  # the gateway deletes a microVM the doctor could not
 MAX_PARALLEL = 8
+#: ``GET /nodes`` reads taken while the microVMs are held, until the per-node counts add up
+SPREAD_SETTLE_READS = 6
+#: between those reads (an AgentENV node reports its counts every 5 s by default)
+SPREAD_SETTLE_SLEEP_S = 2.0
 #: ``yeto sandbox doctor`` / the preflight of prepare and validate: the check failed
 DOCTOR_FAIL_EXIT = 4
 
@@ -111,10 +129,55 @@ def _spread(before: list[dict[str, Any]], held: list[dict[str, Any]]) -> dict[st
     return out
 
 
+def _spread_accounts_for(before: Sequence[Mapping[str, Any]], held: Sequence[Mapping[str, Any]],
+                         spread: Mapping[str, int] | None, created: int) -> bool:
+    """Does the increment between the two ``/nodes`` reads account for exactly the ``created``
+    microVMs the doctor started itself?
+
+    ``sandboxCount`` is the node's total for every workload as of its last report to the
+    gateway, not a list of whose sandboxes they are (module doc), so the increment is the
+    doctor's own creates only when the two reads see the same nodes, no node lost sandboxes
+    and the increments sum to ``created``. Another run creating or deleting microVMs on the
+    same gateway, or a node whose counts have not caught up, breaks one of the three, and the
+    spread then says nothing about where the doctor's own microVMs landed.
+    """
+    if spread is None or created <= 0:
+        return False
+    if {str(r["id"]) for r in before} != {str(r["id"]) for r in held}:
+        return False
+    return not any(v < 0 for v in spread.values()) and sum(spread.values()) == created
+
+
+def _read_spread(reader: NodesReader, gateway: Any, before: list[dict[str, Any]], created: int, *,
+                 sleep: Callable[[float], None], reads: int = SPREAD_SETTLE_READS,
+                 sleep_s: float = SPREAD_SETTLE_SLEEP_S
+                 ) -> tuple[list[dict[str, Any]], dict[str, int] | None, int]:
+    """``(held rows, spread, reads taken)`` while every microVM is still held: ``GET /nodes``
+    again until the per-node increments account for the doctor's own creates
+    (:func:`_spread_accounts_for`; a node reports its counts to the gateway every few seconds,
+    so the first read often misses some of them), at most ``reads`` times. The most recent
+    read is kept when they never add up. A read that answers nothing keeps the one before it."""
+    held_rows: list[dict[str, Any]] = []
+    spread: dict[str, int] | None = None
+    taken = 0
+    for attempt in range(max(1, int(reads))):
+        if attempt:
+            sleep(float(sleep_s))
+        rows = _node_rows(reader(gateway)[0])
+        taken += 1
+        if not rows:
+            continue
+        held_rows, spread = rows, _spread(before, rows)
+        if _spread_accounts_for(before, held_rows, spread, created):
+            break
+    return held_rows, spread, taken
+
+
 def run_doctor(gateway: Any, *, image: str | None, run: str, per_node: int = DEFAULT_PER_NODE,
                timeout_s: float = DEFAULT_TIMEOUT_S, image_task: str | None = None,
                nodes_reader: NodesReader | None = None, client_factory: ClientFactory | None = None,
-               release: Callable[[Any, str, str, Sequence[str]], Any] | None = None) -> dict[str, Any]:
+               release: Callable[[Any, str, str, Sequence[str]], Any] | None = None,
+               sleep: Callable[[float], None] = time.sleep) -> dict[str, Any]:
     """The multi-node check of ``gateway`` (module doc). The report's ``status``:
 
     * ``passed``: every create of ``image`` succeeded;
@@ -122,6 +185,14 @@ def run_doctor(gateway: Any, *, image: str | None, run: str, per_node: int = DEF
       missing image: the nodes do not share a repository, ``message`` says what to set);
     * ``single_node``: one node, nothing to check (``ok`` True);
     * ``unknown``: ``/nodes`` did not answer, or no image to start (``ok`` None).
+
+    Where they landed: ``spread`` is the per-node increment of the gateway's sandbox counts,
+    ``spread_total`` its sum, ``spread_reads`` how many ``/nodes`` reads it took, and
+    ``spread_trusted`` whether that increment accounts for exactly this doctor's creates
+    (None when no read answered). ``warning`` says the microVMs landed on one node only when
+    it does; when it does not, ``spread_note`` says the numbers are advisory (module doc).
+    A check with a failed create reads once and does not wait for the counts: that report says
+    the gateway refused a create, not where the microVMs went.
     """
     from yeto.rl.harness.harbor.agentenv_client import (
         SHARED_REPOSITORY_FIX,
@@ -161,6 +232,8 @@ def run_doctor(gateway: Any, *, image: str | None, run: str, per_node: int = DEF
     delete_failed: list[dict[str, str]] = []
     late: list[str] = []
     held_rows: list[dict[str, Any]] = []
+    spread: dict[str, int] | None = None
+    spread_reads = 0
 
     def delete(sid: str) -> None:
         try:
@@ -185,8 +258,11 @@ def run_doctor(gateway: Any, *, image: str | None, run: str, per_node: int = DEF
             failures.append({"create": futures[future], "error": f"no answer within {float(timeout_s):g} s",
                              "missing_image": False, "timed_out": True})
         if created:
-            held, _ = reader(gateway)  # while they are all held: where did they land
-            held_rows = _node_rows(held)
+            # while they are all held: where did they land. Read again until the counts add up,
+            # but only when every create passed: the one-node warning is raised on a pass alone
+            held_rows, spread, spread_reads = _read_spread(reader, gateway, report["node_rows"],
+                                                           len(created), sleep=sleep,
+                                                           reads=SPREAD_SETTLE_READS if not failures else 1)
     finally:
         for sid in created.values():
             delete(sid)
@@ -206,18 +282,27 @@ def run_doctor(gateway: Any, *, image: str | None, run: str, per_node: int = DEF
         except Exception as exc:  # noqa: BLE001 - the TTL is the backstop
             logger.warning("sandbox doctor: labelled sweep of %s/%s/%s failed: %r", run, shard, inc, exc)
     missing = sum(1 for f in failures if f["missing_image"])
-    spread = _spread(report["node_rows"], held_rows) if held_rows else None
+    trusted = _spread_accounts_for(report["node_rows"], held_rows, spread, len(created))
     out = {**report, "count": count, "created": len(created), "failures": failures, "missing_image": missing,
            "deleted": len(deleted), "delete_failed": delete_failed, "late": late,
            "owner": {"run": str(run), "shard": shard, "inc": inc}, "held_rows": held_rows, "spread": spread,
+           "spread_total": None if spread is None else sum(spread.values()),
+           "spread_trusted": None if spread is None else trusted, "spread_reads": spread_reads,
            "swept": None if swept is None else {"deleted": list(swept[0]), "found": swept[1]}
            if isinstance(swept, tuple) else swept}
+    if spread is not None and not trusted:
+        out["spread_note"] = (f"the gateway's per-node sandbox counts changed by {sum(spread.values()):+d} over "
+                              f"{spread_reads} read(s) while this check started {len(created)} microVM(s): other "
+                              "load on the gateway (another run creating or deleting microVMs), a node whose counts "
+                              "have not caught up, or a changed node set. The per-node numbers are advisory and do "
+                              "not say where this check's own microVMs landed, so they are not read as one node")
     if not failures:
         out.update(ok=True, status="passed",
                    message=f"{count} microVMs of {image} started on a gateway of {len(nodes)} worker nodes")
-        if spread is not None and sum(1 for n in spread.values() if n > 0) < 2:
-            out["warning"] = ("the gateway's sandbox counts show the microVMs on one node only: the check says "
-                              "nothing about the other nodes (scheduler policy?)")
+        if trusted and spread is not None and sum(1 for n in spread.values() if n > 0) < 2:
+            out["warning"] = ("the gateway's sandbox counts show the microVMs on one node only (they account for "
+                              f"all {len(created)} this check started): the check says nothing about the other "
+                              "nodes (scheduler policy?)")
         return out
     if missing:
         message = (f"{missing} of {count} creates of {image} were refused as image not found on a gateway of "
@@ -237,7 +322,10 @@ def brief(report: Mapping[str, Any]) -> str:
         lines.append("  nodes: " + ", ".join(f"{r['id']} ({r.get('status')}, sandboxes {r.get('sandboxCount')})"
                                              for r in rows))
     if report.get("spread"):
-        lines.append("  added per node: " + ", ".join(f"{k} +{v}" for k, v in sorted(report["spread"].items())))
+        lines.append("  added per node: " + ", ".join(f"{k} {v:+d}" for k, v in sorted(report["spread"].items()))
+                     + ("" if report.get("spread_trusted") is not False else " (advisory)"))
+    if report.get("spread_note"):
+        lines.append(f"  note: {report['spread_note']}")
     for f in (report.get("failures") or [])[:5]:
         lines.append(f"  FAILED create {f['create']}: {f['error'][:300]}")
     if report.get("warning"):
