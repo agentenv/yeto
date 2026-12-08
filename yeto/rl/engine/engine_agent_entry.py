@@ -21,8 +21,11 @@ The spec is an engine sampler spec's node half (:mod:`.engine_sampler_entry`):
   (``max_heal_failures``, ``heal_backoff_s``, ``heal_backoff_max_s``,
   ``watchdog_interval_s`` (0: off), ``watchdog_timeout_s``,
   ``watchdog_stall_window_s``, ``watchdog_health_failures``, ``release_bad_after``,
-  ``stop_wait_s``). The engine must reload in place (``server.in_place_reload``:
-  true): the agent refuses any other at start. The
+  ``stop_wait_s``), and ``register`` (an engine of an engine pool:
+  ``{"vllm", "agent", "heartbeat_s"}``, the engine's endpoints on the session host;
+  the agent registers in the member store once its engine started checked, beats
+  and leaves there, :mod:`.engine_registry`). The engine must reload in place
+  (``server.in_place_reload``: true): the agent refuses any other at start. The
   server binds 127.0.0.1 only (the host reaches it through the node's reverse
   tunnel); every request must carry the secret (the file's content, stripped) in
   the ``X-Yeto-Agent-Secret`` header: none answers 401, another 403.
@@ -154,7 +157,8 @@ def agent_settings(spec: Mapping[str, Any]) -> AgentSettings:
     section = spec.get(AGENT_SECTION)
     if not isinstance(section, Mapping):
         raise AgentSpecError(f"spec.{AGENT_SECTION} is required (engine_id, port, secret.path)")
-    unknown = set(section) - {"engine_id", "port", "secret", "poll_s", "host", *(name for name, *_ in TUNING)}
+    unknown = set(section) - {"engine_id", "port", "secret", "poll_s", "host", "register",
+                              *(name for name, *_ in TUNING)}
     if unknown:
         raise AgentSpecError(f"spec.{AGENT_SECTION}: unknown keys {sorted(unknown)}")
     if section.get("host", LISTEN_HOST) != LISTEN_HOST:
@@ -182,6 +186,13 @@ def agent_settings(spec: Mapping[str, Any]) -> AgentSettings:
             raise AgentSpecError(f"spec.{AGENT_SECTION}.{name} must be {'an integer' if integer else 'a number'} "
                                  f">= {minimum:g}, got {value!r}")
         tuning[name] = int(value) if integer else float(value)
+    if section.get("register") is not None:
+        from .engine_registry import RegistrationError, register_settings  # noqa: PLC0415
+
+        try:
+            register_settings(section["register"])
+        except RegistrationError as error:
+            raise AgentSpecError(f"spec.{AGENT_SECTION}: {error}") from None
     return AgentSettings(engine_id=engine_id, port=int(port), secret_path=Path(str(secret["path"])).expanduser(),
                          poll_s=float(poll_s), tuning=tuning)
 
@@ -467,6 +478,7 @@ def run(spec: Mapping[str, Any], *, environ: Mapping[str, str] | None = None, in
         on_server(server, agent)
     telemetry = (default_resource_sampler(spec) if resource_sampler is None else resource_sampler)(emit)
     code = 0
+    registration = None
     try:
         failure = _boot(agent, stop)
         if stop.is_set() and agent.fatal is None:
@@ -476,6 +488,7 @@ def run(spec: Mapping[str, Any], *, environ: Mapping[str, str] | None = None, in
             emit("rl_engine_agent_start_failed", engine_id=settings.engine_id, error=str(failure)[:600])
             return FATAL_EXIT_CODE
         agent.start_monitor()
+        registration = _register(spec, settings, incarnation, emit, env)
         stop.wait()
         if agent.fatal is not None:
             from .sampler_breakers import stop_reason_of  # noqa: PLC0415
@@ -487,6 +500,8 @@ def run(spec: Mapping[str, Any], *, environ: Mapping[str, str] | None = None, in
             time.sleep(FATAL_GRACE_S)
             code = FATAL_EXIT_CODE
     finally:
+        if registration is not None:  # the session host takes the engine out at once
+            registration.leave("fatal: " + str(agent.fatal)[:200] if agent.fatal is not None else "stopped")
         server.shutdown()
         server.server_close()
         agent.stop()
@@ -496,6 +511,25 @@ def run(spec: Mapping[str, Any], *, environ: Mapping[str, str] | None = None, in
             except Exception:  # noqa: BLE001 - stopping
                 pass
     return code
+
+
+def _register(spec: Mapping[str, Any], settings: AgentSettings, incarnation: str, emit: Callable[..., None],
+              environ: Mapping[str, str]) -> Any:
+    """The engine's registration in the member store, joined (``engine_agent.register``;
+    None without it). A store that does not open is an event: the agent serves anyway
+    (a host with static engines needs no record)."""
+    from .engine_registry import AGENT_REGISTER_FAILED_EVENT, registration_of  # noqa: PLC0415
+
+    try:
+        registration = registration_of(spec, engine_id=settings.engine_id, incarnation=incarnation, emit=emit,
+                                       environ=environ)
+    except Exception as error:  # noqa: BLE001 - registration never stops the agent
+        emit(AGENT_REGISTER_FAILED_EVENT, engine_id=settings.engine_id, incarnation=incarnation, state="up",
+             failures=1, error=f"{type(error).__name__}: {error}"[:300])
+        return None
+    if registration is not None:
+        registration.join()
+    return registration
 
 
 def _boot(agent: EngineAgent, stop: threading.Event) -> BaseException | None:

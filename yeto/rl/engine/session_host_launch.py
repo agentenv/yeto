@@ -1,0 +1,141 @@
+"""The start check of a session host (``scripts/session_host/run_session_host.sh``).
+
+The script takes the full sampler spec, the one the launcher holds (with
+``agentic.setup``), and runs here, on the session host:
+
+* every refusal of :func:`~.session_host.check_session_host_static` on that full spec
+  (the tunnel and ``host: "setup"`` checks need ``agentic.setup``, which the sampler's
+  own copy does not carry), then :func:`~.session_host.check_session_host_runtime`
+  (no spot reclaim marker, the host-local docker socket, tokenizer and agent secret);
+* the host's sshd must not force reverse forwards onto every interface
+  (``GatewayPorts yes``): the engine nodes forward vLLM (whose dev-mode routes have no
+  authentication) and the engine agent to ``127.0.0.1`` of this host, which only the
+  host's own process may reach, never a sandbox. ``sshd -T`` is read when it can be
+  (``yes`` refuses; ``no`` and ``clientspecified`` keep the loopback bind); when it
+  cannot (no permission), a note says so;
+* the spec the host process runs: ``__RUN_PREFIX__`` replaced (``--run-prefix``, as a
+  pool renders it) and ``agentic.setup`` removed (local paths of the launcher).
+
+``python -m yeto.rl.engine.session_host_launch check --spec FULL --out RUN_SPEC
+[--run-prefix P]``: exit 0 (``RUN_SPEC`` written), 2 refused (the reason on stderr),
+64 unknown arguments. Nothing secret is printed.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any
+
+from yeto.exact_argparse import ExactArgumentParser
+
+REFUSED_EXIT_CODE = 2
+USAGE_EXIT_CODE = 64
+RUN_PREFIX_PLACEHOLDER = "__RUN_PREFIX__"
+SSHD_CANDIDATES = ("sshd", "/usr/sbin/sshd")
+
+
+def gateway_ports(*, run: Callable[..., Any] = subprocess.run,
+                  which: Callable[[str], str | None] = shutil.which) -> str | None:
+    """sshd's effective ``GatewayPorts`` (``sshd -T``), lower case; None when it cannot
+    be read here (no sshd, no permission to read its host keys)."""
+    for name in SSHD_CANDIDATES:
+        path = which(name) if "/" not in name else (name if os.path.exists(name) else None)
+        if not path:
+            continue
+        try:
+            out = run([path, "-T"], capture_output=True, text=True, timeout=30, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if out.returncode != 0:
+            continue
+        for line in (out.stdout or "").splitlines():
+            key, _, value = line.strip().partition(" ")
+            if key.lower() == "gatewayports":
+                return value.strip().lower()
+    return None
+
+
+def prepare(spec: Mapping[str, Any], *, environ: Mapping[str, str], run_prefix: str | None = None,
+            exists: Callable[[str], bool] = os.path.exists,
+            sshd_gateway_ports: Callable[[], str | None] = gateway_ports) -> tuple[dict[str, Any], list[str]]:
+    """``(the spec the host runs, notes)`` of the full spec ``spec``; raises
+    :class:`~.session_host.SessionHostError` with the reason (module doc)."""
+    from yeto.launch.agentic_setup import strip  # noqa: PLC0415
+
+    from .session_host import (  # noqa: PLC0415
+        SessionHostError,
+        check_session_host_runtime,
+        check_session_host_static,
+        declared,
+    )
+
+    if not declared(spec):
+        raise SessionHostError("the spec declares no session_host: run it with the engine sampler on a sampler "
+                               "node (scripts/sampler_node/run_engine_sampler.sh), not as a session host")
+    text = json.dumps(spec)
+    if RUN_PREFIX_PLACEHOLDER in text:
+        if not run_prefix or not run_prefix.strip("/"):
+            raise SessionHostError(f"the spec holds {RUN_PREFIX_PLACEHOLDER}: pass --run-prefix (the run's store "
+                                   "prefix, as the pool config's run_prefix)")
+        spec = json.loads(text.replace(RUN_PREFIX_PLACEHOLDER, run_prefix.strip("/")))
+    parsed = check_session_host_static(spec)
+    check_session_host_runtime(spec, environ, exists=exists)
+    notes: list[str] = []
+    gateway = sshd_gateway_ports()
+    if gateway == "yes":
+        raise SessionHostError("this host's sshd runs with GatewayPorts yes: the engine nodes' reverse forwards "
+                               "(vLLM, whose dev-mode routes have no authentication, and the engine agent) would "
+                               "listen on every interface, reachable from the sandboxes. Set GatewayPorts no (or "
+                               "clientspecified) in sshd_config and reload sshd")
+    if gateway is None:
+        notes.append("sshd -T could not be read here: make sure sshd's GatewayPorts is not yes (the engine "
+                     "forwards must stay on 127.0.0.1)")
+    engines = ([f"{e.id} {e.vllm} / {e.agent}" for e in parsed.static] if parsed.static else
+               [f"pool: vllm ports {parsed.pool.vllm_ports[0]}-{parsed.pool.vllm_ports[1]}, agent ports "
+                f"{parsed.pool.agent_ports[0]}-{parsed.pool.agent_ports[1]}"])
+    notes.append(f"session host {parsed.host!r}: records proxy {parsed.proxy_listen}, docker {parsed.docker_host}, "
+                 f"engines {'; '.join(engines)}")
+    return strip(spec), notes
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = ExactArgumentParser(prog="python -m yeto.rl.engine.session_host_launch",
+                                 description="check a session host's full spec here and write the spec it runs")
+    sub = parser.add_subparsers(dest="command", required=True)
+    check = sub.add_parser("check")
+    check.add_argument("--spec", required=True, help="the full sampler spec (with agentic.setup)")
+    check.add_argument("--out", required=True, help="where to write the spec the host process runs")
+    check.add_argument("--run-prefix", default=None, help="replaces __RUN_PREFIX__ in the spec")
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exit_:
+        return 0 if exit_.code in (0, None) else USAGE_EXIT_CODE
+    from .session_host import SessionHostError  # noqa: PLC0415
+
+    try:
+        spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+        if not isinstance(spec, dict):
+            raise SessionHostError(f"{args.spec}: the spec must be a JSON object")
+        out, notes = prepare(spec, environ=os.environ, run_prefix=args.run_prefix)
+    except (OSError, ValueError) as error:  # SessionHostError is a ValueError, as a bad JSON
+        print(f"[session-host] refused: {error}", file=sys.stderr, flush=True)
+        return REFUSED_EXIT_CODE
+    target = Path(args.out)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text(json.dumps(out, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(target)
+    for note in notes:
+        print(f"[session-host] {note}", flush=True)
+    print(f"[session-host] spec checked, written to {target}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

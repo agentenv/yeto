@@ -196,7 +196,10 @@ def check_session_host_static(spec: Mapping[str, Any], *, pool_config: Mapping[s
                               ) -> SessionHostSpec | None:
     """Every refusal of a session host that the spec (and, from ``pool --dry-run``,
     the pool config ``pool_config`` that would start it) decides; None without
-    ``session_host``. Raises :class:`SessionHostError` with the reason and the fix."""
+    ``session_host``. Raises :class:`SessionHostError` with the reason and the fix.
+    A pool of role ``engine`` (:mod:`yeto.launch.nc.engine_role`) starts only the
+    engines, never the host: it is refused only when the spec lists its engines
+    (``engines.static``) instead of taking them from a pool (``engines.pool``)."""
     parsed = parse_session_host(spec)
     if parsed is None:
         return None
@@ -230,15 +233,24 @@ def check_session_host_static(spec: Mapping[str, Any], *, pool_config: Mapping[s
                                "preemptible: true in agentic.envs.hosts. A session host owns every live session and "
                                "its sandboxes, and a reclaim ends them all; put it on a host that is not preemptible "
                                "(an on-demand or own machine), or drop session_host")
+    if pool_config is not None and pool_config.get("role") == ENGINE_POOL_ROLE:
+        if parsed.pool is None:
+            raise SessionHostError("session_host.engines.static lists engines no pool supplies: an engine pool "
+                                   "(role engine) registers its engines on session_host.engines.pool port ranges; "
+                                   "use engines.pool, or run the static engines without this pool")
+        return parsed
     if pool_config is not None:
         kind, spot = pool_preemption(pool_config)
         raise SessionHostError(
             f"session_host: this pool (provider {kind}{', spot' if spot else ''}) would start the sampler spec, and "
             "with it the session host, on its own nodes, which the pool replaces at lease end"
             + (" and the cloud reclaims" if spot else "")
-            + ". Run the session host on its sandbox host instead; a pool supplies only the engines (an engine "
-              "pool, a later change), or drop session_host from the pool's spec")
+            + ". Run the session host on its sandbox host instead; a pool supplies only the engines (a pool config "
+              "with \"role\": \"engine\"), or drop session_host from the pool's spec")
     return parsed
+
+
+ENGINE_POOL_ROLE = "engine"  # yeto.launch.nc.engine_role.ENGINE_ROLE
 
 
 def resolve_host(spec: Mapping[str, Any], parsed: SessionHostSpec) -> Any:
