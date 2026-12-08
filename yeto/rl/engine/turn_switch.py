@@ -273,7 +273,7 @@ class TurnSwitch:
             load_s = self.clock() - load_started
             with self._cond:
                 self._closed = False
-                opened_wall = self.wall()
+                opened_wall = closed_wall + (self.clock() - closed)  # one clock for every duration
                 blocked = self._blocked
                 to_version = self.engine.served_version()
                 self._released = _Released(seq=seq, to_version=to_version)

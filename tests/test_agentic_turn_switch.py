@@ -148,7 +148,7 @@ def test_running_calls_end_on_the_old_weights_before_the_load():
     assert event["blocked_calls"] == 0 and event["wait_limit_s"] == 30.0 and engine.aborts == 0
     assert set(event) >= {"closed_at", "opened_at", "pause_s", "wait_s", "load_s", "resent_prompt_tokens"}
     assert event["pause_s"] == round(event["opened_at"] - event["closed_at"], 3)
-    assert event["pause_s"] >= event["wait_s"] >= 0.05
+    assert event["pause_s"] + 0.002 >= event["wait_s"] >= 0.05  # the event times are rounded to 1 ms each
 
 
 def test_a_call_past_the_wait_is_aborted_and_sent_again_on_the_new_weights():
