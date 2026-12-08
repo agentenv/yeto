@@ -841,7 +841,7 @@ function aFlipChart(ctx){
   hi=Math.min(hi,0);if(hi-lo<2)lo=hi-2;
   // a 0 row under the decades only when some fraction is exactly 0 (a frozen policy reads 0, not "small")
   var zero=rows.some(function(r){return ["value","code","up","down"].some(function(k){return F(r,k)===0})});
-  var tick=function(d){var e=d+2;return e>=0?Math.pow(10,e)+"%":e>=-3?Math.pow(10,e).toFixed(-e)+"%":"1e"+e+"%"},step=Math.max(1,Math.ceil((hi-lo)/4)),ticks=[];
+  var tick=function(d){var e=d+2;return e>=0?Math.pow(10,e)+"%":e>=-4?Math.pow(10,e).toFixed(-e)+"%":"1e"+e+"%"},step=Math.max(1,Math.ceil((hi-lo)/4)),ticks=[];
   for(var d=hi;d>=lo;d-=step)ticks.push(d);
   var W=boxW(box,460),H=210,m={l:12+6.6*Math.max.apply(null,ticks.map(function(d){return tick(d).length})),r:14,t:10,b:26},ZG=zero?16:0,
     v0=rows[0].policy_version,v1=rows[rows.length-1].policy_version,y0=H-m.b;
