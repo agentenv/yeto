@@ -639,11 +639,18 @@ def dry_run(cfg: dict[str, Any], config_path: str, *, restart: bool = False) -> 
                 print(f"max_backlog_groups {spec['max_backlog_groups']} per sampler ({spec[AUTO_BACKLOG_NOTE_KEY]})")
             from yeto.launch import agentic_setup  # noqa: PLC0415
 
-            from yeto.rl.engine.agentic_round import drain_settings, turn_settings  # noqa: PLC0415
+            from yeto.rl.engine.agentic_round import (  # noqa: PLC0415
+                drain_settings,
+                turn_checks_warning,
+                turn_settings,
+            )
 
             if isinstance(spec.get("agentic"), dict):
                 drain_settings(spec, drain=True)  # a bad drain_timeout_s / abandon_grace_s: a problem here
                 turn_settings(spec)  # a bad weight_switch, turn on a restarting engine, a bad turn_wait_s
+                checks_warning = turn_checks_warning(spec)
+                if checks_warning is not None:
+                    notes.append(checks_warning)
             from yeto.rl.compaction import (  # noqa: PLC0415
                 config_from_spec,
                 describe,

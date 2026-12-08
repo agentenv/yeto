@@ -338,6 +338,19 @@ def test_turn_is_accepted_on_an_in_place_vllm_and_sglang_engine():
     assert ar.drain_timeout_warning(spec) is None  # no drain, no drain warning
 
 
+def test_a_long_post_load_probe_in_turn_mode_is_warned():
+    spec = _k31_spec()
+    assert ar.turn_checks_warning(spec) is None  # drain: the checks run while no call is held
+    spec["agentic"]["weight_switch"] = "turn"
+    warning = ar.turn_checks_warning(spec)  # the example keeps the default probe length
+    assert warning is not None and "checks.fixed_max_tokens 2048" in warning and "about 102.4 s" in warning
+    spec["checks"]["fixed_max_tokens"] = 96
+    assert ar.turn_checks_warning(spec) is None
+    spec["checks"]["fixed_max_tokens"] = 4096
+    spec["checks"]["fixed_prompts"] = []  # no probe at all
+    assert ar.turn_checks_warning(spec) is None
+
+
 def test_turn_is_refused_on_an_engine_that_restarts_to_load():
     spec = _k31_spec()
     spec["agentic"]["weight_switch"] = "turn"
