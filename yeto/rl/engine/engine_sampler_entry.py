@@ -182,6 +182,8 @@ class SamplerStartError(RuntimeError):
 
 START_ERROR_EXIT_CODE = 4
 START_ERROR_MARKER = "[engine-sampler] start failed (not the spec):"
+DOCKER_HOST_ENV = "DOCKER_HOST"  # yeto.rl.harness.harbor.remote_docker_env.DOCKER_HOST_ENV
+HOST_ENGINES_HEARTBEAT_S = 60.0  # a session host waiting for its engine pool's first engine says so this often
 
 
 def _require(doc: Mapping[str, Any], key: str, where: str = "spec") -> Any:
@@ -227,16 +229,139 @@ def build_engine(spec: Mapping[str, Any]) -> SamplerEngine:
     return built
 
 
-def session_host_pool(spec: Mapping[str, Any], host: Any) -> Any:
-    """The engine of a session host: a :class:`~.host_loader.HostEnginePool` of one
-    ``vllm-agent`` adapter per ``session_host.engines.static`` entry
-    (:func:`~.session_host.agent_engine_spec`, built by the spec's engine factory),
-    with the section's wait limit and health failures."""
-    from .host_loader import build_host_pool  # noqa: PLC0415
+def session_host_pool(spec: Mapping[str, Any], host: Any, *, store: Any = None,
+                      emit: Callable[..., None] | None = None, should_stop: Callable[[], bool] = lambda: False,
+                      environ: Mapping[str, str] | None = None, registry_kw: Mapping[str, Any] | None = None,
+                      heartbeat_s: float = HOST_ENGINES_HEARTBEAT_S) -> Any:
+    """The engine of a session host: a :class:`~.host_loader.HostEnginePool` of
+    ``vllm-agent`` adapters (:func:`~.session_host.agent_engine_spec`, built by the
+    spec's engine factory) with the section's wait limit and health failures: one
+    per ``session_host.engines.static`` entry, or, with ``engines.pool``, the
+    engines an engine pool registers in the member store ``store``
+    (:class:`~.engine_registry.EngineRegistry`: the first live ones build the pool,
+    then the registry adds and takes out engines as their records come and go until
+    the pool stops). The wait for the first engine has no limit but ``should_stop()``
+    (an ``rl_sampler_waiting reason=engines`` event every ``heartbeat_s``); a stop
+    before any engine registered raises :class:`HostStopped` (:func:`run` leaves for
+    the stop's reason)."""
+    from .host_loader import WAITING_EVENT, WAITING_FOR_ENGINES, build_host_pool  # noqa: PLC0415
     from .session_host import agent_engine_spec  # noqa: PLC0415
 
-    engines = [(entry.id, build_engine(agent_engine_spec(spec, host, entry))) for entry in host.static]
-    return build_host_pool(engines, wait_limit_s=host.wait_limit_s, health_failures=host.health_failures)
+    kw = {"wait_limit_s": host.wait_limit_s, "health_failures": host.health_failures}
+    if host.pool is None:
+        engines = [(entry.id, build_engine(agent_engine_spec(spec, host, entry))) for entry in host.static]
+        return build_host_pool(engines, **kw)
+    from .engine_registry import EngineRegistry, agent_identity_check  # noqa: PLC0415
+
+    if store is None:
+        raise SamplerSpecError("session_host.engines.pool: the host reads its engines' records from the member "
+                               "store, and none was given")
+    say = emit or (lambda event, **fields: None)
+    registry = EngineRegistry(store, lambda record: build_engine(agent_engine_spec(spec, host, record.entry)),
+                              ports=host.pool, verify=agent_identity_check(host_agent_secret(host, environ)),
+                              emit=say, **dict(registry_kw or {}))
+    began = time.monotonic()
+    while True:
+        engines = registry.first_engines(wait_s=heartbeat_s, should_stop=should_stop)
+        if engines:
+            break
+        if should_stop():
+            raise HostStopped("session_host.engines.pool: stopped before any engine of the engine pool registered")
+        say(WAITING_EVENT, reason=WAITING_FOR_ENGINES, waited_s=round(time.monotonic() - began, 1), engines={},
+            registry=f"{len(registry.admitted())} admitted")
+    pool = build_host_pool(engines, **kw)
+    registry.attach(pool)
+    pool.registry = registry  # stopped first by pool.stop()
+    registry.start()
+    return pool
+
+
+class HostStopped(RuntimeError):
+    """A session host stopped (reclaim, fence, trainers ended, the caller's stop) while
+    it waited for the first engine of its engine pool: :func:`run` leaves for that
+    reason, as an island stopped before its first round."""
+
+
+def host_docker_host(parsed: Any, env: MutableMapping[str, str]) -> str | None:
+    """``DOCKER_HOST`` of a session host: its own daemon (``session_host.docker_host``),
+    so the trials' docker calls stay on this machine. Unset: set to it (returned);
+    the same: nothing (None); another daemon: :class:`SamplerSpecError`."""
+    have = str(env.get(DOCKER_HOST_ENV) or "").strip()
+    if not have:
+        env[DOCKER_HOST_ENV] = parsed.docker_host
+        return parsed.docker_host
+    if have.rstrip("/") != parsed.docker_host.rstrip("/"):
+        raise SamplerSpecError(f"session_host.docker_host {parsed.docker_host}: {DOCKER_HOST_ENV} is {have}; a "
+                               "session host drives the docker daemon of its own machine (the trial containers are "
+                               f"local to it): unset {DOCKER_HOST_ENV} or set it to {parsed.docker_host}")
+    return None
+
+
+def stale_handoff_detail(host: Any, stale: Any) -> dict[str, Any]:
+    """The leave detail of a session host that took over a stale stop request at its join
+    (``join_check``): its identity, which the engine pool's run end then ignores
+    (``RunEndWatch``). Empty for any other sampler (its member record is unchanged) and
+    without such a request."""
+    if host is None or stale is None:
+        return {}
+    return {STALE_HANDOFF_DETAIL: list(stale)}
+
+
+def host_stopped_leave(stopped: HostStopped, *, reclaimed: bool, fenced: bool, lease: Any,
+                       stop_reason: Callable[[], Any] | None, until: Any, trainers_ended: Any,
+                       leave: Callable[..., None], emit: Callable[..., None], node: Any = None,
+                       prompts: Any = None) -> int:
+    """The end of a session host stopped before its first engine (:class:`HostStopped`),
+    as the island's own exit path decides it with no round run: a reclaim leaves
+    PREEMPTED (the process then exits with the reclaim code, ``hold_after_reclaim``), a
+    fence FENCED, the caller's stop reason its own leave, else (trainers ended, a stop)
+    FINISHED with ``rl_finalized``. Returns the rounds run: 0."""
+    from yeto.rl.pool_client import LeaveReason  # noqa: PLC0415
+
+    print(f"[engine-sampler] {stopped}", flush=True)
+    if until and getattr(trainers_ended, "seen", False) and not reclaimed:
+        from .sampler_resume import TRAINERS_ENDED_EVENT  # noqa: PLC0415
+
+        emit(TRAINERS_ENDED_EVENT, trainers=until, rounds=0)
+    fence = None if reclaimed else (LeaveReason.FENCED, lease.detail()) if fenced and lease is not None \
+        else None if stop_reason is None else stop_reason()
+    why = {"rounds": 0, "dropped_groups": 0, "engines": "none registered"}
+    if fence is not None:
+        reason, detail = fence
+        leave(reason, **{**why, **dict(detail)})
+    else:
+        reason = LeaveReason.PREEMPTED if reclaimed else LeaveReason.FINISHED
+        leave(reason, **why)
+    close = getattr(prompts, "close", None)
+    if callable(close):  # the rows this sampler holds go back to the dispenser
+        try:
+            emit("rl_dispense_close", **(close() or {}))
+        except Exception as error:  # noqa: BLE001 - the lease returns them anyway
+            emit("rl_dispense_close", error=f"{type(error).__name__}: {error}")
+    if not reclaimed:
+        from yeto.rl.event_echo import FINALIZED_EVENT  # noqa: PLC0415
+
+        emit(FINALIZED_EVENT, rounds=0)
+    if node is not None:
+        node.exit(RECLAIM_EXIT_CODE if reclaimed else 0, reason.name)
+    return 0
+
+
+def host_agent_secret(host: Any, environ: Mapping[str, str] | None = None) -> str:
+    """The engine agents' shared secret of ``session_host.engines.agent_secret``: the
+    file's content or the variable's value, stripped (never printed)."""
+    how, ref = host.agent_secret
+    if how == "path":
+        try:
+            value = Path(os.path.expanduser(ref)).read_text(encoding="utf-8").strip()
+        except OSError as error:
+            raise SamplerSpecError(f"session_host.engines.agent_secret: cannot read {ref}: "
+                                   f"{error.strerror or error}") from None
+    else:
+        value = str((os.environ if environ is None else environ).get(ref) or "").strip()
+    if not value:
+        raise SamplerSpecError(f"session_host.engines.agent_secret: {ref} is empty")
+    return value
 
 
 def host_start_on_latest(releases: Any, config: Any, emit: Callable[..., None]) -> Any:
@@ -1077,9 +1202,14 @@ def run(spec: Mapping[str, Any], *, environ: Mapping[str, str] | None = None,
         from .session_host import SessionHostError, refuse_session_host_start  # noqa: PLC0415
 
         try:  # the refusals only the host decides, then what this host runtime cannot run
-            refuse_session_host_start(spec, env)
+            parsed_host = refuse_session_host_start(spec, env)
         except SessionHostError as error:
             raise SamplerSpecError(str(error)) from None
+        if parsed_host is not None and isinstance(env, MutableMapping):
+            docker = host_docker_host(parsed_host, env)
+            if docker is not None:
+                print(f"[engine-sampler] session host: {DOCKER_HOST_ENV}={docker} (this machine's docker daemon)",
+                      flush=True)
     _cap, note = backlog_note(spec)
     if note is not None:
         print(f"[engine-sampler] max_backlog_groups {config.max_backlog_groups} ({note})", flush=True)
@@ -1164,6 +1294,9 @@ POOL_FENCE_PREFIX = "pool-fence:"  # yeto.launch.nc.elastic.FENCE_PREFIX: the le
 NOT_RUN_EVENT = "rl_sampler_not_run"
 HANDED_OFF_EVENT = "rl_sampler_handed_off"
 STALE_HANDOFF_EVENT = "rl_sampler_handoff_stale"
+# a session host's leave detail: the identity (successor, requested_at) of the stale stop
+# request it took over at its join (yeto.launch.nc.engine_role.RunEndWatch ignores it)
+STALE_HANDOFF_DETAIL = "stale_handoff"
 SHARD_HANDED_OFF = "shard_handed_off"
 SHARD_ENDED = "shard_ended"
 NOT_RUN_EXIT_CODE = 3
@@ -1542,6 +1675,7 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
 
     def leave(reason: LeaveReason, **detail: Any) -> None:
         version = None if island is None else island.follower.version
+        detail = {**detail, **stale_handoff_detail(host, stale_handoff[0])}
         membership.leave(reason.name, policy_version=version, buffer_end=len(buffer), **detail)
         if node is not None:
             node.left(reason.name, rounds=detail.get("rounds"), policy_version=version)
@@ -1551,7 +1685,14 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
         engine = build_engine(spec)
         check_score_centering(spec, engine, env)  # the environment the engine server inherits, too
     else:  # the engines' agents check their own environment and cards (engine_agent_entry)
-        engine = session_host_pool(spec, host)
+        try:  # a pending handoff request is judged after join_check (the island's stop), never here
+            engine = session_host_pool(spec, host, store=member_store, emit=emit, environ=env,
+                                       should_stop=lambda: (reclaimed() or fenced() or trainers_ended()
+                                                            or (stop is not None and stop())))
+        except HostStopped as stopped:
+            return host_stopped_leave(stopped, reclaimed=reclaimed(), fenced=fenced(), lease=lease,
+                                      stop_reason=stop_reason, until=until, trainers_ended=trainers_ended,
+                                      leave=leave, emit=emit, node=node, prompts=prompts)
         engine.on_event = emit  # the pool's membership events and stats on this tape
     if resource_sampler is None:
         from .telemetry import ResourceSampler  # noqa: PLC0415

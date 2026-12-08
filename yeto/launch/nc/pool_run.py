@@ -305,6 +305,14 @@ def check_sampler_spec(cfg: dict[str, Any], pc=None) -> dict[str, Any]:
     from yeto.rl.engine.rollout_data_path import normalize_spec  # noqa: PLC0415
 
     pc = pc or cli.pool_config(cfg, allowed=None)
+    if cfg.get("role") == "engine":  # the engine nodes of a session host: the agent's spec, not a sampler's
+        from .engine_role import check_engine_pool_spec  # noqa: PLC0415
+
+        try:
+            return check_engine_pool_spec(cfg, pc)
+        except Exception as error:  # noqa: BLE001 - every refusal is a config error here
+            raise ConfigError(f"sampler spec {cfg.get('spec')!r} is refused by the engine pool: "
+                              f"{type(error).__name__}: {error}"[:1500]) from None
     shards = [f"{pc.shard_base}-{i}" for i in range(pc.target)]
     try:
         from yeto.launch.agentic_setup import strip  # noqa: PLC0415
@@ -616,6 +624,26 @@ def restart_problems(cfg: dict[str, Any], *, drive: bool) -> list[str]:
     return [refusal] if refusal else []
 
 
+def store_env_problems(cfg: dict[str, Any]) -> list[str]:
+    """The store env file of a pool's nodes: there, mode 0600, with the bucket key, and
+    the store layout it names (own SSH nodes may run without one)."""
+    problems: list[str] = []
+    env_file = Path(str(cfg.get("r2_env_file") or "")).expanduser()
+    if not cfg.get("r2_env_file") and provider_kind(cfg) == "ssh":
+        pass  # own SSH nodes on a node-local store or the syncer path (ssh_sampler_pool.offline_problems)
+    elif not env_file.exists():
+        problems.append(f"store env file {cfg['r2_env_file']!r} does not exist")
+    else:
+        if env_file.stat().st_mode & 0o077:
+            problems.append(f"store env file {cfg['r2_env_file']!r} must be mode 0600")
+        bucket_env = cfg.get("bucket_env", "R2_BUCKET")
+        if bucket_env not in elastic.read_env_file(env_file):
+            problems.append(f"store env file has no {bucket_env} (the bucket key; set 'bucket_env')")
+        else:
+            problems += store_layout_problems(cfg, env_file, elastic.read_env_file(env_file)[bucket_env])
+    return problems
+
+
 def dry_run(cfg: dict[str, Any], config_path: str, *, restart: bool = False) -> int:
     """Validate the config and print the orders and the spend the pool would make;
     orders nothing and calls no National Compute API. ``restart``: as part of a ``yeto
@@ -628,7 +656,16 @@ def dry_run(cfg: dict[str, Any], config_path: str, *, restart: bool = False) -> 
         print(f"pool --dry-run: INVALID: {error}")
         return 2
     notes = list(cli.pool_config_warnings(cfg))
-    if cfg.get("route", "ssh") == "ssh":
+    if cfg.get("role") == "engine":  # the engine nodes of a session host (engine_role: tunnels, agents)
+        from .engine_role import dry_run_report  # noqa: PLC0415
+
+        engine_lines, engine_problems, engine_notes = dry_run_report(cfg, pc)
+        for line in engine_lines:
+            print(line)
+        problems += engine_problems
+        notes += engine_notes
+        problems += store_env_problems(cfg)
+    elif cfg.get("route", "ssh") == "ssh":
         try:
             spec = check_sampler_spec(cfg, pc)
             print(f"sampler spec: {cfg['spec']} passes the sampler's checks (sampler_id {spec.get('sampler_id')}, "
@@ -696,19 +733,7 @@ def dry_run(cfg: dict[str, Any], config_path: str, *, restart: bool = False) -> 
             notes += image_notes
         except ValueError as error:
             problems.append(str(error))
-        env_file = Path(str(cfg.get("r2_env_file") or "")).expanduser()
-        if not cfg.get("r2_env_file") and provider_kind(cfg) == "ssh":
-            pass  # own SSH nodes on a node-local store or the syncer path (ssh_sampler_pool.offline_problems)
-        elif not env_file.exists():
-            problems.append(f"store env file {cfg['r2_env_file']!r} does not exist")
-        else:
-            if env_file.stat().st_mode & 0o077:
-                problems.append(f"store env file {cfg['r2_env_file']!r} must be mode 0600")
-            bucket_env = cfg.get("bucket_env", "R2_BUCKET")
-            if bucket_env not in elastic.read_env_file(env_file):
-                problems.append(f"store env file has no {bucket_env} (the bucket key; set 'bucket_env')")
-            else:
-                problems += store_layout_problems(cfg, env_file, elastic.read_env_file(env_file)[bucket_env])
+        problems += store_env_problems(cfg)
     from ..pool import provider as registry  # noqa: PLC0415
 
     entry = registry.registered(provider_kind(cfg))
@@ -1193,6 +1218,12 @@ def scale_refusal(cfg: dict[str, Any], doc: dict[str, Any], target: int, retire:
     ecfg = pc.elastic
     if target < 0:
         return f"target {target} < 0"
+    if cfg.get("role") == "engine":  # its port slots (yeto.launch.nc.engine_role)
+        from .engine_role import scale_refusal as engine_scale_refusal  # noqa: PLC0415
+
+        why = engine_scale_refusal(cfg, target)
+        if why is not None:
+            return why
     if is_national_compute(cfg):
         allowed = cli.allowed_accounts()
         usable = [a for a in pc.accounts if a in allowed]
@@ -1205,7 +1236,7 @@ def scale_refusal(cfg: dict[str, Any], doc: dict[str, Any], target: int, retire:
         return (f"target {target} > {len(pc.accounts)} slots (one {w['unit']} per slot: the pool config's "
                 f"'slots'; add slots and restart the pool)")
     before = current_target(cfg, doc)
-    if target != before and not cli.pool_has_dispenser(cfg):
+    if target != before and not cli.pool_has_dispenser(cfg) and cfg.get("role") != "engine":  # engines: no data
         if pc.data_slots is None and target > before:  # removing one repeats nothing: allowed
             return ("the samplers have no dispenser (prompts.dispense.backend store, or the syncer's "
                     "dispenser on data_path syncer): every sampler reads every prompt, so another node "

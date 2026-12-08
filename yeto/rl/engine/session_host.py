@@ -11,10 +11,10 @@ a reverse tunnel to a sampler node.
 This module holds the section's shape, every refusal that can be decided
 before the host runs, and the engine section of each engine the host drives
 (:func:`agent_engine_spec`). The host runtime is the engine sampler itself in its
-host mode (:mod:`.engine_sampler_entry`, :mod:`.host_loader`); a host whose engines
-an engine pool registers (``engines.pool``) is refused at start
-(:func:`refuse_session_host_start`) until the pool's engine role lands. A spec
-without ``session_host`` is untouched by every function here.
+host mode (:mod:`.engine_sampler_entry`, :mod:`.host_loader`); the engines of a
+host whose engines an engine pool registers (``engines.pool``) come and go through
+the engine registry (:mod:`.engine_registry`). A spec without ``session_host`` is
+untouched by every function here.
 
 Spec section (top level of the sampler spec)::
 
@@ -79,8 +79,6 @@ DEFAULT_HEALTH_FAILURES = 3
 DEFAULT_PREFETCH_QUORUM_S = 600.0
 RECLAIM_MARKER_ENV = "YETO_SPOT_RECLAIM_MARKER"  # yeto.rl.engine.sampler_resume.RECLAIM_MARKER_ENV
 AGENT_ADAPTER = "vllm-agent"  # the adapter of each engine the host drives (an engine node's agent)
-POOL_PENDING = ("session_host.engines.pool: engines registered by an engine pool land with the pool's engine "
-                "role, which this yeto does not have yet; list the engines in engines.static")
 
 SECTION_KEYS = frozenset({"host", "docker_host", "proxy_listen", "tokenizer", "engines"})
 ENGINES_KEYS = frozenset({"static", "pool", "agent_secret", "wait_limit_s", "health_failures",
@@ -196,7 +194,10 @@ def check_session_host_static(spec: Mapping[str, Any], *, pool_config: Mapping[s
                               ) -> SessionHostSpec | None:
     """Every refusal of a session host that the spec (and, from ``pool --dry-run``,
     the pool config ``pool_config`` that would start it) decides; None without
-    ``session_host``. Raises :class:`SessionHostError` with the reason and the fix."""
+    ``session_host``. Raises :class:`SessionHostError` with the reason and the fix.
+    A pool of role ``engine`` (:mod:`yeto.launch.nc.engine_role`) starts only the
+    engines, never the host: it is refused only when the spec lists its engines
+    (``engines.static``) instead of taking them from a pool (``engines.pool``)."""
     parsed = parse_session_host(spec)
     if parsed is None:
         return None
@@ -230,15 +231,24 @@ def check_session_host_static(spec: Mapping[str, Any], *, pool_config: Mapping[s
                                "preemptible: true in agentic.envs.hosts. A session host owns every live session and "
                                "its sandboxes, and a reclaim ends them all; put it on a host that is not preemptible "
                                "(an on-demand or own machine), or drop session_host")
+    if pool_config is not None and pool_config.get("role") == ENGINE_POOL_ROLE:
+        if parsed.pool is None:
+            raise SessionHostError("session_host.engines.static lists engines no pool supplies: an engine pool "
+                                   "(role engine) registers its engines on session_host.engines.pool port ranges; "
+                                   "use engines.pool, or run the static engines without this pool")
+        return parsed
     if pool_config is not None:
         kind, spot = pool_preemption(pool_config)
         raise SessionHostError(
             f"session_host: this pool (provider {kind}{', spot' if spot else ''}) would start the sampler spec, and "
             "with it the session host, on its own nodes, which the pool replaces at lease end"
             + (" and the cloud reclaims" if spot else "")
-            + ". Run the session host on its sandbox host instead; a pool supplies only the engines (an engine "
-              "pool, a later change), or drop session_host from the pool's spec")
+            + ". Run the session host on its sandbox host instead; a pool supplies only the engines (a pool config "
+              "with \"role\": \"engine\"), or drop session_host from the pool's spec")
     return parsed
+
+
+ENGINE_POOL_ROLE = "engine"  # yeto.launch.nc.engine_role.ENGINE_ROLE
 
 
 def resolve_host(spec: Mapping[str, Any], parsed: SessionHostSpec) -> Any:
@@ -368,14 +378,11 @@ def refuse_session_host_start(spec: Mapping[str, Any], environ: Mapping[str, str
                               exists: Callable[[str], bool] = os.path.exists) -> SessionHostSpec | None:
     """The sampler's start with ``session_host``: the runtime refusals
     (:func:`check_session_host_runtime`), then what this host runtime cannot run:
-    ``engines.pool`` (:data:`POOL_PENDING`) and an engine whose vLLM server is
-    reached over https (the adapter speaks http). Returns the section; None (and
-    nothing checked) without ``session_host``."""
+    an engine whose vLLM server is reached over https (the adapter speaks http).
+    Returns the section; None (and nothing checked) without ``session_host``."""
     parsed = check_session_host_runtime(spec, environ, exists=exists)
     if parsed is None:
         return None
-    if parsed.pool is not None:
-        raise SessionHostError(POOL_PENDING)
     for entry in parsed.static:
         if urlsplit(entry.vllm).scheme != "http":
             raise SessionHostError(f"session_host.engines.static {entry.id}: vllm {entry.vllm} must be http:// (the "

@@ -226,6 +226,10 @@ class PoolOps(Protocol):
     # pool_ended(why) -> the pool is stopped (nothing is started or replaced any more):
     # free what outlives its members (a Modal pool's deployed app); called after the
     # stop's drains, again by drain_all until it succeeds; it must be idempotent
+    # run_ended() -> None, or why the run this pool serves is over (an engine pool:
+    # yeto.launch.nc.engine_role.RunEndWatch); read every tick, the pool then stops
+    # ops_state() -> a JSON object the pool saves with its state (``ops_state``), handed back
+    # to restore_ops_state(doc) when the state is loaded (an engine pool's port slots)
 
 
 @dataclass
@@ -468,6 +472,7 @@ class IslandPool(PoolMoves):
     _executor: Any = None
     state_path: Path | None = None  # saved right after every order
     _recheck: set[str] = field(default_factory=set)  # restored STARTING members: probe before a new start
+    _loaded_ops_state: Any = None  # the state's ops_state as loaded (kept by ops without the hooks)
     # member_unscheduled reports sent per ticket (not in the state file: a restored pool
     # rebuilds the count from the time the member has waited, see _unscheduled)
     _unscheduled_reports: dict[str, int] = field(default_factory=dict)
@@ -2083,6 +2088,16 @@ class IslandPool(PoolMoves):
         if balance is not None and balance < self.config.stop_below_ucr:
             self.stop(f"balance {balance} < {self.config.stop_below_ucr}")
             return
+        ended = getattr(self.ops, "run_ended", None)
+        if ended is not None:
+            try:
+                why = ended()
+            except Exception as error:  # noqa: BLE001 - not known to be over: the pool goes on
+                why = None
+                self._event("run_end_unread", error=repr(error)[:300])
+            if why:
+                self.stop(f"run ended: {why}")
+                return
 
         for m in [m for m in self.members if m.state == DRAINING]:
             self._charge(m, now)  # a machine not confirmed released is billed: counted until it is
@@ -3334,7 +3349,19 @@ class IslandPool(PoolMoves):
                 **({"free_shards": list(self.free_shards)} if self.free_shards else {}),
                 **({"removing": True} if self.removing else {}),
                 **({"roll_tickets": list(self.roll_tickets)} if self.roll_tickets else {}),
-                **({"owner": dict(self.owner)} if self.owner is not None else {}), **self.moves_doc()}
+                **({"owner": dict(self.owner)} if self.owner is not None else {}), **self.moves_doc(),
+                **({"ops_state": state} if (state := self._ops_state()) else {})}
+
+    def _ops_state(self) -> dict[str, Any] | None:
+        """``ops.ops_state()``: what the ops keep in the pool's state (an engine pool's port
+        slots, its run start). Ops without the hook (none, a read-only view: ``yeto run up``
+        restarting a stopped pool's state) keep the ``ops_state`` the state was loaded with
+        as it was; None when there was none (every other pool: its state file is unchanged)."""
+        try:
+            hook = getattr(self.ops, "ops_state", None)
+        except Exception:  # noqa: BLE001 - a read-only view's ops answer nothing
+            hook = None
+        return hook() if callable(hook) else self._loaded_ops_state
 
     def save(self, path: Path) -> None:
         tmp = path.with_suffix(path.suffix + ".tmp")
@@ -3383,6 +3410,14 @@ class IslandPool(PoolMoves):
         if pool.owner is None and isinstance(doc.get("owner"), dict):
             pool.owner = dict(doc["owner"])
         pool.load_moves(doc)
+        self._loaded_ops_state = doc.get("ops_state")  # kept as it is by ops without the hooks
+        if doc.get("ops_state") is not None:  # the ops' own part of the state (``_ops_state``)
+            try:
+                restore = getattr(ops, "restore_ops_state", None)
+            except Exception:  # noqa: BLE001 - a read-only view's ops answer nothing
+                restore = None
+            if callable(restore):
+                restore(doc["ops_state"])
         for m in pool.members:  # a start cut off by the restart: probed first (``_watch``)
             if m.state == STARTING and not m.joined:
                 if getattr(ops, "probe", None) is not None:

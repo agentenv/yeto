@@ -688,7 +688,8 @@ POOL_KEYS = frozenset({"shard_limit", "target", "accounts", "slots", "shard_base
                        "engine", "platform",
                        "protected_prefixes", "agentic_env_file", "sampler", "backlog", "model_pull", "node_hooks",
                        "probe_timeout_s", "probe_connect_timeout_s", "provider", "comment", "sampler_route", "data_path", "syncer", "protected_accounts",
-                       "prompts_file", "node_runtime", "node_profile", "auto_backlog"})
+                       "prompts_file", "node_runtime", "node_profile", "auto_backlog",
+                       "role", "engine_tunnel", "engine_agent"})  # the engine role: yeto.launch.nc.engine_role
 # an island fleet's pool: the "auto" max_backlog_groups of its island ({"groups", "why"}),
 # written by the fleet compile (yeto.rl.fleet.island_auto_backlog)
 AUTO_BACKLOG_KEY = "auto_backlog"
@@ -1034,6 +1035,10 @@ def pool_config(cfg: dict[str, Any], *, allowed: set[int] | None = None, min_tar
     if unknown:
         raise ValueError(f"pool config: unknown keys {sorted(unknown)} (known: {sorted(POOL_KEYS)})")
     pool_auto_backlog(cfg)
+    if cfg.keys() & {"role", "engine_tunnel", "engine_agent"}:
+        from .engine_role import pool_role  # noqa: PLC0415
+
+        pool_role(cfg)  # sampler (the default) or engine
     missing = [k for k in REQUIRED_KEYS if k not in cfg]
     if "accounts" not in cfg and "slots" not in cfg:
         missing.insert(1, "accounts")
@@ -1339,6 +1344,11 @@ def pool_ops(cfg: dict[str, Any]):
     docker route (:class:`NcSshOps`)."""
     from ..pool import provider as providers  # noqa: PLC0415
 
+    if cfg.get("role") == "engine":  # the engine nodes of a session host (no shard, no fence; NC route only)
+        from .engine_role import nc_engine_ops  # noqa: PLC0415
+
+        removed_route_problem(cfg)
+        return nc_engine_ops(cfg)
     kind = providers.kind_of(cfg)
     entry = providers.registered(kind) if kind is not None else None
     if entry is not None and entry.pool_ops is not None:

@@ -99,7 +99,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from .engine_agent import DELTA, DIGEST, INCOMPLETE
-from .engine_pool import EnginePool
+from .engine_pool import EnginePool, PoolStopped
 from .policy_release import (
     PolicyRelease,
     PolicyReleaseError,
@@ -314,10 +314,16 @@ class HostEngine:
 
 class HostEnginePool(EnginePool):
     """The engine pool of a session host: an :class:`~.engine_pool.EnginePool` whose
-    members are :class:`HostEngine` wrappers sharing one :class:`ReleaseHold`."""
+    members are :class:`HostEngine` wrappers sharing one :class:`ReleaseHold`.
+    ``registry``: the :class:`~.engine_registry.EngineRegistry` that adds and takes
+    out its engines (``engines.pool``), stopped first by :meth:`stop` (its admissions
+    in flight joined); a stopped pool admits no engine (:class:`PoolStopped`), and an
+    engine the health probe would put back is first asked who it is (its agent must
+    still be the engine id and incarnation the registry admitted)."""
 
     def __init__(self, engines: Mapping[str, Any] | Iterable[tuple[str, Any]], **kw: Any) -> None:
         self.hold = ReleaseHold()
+        self.registry: Any = None
         pairs = list(engines.items() if isinstance(engines, Mapping) else engines)
         wrapped = [(str(eid), e if isinstance(e, HostEngine) else HostEngine(e, str(eid), self.hold))
                    for eid, e in pairs]
@@ -326,9 +332,30 @@ class HostEnginePool(EnginePool):
         super().__init__(wrapped, **kw)
 
     def add(self, engine_id: str, engine: Any, *, start: bool = True) -> LoadReport | None:
+        if self._stopping.is_set():
+            raise PoolStopped(f"engine pool: stopped; engine {engine_id} is not admitted")
         if not isinstance(engine, HostEngine):
             engine = HostEngine(engine, str(engine_id), self.hold)
-        return super().add(engine_id, engine, start=start)
+        report = super().add(engine_id, engine, start=start)
+        if self._stopping.is_set():  # the pool stopped while it attached: take it back out
+            with self._cond:
+                admitted = self._entries.get(str(engine_id))
+            if admitted is not None and admitted.engine is engine:
+                self.remove(engine_id)
+            self._stop_engine(str(engine_id), engine)
+            raise PoolStopped(f"engine pool: stopped while engine {engine_id} attached; it is not admitted")
+        return report
+
+    def stop(self) -> None:
+        if self.registry is not None:  # no engine is added while the pool stops
+            self.registry.stop()
+        super().stop()
+
+    def _readmit(self, engine_id: str, entry: Any) -> None:
+        registry = self.registry
+        if registry is not None and registry.identity_changed(engine_id) is not None:
+            return  # another agent answers on its port: it stays down (the registry decides)
+        super()._readmit(engine_id, entry)
 
 
 def build_host_pool(engines: Mapping[str, Any] | Iterable[tuple[str, Any]], **kw: Any) -> HostEnginePool:
