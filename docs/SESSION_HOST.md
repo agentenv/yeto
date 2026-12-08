@@ -1,0 +1,754 @@
+# Session host topology (agentic engine samplers)
+
+An optional topology for agentic engine samplers in which the agentic sessions
+live in one long-lived process, the **session host**, while the inference
+engines that generate for them can fail and be replaced underneath it. It is
+off unless a sampler spec declares `session_host`; a spec without it runs
+exactly as before.
+
+*Status: covered by CPU tests and fake-engine end-to-end tests; the fault
+injection runs on GPUs (one engine killed while trials run, an engine node
+replaced) are not done yet.* The Kimi K3.1 customer configuration
+([KIMI_K31_ASYNC_RL_GUIDE.md](KIMI_K31_ASYNC_RL_GUIDE.md)) does not use it.
+
+## Contents
+
+1. [What it is and when to use it](#1-what-it-is-and-when-to-use-it)
+2. [Deployment requirements](#2-deployment-requirements)
+3. [Configuration](#3-configuration)
+4. [Start order and commands](#4-start-order-and-commands)
+5. [Failure behaviour](#5-failure-behaviour)
+6. [Observability](#6-observability)
+7. [Known limitations](#7-known-limitations)
+
+---
+
+## 1. What it is and when to use it
+
+In the default topology one sampler process on a GPU node holds everything:
+
+```
+[sampler node: GPUs, lease ends, OOM, reclaim]
+  engine sampler process
+    +-- records proxy (records gateway, chain registry, every trajectory's tokens)
+    |     +-- vLLM server (child process)
+    +-- Harbor trials (docker CLI over ssh to the sandbox host)
+    +-- buffer writes, dispenser leases
+  tunnel helper: ssh -R <sandbox host>:<port> -> records proxy
+[sandbox host] trial containers; the agent calls the records proxy through the tunnel
+```
+
+When vLLM exits (for example exit 137), the node is reclaimed or it reaches
+its lease end, every running trajectory is lost: the records proxy's state dies
+with the process, the next incarnation sweeps the trial containers, and the
+tasks start again from scratch. A 1M-context trajectory can lose hours of
+generation that way.
+
+With a session host the sessions move to the sandbox host, which is a
+long-lived CPU machine that is not preemptible. The GPU nodes only serve
+generations:
+
+```
+[session host = the remote-docker sandbox host, not preemptible]
+  engine sampler process in host mode
+    +-- records proxy on the docker bridge address (session_host.proxy_listen)
+    +-- Harbor trials, docker on the local socket (session_host.docker_host)
+    +-- buffer writes, dispenser leases, sandbox labels: the host's incarnation
+    +-- engine pool: one vllm-agent adapter per engine
+          data plane    -> 127.0.0.1:<vllm port>  --+
+          control plane -> 127.0.0.1:<agent port> --+-- reverse tunnels from the engine nodes
+[engine node]  engine agent (fetches, loads, checks releases; restarts vLLM) + vLLM server
+[engine node]  ...
+```
+
+What changes:
+
+- An engine that fails is taken out of the routing. Its calls in flight are
+  dropped as a whole (no token of them is recorded) and sent again to another
+  engine with the trajectory's whole token stream, which that engine prefills.
+  The agent in the sandbox sees a slower reply, never an error. The sandbox,
+  the turns recorded so far and the trajectory id stay as they are.
+- The host owns the sandbox labels, the dispenser leases, the buffer writes and
+  the round guard (its own incarnation). An engine restart or replacement
+  sweeps no sandbox, and the host keeps renewing its leases while engines come
+  and go, so no position it holds is handed to another sampler.
+- The host decides when weights change (the `turn` switch runs on the host);
+  each engine node's agent fetches the release into its own cache and loads it
+  in place. The host holds no weights and no GPU.
+- The agents in the trial containers reach the records proxy on the host
+  itself, so no tunnel from a GPU node to the sandbox host is involved, and the
+  agent's base URL does not change when an engine node is replaced.
+
+Use it when trajectories are long enough that losing them to an engine
+failure costs real time (long agentic tasks, 262k-1M contexts), and when the
+engines run on machines that come and go (NC lease ends, spot capacity). Do
+not use it when no machine that is not preemptible can host the sessions: the
+session host is a single point of failure for every session it holds
+([section 5.5](#55-the-session-host-fails)).
+
+The default topology stays the right choice for a single fixed engine where
+an engine failure is rare and the restart is cheap.
+
+## 2. Deployment requirements
+
+### 2.1 The session host machine
+
+- **The sandbox host itself.** The session host runs on the `remote-docker`
+  sandbox host whose daemon starts the trial containers. `session_host.host`
+  names its `agentic.envs.hosts` entry (or `"setup"`, the host of
+  `agentic.setup.sandbox.docker_host`). An entry marked `"preemptible": true`
+  is refused, and so is a process started with a spot reclaim marker
+  (`YETO_SPOT_RECLAIM_MARKER`) in its environment.
+- **Python.** Python 3.11 or newer, a yeto checkout with its package
+  dependencies, the pinned Harbor build (`HARBOR_VERSION` / `HARBOR_COMMIT` in
+  `yeto/rl/harness/harbor/pins.py`, installed with `install_spec()`), and
+  `aiohttp` for the records proxy. `run_session_host.sh` checks that yeto
+  imports and that `safetensors`, `boto3` and `httpx` are installed
+  (`--pip-install` installs the missing ones). The host needs no GPU and no
+  model weights; its memory grows with `agentic.max_in_flight` (every live
+  trajectory's tokens are kept in memory).
+- **Docker.** The docker daemon and the docker CLI with the compose plugin.
+  The host process's user must be able to use the daemon's socket
+  (`session_host.docker_host`, default `unix:///var/run/docker.sock`). Harbor's
+  `remote-docker` environment reads the daemon from `DOCKER_HOST`: set
+  `DOCKER_HOST` to the same socket in the host's `--env-file`. A
+  `docker_host` in `HARBOR_ENV_KWARGS`, if you set one, must be the same value.
+- **Local files.** The model's tokenizer directory (`session_host.tokenizer`;
+  only the tokenizer files, no weights), the task directories
+  (`HARBOR_TASKS_DIR`) and the records proxy's path secret file
+  (`YETO_RECORDS_PROXY_SECRET_FILE`), as on a sampler node.
+- **Credentials.** The object store credentials (`--r2-env-file`: the host
+  writes the buffer, renews leases and reads the release records) and the
+  engine agents' shared secret (`session_host.engines.agent_secret`).
+- **sshd, for the engine nodes' reverse tunnels.** The engine nodes connect to
+  the host (they only need the host's ssh port; nothing else is opened on the
+  host) and forward two ports each to the host's `127.0.0.1`:
+  - a **dedicated tunnel user**, not the user that runs docker (that login is
+    root of the sandbox host). An engine pool refuses the docker host's user
+    as `engine_tunnel.user`;
+  - **`GatewayPorts no`** for that user (`clientspecified` also keeps the
+    forwards on the loopback address; `yes` is refused by
+    `run_session_host.sh --tunnel-user`, and at run time the host takes out an
+    engine whose port listens on any address other than `127.0.0.1`). vLLM's
+    dev-mode routes and the engine agent must never be reachable from a
+    sandbox;
+  - **`ClientAliveInterval 15` and `ClientAliveCountMax 4`** in a `Match User`
+    block for that user, so that the forwards of a node that vanished are
+    released after about a minute instead of TCP keepalive's two hours (a
+    replacement may need the same port);
+  - sshd must allow remote port forwarding for that user (its default);
+  - one `authorized_keys` line for the tunnel key that allows nothing but the
+    forwards:
+
+    ```
+    restrict,port-forwarding,permitlisten="127.0.0.1:31000",...,permitlisten="127.0.0.1:32015",command="/bin/false" <tunnel public key>
+    ```
+
+    with one `permitlisten` per port of both ranges (`pool --dry-run` of an
+    engine pool prints the exact line).
+- **Ports on the host.** The records proxy's port (`session_host.proxy_listen`)
+  on the docker bridge address, and the two loopback port ranges the engines
+  forward to (`session_host.engines.pool.vllm_ports` and `agent_ports`, or the
+  ports of `session_host.engines.static`). The ranges must not overlap each
+  other or the proxy's port.
+
+### 2.2 Engine nodes
+
+- The sampler image (the vLLM build the sampler spec's `engine` section
+  describes) and docker, as for an engine sampler node.
+- `engine.server.in_place_reload: true`. The adapter then starts vLLM with
+  `VLLM_SERVER_DEV_MODE=1`, which mounts the routes the host needs: `/pause`
+  and `/resume` (the abort of the `turn` switch) and `/collective_rpc` (the
+  in-place reload). These routes have no authentication: keep
+  `engine.server.host` at `127.0.0.1` (an engine pool refuses anything else).
+- The engine agent (`python -m yeto.rl.engine.engine_agent_entry`, started by
+  `scripts/sampler_node/run_engine_agent.sh` or by the engine pool). It runs
+  the node's vLLM with the same start checks as an engine sampler (the ROCm
+  card check, the score_centering environment check), downloads each release
+  into the node's cache, loads it in place, runs the post-load checks and
+  restarts vLLM when it dies. It binds `127.0.0.1` only and answers only
+  requests that carry the shared secret in the `X-Yeto-Agent-Secret` header.
+- The object store credentials (the agent downloads the releases). They reach
+  the agent only: they are blanked in the vLLM server's environment.
+- Outbound ssh to the session host for the two reverse forwards.
+- Every engine of one session host must have the same identity (model, card,
+  engine and version), `max_model_len` and capabilities (R3, top-K): the
+  samples of one host are one source.
+
+## 3. Configuration
+
+### 3.1 The sampler spec: `session_host`
+
+A session host's spec is an agentic engine sampler spec with one more
+top-level section. The `engine` section keeps its meaning (how vLLM runs),
+now on the engine nodes; the host builds one `vllm-agent` adapter per engine
+from it.
+
+```json
+{
+  "sampler_id": "agentic-host-0",
+  "engine": {
+    "adapter": "vllm-server",
+    "server": {"host": "127.0.0.1", "port": 30000, "in_place_reload": true, "...": "..."},
+    "...": "..."
+  },
+  "agentic": {
+    "weight_switch": "turn",
+    "envs": {"hosts": [{"name": "sbx-0", "docker_host": "ssh://<user>@<sandbox host>",
+                        "preemptible": false}], "...": "..."},
+    "task_defaults": {"provider": "remote-docker"},
+    "...": "..."
+  },
+  "session_host": {
+    "host": "sbx-0",
+    "docker_host": "unix:///var/run/docker.sock",
+    "proxy_listen": "<docker bridge address>:18080",
+    "tokenizer": "/<absolute path>/tokenizer",
+    "engines": {
+      "static": [
+        {"id": "e0", "vllm": "http://127.0.0.1:31000", "agent": "http://127.0.0.1:32000"},
+        {"id": "e1", "vllm": "http://127.0.0.1:31001", "agent": "http://127.0.0.1:32001"}
+      ],
+      "agent_secret": {"path": "~/.yeto/engine-agent.secret"},
+      "wait_limit_s": 900,
+      "health_failures": 3,
+      "prefetch_quorum_s": 600
+    }
+  }
+}
+```
+
+| Field | Meaning | Default |
+|---|---|---|
+| `session_host.host` | The sandbox host the session host runs on: an `agentic.envs.hosts` entry by `name`, or `"setup"` for the host of `agentic.setup.sandbox.docker_host`. Required. | - |
+| `session_host.docker_host` | The host's own docker socket, `unix:///<path>`; the gate counts and sweeps the trial containers through it. | `unix:///var/run/docker.sock` |
+| `session_host.proxy_listen` | `<address>:<port>` the records proxy listens on: the docker bridge address (the gateway of the trial containers' network). It is also the agents' base URL unless `YETO_RECORDS_PROXY_PUBLIC_BASE` names another. Required. | - |
+| `session_host.tokenizer` | Absolute path of the tokenizer directory on the host. Required. | - |
+| `session_host.engines.static` | A fixed list of engines: `id` (a label of `[A-Za-z0-9_.-]`), `vllm` (the vLLM server as the host reaches it, `http://`) and `agent` (its engine agent). Exactly one of `static` and `pool`. | - |
+| `session_host.engines.pool` | Engines an engine pool registers ([section 3.2](#32-engines-from-an-engine-pool)): `vllm_ports` and `agent_ports`, two ranges `<lo>-<hi>` of one size on the host's loopback, one port of each per engine. | - |
+| `session_host.engines.agent_secret` | The engine agents' shared secret: `{"path": "<file>"}` or `{"env": "<VAR>"}`. Required. | - |
+| `session_host.engines.wait_limit_s` | How long a model call waits when no engine is up before its trajectory ends as an infrastructure failure; also how long queued trials are held without an engine, and how long a start waits for a newer release after every engine refused the start release. | `900` |
+| `session_host.engines.health_failures` | Failed health checks in a row that take an engine out. | `3` |
+| `session_host.engines.prefetch_quorum_s` | How long a release's prefetch waits for every engine to have the files before the host goes on with the engines that have them. | `600` |
+| `agentic.envs.hosts[].preemptible` | `true`: the cloud may reclaim this host; no session host may run on it. | `false` |
+
+Also required, and refused at the spec check (`pool --dry-run` and the
+sampler's start) when missing:
+
+- `engine.adapter` `vllm-server` and `engine.server.in_place_reload: true`;
+- the sandbox provider `remote-docker` (`agentic.setup.provider` or
+  `agentic.task_defaults.provider`);
+- no `agentic.setup.tunnel` (the sandboxes reach the proxy on the host);
+- a host entry that resolves and is not `preemptible`; when
+  `agentic.setup.sandbox.docker_host` is set, `session_host.host` must be that
+  same host;
+- an ordinary sampler pool (every provider) never starts a spec with
+  `session_host`: the host would land on a pool node that the pool replaces.
+  Only an engine pool takes such a spec, and it starts only the engines.
+
+At the host's start (`check_session_host_runtime`): no spot reclaim marker in
+the environment, and the docker socket, the tokenizer directory and the agent
+secret exist on this machine. The vLLM endpoints of `engines.static` must be
+`http://`.
+
+`agentic.weight_switch: turn` is the recommended switch on a session host: a
+release loads between two model calls instead of draining the trials (see
+"Turn weight switch" in [KIMI_K31_ASYNC_RL_GUIDE.md](KIMI_K31_ASYNC_RL_GUIDE.md)
+section 3.5, and [section 5.6](#56-the-turn-switch-with-several-engines)).
+
+`start_on_latest` on a session host only sets the start version to the newest
+release; the engine agents fetch and load it (`rl_sampler_start_on_latest`
+reads `resolved_on` `engines`). The host never downloads a release.
+
+### 3.2 Engines from an engine pool
+
+With `session_host.engines.pool` the engines come from an NC pool whose pool
+config says `"role": "engine"`. Its nodes keep the pool's whole machine
+lifecycle (orders, lease-end replacement, probes, restarts, budget), but a
+node is an engine, not a buffer shard: replacing or losing one fences no shard,
+writes no handoff and no `continues_shard`, and sweeps no sandbox. Each node
+runs the engine agent (container `yeto-engine-<shard>`) and a tunnel helper
+(container `yeto-engine-tunnel`) with the two reverse forwards; the agent
+registers its engine in the run store and the session host adds and takes out
+engines from there.
+
+The sampler spec (the same file the session host runs):
+
+```json
+"session_host": {
+  "host": "sbx-0",
+  "proxy_listen": "<docker bridge address>:18080",
+  "tokenizer": "/<absolute path>/tokenizer",
+  "engines": {
+    "pool": {"vllm_ports": "31000-31015", "agent_ports": "32000-32015"},
+    "agent_secret": {"path": "~/.yeto/engine-agent.secret"}
+  }
+}
+```
+
+The engine pool config (the keys of [NC_POOL.md](NC_POOL.md) plus the role's
+three):
+
+```json
+{
+  "role": "engine",
+  "spec": "sampler-spec.json",
+  "run_prefix": "<run prefix>",
+  "shard_base": "<run prefix>-engine",
+  "target": 2,
+  "accounts": ["..."],
+  "r2_env_file": "<store env file>",
+  "engine_tunnel": {
+    "key": {"path": "<engine tunnel private key>"},
+    "user": "<dedicated tunnel user>",
+    "known_hosts": {"path": "<known_hosts with the session host's key>"},
+    "port_slots": 4,
+    "slot_cooldown_s": 600
+  },
+  "engine_agent": {
+    "secret": {"path": "~/.yeto/engine-agent.secret"},
+    "port": 18200,
+    "heartbeat_s": 30,
+    "settings": {"watchdog_interval_s": 30}
+  }
+}
+```
+
+| Field | Meaning | Default |
+|---|---|---|
+| `role` | `engine`: this pool supplies the engines of a session host. Without it the pool is a sampler pool, unchanged. | `sampler` |
+| `engine_tunnel.key` | The private key each engine node logs in to the session host with: `{"path"}` or `{"env"}`. Required. | - |
+| `engine_tunnel.user` | The dedicated tunnel user on the session host ([section 2.1](#21-the-session-host-machine)). Required; the docker host's user is refused. | - |
+| `engine_tunnel.known_hosts` | The session host's host key. Unset: the nodes accept it on first use. | unset |
+| `engine_tunnel.host`, `engine_tunnel.port` | Where the nodes ssh to. | the host and port of the session host's `ssh://` docker host, port 22 |
+| `engine_tunnel.port_slots` | How many port slots the pool uses (at least `target` + 1: a lease-end replacement starts while its predecessor still holds its slot). The slots after the spec's `shard_offset` must fit both ranges of `session_host.engines.pool`. | 2 x `target` |
+| `engine_tunnel.slot_cooldown_s` | How long a freed slot waits before reuse (the host's sshd may still hold a lost node's forwards). | `600` |
+| `engine_tunnel.settle_s`, `retry_s`, `max_backoff_s`, `ready_timeout_s` | The tunnel helper's timing: how long a forward must stay up to count, its retry backoff, and how long a start waits for the first forward. | `5`, `2`, `60`, `90` |
+| `engine_agent.secret` | The agents' shared secret; the same key as `session_host.engines.agent_secret`. Required. | - |
+| `engine_agent.port` | The agent's port on the node (`127.0.0.1`). | `18200` |
+| `engine_agent.heartbeat_s` | How often an agent rewrites its registration record (at most 60 s). | `30` |
+| `engine_agent.settings` | Further agent settings ([section 3.3](#33-the-engine-agent-spec)); `engine_id`, `port`, `secret`, `host` and `register` are written by the pool. | `{}` |
+
+How ports are given out. An engine takes a **port slot** `k`: the `k`-th port
+(after the spec's `shard_offset`) of `vllm_ports` and of `agent_ports`. A
+member takes the lowest slot no live member holds, keeps it across restarts
+(the slot map is saved in the pool's state) and frees it when it is gone.
+Shard numbers only grow with each order, but slots are reused, so the ports
+never cap how many replacements the pool orders. `pool-scale` refuses a target
+that leaves no free slot.
+
+What each engine node runs:
+
+```
+ssh -N -R 127.0.0.1:<vllm port of slot k>:127.0.0.1:<engine.server.port>
+       -R 127.0.0.1:<agent port of slot k>:127.0.0.1:<engine_agent.port>  <tunnel user>@<session host>
+```
+
+The tunnel helper (`python -m yeto.launch.agentic_node_agent tunnel` with
+`--remote-port-probe off`, since the tunnel key runs no command on the host)
+restarts the forward when it drops. The agent's spec is the sampler spec
+without `session_host` and `agentic.setup`, with its own tape and an
+`engine_agent` section that includes `register` (`vllm`, `agent`: the host
+ends of its two forwards; `heartbeat_s`).
+
+Registration. Once its engine started and passed its checks, the agent writes
+`sample-buffer/engine-members/<engine id>.<incarnation>.json` in the run store
+and rewrites it every `heartbeat_s`; it writes `state` `left` when it stops.
+The session host polls these records: a new live record is admitted to its
+engine pool (attached to the release the pool serves), a record whose beat has
+not moved for 180 s (by the host's clock) takes its engine out, and a `left`
+or vanished record removes it. A record is refused unless both endpoints are
+`http://127.0.0.1:<port>` on one slot of the host's ranges and no other engine
+holds that slot. An agent whose registration cannot be written at start exits
+1 (the pool restarts it) instead of serving an engine the host never hears of.
+
+The engine pool ends with the run: when the session host leaves `FINISHED`
+(its member record), and, when the spec sets `until_trainers_end`, also when
+that many trainers wrote their end record. The pool then drains every node
+(as on `pool-stop`).
+
+Engine pools run on the National Compute SSH + docker route only, and
+`yeto run up` does not run them yet: use the pool CLI ([section 4](#4-start-order-and-commands)).
+
+### 3.3 The engine agent spec
+
+With an engine pool the pool writes each agent's spec. With
+`engines.static` you write it: the sampler spec without `session_host` and
+`agentic.setup`, with an `event_tape` of its own and an `engine_agent`
+section:
+
+```json
+"event_tape": "/<node path>/events/engine-e0.jsonl",
+"engine_agent": {
+  "engine_id": "e0",
+  "port": 18200,
+  "secret": {"path": "/<node path>/engine-agent.secret"},
+  "poll_s": 5,
+  "watchdog_interval_s": 30
+}
+```
+
+| Field | Meaning | Default |
+|---|---|---|
+| `engine_agent.engine_id` | The engine's id; the same as its `id` in `session_host.engines.static`. | - |
+| `engine_agent.port` | The agent's port; it binds `127.0.0.1` only. | - |
+| `engine_agent.secret` | `{"path": "<file>"}`, mode 0600, holding the shared secret. | - |
+| `engine_agent.poll_s` | The agent's own polling period. | `5` |
+| `engine_agent.max_heal_failures` | Engine failures in a row (restarts that do not come up checked) before the agent goes fatal and exits 1, so the node is replaced. | the spec's `max_consecutive_load_failures` (breaker `sampler.load_failures`) |
+| `engine_agent.heal_backoff_s`, `heal_backoff_max_s` | The restart backoff: times 3 per failure, capped. | `5`, `300` |
+| `engine_agent.watchdog_interval_s` | The watchdog's period; `0` turns it off. | `30` |
+| `engine_agent.watchdog_timeout_s` | Timeout of each watchdog `/health`, `/metrics` and `/resume` call. | `30` |
+| `engine_agent.watchdog_stall_window_s` | How long a server may generate no token while the watchdog's one-token probe waits before it counts as stalled. | `900` |
+| `engine_agent.watchdog_health_failures` | Failed `/health` checks in a row that count as a hung server. | `3` |
+| `engine_agent.release_bad_after` | Repeats of the same engine-side error on one release after which the release is held to be bad. | `3` |
+| `engine_agent.stop_wait_s` | How long a stop waits for an engine operation in progress. | `30` |
+
+The rest of the spec is read as on an engine sampler: `engine` (and
+`rollout_quant`, `platform`, `rollout_fields`), `sampling` (the score_centering
+check), `store` / `release_dir`, `base_dir`, `base_version`,
+`start_on_latest`, `checks`, `expert_selection_sha256`,
+`expert_trainable_sha256`, and the `vram_guard` limits. The agent refuses an
+engine without `in_place_reload`.
+
+## 4. Start order and commands
+
+The order does not matter: a host that starts before any engine waits for the
+first one (`rl_sampler_waiting` with `reason` `engines` every 60 s, no limit),
+and engines that come up later are added. A practical order:
+
+**Static engines**
+
+1. On each engine node, write the agent spec and the secret file (mode 0600)
+   and start the agent:
+
+   ```
+   scripts/sampler_node/run_engine_agent.sh --spec engine-e0.json --r2-env-file <store env file>
+   ```
+
+   Options: `--yeto-dir`, `--python`, `--log`, `--foreground`,
+   `--pip-install`. Exit codes: 0 stopped, 1 the agent went fatal (replace the
+   node), 2 spec refused, 64 unknown arguments, 66 a file is missing, 69 a
+   module is missing, 77 a credentials or secret file is not mode 0600.
+2. On each engine node, open the two reverse forwards to the session host
+   (ports of its `engines.static` entry; the vLLM port is
+   `engine.server.port`, the agent port `engine_agent.port`), for example
+   with `ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15
+   -R 127.0.0.1:31000:127.0.0.1:30000 -R 127.0.0.1:32000:127.0.0.1:18200
+   <tunnel user>@<session host>` under a supervisor that restarts it.
+3. On the session host, start the host with the **full** sampler spec (the one
+   with `agentic.setup`, as the launcher holds it):
+
+   ```
+   scripts/session_host/run_session_host.sh --spec sampler-spec.json \
+       --run-prefix <run prefix> --tunnel-user <tunnel user> \
+       --r2-env-file <store env file> --env-file <host env file>
+   ```
+
+   The script runs the start check
+   (`python -m yeto.rl.engine.session_host_launch check`: the spec checks on
+   the full spec, the runtime checks, the sshd `GatewayPorts` of the tunnel
+   user read with `sudo -n sshd -T -C`, and the `__RUN_PREFIX__`
+   replacement), writes the checked spec to the run directory and starts
+   `python -m yeto.rl.engine.engine_sampler` on it, detached (`--foreground`
+   to run in the foreground). Other options: `--run-dir`, `--yeto-dir`,
+   `--python`, `--log`, `--pip-install`; arguments after `--` go to the
+   sampler. Both env files are `KEY=VALUE` lines, mode 0600 or 0400; the host
+   env file holds `DOCKER_HOST`, the `HARBOR_*` settings,
+   `YETO_RECORDS_PROXY_SECRET_FILE`, and the agent secret variable when
+   `agent_secret` is `{"env"}`. Exit codes: 0 started, 2 spec refused,
+   64 unknown arguments, 66 a file is missing, 69 a module is missing,
+   77 an env file with group or other permission bits.
+
+**Engines from an engine pool**
+
+1. Check the engine pool:
+
+   ```
+   python -m yeto.launch.nc pool --config engine-pool.json --dry-run
+   ```
+
+   Besides the usual pool checks it prints the session host and its port
+   ranges, the port slots, per start shard both `-R` forwards and the agent,
+   the `authorized_keys` line of the tunnel key and the sshd settings for the
+   tunnel user, and how the pool ends.
+2. Prepare the session host: the tunnel user, its `authorized_keys` line and
+   its sshd `Match User` block ([section 2.1](#21-the-session-host-machine)).
+3. Start the session host with `run_session_host.sh` as above (pass
+   `--tunnel-user` so the start check reads its `GatewayPorts`).
+4. Start the engine pool:
+
+   ```
+   python -m yeto.launch.nc pool --config engine-pool.json
+   ```
+
+   Change the number of engines while it runs with
+   `python -m yeto.launch.nc pool-scale --config engine-pool.json --target N`,
+   look at it with `pool-status`, and stop it with `pool-stop` (it also stops
+   by itself when the session host finishes).
+
+When the run ends, the session host finishes like any sampler, and an engine
+pool stops by itself once the host left `FINISHED`. To stop earlier, stop the
+session host (SIGTERM), then the engines: `pool-stop` for an engine pool (it
+ends by itself only on the host's `FINISHED`), SIGTERM for static agents (they
+exit 0 and stop their vLLM).
+
+## 5. Failure behaviour
+
+### 5.1 One engine fails
+
+- **Detection.** A call that gets no answer, a timeout or an HTTP 5xx makes the
+  host check that engine's health at once. If the engine is healthy, the
+  request failed, not the engine: nothing is taken out and the call goes to
+  another engine a few times before its error is raised (one request that the
+  servers keep failing cannot take the whole pool down). If the health check
+  fails too, the engine is taken out. A background probe (every 10 s) also
+  takes out an engine after `health_failures` failed checks in a row, or one
+  whose agent no longer reports serving, checked, the release the host
+  ordered (an agent that restarted, rolled back or was ordered by someone
+  else). With an engine pool, a registration that stops beating or says `left`
+  takes the engine out as well.
+- **Migration.** Every call in flight on the engine taken out is dropped whole
+  and sent again to the healthy engine with the fewest calls in flight, with
+  the trajectory's whole token stream. The new engine prefills it and the
+  trajectory goes on; the sandbox is untouched. The turn served on the new
+  engine is recorded with `migrated` `"true"` and its `engine_id`.
+- **Affinity.** Each records session keeps its calls on the engine that served
+  it last (its prefix cache holds the session); after a migration the session
+  stays on its new engine. A session's first call is never a migration.
+- **Coming back.** An engine taken out by a failure comes back by itself once
+  it answers its health probe again, attached to the release the pool serves
+  (a load that comes meanwhile is applied before it is put back). An engine
+  taken out by its node's lifecycle (an engine pool's registration) comes back
+  only as a new admission.
+- **With the `turn` switch.** A call that was aborted by a switch, or that was
+  waiting for an engine when the switch aborted, is sent again by the switch
+  after the gate opens; the pool does not resend it and takes no engine out for
+  it ([section 5.6](#56-the-turn-switch-with-several-engines)).
+
+### 5.2 Every engine fails
+
+- Model calls wait in the host for an engine to come up. A call that waited
+  `wait_limit_s` (default 900 s, one node replacement with margin) ends its
+  trajectory as an infrastructure failure: the gateway invalidates the session
+  (the agent is not answered 502 and does not send it again into the same
+  outage), the trial counts as an infrastructure failure, and its task is
+  retried under the usual infrastructure-failure rules. Nothing of it trains.
+- No queued trial starts while no engine is up. Trials held longer than the
+  hold limit (`wait_limit_s`), or held when the sampler stops, end as lost with
+  reason `engine_unavailable`, so the island ends in bounded time.
+- The sampler loop writes `rl_sampler_waiting` with `reason` `engines` while it
+  waits.
+- The records proxy runs its engine calls on an executor of its own, so calls
+  that wait for minutes do not take the threads the trials' other work needs.
+- The host keeps renewing its dispenser leases and keeps its sandboxes the
+  whole time, however long the outage lasts.
+- A release load with no engine up is not counted as a failed load; the
+  engines that come back are attached to the release the pool serves.
+
+### 5.3 A bad release
+
+The engine agent tells the release's errors from the engine's:
+
+- **The release's error:** with the engine healthy, the loader refused the
+  release before touching the engine, or the engine loaded it and a post-load
+  check failed. The agent remembers the release as bad, rolls the engine back
+  to the release it served before (when the engine was touched) and answers
+  422 `not_loaded` with `release_error` true. This never counts toward the
+  agent going fatal.
+- **The engine's error:** the engine did not come up or went away during the
+  load or the check (the server exited or stopped answering, a node-side error
+  such as a full disk). No release is marked bad; the agent restarts the
+  engine ([section 5.4](#54-engine-agent-self-healing-and-the-watchdog)).
+  The same engine-side error on one release ordered again and again counts
+  once; after `release_bad_after` repeats it is the release's.
+
+On the host:
+
+- One engine that fails a load is only taken out; the release loads on the
+  others and the failure is not counted. A failed engine never serves
+  unchecked weights.
+- A release is **condemned** only when every engine the load was sent to gave
+  a release verdict (its agent's 422 with `release_error`). A release that
+  engines keep failing on without a verdict (a load that crashes the server
+  each time) is condemned after `max_consecutive_load_failures` loads of it in
+  a row that no engine loaded. A condemned release is never sent to an engine
+  again (sending it again would make every agent restart its engine) and the
+  engines stay on the release they served.
+- Condemned releases are counted like failed loads on an engine sampler:
+  `max_consecutive_load_failures` condemned releases in a row trip the
+  `sampler.load_failures` breaker and the island stops; a release that loads
+  clears the count.
+- A load where not every engine judged the release (one did not answer, one
+  lacked the files) is not counted. It is sent again once an engine that has
+  not judged it is up.
+- **At the start.** If every engine refuses the start release, it is
+  condemned and the start keeps waiting with `rl_sampler_waiting` `reason`
+  `release_refused`; when the host starts on a release (`start_on_latest`, or
+  a sampler started on the newest release), each try takes the newest release,
+  so a newer one from the trainer is started on. It never falls back to the
+  base weights (the policy age would drop every group of them). With no newer release within the
+  wait limit (`wait_limit_s`) the start is fatal.
+
+Downloads: a release is prefetched on every engine up before it is loaded.
+Engines still downloading after `prefetch_quorum_s`, or whose download failed,
+are only recorded (`rl_session_host_prefetch`); the load then takes out an
+engine that lacks the files (its agent answers 409 `not_on_disk`) and the
+readmission fetches them in the background. With no engine holding the files
+the agents' errors map back to the follower's own (incomplete releases are
+read again, digest and delta errors as on a sampler).
+
+### 5.4 Engine agent self-healing and the watchdog
+
+- When vLLM exits (on its own, or killed by the watchdog), the agent restarts
+  it on the release it was last ordered to serve, from a fresh server process,
+  and reports `checked` only after the post-load checks pass. The host's probe
+  takes the engine out while it is unchecked and attaches it again once it
+  serves the ordered release.
+- Failed restarts back off (`heal_backoff_s`, times 3 per failure, at most
+  `heal_backoff_max_s`). At `max_heal_failures` engine failures in a row the
+  agent goes fatal and exits 1: the node's lifecycle manager (the engine pool)
+  replaces the node.
+- The watchdog (every `watchdog_interval_s`) catches a hung or paused server:
+  `/health` failing `watchdog_health_failures` times in a row, or a one-token
+  probe that has not returned while the server generated no token for
+  `watchdog_stall_window_s` (read from vLLM's `generation_tokens_total` in
+  `/metrics`). It first sends `/resume` once (a server that a failed host
+  `/resume` left paused), then kills the server's process group, and the
+  restart follows. A long queue that makes progress is never a stall.
+- After every attach the host sends `/resume` once as well.
+
+### 5.5 The session host fails
+
+Not recoverable in this topology. Every live session of the host lives in its
+process: if the host process or its machine dies, every running trajectory is
+lost, as in the default topology when a sampler dies. The next host
+incarnation sweeps the old incarnation's sandboxes, and the positions it held
+are dispensed again when their leases run out. This is why the host must run
+on a machine that is not preemptible, and why the checks refuse a preemptible
+host entry, a pool that would start the host on its nodes and a spot reclaim
+marker.
+
+### 5.6 The `turn` switch with several engines
+
+The `turn` switch wraps the whole engine pool:
+
+1. The release is prefetched on every engine up while the trials run
+   ([section 5.3](#53-a-bad-release)).
+2. The gate closes for every engine at once. Calls already running end by
+   themselves; past `agentic.turn_wait_s` they are aborted on every engine
+   (`/pause?mode=abort` then `/resume` per engine). Calls that were waiting for
+   an engine when the switch aborted are aborted too. Nothing of an aborted
+   call is recorded.
+3. The release loads on every engine up (one pool load). An engine that fails
+   it is taken out and comes back later on the new release; an engine that
+   does not finish its abort in time is taken out too.
+4. The gate opens; held and aborted calls go out on the new weights, each
+   stamped with the version the pool serves.
+
+So every turn is served by one engine and one version. An engine that comes
+back after the switch is attached to the new release before it is put back, so
+a migration never moves a trajectory to older weights. The load clears every
+engine's prefix cache, so after each switch every running trajectory prefills
+its whole stream once, wherever it runs.
+
+### 5.7 Engine node replacement in an engine pool
+
+A lease end or a lost node is replaced as in any NC pool. The replacement
+takes a free port slot (never the slot of a node that is still leaving),
+starts its agent and tunnel, and registers once its engine is checked. The
+session host admits it; meanwhile the calls run on the other engines or wait.
+The pool fences no shard and writes no handoff for an engine node, and the
+host keeps its sandboxes, leases and positions.
+
+## 6. Observability
+
+All host events are on the session host's tape (uploaded with the other
+sampler tapes); the agent events are on each agent's tape.
+
+**Host: engine pool**
+
+| Event | Fields |
+|---|---|
+| `rl_engine_pool_down` | `engine_id`, `by` (`call`, `health`, `load`, `external`, `stopped`), `reason`, `voided_calls` (calls in flight it dropped), `voided_affinity` (the first 20 affinity keys), `voided_affinity_total`, `time_unix` |
+| `rl_engine_pool_up` | `engine_id`, `how` (`readmitted`, `marked_up`, `start`, `load`), `version`, `seq`, `time_unix` |
+| `rl_engine_pool_stats` | every 60 s: `calls`, `affinity_hits`, `migrations`, `resends`, `request_failures`, `aborted`, `waits`, `wait_s`, `marked_down`, `readmitted`, `engines_up`, `engines`, `engine_states`, `time_unix` |
+| `rl_session_host_prefetch` | one release's prefetch: `seq`, `release_version`, `on_disk` (engines that have it), `late`, `failed`, `waited_s`, `from_store` |
+| `rl_sampler_waiting` | `reason` `engines` (no engine up) or `release_refused` (every engine refused the start release); at the start also `waited_s`, `policy_version`, `engines`, `error` |
+| `rl_sampler_start` | carries the host's `incarnation`: the owner of the sandboxes, leases and writes |
+| `rl_sampler_start_on_latest` | `base_version`, `resolved_on` `engines` |
+
+**Host: engine registry (engine pools)**
+
+`rl_session_host_engine_added`, `rl_session_host_engine_add_failed`,
+`rl_session_host_engine_down`, `rl_session_host_engine_record_refused`,
+`rl_session_host_engine_records_unread`, `rl_session_host_engine_record_expired`,
+`rl_session_host_engine_port_exposed` (an engine port listening off
+`127.0.0.1`) and `rl_session_host_listeners_unread`.
+
+**Engine agents**
+
+`rl_engine_agent_start` (the engine started checked), `rl_engine_agent_start_fallback`,
+`rl_engine_agent_start_on_latest`, `rl_engine_agent_prefetch`, `rl_engine_agent_fetched`,
+`rl_engine_agent_loaded`, `rl_engine_agent_load_failed`, `rl_engine_agent_rolled_back`,
+`rl_engine_agent_engine_exited`, `rl_engine_agent_engine_restarted`,
+`rl_engine_agent_engine_stalled` (the watchdog), `rl_engine_agent_mark_served`,
+`rl_engine_agent_fatal`, `rl_engine_agent_start_failed`, `rl_engine_agent_debug_kill`;
+with an engine pool also `rl_engine_agent_registered`,
+`rl_engine_agent_register_failed` and `rl_engine_agent_deregistered`. The engine
+tunnel helper writes `rl_agentic_tunnel` up / down events on the node.
+
+`GET /agent/state` on an agent (with the secret header) shows what it serves
+(`served`: `seq`, `version`, `policy_hash`), `checked`, `on_disk`,
+`downloading`, `bad_releases`, `heal_failures`, `engine_exited`,
+`heal_retry_in_s` and the `watchdog` state.
+
+**Per turn and per sample**
+
+- Each recorded turn behind the pool carries in its provenance the `engine_id`
+  that served it and `migrated` `"true"` when the session moved to that engine
+  for the call, plus that engine's hardware fields; the turn record carries
+  `served_at` (unix seconds the call returned).
+- A sample's `metadata.provenance` adds `engines` (per engine id: `turns`,
+  `tokens` generated, and its hardware fields `device_family`, `card_model`,
+  `engine`, `engine_version`, `precision`) and `engine_migrations`. A group's
+  buffer entry sums its samples'. With a single engine (no pool) none of these
+  keys appear and the provenance is as before.
+- The cross-hardware log-prob guard (`YETO_RL_XHW_GUARD`) attributes a group to
+  one source per engine (`<sampler_id>@<engine id>`), splits its tokens over
+  them by the tokens each engine generated, and solves per engine. Its actions
+  (quarantine, downweight) go by each group's main engine, the one that
+  generated most of it; the readers report groups by that source
+  (`buffer_source_groups`). See the limits below.
+
+## 7. Known limitations
+
+- **Affinity is per records session, not per trajectory.** A trajectory whose
+  chain broke, or that opened a new session on a retry, may continue on another
+  engine with a cold prefix cache; that first turn is not marked `migrated`.
+  Sidecar calls carry no affinity key and go to the least busy engine.
+- **Cross-hardware attribution is weak under an even spread.** The pool spreads
+  a group's trials (separate sessions) over its engines about evenly, so every
+  group has about the same engine shares; the attribution is then nearly
+  collinear and a drifting engine is held as `collinear` (a warning only) until
+  the mix varies. An engine that is the main engine of no group is never acted
+  on. In practice the engines of one host are the same hardware (the pool
+  requires one identity), so this matters only for drift of one node.
+- **One identity per host.** Every engine must have the same model, card,
+  engine version, `max_model_len` and capabilities; mixed hardware behind one
+  host is not supported.
+- **The topology view does not show a turn switch in progress**: the switch
+  writes its one event (`rl_agentic_turn_switch`) when the gate opens.
+- **The session host is a single point of failure** ([section 5.5](#55-the-session-host-fails)).
+  Resuming its sessions after a host crash is not part of this topology.
+- **Engine pools run on the National Compute SSH + docker route only**; other
+  providers and routes are refused.
+- **`yeto run up` does not run engine pools**: it refuses a pool config with
+  `"role": "engine"`; start the engine pool with the pool CLI
+  (`python -m yeto.launch.nc pool`).
+- **Static engines need their tunnels set up by hand** (section 4); only an
+  engine pool starts and supervises them.
+- **The host watches no GPU memory**: the agents run the engines' memory
+  telemetry; the host's resource sampler reports the host only.
+- **Every switch costs a full prefill** of each running trajectory (the load
+  clears the prefix cache), and the post-load checks run with the gate closed:
+  keep `checks.fixed_max_tokens` at the answer length the model needs.

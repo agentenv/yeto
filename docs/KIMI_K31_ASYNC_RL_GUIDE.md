@@ -835,6 +835,8 @@ engine without `in_place_reload`. The K3.1 example keeps `drain` until `turn`
 is measured on MI355X. SGLang without an abort call waits for its running
 calls (`turn_wait_s` has no effect there).
 
+An optional topology that keeps agentic trajectories alive when an engine fails or is replaced (a session host on the sandbox host, engines behind engine agents) is described in [SESSION_HOST.md](SESSION_HOST.md); the K3.1 configuration in this guide does not use it.
+
 **Release cadence.** If the release interval is under about an hour, that
 loss is above 15%. A sampler loads at most one release per drain, so with
 releases more frequent than a drain plus a load (about 8-10 minutes here) it
