@@ -21,7 +21,9 @@ that cannot return a requested field is refused here, before any process starts.
 check) and of ``vllm-server`` (``cuda`` / ``rocm``: upstream vLLM main with R3, the
 fp32 head and the ROCm preset; ``npu``: vllm-ascend; no ``ppu``). Without a
 ``platform`` a ``vllm-server`` keeps the legacy line (vllm-ascend / the verl image),
-which returns neither R3 nor an fp32 head.
+which returns neither R3 nor an fp32 head. ``vllm-remote`` (a vLLM server that runs
+elsewhere, attached by URL) takes the same rollout fields and platform rules as
+``vllm-server``.
 """
 
 from __future__ import annotations
@@ -43,6 +45,7 @@ DEFAULT_TOP_LOGPROBS_NUM = 128  # K of score_centering (--rollout-top-logprobs-n
 FAKE_ROUTED_EXPERTS = (896, 2, 8)  # the fake engine's R3 shape when the spec only says "true"
 VLLM_PLATFORMS = ("cuda", "rocm", "npu")  # vllm_server.PLATFORMS (no import: adapters load lazily)
 VLLM_UPSTREAM_PLATFORMS = ("cuda", "rocm")  # vllm_server.UPSTREAM_PLATFORMS
+VLLM_ADAPTERS = ("vllm-server", "vllm-remote")  # the vLLM adapters (same options and rules)
 
 
 def rollout_fields(section: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -71,13 +74,13 @@ def apply_rollout_fields(adapter: str, fields: Mapping[str, Any], options: dict[
     if adapter == "sglang-server":
         mapping = {"routed_experts": "return_routed_experts", "top_logprobs_num": "top_logprobs_num",
                    "fp32_lm_head": "fp32_lm_head"}
-    elif adapter == "vllm-server":
+    elif adapter in VLLM_ADAPTERS:
         upstream = options.get("platform") in VLLM_UPSTREAM_PLATFORMS
         if wants["routed_experts"] and not upstream:
-            raise ValueError(f"{ROLLOUT_FIELDS}.routed_experts: vllm-server returns routed experts (R3) only on "
+            raise ValueError(f"{ROLLOUT_FIELDS}.routed_experts: {adapter} returns routed experts (R3) only on "
                              f"upstream vLLM (platform cuda / rocm), not on {options.get('platform')!r}")
         if wants["fp32_lm_head"] and not upstream:
-            raise ValueError(f"{ROLLOUT_FIELDS}.fp32_lm_head: vllm-server has an fp32 lm-head switch only on "
+            raise ValueError(f"{ROLLOUT_FIELDS}.fp32_lm_head: {adapter} has an fp32 lm-head switch only on "
                              f"upstream vLLM (platform cuda / rocm), not on {options.get('platform')!r}")
         mapping = {"top_logprobs_num": "top_logprobs_num"}
         if upstream:
@@ -105,10 +108,10 @@ def apply_platform(adapter: str, platform: Any, options: dict[str, Any]) -> dict
     ``rocm`` upstream vLLM, ``npu`` vllm-ascend; no ``ppu``); the fake engine
     ignores it."""
     platform = str(platform)
-    if adapter == "vllm-server" and platform not in VLLM_PLATFORMS:
-        raise ValueError(f"{PLATFORM} = {platform!r}: vllm-server runs on {' / '.join(VLLM_PLATFORMS)} only "
+    if adapter in VLLM_ADAPTERS and platform not in VLLM_PLATFORMS:
+        raise ValueError(f"{PLATFORM} = {platform!r}: {adapter} runs on {' / '.join(VLLM_PLATFORMS)} only "
                          "(cuda / rocm: upstream vLLM; npu: vllm-ascend)")
-    if adapter in ("sglang-server", "vllm-server"):
+    if adapter in ("sglang-server", *VLLM_ADAPTERS):
         if options.get("platform") is not None and options["platform"] != platform:
             raise ValueError(f"{PLATFORM} = {platform!r} but options.platform = {options['platform']!r}")
         return {**options, "platform": platform}

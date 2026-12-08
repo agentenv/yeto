@@ -119,6 +119,18 @@ class SamplerEngineError(RuntimeError):
     """An engine call failed (start, load, generate, score)."""
 
 
+class EngineUnavailable(SamplerEngineError):
+    """The engine did not serve the call: no connection, a timeout or an HTTP 5xx
+    (``status``: the HTTP status, 0 when nothing answered). The request itself is
+    not at fault, so the same call may be sent to another engine; a request the
+    engine refused (HTTP 4xx, a malformed answer) stays a plain
+    :class:`SamplerEngineError`."""
+
+    def __init__(self, message: str, *, status: int = 0) -> None:
+        super().__init__(message)
+        self.status = int(status)
+
+
 class SamplingConfigError(ValueError):
     """The sampling parameters are not allowed for a rollout (guard)."""
 

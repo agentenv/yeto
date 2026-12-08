@@ -18,6 +18,10 @@ Guards that apply to every server engine (A-INF §3):
 
 The process and HTTP layers are injected (``spawn``, ``http``) so CPU tests
 drive the adapters without a server. Defaults: ``subprocess.Popen`` and httpx.
+
+:class:`AttachedServer` is the other lifecycle: the adapter connects to a server
+that runs elsewhere (started and replaced by the node's own lifecycle manager)
+and never starts, signals or kills a process.
 """
 
 from __future__ import annotations
@@ -37,6 +41,7 @@ from yeto.rl.engine.sampler_engine import (
     RELOAD_IN_PLACE,
     RELOAD_RESTART,
     EngineIdentity,
+    EngineUnavailable,
     LoadReport,
     SamplerEngineError,
 )
@@ -57,8 +62,9 @@ class Process(Protocol):
 
 
 Spawn = Callable[[Sequence[str], Mapping[str, str]], Process]
-# (method, url, json body or None, timeout seconds) -> (HTTP status, decoded JSON or None)
-Http = Callable[[str, str, Any, float], tuple[int, Any]]
+# (method, url, json body or None, timeout seconds) -> (HTTP status, decoded JSON or None);
+# an Http given request headers takes them as the keyword ``headers`` (httpx_call does)
+Http = Callable[..., tuple[int, Any]]
 
 
 def _ignore_sigint() -> None:
@@ -156,18 +162,34 @@ def reap_stale_server(engine: str, port: int, *, kill: Callable[[int, int], None
     return pgid
 
 
-def httpx_call(method: str, url: str, body: Any, timeout_s: float) -> tuple[int, Any]:
+def httpx_call(method: str, url: str, body: Any, timeout_s: float,
+               headers: Mapping[str, str] | None = None) -> tuple[int, Any]:
     import httpx  # noqa: PLC0415 - optional on hosts that only run tests
 
     try:
         # engine control traffic is direct: an env proxy (e.g. all_proxy=socks5://) must not reroute or break it
-        response = httpx.request(method, url, json=body, timeout=timeout_s, trust_env=False)
+        response = httpx.request(method, url, json=body, timeout=timeout_s, trust_env=False,
+                                 headers=dict(headers) if headers else None)
     except httpx.HTTPError as exc:
         return 0, {"error": f"{type(exc).__name__}: {exc}"}
     try:
         return response.status_code, response.json() if response.content else None
     except ValueError:
         return response.status_code, {"error": response.text[:300]}
+
+
+def httpx_get_text(url: str, timeout_s: float, headers: Mapping[str, str] | None = None) -> tuple[int, str]:
+    """``GET url`` as text (0 and the error when nothing answered)."""
+    import httpx  # noqa: PLC0415 - optional on hosts that only run tests
+
+    try:
+        response = httpx.get(url, timeout=timeout_s, trust_env=False, headers=dict(headers) if headers else None)
+    except httpx.HTTPError as exc:
+        return 0, f"{type(exc).__name__}: {exc}"
+    return response.status_code, response.text
+
+
+HttpText = Callable[..., tuple[int, str]]  # (url, timeout seconds[, headers=]) -> (status, text)
 
 
 def host_available_gib(meminfo: str = "/proc/meminfo") -> float | None:
@@ -418,3 +440,351 @@ class ServerEngine:
 
     def weight_gib_per_card(self) -> float | None:
         return None
+
+
+class _AttachedHandle:
+    """The ``_process`` of an attached server: it stands for the remote server while
+    the adapter is attached, so the shared code that asks ``_process is not None``
+    reads "attached". It has no pid and no signal reaches anything through it."""
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+
+    def poll(self) -> int | None:
+        return None
+
+    def send_signal(self, sig: int) -> None:  # pragma: no cover - AttachedServer never signals
+        raise SamplerEngineError(f"an attached server ({self.url}) is not signalled")
+
+    def kill(self) -> None:  # pragma: no cover - AttachedServer never kills
+        raise SamplerEngineError(f"an attached server ({self.url}) is not killed")
+
+    def wait(self, timeout: float | None = None) -> int:  # pragma: no cover
+        return 0
+
+
+def _no_spawn(argv: Sequence[str], env: Mapping[str, str]) -> Process:
+    raise SamplerEngineError("an attached server adapter starts no process")
+
+
+class AttachedServer:
+    """Mixin ahead of a :class:`ServerEngine` subclass: attach to a server that runs
+    elsewhere at ``ServerConfig.url`` instead of spawning one.
+
+    * ``start(release_dir, version)``: wait (up to ``start_timeout_s``) for ``GET
+      /health``, run the adapter's ``after_ready`` and :meth:`verify_attached`, then
+      serve ``release_dir`` as ``version``: the server is taken to serve
+      ``base_dir`` when attached, so another directory is loaded with the in-place
+      reload. Nothing is spawned; a server that never gets ready is reported, not
+      killed;
+    * ``load(release_dir, version)``: the in-place reload only (an attached adapter
+      cannot restart the server; ``in_place_reload`` must be on). A reload path that
+      asks for a restart fails the load instead;
+    * ``stop()``: detach. The remote process keeps running and gets no signal;
+    * the adapter is "alive" while attached: every HTTP call that gets no answer or
+      an HTTP 5xx raises :class:`EngineUnavailable` (the router may send the same
+      call elsewhere), a 4xx raises :class:`SamplerEngineError`. Where the spawning
+      adapter kills a server it must not keep serving (a ``/resume`` that keeps
+      failing, a failed check after a reload), the attached one detaches instead:
+      every later call fails until ``start`` attaches again (after the lifecycle
+      manager restarted the server);
+    * :meth:`healthy` / :meth:`check_health`: one ``GET /health`` for the router.
+      While attached it also compares :meth:`server_identity` with the one read at
+      attach: a server that was restarted behind the adapter's back serves its start
+      weights, not the version the adapter reports, so the adapter detaches
+      (``served_version()`` becomes None) and the check fails until ``start``
+      attaches again on the release. An identity that could not be read at attach is
+      read again at every health check (the first reading is the baseline);
+    * the abort and resume control calls (``/pause?mode=abort``, ``/resume``) time
+      out after ``CONTROL_TIMEOUT_S`` (30 s), not ``request_timeout_s``; ``/resume``
+      is sent also when the adapter detached during the reload (e.g. a stop), so the
+      server is not left paused;
+    * :meth:`rejoin`: back on a release after the router took the engine out without
+      a detach, without attaching again (it keeps what it knows the server serves).
+
+    ``release_dir`` / ``base_dir`` are paths on the machine the server runs on: the
+    reload RPC passes them to the server as they are."""
+
+    HEALTH_TIMEOUT_S = 10.0
+    READY_POLL_S = 5.0
+    # the abort and resume control calls: the turn switch's abort must not wait an hour
+    # (request_timeout_s) on a server that does not answer
+    CONTROL_TIMEOUT_S = 30.0
+    CONTROL_PATHS = ("/pause?mode=abort", "/resume")
+    # sent whenever the address is known, attached or not: a reload the adapter detached
+    # from in the middle (e.g. a stop) must not leave its server paused
+    UNGUARDED_PATHS = ("/resume",)
+    WEIGHT_PATHS = ("/collective_rpc",)  # the requests of a reload that may write weights
+
+    def __init__(self, *args: Any, **kw: Any) -> None:
+        if "spawn" in kw:
+            raise SamplerEngineError("an attached server adapter takes no spawn: it starts no process")
+        http_text = kw.pop("http_text", httpx_get_text)
+        super().__init__(*args, spawn=_no_spawn, **kw)  # type: ignore[call-arg]
+        self._http_text: HttpText = http_text
+        self._server_identity: dict[str, float | None] | None = None
+        self._loading = False
+        self._weights_touched = False  # a reload sent a weight-writing request
+        self._model_dir: Path | None = None  # what the last start / load left the server serving
+        self.detached: dict[str, Any] | None = None  # why the adapter detached itself (None: it did not)
+        self.attached_info: dict[str, Any] = {}
+
+    # ------------------------------------------------------------------ http
+    def request_headers(self) -> Mapping[str, str] | None:
+        """Headers sent with every request to the server (adapter hook, e.g. a key)."""
+        return None
+
+    def send(self, method: str, url: str, body: Any, timeout_s: float,
+             headers: Mapping[str, str] | None = None) -> tuple[int, Any]:
+        """One request through the adapter's ``http`` with ``headers`` (default
+        :meth:`request_headers`); ``(status, data)``, status 0 when nothing answered."""
+        headers = self.request_headers() if headers is None else headers
+        if headers:
+            return self._http(method, url, body, timeout_s, headers=headers)
+        return self._http(method, url, body, timeout_s)
+
+    def call(self, method: str, path: str, body: Any = None, timeout_s: float | None = None,
+             headers: Mapping[str, str] | None = None) -> Any:
+        if path not in self.UNGUARDED_PATHS:
+            self._check_alive()
+        timeout = float(timeout_s or self.config.request_timeout_s)
+        if path in self.CONTROL_PATHS:
+            timeout = min(timeout, float(self.CONTROL_TIMEOUT_S))
+        if self._loading and self.writes_weights(path, body):
+            self._weights_touched = True  # set before sending: an unanswered write may have landed
+        status, data = self.send(method, f"{self.config.url}{path}", body, timeout, headers)
+        if status == 0 or status >= 500:
+            raise EngineUnavailable(f"{self.ENGINE} at {self.config.url} {method} {path}: "
+                                    f"{'no answer' if status == 0 else f'HTTP {status}'}: {str(data)[:300]}",
+                                    status=status)
+        if status != 200:
+            raise SamplerEngineError(f"{self.ENGINE} {method} {path}: HTTP {status}: {str(data)[:300]}")
+        return data
+
+    def writes_weights(self, path: str, body: Any) -> bool:
+        """Whether a request of a reload may write weights (adapter hook; default:
+        every ``WEIGHT_PATHS`` request): a reload that fails after one leaves the
+        served weights unknown (:meth:`reload_failed`)."""
+        return path in self.WEIGHT_PATHS
+
+    def _check_alive(self) -> None:
+        if self._process is None:
+            why = f" ({self.detached['reason']})" if self.detached else ""
+            raise EngineUnavailable(f"{self.ENGINE} at {self.config.url} is not attached{why}")
+
+    def check_health(self, timeout_s: float | None = None) -> None:
+        """One ``GET /health``; raises :class:`EngineUnavailable` unless it answers 200.
+        While attached, a server whose identity changed (it restarted) detaches the
+        adapter and fails the check."""
+        status, data = self.send("GET", f"{self.config.url}/health", None, float(timeout_s or self.HEALTH_TIMEOUT_S))
+        if status != 200:
+            raise EngineUnavailable(f"{self.ENGINE} at {self.config.url} /health: "
+                                    f"{'no answer' if status == 0 else f'HTTP {status}'}: {str(data)[:200]}",
+                                    status=status)
+        if self._process is None:
+            return
+        known = self._server_identity
+        now = self.server_identity()
+        if now is None:
+            return  # no reading this time: nothing to compare
+        if known is None:
+            self._server_identity = now  # unreadable at attach: the baseline from the first reading
+            return
+        why = self.restarted(known, now)
+        if why:
+            self._process, self._version = None, None
+            self.detached = {"reason": f"the server restarted ({why}); it serves its start weights"}
+            print(f"[{self.ENGINE}-attached] detached from {self.config.url}: {self.detached['reason']}", flush=True)
+            raise EngineUnavailable(f"{self.ENGINE} at {self.config.url}: {self.detached['reason']}", status=200)
+        self._server_identity = now
+
+    def server_identity(self) -> dict[str, float | None] | None:
+        """What tells one server process from the next (adapter hook): ``start_time``
+        (the process start time) and ``counter`` (a counter that only grows while the
+        process lives); None: the server tells neither."""
+        return None
+
+    @staticmethod
+    def restarted(known: Mapping[str, float | None], now: Mapping[str, float | None]) -> str | None:
+        """Why ``now`` is another server process than ``known`` (None: the same one):
+        another start time, or a counter that went down."""
+        if known.get("start_time") is not None and now.get("start_time") is not None \
+                and known["start_time"] != now["start_time"]:
+            return f"process start time {known['start_time']} -> {now['start_time']}"
+        if known.get("counter") is not None and now.get("counter") is not None \
+                and float(now["counter"]) < float(known["counter"]):  # type: ignore[arg-type]
+            return f"counter went down {known['counter']} -> {now['counter']}"
+        return None
+
+    def after_attach(self) -> dict[str, Any]:
+        """Work once attached and checked, before a release is reloaded (adapter hook)."""
+        return {}
+
+    def attached_serves(self) -> Path | None:
+        """What the server serves once attached (adapter hook): ``base_dir`` unless
+        the adapter knows better; None: unknown (any release is reloaded)."""
+        return Path(self.config.base_dir)
+
+    def reload_failed(self) -> None:
+        """A reload failed after it sent a weight-writing request: what the server
+        serves is unknown (adapter hook). A reload refused or failed before that
+        leaves the served weights as they were."""
+
+    def currently_serves(self) -> Path | None:
+        """What the attached server serves now as far as the adapter knows (adapter
+        hook; None: unknown): the directory of the last start / load."""
+        return self._model_dir
+
+    def restart_detection(self) -> str:
+        """How a restart behind the adapter's back is told (the start report):
+        ``process_start_time``, ``counter-weak`` (only a counter that grows within one
+        process: a restart is missed when the new process passed the old count before
+        the next check), or ``unavailable`` (read again at every health check)."""
+        known = self._server_identity or {}
+        if known.get("start_time") is not None:
+            return "process_start_time"
+        if known.get("counter") is not None:
+            return "counter-weak"
+        return "unavailable"
+
+    def healthy(self) -> bool:
+        """Attached and ``/health`` answers 200 (never raises)."""
+        if self._process is None:
+            return False
+        try:
+            self.check_health()
+        except EngineUnavailable:
+            return False
+        return True
+
+    def verify_attached(self) -> dict[str, Any]:
+        """Check that the attached server is the one configured (adapter hook; may
+        refuse with :class:`SamplerEngineError`); returns load-report detail."""
+        return {}
+
+    # ------------------------------------------------------------------ lifecycle
+    def start(self, release_dir: Path | None, version: int) -> LoadReport:
+        if self._loading:
+            raise SamplerEngineError(f"{self.ENGINE} at {self.config.url} is attached, not started by this adapter: "
+                                     f"the reload asked for a restart onto {release_dir}, which only the server's "
+                                     "lifecycle manager can do")
+        began = self._clock()
+        model_dir = Path(release_dir) if release_dir is not None else Path(self.config.base_dir)
+        self._process, self._version, self._server_identity = None, None, None
+        self.preflight(model_dir)
+        try:
+            detail = self.attach_checked()
+            reload_mode = RELOAD_RESTART  # nothing reloaded: the server serves what it started on
+            if model_dir != self.attached_serves():
+                detail.update(self._reload(model_dir, int(version), checked=True))
+                reload_mode = RELOAD_IN_PLACE
+        except BaseException:
+            self._version = None
+            raise
+        self._model_dir = model_dir
+        self._version = int(version) if self._process is not None else None  # detached meanwhile (a stop)
+        return LoadReport(reload_mode=reload_mode, pause_s=self._clock() - began,
+                          detail={"model_dir": str(model_dir), **detail})
+
+    def rejoin(self, release_dir: Path | None, version: int) -> LoadReport:
+        """Serve ``release_dir`` again after the router took the engine out on its own
+        (a failed call or health check) without the adapter detaching: the adapter has
+        kept watching the same server, so it does not attach again (that would forget
+        what the server serves): one health check (which also compares the server
+        identity), then nothing when the server already serves ``release_dir``, else
+        the in-place reload from what it serves. A detached adapter, or a server that
+        restarted, attaches again (:meth:`start`)."""
+        if self._process is None:
+            return self.start(release_dir, version)
+        try:
+            self.check_health()
+        except EngineUnavailable:
+            if self._process is None:  # it restarted behind the adapter's back
+                return self.start(release_dir, version)
+            raise
+        model_dir = Path(release_dir) if release_dir is not None else Path(self.config.base_dir)
+        if model_dir == self.currently_serves():
+            self._version = int(version)
+            return LoadReport(reload_mode=RELOAD_IN_PLACE, pause_s=0.0,
+                              detail={"model_dir": str(model_dir), "rejoined": "serves it already"})
+        report = self.load(model_dir, version)
+        return LoadReport(reload_mode=report.reload_mode, pause_s=report.pause_s,
+                          detail={**report.detail, "rejoined": "reloaded in place"})
+
+    def attach_checked(self) -> dict[str, Any]:
+        """Attach to the configured server and check it, without reloading: wait for
+        ``/health`` (up to ``start_timeout_s``), attach, then :meth:`after_ready`,
+        :meth:`verify_attached`, read the server identity (restart detection) and
+        :meth:`after_attach`. Returns the load-report detail; an adapter that first
+        brings up its own side (e.g. an agent) calls it from its ``start``. The served
+        version is unset until the caller sets it."""
+        self._process, self._version, self._server_identity = None, None, None
+        self._wait_attached()
+        self._process = _AttachedHandle(self.config.url)
+        self.detached = None
+        detail = {"attached": self.config.url, **self.after_ready(), **self.verify_attached()}
+        self._server_identity = self.server_identity()
+        detail["restart_detection"] = self.restart_detection()
+        detail.update(self.after_attach())
+        return detail
+
+    def load(self, release_dir: Path, version: int) -> LoadReport:
+        if not self.config.in_place_reload:
+            raise SamplerEngineError(f"{self.ENGINE} at {self.config.url} is attached: it reloads in place only "
+                                     "(set server.in_place_reload)")
+        if self._process is None:
+            return self.start(release_dir, version)
+        began = self._clock()
+        detail = self._reload(Path(release_dir), int(version))
+        self._model_dir = Path(release_dir)
+        self._version = int(version) if self._process is not None else None  # detached meanwhile (a stop)
+        return LoadReport(reload_mode=RELOAD_IN_PLACE, pause_s=self._clock() - began,
+                          detail={"model_dir": str(release_dir), **detail})
+
+    def _reload(self, model_dir: Path, version: int, *, checked: bool = False) -> dict[str, Any]:
+        if not self.config.in_place_reload:
+            raise SamplerEngineError(f"{self.ENGINE} at {self.config.url} is attached and serves "
+                                     f"{self.config.base_dir}; serving {model_dir} needs server.in_place_reload")
+        if not checked:
+            self.preflight(model_dir)
+        self._loading, self._weights_touched = True, False
+        try:
+            return dict(self.reload_in_place(model_dir, version) or {})
+        except BaseException:
+            if self._weights_touched:
+                self._model_dir = None
+                self.reload_failed()
+            raise
+        finally:
+            self._loading = False
+
+    def _wait_attached(self) -> None:
+        deadline = self._clock() + float(self.config.start_timeout_s)
+        while True:
+            try:
+                self.check_health()
+                return
+            except EngineUnavailable as error:
+                if self._clock() >= deadline:
+                    raise EngineUnavailable(f"{self.ENGINE} at {self.config.url} not ready after "
+                                            f"{self.config.start_timeout_s:g} s: {error}",
+                                            status=error.status) from None
+            self._sleep(self.READY_POLL_S)
+
+    def _end_group(self, process: Process) -> None:
+        return  # no process group of ours
+
+    def _kill(self) -> None:
+        """Detach where a spawning adapter kills the server: the remote server is not
+        ours to kill, so every later call fails until ``start`` attaches again."""
+        if self._process is not None:
+            self._process, self._version = None, None
+            self.detached = {"reason": "the server must not keep serving (see the log); restart it and attach again"}
+            print(f"[{self.ENGINE}-attached] detached from {self.config.url}: {self.detached['reason']}", flush=True)
+
+    def stop(self) -> None:
+        """Detach; the remote server keeps running and gets no signal."""
+        if self._process is None:
+            return
+        self._process, self._version = None, None
+        self.last_exit = {"code": None, "during": "stop", "normal": True, "note": "detached, server left running"}
