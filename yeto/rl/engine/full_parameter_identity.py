@@ -43,12 +43,16 @@ CONFIG_FILE = "config.json"
 class ConfigIdentity:
     """The model config a no-sync full-parameter island binds into its policy hash
     (:func:`island_config_identity`): ``sha256`` of the raw ``config.json`` file,
-    ``scheme`` :data:`POLICY_HASH_SCHEME` or None (the legacy rule), and why."""
+    ``scheme`` :data:`POLICY_HASH_SCHEME` or None (the legacy rule), and why.
+    ``legacy_sha256``: the loaded directory's file, which an earlier process of the run
+    may have bound under the legacy rule into the round cuts it wrote; a round cut that
+    holds the hash of that identity still restores (``RoundCutCheckpoint.resume``)."""
 
     sha256: str
     scheme: int | None
     source: str  # "base": the base checkpoint's config.json; "loaded": the loaded directory's
     note: str = ""
+    legacy_sha256: str | None = None
 
 
 def island_config_identity(model_path: str | Path, base_path: str | Path | None = None, *,
@@ -61,13 +65,11 @@ def island_config_identity(model_path: str | Path, base_path: str | Path | None 
     binds the same file -- the one its first process, started from the base, bound.
     When the base's bytes equal the loaded directory's (no release; a partial-experts
     release, whose overlay links the base's file), this is the identity every earlier
-    yeto bound too. The loaded directory's bytes (the legacy rule, no scheme) are kept
-    when they differ and
-
-    * ``round_cuts_read``: the island may restore a round cut, whose pointer holds a
-      policy hash taken by an earlier process under the legacy rule and checked against
-      the restored weights (``RoundCutCheckpoint.resume``); a new rule would refuse it;
-    * the base checkpoint has no ``config.json``.
+    yeto bound too. When they differ and ``round_cuts_read`` (the island may restore a
+    round cut, whose pointer holds a policy hash an earlier process took, perhaps under
+    the legacy rule), the loaded directory's bytes are the ``legacy_sha256`` a restored
+    cut may also hold. The loaded directory's bytes are the identity itself (the legacy
+    rule, no scheme) only when the base checkpoint has no ``config.json``.
     """
     from yeto.provenance import file_sha256
 
@@ -85,14 +87,13 @@ def island_config_identity(model_path: str | Path, base_path: str | Path | None 
     base_sha = file_sha256(base)
     if base_sha == loaded_sha:
         return ConfigIdentity(base_sha, POLICY_HASH_SCHEME, "base")
+    note = (f"the loaded directory's {CONFIG_FILE} differs from the base checkpoint's "
+            f"(rewritten by the release export): the policy hash binds the base's")
     if round_cuts_read:
-        return ConfigIdentity(loaded_sha, None, "loaded",
-                              f"round cuts on: the policy hash keeps binding the loaded directory's "
-                              f"{CONFIG_FILE} (the legacy rule), as the round cuts of earlier "
-                              f"processes did; it differs from the base checkpoint's")
-    return ConfigIdentity(base_sha, POLICY_HASH_SCHEME, "base",
-                          f"the loaded directory's {CONFIG_FILE} differs from the base checkpoint's "
-                          f"(rewritten by the release export): the policy hash binds the base's")
+        return ConfigIdentity(base_sha, POLICY_HASH_SCHEME, "base",
+                              f"{note}; a round cut an earlier process hashed with the loaded "
+                              f"directory's (the legacy rule) still restores", legacy_sha256=loaded_sha)
+    return ConfigIdentity(base_sha, POLICY_HASH_SCHEME, "base", note)
 
 
 def policy_digest_block(*, export: str, layout: dict[str, Any]) -> dict[str, Any]:

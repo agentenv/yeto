@@ -63,6 +63,7 @@ DRIVER_KEYS: frozenset[str] = frozenset({
     "rl_island_tasks",
     "rl_layout_hash",
     "rl_learner_budget_steps",
+    "rl_legacy_policy_identity",
     "rl_local_horizon",
     "rl_lora_config_hash",
     "rl_model",
