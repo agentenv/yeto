@@ -22,6 +22,12 @@ session whose trainer sampling parameters differ from them is refused
 (:class:`~yeto.rl.agentic.HarnessConfigError`) instead of sampling with other
 settings than the trainer assumes.
 
+Call accounting: closing a session keeps the gateway's chain breaks by reason
+and its sidecar calls per class (:func:`call_accounting`, an invalidated
+trajectory's too) until :meth:`ProxyTokenRecorder.take_call_accounting`;
+:func:`~yeto.rl.agentic.finish.finish_sample` takes it into the finished
+sample, and the engine sampler's round event sums it.
+
 CompactionRL: a records backend built with a ``compaction`` config writes one
 training sample per compaction segment.  A verl agent-loop sample is one token
 stream, so every compacted trajectory would be ABORTED by the join: the
@@ -52,6 +58,7 @@ import asyncio
 import dataclasses
 import importlib
 import os
+from collections import OrderedDict
 from pathlib import Path
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -80,6 +87,20 @@ SHUTDOWN_TIMEOUT_S = 1.0
 
 # verl sampling keys -> SamplingParams fields; other keys (``logprobs``) do not change sampling.
 CHECKED_SAMPLING = ("temperature", "top_p", "top_k", "repetition_penalty")
+# The gateway snapshot's sidecar counters (core.SidecarTally), per class.
+SIDECAR_KEYS = ("sidecar_calls", "sidecar_prompt_tokens", "sidecar_completion_tokens")
+# Call accounting of closed sessions not taken yet (ProxyTokenRecorder.take_call_accounting): a
+# caller that closes without taking it (a trial error before finish_sample) leaves at most this many.
+ACCOUNTING_KEPT = 4096
+
+
+def call_accounting(gateway: Mapping[str, Any]) -> dict[str, dict[str, int]]:
+    """A trajectory's ``records["gateway"]`` snapshot as the counts its round event sums:
+    ``chain_breaks`` by reason (``tito_chain_breaks``, an invalidating break included)
+    and the sidecar calls and their tokens per class (:data:`SIDECAR_KEYS`, empty
+    without any)."""
+    return {"chain_breaks": {str(k): int(v) for k, v in (gateway.get("tito_chain_breaks") or {}).items()},
+            **{key: {str(k): int(v) for k, v in (gateway.get(key) or {}).items()} for key in SIDECAR_KEYS}}
 
 
 def _sample_turns(sample: Mapping[str, Any]) -> list[TokenTurn]:
@@ -200,6 +221,7 @@ class ProxyTokenRecorder:
         self._base_url: str | None = None
         self._start_lock = asyncio.Lock()
         self._open: set[str] = set()
+        self._accounting: OrderedDict[str, dict[str, dict[str, int]]] = OrderedDict()
 
     async def _base(self) -> str:
         async with self._start_lock:
@@ -248,10 +270,19 @@ class ProxyTokenRecorder:
             self.proxy.close(trajectory_id)
         finally:
             self.proxy.forget(trajectory_id)
-        invalid = (records.get("gateway") or {}).get("invalidated")
+        gateway = records.get("gateway") or {}
+        self._accounting[trajectory_id] = call_accounting(gateway)  # an invalidated trajectory's too
+        while len(self._accounting) > ACCOUNTING_KEPT:
+            self._accounting.popitem(last=False)
+        invalid = gateway.get("invalidated")
         if invalid:
             raise TokenAlignmentError(f"records proxy invalidated the trajectory: {invalid}")
         return records
+
+    def take_call_accounting(self, trajectory_id: str) -> dict[str, dict[str, int]] | None:
+        """The gateway's :func:`call_accounting` of a closed session, once (None: not
+        closed, or already taken); ``finish_sample`` takes it into the finished sample."""
+        return self._accounting.pop(trajectory_id, None)
 
     async def close(self, trajectory_id: str) -> Sequence[TokenTurn]:
         return turns_from_records(self._close_records(trajectory_id))

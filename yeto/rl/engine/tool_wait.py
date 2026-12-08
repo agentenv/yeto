@@ -21,6 +21,9 @@ Pieces:
   each with a hard deadline) and the per-island admission switch
   (``allow_new_session``) the drain closes first. ``drain_blockers`` takes the
   harness snapshot as a third input; ``None`` is unknown and fails closed.
+  Only a gateway given a board reports to it (the Miles rollout path); the
+  engine sampler's records proxy has none, and its round event counts the
+  chain breaks from the gateway records instead.
 
 * :class:`ToolSideEffectLog` (3.3 X5 "no replay" evidence) - append-only
   jsonl of every tool execution (one ``tool_side_effect`` record per

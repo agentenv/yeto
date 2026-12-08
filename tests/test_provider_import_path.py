@@ -120,7 +120,8 @@ def test_a_registered_fake_provider_runs_a_trial_against_the_records_proxy(tmp_p
     proxy = RecordsProxy(engine, SimpleNamespace(spec=SimpleNamespace(keeps_history_reasoning=False)),
                          model="policy", signed_sampling=SIGNED)
 
-    async def handle(entry: str, body: dict[str, Any], *, trajectory_id: str) -> dict[str, Any]:
+    async def handle(entry: str, body: dict[str, Any], *, trajectory_id: str,
+                     call_class: str | None = None) -> dict[str, Any]:
         return {"object": "chat.completion", "choices": [], "trajectory": trajectory_id}
 
     proxy.handle = handle  # type: ignore[method-assign]  # the access layer is under test, not the gateway

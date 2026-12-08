@@ -212,6 +212,8 @@ class TokenSegments:
     # calls whose prompt did not extend the stream and restarted it (``join_turns(rebase=True)``):
     # the earlier completions became mask-0 context; every trained token is still the sampled one
     rebased_turns: int = field(default=0, compare=False)
+    # mask-1 tokens those restarts turned into context (their gradient is lost)
+    rebase_dropped_tokens: int = field(default=0, compare=False)
 
     def __post_init__(self) -> None:
         n = len(self.response_ids)

@@ -17,7 +17,8 @@ the stream from that point on.  Its prompt ids are what the engine saw, so its
 tail is mask-0 context and only completions sampled on that stream are trained
 (mask 1): every trained token keeps the context and log-prob it was sampled
 with, and R3 (the last call's rows) covers exactly that stream.  The earlier
-completions lose their gradient, not the trial; ``rebased_turns`` counts it.
+completions lose their gradient, not the trial; ``rebased_turns`` counts the
+restarts and ``rebase_dropped_tokens`` the mask-1 tokens they turned into context.
 """
 
 from __future__ import annotations
@@ -55,7 +56,7 @@ def join_turns(turns: Sequence[TokenTurn], *, max_response_len: int | None = Non
     with_r3 = turns[-1].routed_experts is not None
     top_ids: list = []
     top_vals: list = []
-    rebased = 0
+    rebased = dropped = 0
     for number, turn in enumerate(turns):
         if tuple(turn.prompt_ids[: len(stream)]) != tuple(stream):
             at = _first_difference(stream, turn.prompt_ids)
@@ -66,6 +67,7 @@ def join_turns(turns: Sequence[TokenTurn], *, max_response_len: int | None = Non
                     turn=number, position=at, stream=stream, prompt=turn.prompt_ids)
             # the engine's prompt is the stream from here: earlier completions become context
             rebased += 1
+            dropped += sum(mask)
             stream = list(prompt)
             ids.clear(), mask.clear(), logprobs.clear(), top_ids.clear(), top_vals.clear()
         appended = turn.prompt_ids[len(stream):]
@@ -118,6 +120,7 @@ def join_turns(turns: Sequence[TokenTurn], *, max_response_len: int | None = Non
         response_top_logprobs=top[1],
         routed_experts=routed,
         rebased_turns=rebased,
+        rebase_dropped_tokens=dropped,
     )
 
 

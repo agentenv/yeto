@@ -339,6 +339,24 @@ class RecordingBackend:
             raise
         return self._chat_response(session_id, message, completion, prompt_tokens=prompt_tokens)
 
+    async def sidecar(self, trajectory_id: str, messages: list[Message], sampling: dict[str, Any],
+                      tools: Sequence[Message] | None = None) -> dict[str, Any]:
+        """One sidecar call (gateway module doc): ``messages`` rendered with their
+        own ``tools``, sampled and parsed like a turn, but nothing is recorded: no
+        session, no counter, no tool schemas declared, no compaction."""
+        params = sampling_params(sampling)
+        text = self.template.render(list(messages), tools=list(tools or []), add_generation_prompt=True)
+        prompt = list(self.template.encode(text))
+        room = int(self.engine.max_model_len) - len(prompt)
+        if room < 1:
+            raise ContextFull(f"sidecar prompt has {len(prompt)} tokens; max_model_len is {self.engine.max_model_len}")
+        params = params.replace(max_tokens=min(params.max_tokens, room))
+        (group,) = await asyncio.to_thread(self.engine.generate_tokens, [prompt], params,
+                                           stop_token_ids=self.template.stop_token_ids)
+        completion = group[0]
+        return self._chat_response(f"sidecar-{trajectory_id}", self._parse(completion), completion,
+                                   prompt_tokens=len(prompt))
+
     # -------------------------------------------------------------- records
     def records(self, trajectory_id: str) -> dict[str, Any]:
         sessions = [(sid, s) for sid, s in self.sessions.items() if s.trajectory_id == trajectory_id]

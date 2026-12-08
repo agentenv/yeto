@@ -14,10 +14,11 @@ writes two files there before Harbor's command runs:
   ``store``, no ``developer`` role, no ``reasoning_effort``, and ``max_tokens``
   instead of ``max_completion_tokens``.
 * ``settings.json``: no compaction (a compacted history breaks the token
-  chain), a long HTTP idle timeout (the proxy answers a call in one SSE chunk
-  at its end, and the gate relay may hold a call), agent-level retries, no
-  project trust (a task directory never loads pi extensions) and no install
-  telemetry.
+  chain), no prompt-cache warming (``cacheWarming`` defaults to ``idle``; a
+  warming refresh would be one more model call), a long HTTP idle timeout (the
+  proxy answers a call in one SSE chunk at its end, and the gate relay may hold
+  a call), agent-level retries, no project trust (a task directory never loads
+  pi extensions) and no install telemetry.
 
 ``max_tokens``: pi sends ``max_tokens`` on every call, at most the model's
 ``maxTokens`` and less when its context estimate leaves less room. The gateway
@@ -94,7 +95,8 @@ def models_json(model: str, max_tokens: int, *, context_window: int = UNBOUNDED_
 def settings_json(*, http_idle_timeout_s: int = DEFAULT_HTTP_IDLE_TIMEOUT_S,
                   max_retries: int = DEFAULT_MAX_RETRIES) -> dict[str, Any]:
     timeout_ms = int(http_idle_timeout_s) * 1000
-    return {"defaultProjectTrust": "never", "compaction": {"enabled": False}, "httpIdleTimeoutMs": timeout_ms,
+    return {"defaultProjectTrust": "never", "compaction": {"enabled": False}, "cacheWarming": "off",
+            "httpIdleTimeoutMs": timeout_ms,
             "retry": {"enabled": True, "maxRetries": int(max_retries), "provider": {"timeoutMs": timeout_ms}},
             "enableInstallTelemetry": False, "quietStartup": True}
 

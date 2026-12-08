@@ -35,6 +35,13 @@ malformed request 400, a body over :data:`MAX_REQUEST_BYTES` 413, a draining
 member 503, a failed engine call 502 (nothing is recorded for it, so the agent
 may retry the same request).
 
+Sidecar calls: every model route reads the request headers alike
+(:func:`~.core.sidecar_class`); a call marked as a sidecar
+(``x-claude-code-request-class`` ``compaction`` / ``auxiliary`` /
+``subagent``, or ``x-yeto-call-class: sidecar``) is sampled with its own tool
+schemas and answered, but recorded nowhere and counted per class
+(:mod:`.core` module doc).
+
 Request size: the agent sends its whole history on every call (with context
 compaction it keeps growing past the engine's window), megabytes of JSON at a
 262k-token context.  The model routes read their body with their own limit
@@ -96,7 +103,8 @@ from yeto.rl.compaction import CompactionConfig
 from yeto.rl.engine.sampler_engine import SamplerEngineError, TokenSamplerEngine
 from yeto.rl.harness.chat_templates import ChatTemplate, TemplateError
 
-from .core import AdmissionClosed, Gateway, GatewayConfig, GatewayError, SamplingOverrideError, TrajectoryInvalid
+from .core import (AdmissionClosed, Gateway, GatewayConfig, GatewayError, SamplingOverrideError, TrajectoryInvalid,
+                   sidecar_class)
 from .records import RecordingBackend
 from .translate import OMITTED_TOOL_TYPES, UnsupportedShape, messages_tools
 
@@ -228,14 +236,20 @@ class RecordsProxy:
         ok = hmac.compare_digest((expected or "\0" * 43).encode(), token.encode())
         return ok and expected is not None
 
-    async def handle(self, entry: str, body: dict[str, Any], *, trajectory_id: str) -> dict[str, Any]:
+    async def handle(self, entry: str, body: dict[str, Any], *, trajectory_id: str,
+                     call_class: str | None = None) -> dict[str, Any]:
+        """One model call. ``call_class``: the sidecar class of the request
+        (:func:`~.core.sidecar_class` of its headers; module doc), None for a policy turn."""
         with self._tokens_lock:
             if trajectory_id in self._forgotten:  # its trial was detached or cancelled meanwhile
                 raise TrajectoryForbidden(f"trajectory {trajectory_id!r} was forgotten")
-        self.backend.declare_tools(trajectory_id, chat_tools(entry, body))
+        tools = chat_tools(entry, body)
+        if call_class is None:  # a sidecar call renders its own tools; the trajectory's stay fixed
+            self.backend.declare_tools(trajectory_id, tools)
         token = CURRENT_TRAJECTORY.set(trajectory_id)
         try:
-            return await self.gateway.handle(entry, body, trajectory_id=trajectory_id)
+            return await self.gateway.handle(entry, body, trajectory_id=trajectory_id, call_class=call_class,
+                                             tools=None if call_class is None else tools)
         finally:
             CURRENT_TRAJECTORY.reset(token)
 
@@ -341,13 +355,15 @@ class RecordsProxy:
                         return _error(403, TrajectoryForbidden("forbidden"), entry)  # forgotten while the body arrived
                     if not isinstance(body, dict):
                         raise UnsupportedShape(f"request body must be a JSON object, got {type(body).__name__}")
+                    call_class = sidecar_class(request.headers)  # any entry: module doc, sidecar calls
                     keepalive = self.ping_s if entry == "messages" else self.keepalive_s
                     interval = keepalive if body.get("stream") else None
                     if interval is None:
-                        result = await self.handle(entry, body, trajectory_id=trajectory_id)
+                        result = await self.handle(entry, body, trajectory_id=trajectory_id, call_class=call_class)
                     else:
                         # a task of its own: the call goes on whatever happens to this handler
-                        call = asyncio.ensure_future(self.handle(entry, body, trajectory_id=trajectory_id))
+                        call = asyncio.ensure_future(self.handle(entry, body, trajectory_id=trajectory_id,
+                                                                 call_class=call_class))
                         self._calls.add(call)
                         call.add_done_callback(self._calls.discard)
                         call.add_done_callback(lambda f: f.cancelled() or f.exception())  # a left client's error

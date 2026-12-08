@@ -7,12 +7,27 @@ is the first-batch Codex assertion (R-D5a): any fork/break invalidates the
 trajectory instead of training a second chain.
 
 IR-2/IR-4 wiring (``GatewayConfig.harness_board``, a ``tool_wait.HarnessBoard``
-or its actor handle): ``allow_new_session(member)`` is asked before every
-``create_session`` (drain closes admission -> ``AdmissionClosed``, the caller
-re-targets or waits for undrain; the trajectory is *not* invalidated),
-``enter_session``/``exit_session`` bracket each backend session, and the session
-counters are mirrored with ``record_session_mismatch`` /
-``record_chain_break(reason)`` so the load sample sees them.
+or its actor handle; optional, None by default): when a board is given,
+``allow_new_session(member)`` is asked before every ``create_session`` (drain
+closes admission -> ``AdmissionClosed``, the caller re-targets or waits for
+undrain; the trajectory is *not* invalidated), ``enter_session``/``exit_session``
+bracket each backend session, and the session counters are mirrored with
+``record_session_mismatch`` / ``record_chain_break(reason)`` so the load sample
+sees them.  The records proxy of the engine sampler wires no board: the chain
+breaks by reason are in each trajectory's :meth:`Gateway.snapshot`
+(``tito_chain_breaks``), which the recorder reads into the round event.
+
+Sidecar calls (``handle(call_class=...)``): a call the harness marks as not a
+policy turn (:func:`sidecar_class` reads the request headers: Claude Code's
+``x-claude-code-request-class`` of ``compaction``, ``auxiliary`` or
+``subagent``, or ``x-yeto-call-class: sidecar``) is sampled by the backend's
+``sidecar`` and answered as usual, but it is not located, extends no chain,
+writes no record and can trigger no break; it is counted per class with its
+tokens (``sidecar_calls`` / ``sidecar_prompt_tokens`` /
+``sidecar_completion_tokens`` in the snapshot, only once there is one).  Its
+``max_tokens`` may be below the signed value (never above); the other signed
+fields are checked as for a policy turn.  Any other header value, or none, is
+a policy turn as before.
 
 Retry replay (``GatewayConfig.replay_retries``, off by default; the records
 proxy turns it on with context compaction): a harness that lost a reply (an
@@ -37,6 +52,7 @@ import asyncio
 import copy
 import secrets
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 
@@ -59,6 +75,26 @@ ENTRIES = ("responses", "chat", "messages")
 SAMPLING_FIELDS = ("temperature", "top_p", "top_k", "max_tokens", "max_output_tokens", "max_completion_tokens",
                    "logprobs", "top_logprobs", "n", "seed", "frequency_penalty", "presence_penalty", "stop",
                    "stop_sequences")  # stop_sequences: the Messages name of stop
+# in the order records.sampling_params reads the signed value
+MAX_TOKENS_FIELDS = ("max_tokens", "max_completion_tokens", "max_output_tokens")
+
+# Sidecar calls (module doc): the request headers that mark one, and the classes counted.
+CLAUDE_CODE_CLASS_HEADER = "x-claude-code-request-class"
+CLAUDE_CODE_SIDECAR_CLASSES = ("compaction", "auxiliary", "subagent")
+YETO_CALL_CLASS_HEADER = "x-yeto-call-class"
+YETO_SIDECAR = "sidecar"
+SIDECAR_CLASSES = (*CLAUDE_CODE_SIDECAR_CLASSES, YETO_SIDECAR)
+
+
+def sidecar_class(headers: Mapping[str, str]) -> str | None:
+    """The sidecar class a request's headers mark (module doc), None for a policy
+    turn. Header names and values are case-insensitive; any entry (Responses,
+    Chat, Messages) reads them alike."""
+    marks = {str(k).lower(): str(v).strip().lower() for k, v in headers.items()}
+    claude = marks.get(CLAUDE_CODE_CLASS_HEADER)
+    if claude in CLAUDE_CODE_SIDECAR_CLASSES:
+        return claude
+    return YETO_SIDECAR if marks.get(YETO_CALL_CLASS_HEADER) == YETO_SIDECAR else None
 
 
 class GatewayError(RuntimeError):
@@ -78,8 +114,30 @@ class AdmissionClosed(GatewayError):
 
 
 class SessionBackend(Protocol):
+    # Optional: ``async sidecar(trajectory_id, messages, sampling, tools) -> completion``
+    # samples a sidecar call without recording it (module doc); without it a sidecar
+    # call is refused.
     async def create_session(self, trajectory_id: str) -> str: ...
     async def chat(self, session_id: str, messages: list[dict[str, Any]], sampling: dict[str, Any]) -> dict[str, Any]: ...
+
+
+@dataclass
+class SidecarTally:
+    """One trajectory's sidecar calls (module doc) per class, with their tokens."""
+
+    calls: Counter[str] = field(default_factory=Counter)
+    prompt_tokens: Counter[str] = field(default_factory=Counter)
+    completion_tokens: Counter[str] = field(default_factory=Counter)
+
+    def add(self, call_class: str, usage: Mapping[str, Any] | None) -> None:
+        usage = usage or {}
+        self.calls[call_class] += 1
+        self.prompt_tokens[call_class] += int(usage.get("prompt_tokens") or 0)
+        self.completion_tokens[call_class] += int(usage.get("completion_tokens") or 0)
+
+    def snapshot(self) -> dict[str, dict[str, int]]:
+        return {"sidecar_calls": dict(self.calls), "sidecar_prompt_tokens": dict(self.prompt_tokens),
+                "sidecar_completion_tokens": dict(self.completion_tokens)}
 
 
 @dataclass
@@ -90,7 +148,8 @@ class GatewayConfig:
     keeps_history_reasoning: bool = True
     max_chains: int | None = None  # 1 for the first Codex batch
     context_provider: ContextProvider = field(default_factory=IdentityContextProvider)
-    harness_board: Any = None  # tool_wait.HarnessBoard (local or actor handle), IR-2/IR-4
+    # tool_wait.HarnessBoard (local or actor handle), IR-2/IR-4; optional (module doc)
+    harness_board: Any = None
     member: str | None = None  # admission key of the rollout member this gateway targets
     replay_retries: bool = False  # a resent request gets the reply it lost (module doc)
     session_compacted: Callable[[str], bool] | None = None  # backend session id -> has compacted (module doc)
@@ -124,6 +183,7 @@ class Gateway:
         self._generations: dict[tuple[str, int], tuple[int, asyncio.Future[dict[str, Any]]]] = {}
         self.replays: Counter[str] = Counter()
         self.forks_lost: Counter[str] = Counter()
+        self.sidecars: dict[str, SidecarTally] = {}
 
     def _board(self, method: str, *args: Any) -> Any:
         board = self.config.harness_board
@@ -135,21 +195,48 @@ class Gateway:
             ChainRegistry(allowed_append_roles=self.config.allowed_append_roles, keeps_history_reasoning=self.config.keeps_history_reasoning),
         )
 
-    def _check_sampling(self, body: dict[str, Any]) -> dict[str, Any]:
+    def _check_sampling(self, body: dict[str, Any], *, sidecar: bool = False) -> dict[str, Any]:
+        """The signed sampling for ``body``; ``sidecar``: its max-tokens field may lower
+        the signed one (module doc)."""
+        signed = self.config.signed_sampling
+        sampling = dict(signed)
         for name in SAMPLING_FIELDS:
-            if name in body and name in self.config.signed_sampling and body[name] != self.config.signed_sampling[name]:
+            if sidecar and name in MAX_TOKENS_FIELDS and body.get(name) is not None:
+                self._lower_max_tokens(sampling, name, body[name])
+                continue
+            if name in body and name in signed and body[name] != signed[name]:
                 raise SamplingOverrideError(f"{name} is a signed sampling field")
-            if name in body and name not in self.config.signed_sampling and body[name] not in (None, False):
+            if name in body and name not in signed and body[name] not in (None, False):
                 raise SamplingOverrideError(f"{name} may not be set by the harness")
         if body.get("model") not in (None, self.config.model):
             raise SamplingOverrideError("model is fixed by the gateway")
-        return dict(self.config.signed_sampling)
+        return sampling
 
-    async def handle(self, entry: str, body: dict[str, Any], *, trajectory_id: str, compaction_window: bool = False) -> dict[str, Any]:
+    def _lower_max_tokens(self, sampling: dict[str, Any], name: str, value: Any) -> None:
+        """A sidecar call's ``name`` (one of :data:`MAX_TOKENS_FIELDS`) replaces the
+        signed max tokens when it is not above them."""
+        signed = self.config.signed_sampling
+        key = next((k for k in MAX_TOKENS_FIELDS if k in signed), None)
+        if key is None:
+            raise SamplingOverrideError(f"{name} may not be set by the harness")
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise SamplingOverrideError(f"{name} must be a positive integer, got {value!r}")
+        if value > signed[key]:
+            raise SamplingOverrideError(f"{name} {value} is above the signed {key} {signed[key]}")
+        sampling[key] = min(int(sampling[key]), value)
+
+    async def handle(self, entry: str, body: dict[str, Any], *, trajectory_id: str, compaction_window: bool = False,
+                     call_class: str | None = None, tools: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        """Answer one model call of ``trajectory_id``. ``call_class``: a sidecar class
+        (:func:`sidecar_class`; module doc), None for a policy turn; ``tools``: the
+        request's tool schemas in Chat form, rendered into a sidecar call's prompt
+        (a policy turn renders the tools the backend has for the trajectory)."""
         if entry not in ENTRIES:
             raise UnsupportedShape(f"unknown entry {entry!r}")
         if trajectory_id in self.invalidated:
             raise TrajectoryInvalid(self.invalidated[trajectory_id])
+        if call_class is not None:
+            return await self._sidecar(entry, body, trajectory_id, call_class, tools)
         sampling = self._check_sampling(body)
         messages = {"responses": responses_to_messages, "chat": chat_to_messages, "messages": messages_to_messages}[entry](body)
         registry = self.registry(trajectory_id)
@@ -220,6 +307,24 @@ class Gateway:
         generation.set_result(copy.deepcopy(completion))
         return self._reply(entry, completion)
 
+    async def _sidecar(self, entry: str, body: dict[str, Any], trajectory_id: str, call_class: str,
+                       tools: list[dict[str, Any]] | None) -> dict[str, Any]:
+        """A sidecar call (module doc): sampled and answered, no chain, no record."""
+        if call_class not in SIDECAR_CLASSES:
+            raise UnsupportedShape(f"unknown sidecar class {call_class!r}")
+        sample = getattr(self.backend, "sidecar", None)
+        if sample is None:
+            raise GatewayError(f"{type(self.backend).__name__} cannot answer a sidecar call without recording it")
+        sampling = self._check_sampling(body, sidecar=True)
+        messages = {"responses": responses_to_messages, "chat": chat_to_messages, "messages": messages_to_messages}[entry](body)
+        if not messages:
+            raise UnsupportedShape("empty message history")
+        tally = self.sidecars.setdefault(trajectory_id, SidecarTally())
+        completion = await sample(trajectory_id, messages, sampling, list(tools or []))
+        if self.sidecars.get(trajectory_id) is tally:  # not forgotten while it ran
+            tally.add(call_class, completion.get("usage"))
+        return self._reply(entry, completion)
+
     def _replayable(self, trajectory_id: str, messages: list[dict[str, Any]],
                     located: Locate) -> "asyncio.Future[dict[str, Any]] | None":
         """The newest generation of the located chain when ``messages`` is the
@@ -259,6 +364,7 @@ class Gateway:
         self.invalidated.pop(trajectory_id, None)
         self.replays.pop(trajectory_id, None)
         self.forks_lost.pop(trajectory_id, None)
+        self.sidecars.pop(trajectory_id, None)
         for key in [k for k in self._generations if k[0] == trajectory_id]:
             del self._generations[key]
 
@@ -269,4 +375,7 @@ class Gateway:
             snap["retry_replays"] = self.replays[trajectory_id]
         if self.config.session_compacted is not None:
             snap["compaction_fork_lost"] = self.forks_lost[trajectory_id]
+        sidecars = self.sidecars.get(trajectory_id)
+        if sidecars is not None and sidecars.calls:  # only once there is one (module doc)
+            snap.update(sidecars.snapshot())
         return snap
