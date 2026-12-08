@@ -1,12 +1,14 @@
 """Records proxy: the gateway plus :class:`.records.RecordingBackend`, with an
 HTTP shell.
 
-Sits in front of a sampler engine. An agent that only speaks OpenAI (Harbor's
-built-in codex agent uses Responses) gets a per-trajectory base URL::
+Sits in front of a sampler engine. An agent gets a per-trajectory base URL
+(Harbor's built-in codex agent speaks Responses, pi Chat, Claude Code
+Anthropic Messages)::
 
     POST /trajectories                         -> {"trajectory_id", "base_url"}   (control, opt-in)
     POST /t/{tid}/{token}/v1/responses         (Codex; stream:true answers SSE)
     POST /t/{tid}/{token}/v1/chat/completions
+    POST /t/{tid}/{token}/v1/messages          (Anthropic Messages; stream:true answers its event stream)
     GET  /t/{tid}/{token}/records              token ids, loss mask, log-probs, source (control, opt-in)
     POST /t/{tid}/{token}/close                (control, opt-in)
 
@@ -58,6 +60,21 @@ an error after that point is an SSE ``data: {"error": ...}`` event (its HTTP
 status as ``code``).  A call answered within :data:`KEEPALIVE_S` and every
 non-streamed call answer as before.  The call goes on if the client leaves
 (its resend gets the reply, :class:`~.core.GatewayConfig` ``replay_retries``).
+
+Anthropic Messages (``/v1/messages``, Claude Code): tools are read in the
+Anthropic form (:func:`~.translate.messages_tools`), errors answer the
+Anthropic error body (``{"type": "error", "error": {"type", "message"}}``,
+:data:`MESSAGES_ERROR_TYPES`).  A streamed call is the event sequence
+``message_start``, per content block ``content_block_start`` / one
+``content_block_delta`` (``text_delta``; ``thinking_delta`` and
+``signature_delta``; ``input_json_delta`` with the whole input) /
+``content_block_stop``, ``message_delta`` (stop reason, output tokens) and
+``message_stop``, written once the reply is complete (no token streaming).
+It always keeps alive, compaction or not: a call still running after
+:data:`PING_S` gets its 200 then and a ``ping`` event every :data:`PING_S`
+until the reply; an error after that point is an ``error`` event.  A call
+answered sooner answers its HTTP status (a client's recovery keys on it).
+``count_tokens`` is not served (Claude Code estimates instead).
 """
 
 from __future__ import annotations
@@ -81,7 +98,7 @@ from yeto.rl.harness.chat_templates import ChatTemplate, TemplateError
 
 from .core import AdmissionClosed, Gateway, GatewayConfig, GatewayError, SamplingOverrideError, TrajectoryInvalid
 from .records import RecordingBackend
-from .translate import OMITTED_TOOL_TYPES, UnsupportedShape
+from .translate import OMITTED_TOOL_TYPES, UnsupportedShape, messages_tools
 
 # The trajectory whose request is being served.  Engine calls run in a thread
 # started by ``asyncio.to_thread``, which copies this context: an engine that
@@ -95,6 +112,11 @@ TOKEN_BYTES = 32
 MAX_REQUEST_BYTES = 64 * 1024**2
 _READ_CHUNK = 1 << 20
 KEEPALIVE_S = 30.0  # SSE comment interval of a long streamed call with compaction (module doc)
+PING_S = 15.0  # ping interval of a long streamed Messages call (module doc)
+# Anthropic error type of each status a model route answers (module doc: Anthropic Messages)
+MESSAGES_ERROR_TYPES = {400: "invalid_request_error", 403: "permission_error", 409: "invalid_request_error",
+                        413: "request_too_large", 502: "api_error", 503: "overloaded_error"}
+SSE_HEADERS = {"Content-Type": "text/event-stream", "Cache-Control": "no-cache"}
 FORGOTTEN_KEPT = 4096  # forgotten trajectory ids remembered to refuse their late requests
 LOOPBACK_PEERS: tuple[str, ...] = ("127.0.0.0/8", "::1/128")
 # A request that carries one of these came through a proxy or tunnel hop: its
@@ -127,9 +149,12 @@ async def read_json_body(request: Any, limit: int) -> Any:
 
 
 def chat_tools(entry: str, body: dict[str, Any]) -> list[Message]:
-    """The request's tool schemas in Chat form (Responses tools are flat).
-    Types in :data:`OMITTED_TOOL_TYPES` are left out of the prompt."""
+    """The request's tool schemas in Chat form (Responses tools are flat,
+    Messages tools Anthropic's).  Responses types in :data:`OMITTED_TOOL_TYPES`
+    are left out of the prompt."""
     tools = body.get("tools") or []
+    if entry == "messages":
+        return messages_tools(tools)
     if entry != "responses":
         return list(tools)
     out = []
@@ -160,6 +185,7 @@ class RecordsProxy:
             session_compacted=None if compaction is None else self._session_compacted), self.backend)
         self.max_request_bytes = MAX_REQUEST_BYTES
         self.keepalive_s: float | None = None if compaction is None else KEEPALIVE_S
+        self.ping_s = PING_S
         self._forgotten: OrderedDict[str, None] = OrderedDict()  # under _tokens_lock
         self._calls: set[asyncio.Future[Any]] = set()  # keep-alive calls still running
         self._responses = 0
@@ -271,16 +297,20 @@ class RecordsProxy:
 
         def sse(entry: str, body: dict[str, Any], result: dict[str, Any]) -> bytes:
             self._responses += 1
+            if entry == "messages":
+                return _messages_sse(result)
             return _responses_sse(body, result, self._responses) if entry == "responses" else _chat_sse(result)
 
         async def keepalive_stream(request: web.Request, entry: str, body: dict[str, Any],
                                    call: "asyncio.Future[dict[str, Any]]", interval: float) -> web.StreamResponse:
-            """The 200 and SSE headers now, comments until the reply (module doc: keep-alive)."""
-            response = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"})
+            """The 200 and SSE headers now, comments (Messages: ping events) until
+            the reply (module doc: keep-alive)."""
+            beat = _sse_event({"type": "ping"}) if entry == "messages" else b": keep-alive\n\n"
+            response = web.StreamResponse(headers=SSE_HEADERS)
             try:
                 await response.prepare(request)
                 while not (await asyncio.wait({call}, timeout=interval))[0]:
-                    await response.write(b": keep-alive\n\n")
+                    await response.write(beat)
                 exc = call.exception()
                 if exc is None:
                     payload = sse(entry, body, call.result())
@@ -288,8 +318,11 @@ class RecordsProxy:
                     status = _status(exc)
                     if status is None:
                         raise exc
-                    error = {"type": type(exc).__name__, "message": str(exc), "code": status}
-                    payload = b"data: " + json.dumps({"error": error}).encode() + b"\n\n"
+                    if entry == "messages":
+                        payload = _sse_event(_messages_error(status, exc))
+                    else:
+                        error = {"type": type(exc).__name__, "message": str(exc), "code": status}
+                        payload = b"data: " + json.dumps({"error": error}).encode() + b"\n\n"
                 await response.write(payload)
                 await response.write_eof()
             except ConnectionError:  # the client left; the call goes on (its resend is replayed)
@@ -301,14 +334,15 @@ class RecordsProxy:
                 try:
                     trajectory_id = check(request, control_route=False)
                 except TrajectoryForbidden as exc:
-                    return _error(403, exc)
+                    return _error(403, exc, entry)
                 try:
                     body = await read_json_body(request, self.max_request_bytes)
                     if not self.authorized(trajectory_id, request.match_info["token"]):
-                        return _error(403, TrajectoryForbidden("forbidden"))  # forgotten while the body arrived
+                        return _error(403, TrajectoryForbidden("forbidden"), entry)  # forgotten while the body arrived
                     if not isinstance(body, dict):
                         raise UnsupportedShape(f"request body must be a JSON object, got {type(body).__name__}")
-                    interval = self.keepalive_s if body.get("stream") else None
+                    keepalive = self.ping_s if entry == "messages" else self.keepalive_s
+                    interval = keepalive if body.get("stream") else None
                     if interval is None:
                         result = await self.handle(entry, body, trajectory_id=trajectory_id)
                     else:
@@ -324,11 +358,10 @@ class RecordsProxy:
                     status = _status(exc)
                     if status is None:
                         raise
-                    return _error(status, exc)
+                    return _error(status, exc, entry)
                 if not body.get("stream"):
                     return web.json_response(result)
-                return web.Response(body=sse(entry, body, result),
-                                    headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"})
+                return web.Response(body=sse(entry, body, result), headers=SSE_HEADERS)
             return route
 
         async def records(request: web.Request) -> web.Response:
@@ -349,6 +382,7 @@ class RecordsProxy:
         app = web.Application(client_max_size=MAX_REQUEST_BYTES)
         app.router.add_post("/t/{tid}/{token}/v1/responses", entry_route("responses"))
         app.router.add_post("/t/{tid}/{token}/v1/chat/completions", entry_route("chat"))
+        app.router.add_post("/t/{tid}/{token}/v1/messages", entry_route("messages"))  # Claude Code adds ?beta=true
         if control:
             app.router.add_post("/trajectories", create)
             app.router.add_get("/t/{tid}/{token}/records", records)
@@ -374,10 +408,17 @@ def _status(exc: BaseException) -> int | None:
     return None
 
 
-def _error(status: int, exc: Exception) -> Any:
+def _error(status: int, exc: Exception, entry: str = "") -> Any:
     from aiohttp import web
 
+    if entry == "messages":
+        return web.json_response(_messages_error(status, exc), status=status)
     return web.json_response({"error": {"type": type(exc).__name__, "message": str(exc)}}, status=status)
+
+
+def _messages_error(status: int, exc: BaseException) -> dict[str, Any]:
+    """The Anthropic error body (module doc: Anthropic Messages)."""
+    return {"type": "error", "error": {"type": MESSAGES_ERROR_TYPES.get(status, "api_error"), "message": str(exc)}}
 
 
 def _responses_sse(request: dict[str, Any], response: dict[str, Any], number: int) -> bytes:
@@ -441,6 +482,44 @@ def _responses_sse(request: dict[str, Any], response: dict[str, Any], number: in
 def _canonical_json(value: Any) -> bytes:
     return json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True,
                       separators=(",", ":")).encode("utf-8")
+
+
+def _sse_event(event: dict[str, Any]) -> bytes:
+    """One named SSE event: the event name is the payload's ``type``."""
+    return f"event: {event['type']}\n".encode() + b"data: " + _canonical_json(event) + b"\n\n"
+
+
+def _messages_sse(message: dict[str, Any]) -> bytes:
+    """Anthropic Messages event stream of a whole reply (module doc: Anthropic Messages).
+
+    ``message_start`` carries the message without content and with no output
+    tokens yet; ``message_delta`` carries the stop reason and the output tokens."""
+    usage = message["usage"]
+    start = {**message, "content": [], "stop_reason": None, "stop_sequence": None,
+             "usage": {**usage, "output_tokens": 0}}
+    events: list[dict[str, Any]] = [{"type": "message_start", "message": start}]
+    for index, block in enumerate(message["content"]):
+        kind = block["type"]
+        if kind == "text":
+            opened = {"type": "text", "text": ""}
+            deltas = [{"type": "text_delta", "text": block["text"]}]
+        elif kind == "thinking":
+            opened = {"type": "thinking", "thinking": "", "signature": ""}
+            deltas = [{"type": "thinking_delta", "thinking": block["thinking"]},
+                      {"type": "signature_delta", "signature": block["signature"]}]
+        elif kind == "tool_use":
+            opened = {"type": "tool_use", "id": block["id"], "name": block["name"], "input": {}}
+            deltas = [{"type": "input_json_delta", "partial_json": json.dumps(block["input"], ensure_ascii=False)}]
+        else:
+            raise ValueError(f"no Messages stream form for a {kind!r} block")
+        events.append({"type": "content_block_start", "index": index, "content_block": opened})
+        events += [{"type": "content_block_delta", "index": index, "delta": delta} for delta in deltas]
+        events.append({"type": "content_block_stop", "index": index})
+    events.append({"type": "message_delta",
+                   "delta": {"stop_reason": message["stop_reason"], "stop_sequence": message.get("stop_sequence")},
+                   "usage": {"output_tokens": usage["output_tokens"]}})
+    events.append({"type": "message_stop"})
+    return b"".join(_sse_event(event) for event in events)
 
 
 def _chat_sse(completion: dict[str, Any]) -> bytes:

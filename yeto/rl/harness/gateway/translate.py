@@ -13,6 +13,7 @@ silently ignored).  Tokenization never happens here (TITO owns tokens).
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any
 
@@ -163,6 +164,34 @@ def completion_to_responses(completion: dict[str, Any], *, response_id: str) -> 
 
 # ------------------------------------------------------------------ /v1/messages (Anthropic)
 
+def messages_tools(tools: Any) -> list[dict[str, Any]]:
+    """Anthropic tool definitions in Chat function form (``input_schema`` is the
+    function's ``parameters``; ``cache_control``/``strict`` are dropped).
+
+    Only client tools (no ``type``, or ``custom``) are offered.  Anthropic-defined
+    and server tools (``bash_20250124``, ``web_search_20250305``, ...) carry no
+    schema the served model knows and no server runs them, so they are refused
+    with the Messages API's wording (a client that retries without an optional
+    tool, such as Claude Code's advisor, recognizes it); so is ``defer_loading``
+    (tool search: the gateway renders every tool)."""
+    out = []
+    for index, tool in enumerate(tools or []):
+        if not isinstance(tool, dict):
+            raise UnsupportedShape(f"tools.{index}: unsupported tool {tool!r}")
+        kind = tool.get("type")
+        if kind not in (None, "custom"):
+            raise UnsupportedShape(f"tools.{index}: Input tag {kind!r} found using 'type' does not match "
+                                   "any of the expected tags: 'custom'")
+        if tool.get("defer_loading"):
+            raise UnsupportedShape(f"tools.{index}.defer_loading: tool search is not supported")
+        if not isinstance(tool.get("name"), str) or not isinstance(tool.get("input_schema"), dict):
+            raise UnsupportedShape(f"tools.{index}: a tool needs a name and an input_schema object")
+        function = {k: tool[k] for k in ("name", "description") if k in tool}
+        function["parameters"] = tool["input_schema"]
+        out.append({"type": "function", "function": function})
+    return out
+
+
 def messages_to_messages(body: dict[str, Any]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     system = body.get("system")
@@ -171,8 +200,13 @@ def messages_to_messages(body: dict[str, Any]) -> list[dict[str, Any]]:
     items = body.get("messages")
     if not isinstance(items, list) or not items:
         raise UnsupportedShape("Messages request needs messages")
-    for m in items:
+    for index, m in enumerate(items):
+        if not isinstance(m, dict):
+            raise UnsupportedShape(f"messages.{index}: unsupported message {m!r}")
         role, content = m.get("role"), m.get("content")
+        if role == "system":  # the Messages API's wording: Claude Code moves the text into user turns and retries
+            raise UnsupportedShape(f'messages.{index}: Unexpected role "system". Only a top-level system '
+                                   "parameter is accepted, not \"system\" as an input message role")
         if role == "user":
             if isinstance(content, str):
                 out.append({"role": "user", "content": content})
@@ -208,10 +242,14 @@ def messages_to_messages(body: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def completion_to_messages(completion: dict[str, Any], *, response_id: str, model: str) -> dict[str, Any]:
+    """The Messages reply.  A thinking block's ``signature`` is a digest of its
+    text (the gateway verifies none; a client keeps a signed block in its history)."""
     message = completion["choices"][0]["message"]
     content: list[dict[str, Any]] = []
     if message.get("reasoning_content"):
-        content.append({"type": "thinking", "thinking": message["reasoning_content"]})
+        thinking = message["reasoning_content"]
+        content.append({"type": "thinking", "thinking": thinking,
+                        "signature": hashlib.sha256(thinking.encode("utf-8")).hexdigest()})
     if message.get("content"):
         content.append({"type": "text", "text": message["content"]})
     for call in message.get("tool_calls") or []:
@@ -224,4 +262,6 @@ def completion_to_messages(completion: dict[str, Any], *, response_id: str, mode
     stop = "tool_use" if message.get("tool_calls") else ("max_tokens" if finish == "length" else "end_turn")
     usage = completion.get("usage") or {}
     return {"id": f"msg_{response_id}", "type": "message", "role": "assistant", "model": model, "content": content,
-            "stop_reason": stop, "usage": {"input_tokens": usage.get("prompt_tokens", 0), "output_tokens": usage.get("completion_tokens", 0)}}
+            "stop_reason": stop, "stop_sequence": None,
+            "usage": {"input_tokens": usage.get("prompt_tokens", 0), "output_tokens": usage.get("completion_tokens", 0),
+                      "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}}

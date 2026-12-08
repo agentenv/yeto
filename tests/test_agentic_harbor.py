@@ -344,8 +344,7 @@ def test_harbor_pins_and_agent_env():
 
     assert len(HARBOR_COMMIT) == 40 and install_spec().endswith("@" + HARBOR_COMMIT)
     assert agent_env("codex", "http://r/v1")["OPENAI_BASE_URL"] == "http://r/v1"
-    with pytest.raises(HarnessConfigError, match="claude-code"):
-        agent_env("claude-code", "http://r/v1")
+    assert agent_env("claude-code", "http://r/v1")["ANTHROPIC_BASE_URL"] == "http://r"
 
 
 # --- Miles adapter -------------------------------------------

@@ -57,7 +57,8 @@ from .translate import (
 
 ENTRIES = ("responses", "chat", "messages")
 SAMPLING_FIELDS = ("temperature", "top_p", "top_k", "max_tokens", "max_output_tokens", "max_completion_tokens",
-                   "logprobs", "top_logprobs", "n", "seed", "frequency_penalty", "presence_penalty", "stop")
+                   "logprobs", "top_logprobs", "n", "seed", "frequency_penalty", "presence_penalty", "stop",
+                   "stop_sequences")  # stop_sequences: the Messages name of stop
 
 
 class GatewayError(RuntimeError):
