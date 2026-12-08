@@ -195,6 +195,20 @@ def test_cmd_head_reconstructs_args_and_starts_syncer(monkeypatch):
 # cmd_launch in head mode: registry recording with sky stubbed
 
 
+def _test_extra_pin(name):
+    """The exact version pyproject's ``test`` extra pins for ``name``."""
+    import re
+    import tomllib
+    from pathlib import Path
+
+    project = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text())["project"]
+    for requirement in project["optional-dependencies"]["test"]:
+        match = re.fullmatch(rf"{re.escape(name)}(?:\[[^\]]*\])?==(\S+)", requirement)
+        if match:
+            return match.group(1)
+    raise AssertionError(f"the test extra pins no exact {name} version")
+
+
 def test_launch_head_records_registry(fake_sky, fake_aws_env, monkeypatch, capsys):
     monkeypatch.setattr(cli, "_spawn_worker", lambda name: pytest.fail("head mode must not spawn a local worker"))
     fake_sky["next_job_id"] = 42
@@ -221,9 +235,9 @@ def test_launch_head_records_registry(fake_sky, fake_aws_env, monkeypatch, capsy
     # hook is installed as a .pth for every head process, sky's API server
     # included (fix-verda-provider 2.3).
     assert f'pip install -q "skypilot[aws,gcp,runpod,nebius,verda]=={cli.HEAD_SKYPILOT_VERSION}"' in head_task.setup
-    from importlib.metadata import version
-
-    assert cli.HEAD_SKYPILOT_VERSION == version("skypilot")  # the head runs the sky this tree pins
+    # The head runs the sky this tree pins: the test extra's exact pin, which CI installs and the
+    # sky_patches tests check. Not this interpreter's sky: a venv not installed from the pin has another.
+    assert cli.HEAD_SKYPILOT_VERSION == _test_extra_pin("skypilot")
     assert "from yeto.sky_patches import PTH_NAME, pth_line" in head_task.setup
     assert "cargo build --release --quiet" in head_task.setup
     assert "touch ~/.yeto_head_ready" in head_task.setup

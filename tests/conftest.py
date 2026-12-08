@@ -43,6 +43,8 @@ def pytest_configure(config):
         config.pluginmanager.register(_StoreEnvGuard(), "yeto-store-env-guard")
     if not config.pluginmanager.has_plugin("yeto-home-guard"):
         config.pluginmanager.register(_YetoHomeGuard(), "yeto-home-guard")
+    if not config.pluginmanager.has_plugin("yeto-test-body-env-guard"):
+        config.pluginmanager.register(_TestBodyEnvGuard(), "yeto-test-body-env-guard")
     config.addinivalue_line(
         "markers",
         "real_nebius_sg_cleanup: keep cli._nebius_sg_cleanup unpatched (the test fakes the cloud itself)",
@@ -160,6 +162,25 @@ class _StoreEnvGuard:
                 _os.environ[name] = value
 
 
+class _TestBodyEnvGuard:
+    """What a test body writes into os.environ itself is put back when the body ends. Island
+    entries, worker setup and trial runners export their switches there, as in their own
+    process; called in-process they leaked into every later test of the session (LOCAL_RANK,
+    YETO_ASCEND_PLUGIN_STACK, YETO_K31_PARTIAL_EXPERTS_PORTS, AGENTENV_API_URL, ...). Saved after
+    every fixture is set up, so what fixtures set stays theirs to undo."""
+
+    @_pytest.hookimpl(hookwrapper=True)
+    def pytest_runtest_call(self, item):
+        saved = dict(_os.environ)
+        yield
+        now = dict(_os.environ)
+        for name in now.keys() - saved.keys():
+            _os.environ.pop(name, None)
+        for name, value in saved.items():
+            if now.get(name) != value:
+                _os.environ[name] = value
+
+
 class _YetoHomeGuard:
     """Names the running test in what the real-~/.yeto guard records."""
 
@@ -219,6 +240,15 @@ def _local_output_in_tmp(tmp_path_factory):
     patch.setenv(LOCAL_OUTPUT_ENV, str(tmp_path_factory.mktemp("yeto-output")))
     yield
     patch.undo()
+
+
+@_pytest.fixture(scope="session", autouse=True)
+def _subprocess_defaults_bound_first(_local_output_in_tmp):
+    """Before the first test: no yeto module is first imported under a test's subprocess stub,
+    which it would keep as its ``run=subprocess.run`` default (tests/subprocess_defaults.py)."""
+    import subprocess_defaults
+
+    subprocess_defaults.import_modules()
 
 
 @_pytest.fixture(autouse=True)
