@@ -27,6 +27,7 @@ from yeto.rl.engine.resume import CheckpointStore, store_for
 from yeto.rl.engine.sampler_checks import PostLoadChecks
 from yeto.rl.engine.sampler_engine import SamplingParams
 from yeto.rl.engine.session_host import parse_session_host
+from yeto.rl.event_echo import FINALIZED_EVENT
 
 SECRET = "host-secret"
 SECRET_ENV = "YETO_TEST_POOL_AGENT_SECRET"
@@ -209,7 +210,7 @@ def test_a_pool_host_waits_for_its_first_engine_and_a_stop_before_one_raises(tmp
     spec = _pool_spec(31000, 32000)
     events: list[tuple[str, dict]] = []
     waits = lambda: sum(1 for name, _ in events if name == WAITING_EVENT)  # noqa: E731
-    with pytest.raises(entry.SamplerSpecError, match="stopped before any engine of the engine pool registered"):
+    with pytest.raises(entry.HostStopped, match="stopped before any engine of the engine pool registered"):
         entry.session_host_pool(spec, parse_session_host(spec), store=store_for(str(tmp_path / "m")),
                                 emit=lambda name, **f: events.append((name, f)), should_stop=lambda: waits() >= 3,
                                 registry_kw={"poll_s": 0.01, "listeners": None}, heartbeat_s=0.01)
@@ -229,3 +230,96 @@ def test_the_host_reads_the_agent_secret_from_its_file_or_variable(tmp_path):
     secret.write_text(SECRET + "\n")
     spec["session_host"]["engines"]["agent_secret"] = {"path": str(secret)}
     assert entry.host_agent_secret(parse_session_host(spec), {}) == SECRET
+
+
+# ------------------------------------------------------------------ run(): a stop before the first engine
+
+def _run_spec(tmp_path):
+    """A small engine sampler spec with a pool session host; the host checks that need
+    its machine (socket, tokenizer, agentic sandbox) are stubbed by the callers."""
+    from tests.test_stage1_gaps import _sampler_spec
+
+    spec = _sampler_spec(tmp_path)
+    spec["session_host"] = _pool_spec(31000, 32000)["session_host"]
+    return spec
+
+
+@pytest.fixture
+def host_run(tmp_path, monkeypatch):
+    """``run(spec, **kw) -> (rounds, member record, tape events, should_stop seen)``
+    with the session host's machine checks stubbed and ``session_host_pool`` raising
+    :class:`HostStopped` (after reading its stop once)."""
+    import signal
+
+    from yeto.rl.engine import session_host as sh
+
+    handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}  # a marker installs its own
+    monkeypatch.setenv("YETO_SPOT_RECLAIM_MARKER", str(tmp_path / "reclaim-marker"))
+    monkeypatch.setattr(sh, "check_session_host_static", lambda spec, **kw: sh.parse_session_host(spec))
+    monkeypatch.setattr(sh, "refuse_session_host_start", lambda spec, environ, **kw: sh.parse_session_host(spec))
+    seen, while_waiting = [], []
+
+    def stopped(spec, host, *, should_stop, **kw):
+        for hook in while_waiting:  # what happens while the host waits (a reclaim)
+            hook()
+        seen.append(should_stop())
+        raise entry.HostStopped("session_host.engines.pool: stopped before any engine of the engine pool "
+                                "registered")
+
+    monkeypatch.setattr(entry, "session_host_pool", stopped)
+
+    def run(environ=None, *, waiting=None, **kw):
+        while_waiting[:] = [] if waiting is None else [waiting]
+        spec = _run_spec(tmp_path)
+        rounds = entry.run(spec, environ={} if environ is None else environ, incarnation="inc1",
+                           resource_sampler=lambda emit: None, **kw)
+        member = json.loads((tmp_path / "store" / "sample-buffer" / "members" / "ppu4" / "inc1.json").read_text())
+        tape = [json.loads(line) for p in (tmp_path / "tape").glob("events.*.jsonl")
+                for line in p.read_text().splitlines()]
+        return rounds, member, [e["event"] for e in tape], seen
+
+    yield run
+    for sig, handler in handlers.items():
+        signal.signal(sig, handler)
+
+
+def test_a_host_stopped_before_its_first_engine_leaves_finished(host_run):
+    rounds, member, events, _seen = host_run(stop=lambda: True)
+    assert rounds == 0 and member["leave_reason"] == "FINISHED"
+    assert member["detail"]["engines"] == "none registered"
+    assert FINALIZED_EVENT in events and "rl_sampler_leave" in events
+
+
+def test_a_host_reclaimed_before_its_first_engine_leaves_preempted(host_run, tmp_path):
+    marker = tmp_path / "reclaim-marker"
+    rounds, member, events, seen = host_run(environ={"YETO_SPOT_RECLAIM_MARKER": str(marker)},
+                                            waiting=lambda: marker.write_text("{}"))
+    assert seen == [True]
+    assert rounds == 0 and member["leave_reason"] == "PREEMPTED"
+    assert FINALIZED_EVENT not in events  # the next incarnation continues the tape
+
+
+def test_a_pending_handoff_request_does_not_stop_the_wait_for_the_first_engine(host_run, tmp_path):
+    from yeto.rl.engine.sampler_resume import request_handoff
+
+    request_handoff(store_for(str(tmp_path / "store")), "ppu4", "ppu5")
+    _rounds, _member, _events, seen = host_run()
+    assert seen == [False]  # join_check judges the request later, with the island's stop
+
+
+def test_a_host_sets_docker_host_to_its_own_daemon_or_refuses_another(host_run):
+    env: dict[str, str] = {}
+    host_run(environ=env, stop=lambda: True)
+    assert env["DOCKER_HOST"] == "unix:///var/run/docker.sock"
+    with pytest.raises(entry.SamplerSpecError, match="DOCKER_HOST is ssh://sbx@192.0.2.11"):
+        host_run(environ={"DOCKER_HOST": "ssh://sbx@192.0.2.11"}, stop=lambda: True)
+    host_run(environ={"DOCKER_HOST": "unix:///var/run/docker.sock/"}, stop=lambda: True)  # the same daemon
+
+
+def test_without_session_host_docker_host_is_untouched(tmp_path, monkeypatch):
+    from tests.test_stage1_gaps import _sampler_spec
+
+    monkeypatch.setenv("YETO_SPOT_RECLAIM_MARKER", str(tmp_path / "reclaim-marker"))
+    env: dict[str, str] = {}
+    assert entry.run(_sampler_spec(tmp_path), environ=env, resource_sampler=lambda emit: None) == 2
+    assert "DOCKER_HOST" not in env

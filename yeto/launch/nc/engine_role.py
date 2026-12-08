@@ -748,10 +748,11 @@ class RunEndWatch:
     """``() -> why | None``: whether the run of an engine pool ended (module doc), from
     the run store (``store()``) at most every ``poll_s``. The session host's own
     records only (``sample-buffer/members/<host_sampler>/``): one that left
-    ``FINISHED`` after ``started_at`` (wall clock: an earlier run under the same prefix
-    ends nothing), that is no ``not_run`` leave, while no handoff of the host's shard
-    is asked for. With ``trainers`` (the spec's ``until_trainers_end``), also that
-    many trainer end records written after ``started_at``. Each record is read on its
+    ``FINISHED`` after ``started_at`` (wall clock of the pool's first start, kept in
+    its state: an earlier run under the same prefix ends nothing), that is no
+    ``not_run`` leave and was not stopped by a handoff request asked while it ran.
+    With ``trainers`` (the spec's ``until_trainers_end``), also that many trainer end
+    records written after ``started_at``. Each record is read on its
     own (a torn one is skipped, an event); a read that fails ends nothing.
     ``background``: the reads run on their own thread (the pool's tick never waits for
     the store; the answer comes at a later call). Once ended, always ended."""
@@ -825,6 +826,23 @@ class RunEndWatch:
                     self._event("engine_run_end_record_unread", key=key, error=str(error)[:300])
         return out
 
+    @staticmethod
+    def _handed_off(handoff: Any, record: Mapping[str, Any], left_at: float) -> bool:
+        """Whether the handoff request ``handoff`` stopped the incarnation of ``record``:
+        asked while it ran (after its join, before its leave). A request older than the
+        join is a stale one the incarnation took over (no stop: its FINISHED counts)."""
+        if not isinstance(handoff, Mapping):
+            return False
+        try:
+            asked = float(handoff.get("requested_at"))
+        except (TypeError, ValueError):
+            return True  # no time to judge it by: a successor may continue
+        try:
+            joined = float(record.get("joined_at"))
+        except (TypeError, ValueError):
+            joined = float("-inf")
+        return joined <= asked <= left_at
+
     def _read(self, store: Any) -> str | None:
         from yeto.rl.engine.sampler_resume import MEMBERS_DIR, TRAINERS_ENDED_DIR, read_handoff  # noqa: PLC0415
 
@@ -838,7 +856,7 @@ class RunEndWatch:
             detail = record.get("detail") if isinstance(record.get("detail"), Mapping) else {}
             if left_at < self.started_at or detail.get("not_run"):
                 continue  # an earlier run's record; an incarnation that did not run (handed off, ended shard)
-            if read_handoff(store, self.host_sampler) is not None:
+            if self._handed_off(read_handoff(store, self.host_sampler), record, left_at):
                 continue  # its shard was handed on: a successor continues
             return f"session host {self.host_sampler} finished ({key})"
         if self.trainers is None:
@@ -861,8 +879,9 @@ class EngineRoleOps:
     port slot (``slots``: :class:`EngineSlots`, also handed to the inner ops as
     ``engine_slots``; with ``slot_wait_s`` a start waits that long for a slot instead
     of failing), a drain frees the slot, the slot map rides in the pool's state
-    (``ops_state`` / ``restore_ops_state``), and ``run_ended()`` asks ``run_end``
-    (:class:`RunEndWatch`)."""
+    (``ops_state`` / ``restore_ops_state``) with the run end's ``started_at`` (the
+    pool's first start: a pool process restarted after the host finished still sees
+    it), and ``run_ended()`` asks ``run_end`` (:class:`RunEndWatch`)."""
 
     def __init__(self, ops: Any, *, slots: EngineSlots | None = None,
                  run_end: Callable[[], str | None] | None = None, slot_wait_s: float = 0.0,
@@ -923,13 +942,24 @@ class EngineRoleOps:
         return None if watch is None else watch()
 
     def ops_state(self) -> dict[str, Any] | None:
-        slots = self.__dict__["slots"]
-        return None if slots is None else {"engine_slots": slots.doc()}
+        slots, watch = self.__dict__["slots"], self.__dict__["_run_end"]
+        state: dict[str, Any] = {}
+        if slots is not None:
+            state["engine_slots"] = slots.doc()
+        if isinstance(getattr(watch, "started_at", None), (int, float)):
+            state["run_started_at"] = float(watch.started_at)  # kept across pool process restarts
+        return state or None
 
     def restore_ops_state(self, doc: Any) -> None:
-        slots = self.__dict__["slots"]
-        if slots is not None and isinstance(doc, Mapping) and "engine_slots" in doc:
+        if not isinstance(doc, Mapping):
+            return
+        slots, watch = self.__dict__["slots"], self.__dict__["_run_end"]
+        if slots is not None and "engine_slots" in doc:
             slots.load(doc["engine_slots"])
+        started = doc.get("run_started_at")
+        if watch is not None and hasattr(watch, "started_at") and isinstance(started, (int, float)) \
+                and not isinstance(started, bool):
+            watch.started_at = float(started)  # the pool's first start, not this process's
 
 
 def engine_probe(probe: Any) -> Any:
@@ -983,7 +1013,9 @@ def _nc_ops_class() -> type:
 def nc_engine_ops(cfg: Mapping[str, Any], **kw: Any) -> EngineRoleOps:
     """The pool ops of an engine pool on the National Compute route: the port slots
     (kept in the pool's state), the run end read from the run store on its own thread,
-    both with events in the pool's event file."""
+    both with events in the pool's event file. A spec that cannot be read (moved or
+    broken after the start) leaves the run end off (``engine_run_end_off``): the ops
+    still drain and release the pool's nodes."""
     from yeto.launch.nc import cli  # noqa: PLC0415
     from yeto.launch.pool import status as island_status  # noqa: PLC0415
 
@@ -998,9 +1030,16 @@ def nc_engine_ops(cfg: Mapping[str, Any], **kw: Any) -> EngineRoleOps:
     target = cfg.get("target", 1)
     target = target if isinstance(target, int) and not isinstance(target, bool) else 1
     slots = EngineSlots(port_slots(cfg, target), cooldown_s=slot_cooldown_s(cfg), emit=emit)
-    raw = json.loads(Path(str(cfg["spec"])).expanduser().read_text())
-    run_end = RunEndWatch(inner._fence_store, host_sampler=host_sampler_id(raw), trainers=run_end_trainers(raw),  # noqa: SLF001
-                          emit=emit, background=True)
+    run_end = None
+    try:
+        raw = json.loads(Path(str(cfg["spec"])).expanduser().read_text())
+        run_end = RunEndWatch(inner._fence_store, host_sampler=host_sampler_id(raw),  # noqa: SLF001
+                              trainers=run_end_trainers(raw), emit=emit, background=True)
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        # the start checked the spec (check_sampler_spec); pool-stop of a pool whose spec moved
+        # or broke since must still release its nodes: no run end, said in the event file
+        emit("engine_run_end_off", spec=str(cfg.get("spec")),
+             error=f"{type(error).__name__}: {error}"[:300])
     return EngineRoleOps(inner, slots=slots, run_end=run_end, slot_wait_s=SLOT_WAIT_S)
 
 

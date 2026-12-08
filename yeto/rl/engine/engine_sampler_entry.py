@@ -182,6 +182,7 @@ class SamplerStartError(RuntimeError):
 
 START_ERROR_EXIT_CODE = 4
 START_ERROR_MARKER = "[engine-sampler] start failed (not the spec):"
+DOCKER_HOST_ENV = "DOCKER_HOST"  # yeto.rl.harness.harbor.remote_docker_env.DOCKER_HOST_ENV
 HOST_ENGINES_HEARTBEAT_S = 60.0  # a session host waiting for its engine pool's first engine says so this often
 
 
@@ -241,7 +242,8 @@ def session_host_pool(spec: Mapping[str, Any], host: Any, *, store: Any = None,
     then the registry adds and takes out engines as their records come and go until
     the pool stops). The wait for the first engine has no limit but ``should_stop()``
     (an ``rl_sampler_waiting reason=engines`` event every ``heartbeat_s``); a stop
-    before any engine registered raises :class:`SamplerSpecError`."""
+    before any engine registered raises :class:`HostStopped` (:func:`run` leaves for
+    the stop's reason)."""
     from .host_loader import WAITING_EVENT, WAITING_FOR_ENGINES, build_host_pool  # noqa: PLC0415
     from .session_host import agent_engine_spec  # noqa: PLC0415
 
@@ -264,8 +266,7 @@ def session_host_pool(spec: Mapping[str, Any], host: Any, *, store: Any = None,
         if engines:
             break
         if should_stop():
-            raise SamplerSpecError("session_host.engines.pool: stopped before any engine of the engine pool "
-                                   "registered")
+            raise HostStopped("session_host.engines.pool: stopped before any engine of the engine pool registered")
         say(WAITING_EVENT, reason=WAITING_FOR_ENGINES, waited_s=round(time.monotonic() - began, 1), engines={},
             registry=f"{len(registry.admitted())} admitted")
     pool = build_host_pool(engines, **kw)
@@ -273,6 +274,67 @@ def session_host_pool(spec: Mapping[str, Any], host: Any, *, store: Any = None,
     pool.registry = registry  # stopped first by pool.stop()
     registry.start()
     return pool
+
+
+class HostStopped(RuntimeError):
+    """A session host stopped (reclaim, fence, trainers ended, the caller's stop) while
+    it waited for the first engine of its engine pool: :func:`run` leaves for that
+    reason, as an island stopped before its first round."""
+
+
+def host_docker_host(parsed: Any, env: MutableMapping[str, str]) -> str | None:
+    """``DOCKER_HOST`` of a session host: its own daemon (``session_host.docker_host``),
+    so the trials' docker calls stay on this machine. Unset: set to it (returned);
+    the same: nothing (None); another daemon: :class:`SamplerSpecError`."""
+    have = str(env.get(DOCKER_HOST_ENV) or "").strip()
+    if not have:
+        env[DOCKER_HOST_ENV] = parsed.docker_host
+        return parsed.docker_host
+    if have.rstrip("/") != parsed.docker_host.rstrip("/"):
+        raise SamplerSpecError(f"session_host.docker_host {parsed.docker_host}: {DOCKER_HOST_ENV} is {have}; a "
+                               "session host drives the docker daemon of its own machine (the trial containers are "
+                               f"local to it): unset {DOCKER_HOST_ENV} or set it to {parsed.docker_host}")
+    return None
+
+
+def host_stopped_leave(stopped: HostStopped, *, reclaimed: bool, fenced: bool, lease: Any,
+                       stop_reason: Callable[[], Any] | None, until: Any, trainers_ended: Any,
+                       leave: Callable[..., None], emit: Callable[..., None], node: Any = None,
+                       prompts: Any = None) -> int:
+    """The end of a session host stopped before its first engine (:class:`HostStopped`),
+    as the island's own exit path decides it with no round run: a reclaim leaves
+    PREEMPTED (the process then exits with the reclaim code, ``hold_after_reclaim``), a
+    fence FENCED, the caller's stop reason its own leave, else (trainers ended, a stop)
+    FINISHED with ``rl_finalized``. Returns the rounds run: 0."""
+    from yeto.rl.pool_client import LeaveReason  # noqa: PLC0415
+
+    print(f"[engine-sampler] {stopped}", flush=True)
+    if until and getattr(trainers_ended, "seen", False) and not reclaimed:
+        from .sampler_resume import TRAINERS_ENDED_EVENT  # noqa: PLC0415
+
+        emit(TRAINERS_ENDED_EVENT, trainers=until, rounds=0)
+    fence = None if reclaimed else (LeaveReason.FENCED, lease.detail()) if fenced and lease is not None \
+        else None if stop_reason is None else stop_reason()
+    why = {"rounds": 0, "dropped_groups": 0, "engines": "none registered"}
+    if fence is not None:
+        reason, detail = fence
+        leave(reason, **{**why, **dict(detail)})
+    else:
+        reason = LeaveReason.PREEMPTED if reclaimed else LeaveReason.FINISHED
+        leave(reason, **why)
+    close = getattr(prompts, "close", None)
+    if callable(close):  # the rows this sampler holds go back to the dispenser
+        try:
+            emit("rl_dispense_close", **(close() or {}))
+        except Exception as error:  # noqa: BLE001 - the lease returns them anyway
+            emit("rl_dispense_close", error=f"{type(error).__name__}: {error}")
+    if not reclaimed:
+        from yeto.rl.event_echo import FINALIZED_EVENT  # noqa: PLC0415
+
+        emit(FINALIZED_EVENT, rounds=0)
+    if node is not None:
+        node.exit(RECLAIM_EXIT_CODE if reclaimed else 0, reason.name)
+    return 0
 
 
 def host_agent_secret(host: Any, environ: Mapping[str, str] | None = None) -> str:
@@ -1130,9 +1192,14 @@ def run(spec: Mapping[str, Any], *, environ: Mapping[str, str] | None = None,
         from .session_host import SessionHostError, refuse_session_host_start  # noqa: PLC0415
 
         try:  # the refusals only the host decides, then what this host runtime cannot run
-            refuse_session_host_start(spec, env)
+            parsed_host = refuse_session_host_start(spec, env)
         except SessionHostError as error:
             raise SamplerSpecError(str(error)) from None
+        if parsed_host is not None and isinstance(env, MutableMapping):
+            docker = host_docker_host(parsed_host, env)
+            if docker is not None:
+                print(f"[engine-sampler] session host: {DOCKER_HOST_ENV}={docker} (this machine's docker daemon)",
+                      flush=True)
     _cap, note = backlog_note(spec)
     if note is not None:
         print(f"[engine-sampler] max_backlog_groups {config.max_backlog_groups} ({note})", flush=True)
@@ -1604,9 +1671,14 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
         engine = build_engine(spec)
         check_score_centering(spec, engine, env)  # the environment the engine server inherits, too
     else:  # the engines' agents check their own environment and cards (engine_agent_entry)
-        engine = session_host_pool(spec, host, store=member_store, emit=emit, environ=env,
-                                   should_stop=lambda: (reclaimed() or fenced() or handed_off() or trainers_ended()
-                                                        or (stop is not None and stop())))
+        try:  # a pending handoff request is judged after join_check (the island's stop), never here
+            engine = session_host_pool(spec, host, store=member_store, emit=emit, environ=env,
+                                       should_stop=lambda: (reclaimed() or fenced() or trainers_ended()
+                                                            or (stop is not None and stop())))
+        except HostStopped as stopped:
+            return host_stopped_leave(stopped, reclaimed=reclaimed(), fenced=fenced(), lease=lease,
+                                      stop_reason=stop_reason, until=until, trainers_ended=trainers_ended,
+                                      leave=leave, emit=emit, node=node, prompts=prompts)
         engine.on_event = emit  # the pool's membership events and stats on this tape
     if resource_sampler is None:
         from .telemetry import ResourceSampler  # noqa: PLC0415

@@ -686,9 +686,78 @@ def test_a_handed_off_session_host_ends_nothing():
 
     store = EndStore()
     store.put(*_member_record("host-a", "i1", left_at=60.0))
-    request_handoff(store, "host-a", "host-b")
+    request_handoff(store, "host-a", "host-b", clock=lambda: 55.0)  # asked while i1 ran (joined 1, left 60)
     watch = engine_role.RunEndWatch(lambda: store, host_sampler="host-a", poll_s=0, clock=Clock(), started_at=50.0)
     assert watch() is None
+
+
+def test_a_stale_handoff_request_does_not_hide_the_hosts_finish():
+    """A handoff request older than the incarnation's join (left over: the host took it
+    over at its join) did not stop it: its FINISHED ends the run."""
+    from yeto.rl.engine.sampler_resume import request_handoff
+
+    store = EndStore()
+    request_handoff(store, "host-a", "host-b", clock=lambda: 0.5)
+    store.put(*_member_record("host-a", "i1", left_at=60.0))  # joined_at 1.0
+    watch = engine_role.RunEndWatch(lambda: store, host_sampler="host-a", poll_s=0, clock=Clock(), started_at=50.0)
+    assert "session host host-a finished" in watch()
+
+
+@pytest.mark.parametrize("record", [
+    _member_record("host-a", "i1", left_at=150.0),
+    ("sample-buffer/trainers-ended/0.json", {"trainer": "0", "ended_at": 150.0}),
+])
+def test_a_finish_before_a_pool_process_restart_still_ends_the_run(tmp_path, record):
+    """The pool started at 100, the host finished at 150, the pool process restarted at
+    200: the new process's watch takes the first start from the pool's state."""
+    from yeto.launch.pool.island_pool import IslandPool
+
+    clock = Clock()
+    cloud = Cloud(clock)
+    store = EndStore()
+    first = engine_role.RunEndWatch(lambda: store, host_sampler="host-a", trainers=1, poll_s=0, clock=clock,
+                                    wall=lambda: 100.0)
+    pool = _pool(clock, cloud, target=1, accounts=(1, 4, 5))
+    pool.ops = engine_role.EngineRoleOps(cloud, slots=engine_role.EngineSlots(2), run_end=first)
+    _run(pool, clock, 1800)
+    state = tmp_path / "pool-nc.json"
+    pool.save(state)
+    assert json.loads(state.read_text())["ops_state"]["run_started_at"] == 100.0
+    store.put(*record)
+    again = engine_role.RunEndWatch(lambda: store, host_sampler="host-a", trainers=1, poll_s=0, clock=clock,
+                                    wall=lambda: 200.0)
+    assert again() is None  # this process alone would take the record for an earlier run's
+    again.ended, again._next = None, None
+    IslandPool.restore(state, pool.config, engine_role.EngineRoleOps(cloud, slots=engine_role.EngineSlots(2),
+                                                                     run_end=again))
+    assert again.started_at == 100.0 and again() is not None
+
+
+def test_the_run_start_rides_in_ops_state_without_slots_and_a_bad_value_is_ignored():
+    watch = engine_role.RunEndWatch(lambda: None, host_sampler="h", started_at=5.0)
+    ops = engine_role.EngineRoleOps(object(), run_end=watch)
+    assert ops.ops_state() == {"run_started_at": 5.0}
+    later = engine_role.RunEndWatch(lambda: None, host_sampler="h", started_at=9.0)
+    again = engine_role.EngineRoleOps(object(), run_end=later)
+    again.restore_ops_state({"run_started_at": "soon"})
+    assert later.started_at == 9.0
+    again.restore_ops_state(ops.ops_state())
+    assert later.started_at == 5.0
+    assert engine_role.EngineRoleOps(object()).ops_state() is None
+
+
+def test_pool_ops_of_an_engine_pool_whose_spec_is_gone_still_build_to_release_nodes(tmp_path):
+    """pool-stop builds the ops of a dead pool from its config: a spec moved or broken
+    since the start leaves the run end off (an event) instead of failing the release."""
+    from pathlib import Path
+
+    cfg, _ = _engine_cfg(tmp_path)
+    Path(cfg["spec"]).unlink()
+    ops = cli.pool_ops(cfg)
+    assert ops.run_ended() is None and callable(ops.drain)
+    assert "engine_run_end_off" in cli.pool_events_path(cfg).read_text()
+    Path(cfg["spec"]).write_text("{torn")
+    assert cli.pool_ops(cfg).run_ended() is None
 
 
 def test_a_torn_record_is_skipped_and_reported_once():

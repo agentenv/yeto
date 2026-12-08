@@ -657,3 +657,61 @@ def test_agent_identity_check_reads_the_agents_state_with_the_secret():
                                               ("*", True), ("192.0.2.5", True)])
 def test_every_loopback_address_counts_as_loopback(address, exposed):
     assert reg.is_loopback(address) is not exposed
+
+
+# ------------------------------------------------------------------ the host pool's stop and readmission
+def test_a_stopped_host_pool_admits_no_engine_even_one_whose_admission_was_in_flight(tmp_path):
+    from tests.test_session_host_loader import _AgentEngine, _pool
+    from yeto.rl.engine.engine_pool import PoolStopped
+
+    store = _store(tmp_path)
+    pool, _engines = _pool("nc-0")
+    gate, entered, built = threading.Event(), threading.Event(), []
+
+    def build(record):
+        entered.set()
+        gate.wait(5)
+        built.append(_AgentEngine(record.engine_id))
+        return built[-1]
+
+    registry = reg.EngineRegistry(store, build, ports=PORTS, verify=None, clock=_Clock(), wall=Wall(),
+                                  threaded=True, stale_s=60, listeners=None)
+    registry.attach(pool)
+    pool.registry = registry
+    _put(store, _record(k=1, engine_id="nc-1"))
+    assert registry.poll() == {"nc-1": "add"}
+    assert entered.wait(5)
+    stopper = threading.Thread(target=pool.stop)
+    stopper.start()  # the registry's stop waits for the admission in flight
+    gate.set()
+    stopper.join(15)
+    assert not stopper.is_alive() and built
+    assert "nc-1" not in pool.members() and registry.admitted() == {}
+    with pytest.raises(PoolStopped, match="not admitted"):
+        pool.add("nc-2", _AgentEngine("nc-2"))
+    assert "nc-2" not in pool.members()
+
+
+def test_an_engine_whose_port_now_answers_as_another_agent_is_not_put_back(tmp_path):
+    from tests.test_session_host_loader import _pool
+
+    store = _store(tmp_path)
+    pool, engines = _pool("nc-0")
+    answer = {"reason": None}
+    registry, _clock, _wall, events = _registry(store, verify=lambda record: answer["reason"])
+    _put(store, _record())
+    assert [eid for eid, _ in registry.first_engines(wait_s=0)] == ["nc-0"]
+    registry.attach(pool)
+    pool.registry = registry
+    engines["nc-0"].up = False
+    pool.probe()
+    assert pool.engine_states()["nc-0"]["state"] == DOWN
+    engines["nc-0"].up = True
+    answer["reason"] = "the agent at http://127.0.0.1:32000 is engine 'nc-9' incarnation 'zz'"
+    pool.probe()
+    assert pool.engine_states()["nc-0"]["state"] == DOWN  # another agent answers on its port
+    assert [e["reason"] for e in events if e["event"] == reg.HOST_REFUSED_EVENT] == [f"identity: {answer['reason']}"]
+    answer["reason"] = None
+    pool.probe()
+    assert pool.engine_states()["nc-0"]["state"] == UP
+    pool.stop()

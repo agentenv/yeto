@@ -480,6 +480,8 @@ class EngineRegistry:
         self._left: dict[str, EngineRecord] = {}  # record key -> its left record: final, not read again
         self._left_at: dict[str, float] = {}  # record key -> host clock when it was first seen left
         self._admitted: dict[str, str] = {}  # engine id -> the incarnation the pool has
+        self._records: dict[str, EngineRecord] = {}  # engine id -> the record it was admitted by
+        self._adders: set[threading.Thread] = set()  # admissions in flight (joined by stop)
         self._adding: set[str] = set()
         self._retry_at: dict[str, float] = {}  # engine id -> host clock (only ids with a record)
         self._refused: dict[str, str] = {}  # record key -> why it does not parse (only keys still listed)
@@ -522,6 +524,7 @@ class EngineRegistry:
                 out.append((record.engine_id, engine))
                 with self._lock:
                     self._admitted[record.engine_id] = record.incarnation
+                    self._records[record.engine_id] = record
                 self.emit(HOST_ADDED_EVENT, engine_id=record.engine_id, incarnation=record.incarnation,
                           vllm=record.vllm, agent=record.agent, first=True)
             if out or should_stop() or self.clock() >= deadline:
@@ -537,9 +540,33 @@ class EngineRegistry:
             self._thread.start()
 
     def stop(self) -> None:
+        """End the poll and wait (up to ``STOP_JOIN_S`` each) for the admissions in flight."""
         self._stop.set()
         if self._thread is not None:
             self._thread.join(STOP_JOIN_S)
+        with self._lock:
+            adders = list(self._adders)
+        for thread in adders:
+            thread.join(STOP_JOIN_S)
+
+    def identity_changed(self, engine_id: str) -> str | None:
+        """Why the agent behind an admitted engine's port is no longer the engine id
+        and incarnation it was admitted as (``verify`` of its record; an event per
+        reason), or None when it still is (or nothing is checked). A call that fails
+        is a reason too: the engine is not put back on an unknown answer."""
+        with self._lock:
+            record = self._records.get(str(engine_id))
+        if record is None:
+            return f"engine {engine_id} is not admitted by the registry"
+        if self.verify is None:
+            return None
+        try:
+            reason = self.verify(record)
+        except Exception as error:  # noqa: BLE001 - asked again at the next probe
+            return f"identity unread: {type(error).__name__}: {error}"[:300]
+        if reason is not None:
+            self._refuse(record.key, f"identity: {reason}", self._identity)
+        return reason
 
     def _loop(self) -> None:
         while not self._stop.is_set():
@@ -721,10 +748,17 @@ class EngineRegistry:
                         or now < self._retry_at.get(engine_id, float("-inf")):
                     continue
                 self._adding.add(engine_id)
+            if self._stop.is_set():  # stopping: no admission begins
+                with self._lock:
+                    self._adding.discard(engine_id)
+                break
             actions[engine_id] = "add"
             if self.threaded:
-                threading.Thread(target=self._add, args=(record,), name=f"engine-add-{engine_id}",
-                                 daemon=True).start()
+                thread = threading.Thread(target=self._add, args=(record,), name=f"engine-add-{engine_id}",
+                                          daemon=True)
+                with self._lock:
+                    self._adders = {t for t in self._adders if t.is_alive()} | {thread}
+                thread.start()
             else:
                 self._add(record)
         self._expire(records, admitted)
@@ -759,6 +793,7 @@ class EngineRegistry:
             if self._admitted.get(engine_id) != incarnation or engine_id in self._adding:
                 return
             del self._admitted[engine_id]
+            self._records.pop(engine_id, None)
         try:
             if final:
                 self.pool.remove(engine_id)
@@ -783,23 +818,34 @@ class EngineRegistry:
     def _add(self, record: EngineRecord) -> None:
         engine_id = record.engine_id
         try:
+            if self._stop.is_set():
+                with self._lock:
+                    self._adding.discard(engine_id)
+                return
             if self._identity_refused(record):
                 with self._lock:
                     self._adding.discard(engine_id)
                     self._retry_at[engine_id] = self.clock() + self.retry_s
                 return
             engine = self.build(record)
+            if self._stop.is_set():  # stopped while it was built: not admitted
+                with self._lock:
+                    self._adding.discard(engine_id)
+                return
             self.pool.add(engine_id, engine, start=True)
         except Exception as error:  # noqa: BLE001 - tried again after retry_s
             with self._lock:
                 self._adding.discard(engine_id)
                 self._retry_at[engine_id] = self.clock() + self.retry_s
+            if self._stop.is_set():
+                return  # the pool stopped meanwhile (PoolStopped): nothing to try again
             self.emit(HOST_ADD_FAILED_EVENT, engine_id=engine_id, incarnation=record.incarnation,
                       error=f"{type(error).__name__}: {error}"[:300], retry_in_s=self.retry_s)
             return
         with self._lock:
             replaced = self._admitted.get(engine_id)
             self._admitted[engine_id] = record.incarnation
+            self._records[engine_id] = record
             self._adding.discard(engine_id)
             self._retry_at.pop(engine_id, None)
         self.emit(HOST_ADDED_EVENT, engine_id=engine_id, incarnation=record.incarnation, vllm=record.vllm,
