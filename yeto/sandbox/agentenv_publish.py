@@ -40,9 +40,12 @@ A build that still pulls a shipped image (a ``FROM`` behind a build argument
 with no value) is the task's fault (``B3``, with the fix), not a registry
 credential problem to retry.
 
-Imports, builds and local archive work are throttled separately (the gateway's
-``import_parallel`` and ``build_parallel``, ``archive_parallel`` here), across
-every thread calling :meth:`Publisher.publish`.  A task's own definition faults
+Imports, builds and local archive work are throttled separately, across every thread
+calling :meth:`Publisher.publish`: the gateway's ``import_parallel`` (which is also how
+many tasks ``prepare`` has in flight), ``build_parallel`` and ``archive_parallel``
+(default 1: unpacking an archive is CPU and disk IO on this machine).
+:meth:`Publisher.took` says where one task's publish went -- the work of each step and
+the time it queued for its limit -- which is what ``prepare`` prints per task.  A task's own definition faults
 raise :class:`TaskDefinitionError` (standard items ``B2``/``B3``); registry,
 network and gateway failures raise :class:`WarmupInfraError` (retried next run).
 """
@@ -50,6 +53,7 @@ network and gateway failures raise :class:`WarmupInfraError` (retried next run).
 from __future__ import annotations
 
 import base64
+import contextlib
 import fnmatch
 import hashlib
 import json
@@ -62,11 +66,12 @@ import stat
 import subprocess
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import weakref
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -650,6 +655,47 @@ class Publisher:
         self._archives = threading.BoundedSemaphore(max(1, int(archive_parallel)))
         self._config_lock = threading.Lock()
         self._aenv_env: dict[str, str] | None = None
+        self._timings: dict[str, dict[str, float]] = {}  # task_id -> seconds by step, until took()
+        self._timings_lock = threading.Lock()
+        self._step = threading.local()  # the steps dict publish() of this thread adds to
+
+    # -- where a task's publish spent its time --
+
+    def took(self, task_id: str) -> dict[str, float]:
+        """The seconds :meth:`publish` of ``task_id`` spent per step, and forgets them.
+
+        ``unpack_s`` / ``import_s`` / ``build_s`` are the work; ``unpack_wait_s`` /
+        ``import_wait_s`` / ``build_wait_s`` are the time queueing for
+        ``archive_parallel`` / ``import_parallel`` / ``build_parallel``, so a task slow
+        only in a ``*_wait_s`` is held back by a limit, not by its own work.  Steps a
+        task never reached are absent, a failed publish is timed as far as it got, and
+        the dict is handed out once (``prepare`` prints it per task:
+        :func:`.agentenv_ops.prepare_gateway`).
+        """
+        with self._timings_lock:
+            return self._timings.pop(task_id, {})
+
+    def _add(self, step: str, seconds: float) -> None:
+        steps = getattr(self._step, "steps", None)
+        if steps is not None:  # outside publish() (a direct call in a test): not timed
+            steps[step] = steps.get(step, 0.0) + seconds
+
+    @contextlib.contextmanager
+    def _timed(self, step: str) -> Iterator[None]:
+        """Charge the block to ``step`` of this thread's :meth:`publish`."""
+        start = time.monotonic()
+        try:
+            yield
+        finally:
+            self._add(step, time.monotonic() - start)
+
+    @contextlib.contextmanager
+    def _gated(self, gate: threading.BoundedSemaphore, step: str) -> Iterator[None]:
+        """Hold ``gate``, charging the wait for it (the queue, not the work) to ``step``."""
+        start = time.monotonic()
+        with gate:
+            self._add(step, time.monotonic() - start)
+            yield
 
     # -- environment of the aenv CLI --
 
@@ -706,6 +752,7 @@ class Publisher:
         expected = dict(expected_digests or {})
         published: dict[str, Published] = {}
         restored: dict[ArchiveSpec, OciArchive] = {}  # unpacked layouts, removed at the end
+        self._step.steps = steps = {}  # this task's seconds per step, for took()
         try:
             same: dict[tuple[str, str], Published] = {}  # one image used by several services
             for need in needs:
@@ -734,6 +781,9 @@ class Publisher:
         finally:
             for archive in restored.values():
                 shutil.rmtree(archive.layout, ignore_errors=True)
+            self._step.steps = None
+            with self._timings_lock:
+                self._timings[task_id] = steps
         return published
 
     def _publish_registry(self, task_id: str, need: ImageNeed, workdir: Path) -> Published:
@@ -764,7 +814,7 @@ class Publisher:
         (context / "Dockerfile").write_text(IMPORT_DOCKERFILE.format(source=source), encoding="utf-8")
         argv = [self._aenv_binary, "build", "--image", "--name", target[len(AENV_PREFIX):],
                 "--progress", "plain", str(context)]
-        with self._imports:
+        with self._gated(self._imports, "import_wait_s"), self._timed("import_s"):
             self._run(self._aenv, argv, env=self.aenv_env(), timeout=IMPORT_TIMEOUT_S,
                       what=f"import {source} as {target}", item=item)
 
@@ -791,10 +841,11 @@ class Publisher:
         return Published(aenv_ref=target, source_digest=digest, kind=ARCHIVE, config=config)
 
     def _restored(self, spec: ArchiveSpec, workdir: Path, restored: dict[ArchiveSpec, OciArchive]) -> OciArchive:
-        with self._archives:
+        with self._gated(self._archives, "unpack_wait_s"):
             archive = restored.get(spec)
             if archive is None:
-                archive = self._restore(spec, workdir)
+                with self._timed("unpack_s"):  # joining the parts, sha256, untarring the layout
+                    archive = self._restore(spec, workdir)
                 restored[spec] = archive
         return archive
 
@@ -848,7 +899,7 @@ class Publisher:
         argv = [self._aenv_binary, "build", "--image", "--name", target[len(AENV_PREFIX):],
                 "--buildctl", str(wrapper), "--progress", "plain", str(context)]
         try:
-            with self._imports:
+            with self._gated(self._imports, "import_wait_s"), self._timed("import_s"):
                 self._run(self._aenv, argv, env=self.aenv_env(), timeout=IMPORT_TIMEOUT_S,
                           what=f"import {need.ref} from its archive as {target}", item="B3")
         finally:
@@ -887,7 +938,7 @@ class Publisher:
                 argv += ["--buildctl", str(self._write_wrapper(wrapper, layouts, contexts))]
             argv += ["--progress", "plain", str(context)]
             try:
-                with self._builds:
+                with self._gated(self._builds, "build_wait_s"), self._timed("build_s"):
                     self._run(self._aenv, argv, env=self.aenv_env(), timeout=IMPORT_TIMEOUT_S,
                               what=f"build {dockerfile} as {target}", item="B3")
             except WarmupInfraError as exc:
@@ -952,7 +1003,7 @@ class Publisher:
                 planner = self._planner or compose._locate_planner(None)
                 planner_file = compose._write_document(document) if changed else compose_path
                 try:
-                    with self._builds:
+                    with self._gated(self._builds, "build_wait_s"), self._timed("build_s"):
                         images = self._build_services(
                             planner, planner_file, compose_path, compose._stem(task_dir),
                             self.aenv_env(), runner=self._aenv, aenv=self._aenv_binary, **extra)

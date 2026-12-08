@@ -11,6 +11,11 @@
   where it stopped. A task definition error is recorded as ``error``
   (``"[A7] ..."``, not retried); an infrastructure failure as ``infra_error``
   (retried by the next run). One task's failure never stops the others.
+  Each task's line says where its time went -- ``fetch`` and ``publish``, and
+  within publish the gateway publisher's own steps and the time they queued for
+  ``archive_parallel`` / ``import_parallel`` / ``build_parallel``
+  (:meth:`.agentenv_publish.Publisher.took`) -- and the summary repeats them under
+  ``timings`` per task, so a slow prepare shows which step and which limit it was.
   A task recorded unqualified at its catalog commit is skipped by the next run
   (``skipped_unqualified``: nothing is fetched again) until the catalog moves it
   to another commit, or ``recheck`` asks. A separate verifier that reads agent
@@ -349,6 +354,22 @@ def _marker_commit_missing(staged: Path) -> bool:
     return not isinstance(marker, dict) or "commit" not in marker
 
 
+_STEP_ORDER = ("fetch_s", "publish_s", "unpack_s", "unpack_wait_s", "import_s", "import_wait_s",
+               "build_s", "build_wait_s")
+
+
+def steps_brief(took: Mapping[str, float]) -> str:
+    """``" [fetch 9.3 s, publish 46.1 s, unpack 31.0 s, unpack wait 20.4 s]"`` for a task's
+    progress line: each ``<step>_s`` of :func:`prepare_gateway`'s ``timings`` as
+    ``<step> <seconds> s``, the task's own steps first and the publisher's after. ``fetch``
+    and ``publish`` are always shown; a step under 0.05 s is left out (a task with no
+    archive does no unpacking at all). Empty when nothing was measured."""
+    keys = [k for k in _STEP_ORDER if k in took] + [k for k in sorted(took) if k not in _STEP_ORDER]
+    parts = [f"{k[:-2].replace('_', ' ') if k.endswith('_s') else k} {took[k]:.1f} s" for k in keys
+             if k in ("fetch_s", "publish_s") or took[k] >= 0.05]
+    return f" [{', '.join(parts)}]" if parts else ""
+
+
 def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | Path,
                     only: Sequence[str] | None = None, catalog: str | Path | Sequence[CatalogEntry] | None = None,
                     cache_root: str | Path | None = None, work_root: str | Path | None = None,
@@ -364,10 +385,12 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
                     progress_every_s: float | None = None, recheck: bool = False,
                     allow_undeclared_artifacts: bool = False) -> dict[str, Any]:
     """Prepare the catalog's tasks on ``gateway`` (module doc). Returns the summary;
-    ``skipped_unqualified`` lists the tasks left alone because they are recorded
-    unqualified at their catalog commit (``task_id``, ``item``, ``error``; also counted in
-    ``skipped``); ``recheck`` fetches and checks them again (a newer yeto may judge
-    them otherwise). ``allow_undeclared_artifacts`` takes A12 as a warning;
+    ``timings`` holds the seconds each task it did not skip spent per step
+    (:func:`steps_brief`, also on its progress line); ``skipped_unqualified`` lists the
+    tasks left alone because they are recorded unqualified at their catalog commit
+    (``task_id``, ``item``, ``error``; also counted in ``skipped``); ``recheck`` fetches
+    and checks them again (a newer yeto may judge them otherwise).
+    ``allow_undeclared_artifacts`` takes A12 as a warning;
     ``disk`` reads the gateway's free space (:func:`.agentenv_disk.read_gateway_disk`).
     ``progress`` (default: the log) gets a line as each task starts and ends (its time,
     ``[k/n]`` of the catalog's tasks, skipped ones counted) and, every ``progress_every_s``
@@ -406,7 +429,9 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
         if publisher is None:
             from .agentenv_publish import Publisher  # noqa: PLC0415
 
-            publisher = Publisher(gateway)
+            # archive_parallel (default 1) caps the unpacking of image archives, which is
+            # this machine's CPU and disk IO, not the gateway's (:mod:`.envs`).
+            publisher = Publisher(gateway, archive_parallel=int(getattr(gateway, "archive_parallel", 1) or 1))
         if gateway.staging_registry:
             logger.warning("gateway %s: staging_registry is no longer used; image archives are imported "
                            "from this machine", gateway.name)
@@ -414,7 +439,7 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
         write_lock = threading.Lock()  # merge is read-modify-write: one task at a time
         out: dict[str, Any] = {"gateway": gateway.name, "host": host_key, "total": len(entries), "prepared": [],
                                "skipped": [], "skipped_unqualified": [], "unqualified": [], "infra": [],
-                               "disk_low": []}
+                               "disk_low": [], "timings": {}}
         guard = DiskGuard(gateway, read=disk)
         say = progress or (lambda line: logger.info("%s", line))
         running: dict[str, float] = {}  # task -> monotonic start, for the progress lines
@@ -458,8 +483,19 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
             say(f"sandbox prepare {host_key}/{e.task_id}: "
                 + ("started" if room else "checking only (gateway disk below min_free_gb)"))
             w = TaskWarmup(task_id=e.task_id)
+            took: dict[str, float] = {}
+
+            def timed(step: str, call: Callable[[], Any]) -> Any:
+                """``call()``, charging its seconds to ``step`` of this task (raise or not)."""
+                at = time.monotonic()
+                try:
+                    return call()
+                finally:
+                    took[step] = took.get(step, 0.0) + time.monotonic() - at
+
             try:
-                w.staged = Path(fetch(e, stage if room else work / DISK_PRECHECK_DIR, cache_root=cache))
+                w.staged = Path(timed("fetch_s", lambda: fetch(
+                    e, stage if room else work / DISK_PRECHECK_DIR, cache_root=cache)))
                 w.findings = list(check(w.staged))
                 if allow_undeclared_artifacts:
                     w.findings = _relax_artifacts(w.findings)
@@ -473,8 +509,8 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
                 _raise_blocking(found)
                 workdir = work / e.task_id
                 workdir.mkdir(parents=True, exist_ok=True)
-                w.published = dict(publisher.publish(e.task_id, w.staged, list(w.needs), workdir,
-                                                     expected_digests=image_digests(w.staged)))
+                w.published = dict(timed("publish_s", lambda: publisher.publish(
+                    e.task_id, w.staged, list(w.needs), workdir, expected_digests=image_digests(w.staged))))
                 rewrite(w.staged, w.published)
             except _DiskLow:
                 pass
@@ -484,6 +520,10 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
                 w.infra_error = f"{exc}"[:2000]
             except Exception as exc:  # noqa: BLE001 - one task's failure is recorded, the rest go on
                 w.infra_error = f"{type(exc).__name__}: {exc}"[:2000]
+            steps = getattr(publisher, "took", None)
+            if callable(steps):  # the real Publisher: where its publish went, and what it queued for
+                took.update(steps(e.task_id))
+            took = {k: round(v, 1) for k, v in took.items()}
             if not room:
                 if w.staged is not None:  # the scratch copy: the staged one was not touched
                     shutil.rmtree(w.staged, ignore_errors=True)
@@ -492,6 +532,7 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
                     guard.not_started_task(e.task_id)
                     with write_lock:
                         out["disk_low"].append(e.task_id)
+                        out["timings"][e.task_id] = took
                         k = ended(e.task_id)
                     say(f"sandbox prepare {host_key}/{e.task_id}: not started (gateway disk below min_free_gb"
                         + (f"; the check could not run: {w.infra_error}"[:200] if w.infra_error
@@ -521,11 +562,13 @@ def prepare_gateway(cfg: Any, gateway: Any, objects: Any, *, stage_root: str | P
                     out["infra"].append({"task_id": e.task_id, "error": w.infra_error})
                 else:
                     out["prepared"].append(e.task_id)
+                out["timings"][e.task_id] = took
                 k = ended(e.task_id)
             verdict = "unqualified" if w.error else "infra" if w.infra_error else "prepared"
             images = len(w.published or {})
             say(f"sandbox prepare {host_key}/{e.task_id}: {verdict} in {time.monotonic() - started:.0f} s"
-                + (f" ({images} image{'s' if images != 1 else ''})" if w.ok else "") + f" {k}"
+                + (f" ({images} image{'s' if images != 1 else ''})" if w.ok else "")
+                + steps_brief(took) + f" {k}"
                 + (f" {w.error or w.infra_error}"[:300] if not w.ok else ""))
 
         def report_running() -> None:

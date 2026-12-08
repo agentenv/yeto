@@ -517,6 +517,44 @@ def test_archive_local_work_limited(tmp_path):
     assert state["peak"] == 2
 
 
+def test_took_times_the_unpack_the_import_and_the_queue_apart(tmp_path):
+    """``took`` splits a task's publish into the work (unpack, import) and the time it
+    queued for a limit: with ``archive_parallel`` 1 the second task's wait is its own
+    number, so a slow prepare shows the limit instead of blaming the unpack."""
+    def restore(spec, workdir):
+        time.sleep(0.1)
+        return fake_unpack(spec, workdir)
+
+    p = make(aenv=Runner(delay=0.05), restore=restore, archive_parallel=1)
+    took = {}
+
+    def one(i):
+        spec = ArchiveSpec(parts=(), sha256=str(i) * 64, images=(f"x{i}:1",))
+        need = ImageNeed(scope="environment", service="main", kind=ARCHIVE, ref=f"x{i}:1", archive=spec)
+        p.publish(f"t{i}", tmp_path, [need], tmp_path / f"w{i}")
+        took[f"t{i}"] = p.took(f"t{i}")
+
+    threads = [threading.Thread(target=one, args=(i,)) for i in (0, 1)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert set(took) == {"t0", "t1"}
+    for steps in took.values():
+        assert steps["unpack_s"] >= 0.1 and steps["import_s"] >= 0.05
+    assert sorted(s["unpack_wait_s"] for s in took.values())[1] >= 0.05, "one task queued for the other"
+    assert p.took("t0") == {}, "handed out once, then forgotten"
+
+
+def test_took_times_a_publish_that_fails_as_far_as_it_got(tmp_path):
+    aenv = Runner([(lambda a: True, (1, "", "HTTP 404: image not found"))], delay=0.05)
+    p = make(aenv=aenv)
+    need = ImageNeed(scope="environment", service="main", kind=REGISTRY, ref="img:1")
+    with pytest.raises(TaskDefinitionError):
+        p.publish("t0", tmp_path, [need], tmp_path / "w")
+    assert p.took("t0")["import_s"] >= 0.05
+
+
 def test_one_task_failing_leaves_the_others(tmp_path):
     aenv = Runner([(lambda a: "bad-environment-main" in a[4], (1, "", "HTTP 404: image not found"))], delay=0.01)
     p = make(aenv=aenv)

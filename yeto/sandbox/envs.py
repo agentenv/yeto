@@ -21,6 +21,7 @@
       "agentenv_gateways": [{"name": "g1", "api_url": "https://gw.example:8443",
                              "api_key_env": "AGENTENV_API_KEY", "sandbox_url": null,
                              "import_parallel": 4, "build_parallel": 2, "validate_parallel": 4,
+                             "archive_parallel": 1,
                              "max_sandboxes": 256, "min_free_gb": 50}],
       "catalog": "./catalog.yaml"        # yeto-task-catalog/1 (see yeto.sandbox.catalog)
     }
@@ -37,6 +38,16 @@ A gateway's ``max_sandboxes`` caps the microVMs each sampler on it holds at once
 :mod:`.gate`). Unlike a docker host's it is not counted across samplers: two
 samplers on a gateway with ``max_sandboxes: 8`` may hold 16 together, so give each
 sampler its share of what the gateway holds.
+
+``prepare`` has four separate parallelism knobs, and ``import_parallel`` carries two
+of them: it is both how many tasks are prepared at once (one thread each) and the cap
+on image imports (``aenv build --image``) across those threads. ``build_parallel`` caps
+Dockerfile and ``aenv compose build`` builds. ``archive_parallel`` (default 1) caps the
+local work of unpacking a task's image archive -- joining its parts, checking its
+sha256, untarring a layout that is often hundreds of MB to several GB -- which is CPU
+and disk IO on this machine, not on the gateway: raising it makes several unpacks run
+at once, so look first at what the disk holding the catalog cache, the stage and the
+work directory can take. ``validate_parallel`` caps ``validate``'s trials.
 
 A gateway's disk only grows: AgentENV has no API to delete a published image.
 ``min_free_gb`` (default 50, GiB; 0 turns the check off) is where ``prepare``
@@ -144,8 +155,8 @@ class TaskEnv:
 
 GATEWAY_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}")
 GATEWAY_KEYS = ("name", "api_url", "api_key_env", "sandbox_url", "import_parallel", "build_parallel",
-                "validate_parallel", "staging_registry", "max_sandboxes", "min_free_gb", "disk_path",
-                "disk_check_command", "disk_unknown", "disk_reserved_pct")
+                "validate_parallel", "archive_parallel", "staging_registry", "max_sandboxes", "min_free_gb",
+                "disk_path", "disk_check_command", "disk_unknown", "disk_reserved_pct")
 DEFAULT_MIN_FREE_GB = 50.0
 DEFAULT_DISK_PATH = "/var/lib/aenv"  # AgentENV's data directory (its image cache and snapshots)
 DEFAULT_DISK_RESERVED_PCT = 5.0  # ext4's default root reserve, taken off the nodes API's free space
@@ -160,9 +171,10 @@ class AgentenvGateway:
     api_url: str
     api_key_env: str = "AGENTENV_API_KEY"
     sandbox_url: str | None = None
-    import_parallel: int = 4
+    import_parallel: int = 4  # tasks prepared at once, and image imports across them (module doc)
     build_parallel: int = 2
     validate_parallel: int = 4
+    archive_parallel: int = 1  # image archives unpacked at once on this machine (CPU and disk IO)
     staging_registry: str | None = None  # no longer used: archives are imported from this machine
     max_sandboxes: int | None = None  # microVMs of each sampler at once (per sampler, not shared; see gate)
     min_free_gb: float = DEFAULT_MIN_FREE_GB  # prepare starts no new task below this (GiB); 0: no check
@@ -354,7 +366,8 @@ def _gateways(items: Any) -> list[AgentenvGateway]:
             if g.get(k) is not None and (not isinstance(g[k], str) or not g[k].strip()):
                 raise EnvsError(f"{where}: {k} must be a non-empty string")
         ints = {k: _positive_int(g[k], f"{where}.{k}")
-                for k in ("import_parallel", "build_parallel", "validate_parallel") if k in g}
+                for k in ("import_parallel", "build_parallel", "validate_parallel", "archive_parallel")
+                if k in g}
         cap = g.get("max_sandboxes")
         out.append(AgentenvGateway(
             name=name, api_url=g["api_url"].strip(), api_key_env=g.get("api_key_env") or "AGENTENV_API_KEY",
