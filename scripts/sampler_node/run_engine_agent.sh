@@ -18,9 +18,17 @@
 #   --pip-install  install the Python packages the agent needs and the interpreter
 #                  lacks (safetensors, boto3, httpx) before starting; default: refuse to start
 #
-# The agent's secret file (engine_agent.secret.path) must be mode 0600 too.
-# Detached by default (nohup, pid in $LOG.pid). Exit codes: 0 stopped, 1 the agent
-# went fatal (repeated failed loads or restarts: replace the node), 2 spec refused.
+# The agent's secret file (engine_agent.secret.path) must be mode 0600 too. The
+# store credentials reach the agent only: they are blanked in the vLLM server's
+# environment.
+# Security: vLLM's dev-mode routes (/collective_rpc, /pause, /resume) have no
+# authentication. The node's tunnel must never make the vLLM or agent port
+# reachable from the sandboxes; only the session host's control process.
+# Detached by default (nohup, pid in $LOG.pid); the launcher waits
+# $YETO_ENGINE_AGENT_START_CHECK_S (3) seconds and fails with the agent's exit code
+# (and the log's tail) when it died. Exit codes: 0 stopped, 1 the agent went fatal
+# (the engine failed repeatedly: replace the node), 2 spec refused, 64 unknown
+# arguments (the launcher's own or the agent's).
 # YETO_ENGINE_AGENT_DEBUG=1 in the environment serves /agent/debug/kill-engine.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -36,7 +44,7 @@ while [ $# -gt 0 ]; do
     --foreground) DETACH=0; shift;;
     --pip-install) PIP_INSTALL=1; shift;;
     --) shift; break;;
-    -h|--help) sed -n '2,25p' "$0"; exit 0;;
+    -h|--help) sed -n '2,32p' "$0"; exit 0;;
     *) echo "unknown option $1" >&2; exit 64;;
   esac
 done
@@ -86,8 +94,19 @@ cmd=("$PY" -m yeto.rl.engine.engine_agent_entry --spec "$SPEC" "$@")
 if [ "$DETACH" = 1 ]; then
   LOG=${LOG:-$(dirname "$SPEC")/engine-agent.log}
   nohup "${cmd[@]}" >> "$LOG" 2>&1 &
-  echo $! > "$LOG.pid"
-  echo "started engine agent (pid $(cat "$LOG.pid")), spec $SPEC, log $LOG"
+  pid=$!
+  echo "$pid" > "$LOG.pid"
+  sleep "${YETO_ENGINE_AGENT_START_CHECK_S:-3}"
+  if ! kill -0 "$pid" 2>/dev/null; then
+    code=0
+    wait "$pid" || code=$?
+    [ "$code" != 0 ] || code=1
+    rm -f "$LOG.pid"
+    echo "the engine agent exited during its start (code $code); the end of $LOG:" >&2
+    tail -n 20 "$LOG" >&2
+    exit "$code"
+  fi
+  echo "started engine agent (pid $pid), spec $SPEC, log $LOG"
 else
   exec "${cmd[@]}"
 fi

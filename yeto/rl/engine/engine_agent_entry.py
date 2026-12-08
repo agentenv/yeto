@@ -16,30 +16,59 @@ The spec is an engine sampler spec's node half (:mod:`.engine_sampler_entry`):
   ``max_consecutive_load_failures`` and the ``vram_guard`` limits are the sampler
   breakers (``breakers`` section or the spec keys);
 * ``event_tape``: the agent's tape (one file per incarnation, as a sampler's);
-* ``engine_agent``: ``{"engine_id", "port", "secret": {"path"}, "poll_s"}``. The
+* ``engine_agent``: ``{"engine_id", "port", "secret": {"path"}, "poll_s"}`` and
+  the optional restart and watchdog settings of :class:`~.engine_agent.EngineAgent`
+  (``max_heal_failures``, ``heal_backoff_s``, ``heal_backoff_max_s``,
+  ``watchdog_interval_s`` (0: off), ``watchdog_timeout_s``,
+  ``watchdog_resume_after``, ``watchdog_kill_after``, ``stop_wait_s``). The
   server binds 127.0.0.1 only (the host reaches it through the node's reverse
   tunnel); every request must carry the secret (the file's content, stripped) in
   the ``X-Yeto-Agent-Secret`` header: none answers 401, another 403.
 
-RPC (JSON bodies and answers; an error answer is ``{"error_kind", "message", ...}``):
+Security: the vLLM server's dev-mode routes (``/collective_rpc``, ``/pause``,
+``/resume``, which the in-place reload and the ``turn`` switch need) have no
+authentication at all. The node's tunnel to the session host (and anything else)
+must never make the vLLM port or the agent port reachable from the sandboxes: only
+the session host's control process may reach them.
 
-* ``GET /agent/state``: :meth:`~.engine_agent.EngineAgent.state`;
-* ``POST /agent/prefetch {"record", "from_store"?}``: start the background
-  download (202) and answer what ``ready`` answers;
-* ``GET /agent/ready?seq=N``: ``on_disk``, ``downloading``, ``error_kind``
-  (``incomplete`` / ``delta`` / ``digest`` / ``download`` / ``fatal``);
-* ``POST /agent/load {"record"}``: load and check a release on disk (409
-  ``not_on_disk`` when its files are not; 422 ``not_loaded`` with the loader's
-  ``reason`` when it refused it or a check failed; 503 ``fatal`` when the agent
-  goes down);
-* ``POST /agent/attach {"record" | null, "version"?}``: serve the release (null:
-  the start weights), checked; 202 while it downloads (call again);
-* ``POST /agent/mark_served {"seq"}``: drop the other downloads;
+The store credentials the agent reads from its environment are blanked in the
+engine server's environment (``server.extra_env``): the vLLM process never holds
+them.
+
+RPC (JSON bodies and answers; an error answer is ``{"error_kind", "message", ...}``;
+every route: 401 without the secret header, 403 with another secret, 400 for a
+malformed body or record, 503 ``fatal`` once the agent goes down):
+
+* ``GET /agent/state``: 200 :meth:`~.engine_agent.EngineAgent.state` (``booting``
+  until the engine started checked);
+* ``POST /agent/prefetch {"record", "from_store"?}``: always 202 (accepted: the
+  download runs in the background, or the release is on disk already) with what
+  ``ready`` answers; whether it landed is ``GET /agent/ready``;
+* ``GET /agent/ready?seq=N``: 200 ``on_disk``, ``downloading``, ``queued``,
+  ``error_kind`` (``incomplete`` / ``delta`` / ``digest`` / ``download`` /
+  ``fatal``);
+* ``POST /agent/load {"record"}``: load and check a release on disk. 200 with
+  ``report`` and ``state`` (served, checked); 409 ``not_on_disk`` when its files are
+  not on disk (prefetch first); 422 ``not_loaded`` when the loader refused it or a
+  check failed (``reason``, ``engine_touched``, ``release_error``, ``rolled_back``:
+  what the engine serves again, ``fields.known_bad``: refused before, not loaded
+  again); 500 ``error`` for a node error (``engine_touched``); 503 while the agent
+  still starts;
+* ``POST /agent/attach {"record" | null, "version"?}``: make the engine serve the
+  release (null: the start weights). 200 once it serves it, checked (``report``
+  None: it served it already); 202 while the agent still starts (``ready.booting``)
+  or the release downloads (``ready``): call again; 409 ``version_mismatch`` for
+  null at another version than the start weights; 422 for a download that cannot
+  succeed (``digest`` / ``delta`` / ``fatal``) and as ``load`` (``not_loaded``);
+* ``POST /agent/mark_served {"seq"}``: 200 once the other downloads are dropped
+  (after the engine operation in progress); 409 ``not_served`` when the engine
+  does not serve that release;
 * ``POST /agent/debug/kill-engine``: kill the engine process as a crash would;
   served only when ``YETO_ENGINE_AGENT_DEBUG=1`` (404 otherwise).
 
-The process exits 0 on SIGTERM / SIGINT (the engine is stopped), 1 when the agent
-went fatal or the engine did not start checked, 2 on a refused spec.
+The process exits 0 on SIGTERM / SIGINT (also during the start; the engine is
+stopped), 1 when the agent went fatal or the engine did not start checked, 2 on a
+refused spec, 64 on unknown command-line arguments.
 """
 
 from __future__ import annotations
@@ -52,7 +81,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -62,11 +91,17 @@ from yeto.exact_argparse import ExactArgumentParser
 
 from .engine_agent import (
     DEBUG_ENV,
+    DEFAULT_HEAL_BACKOFF_MAX_S,
+    DEFAULT_HEAL_BACKOFF_S,
     DEFAULT_POLL_S,
+    DEFAULT_STOP_WAIT_S,
+    DEFAULT_WATCHDOG_INTERVAL_S,
+    DEFAULT_WATCHDOG_KILL_AFTER,
+    DEFAULT_WATCHDOG_RESUME_AFTER,
+    DEFAULT_WATCHDOG_TIMEOUT_S,
     ERROR,
     SECRET_HEADER,
     AgentError,
-    AgentStartError,
     EngineAgent,
 )
 
@@ -74,9 +109,24 @@ AGENT_SECTION = "engine_agent"
 LISTEN_HOST = "127.0.0.1"
 FATAL_EXIT_CODE = 1
 SPEC_EXIT_CODE = 2
+USAGE_EXIT_CODE = 64  # unknown arguments (argparse's own 2 is the refused spec's)
 FATAL_GRACE_S = 1.0  # the answer that made the agent fatal goes out before the server stops
 MAX_BODY_BYTES = 16 << 20
 SPEC_REJECTED_MARKER = "[engine-agent] spec rejected:"
+# blanked in the engine server's environment (module doc): the store's and the clouds'
+STORE_CREDENTIAL_ENV = frozenset({
+    "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+    "YETO_RL_STORE_S3_ACCESS_KEY_ID", "YETO_RL_STORE_S3_SECRET_ACCESS_KEY", "YETO_RL_STORE_S3_SESSION_TOKEN",
+    "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY",
+})
+# the optional settings of the section: (name, default, minimum, integer)
+TUNING = (("max_heal_failures", None, 1, True), ("heal_backoff_s", DEFAULT_HEAL_BACKOFF_S, 0, False),
+          ("heal_backoff_max_s", DEFAULT_HEAL_BACKOFF_MAX_S, 0, False),
+          ("watchdog_interval_s", DEFAULT_WATCHDOG_INTERVAL_S, 0, False),
+          ("watchdog_timeout_s", DEFAULT_WATCHDOG_TIMEOUT_S, 1e-9, False),
+          ("watchdog_resume_after", DEFAULT_WATCHDOG_RESUME_AFTER, 1, True),
+          ("watchdog_kill_after", DEFAULT_WATCHDOG_KILL_AFTER, 1, True),
+          ("stop_wait_s", DEFAULT_STOP_WAIT_S, 0, False))
 
 
 class AgentSpecError(ValueError):
@@ -89,6 +139,7 @@ class AgentSettings:
     port: int
     secret_path: Path
     poll_s: float = DEFAULT_POLL_S
+    tuning: Mapping[str, Any] = field(default_factory=dict)  # TUNING keys the spec set
 
 
 def agent_settings(spec: Mapping[str, Any]) -> AgentSettings:
@@ -96,7 +147,7 @@ def agent_settings(spec: Mapping[str, Any]) -> AgentSettings:
     section = spec.get(AGENT_SECTION)
     if not isinstance(section, Mapping):
         raise AgentSpecError(f"spec.{AGENT_SECTION} is required (engine_id, port, secret.path)")
-    unknown = set(section) - {"engine_id", "port", "secret", "poll_s", "host"}
+    unknown = set(section) - {"engine_id", "port", "secret", "poll_s", "host", *(name for name, *_ in TUNING)}
     if unknown:
         raise AgentSpecError(f"spec.{AGENT_SECTION}: unknown keys {sorted(unknown)}")
     if section.get("host", LISTEN_HOST) != LISTEN_HOST:
@@ -114,8 +165,18 @@ def agent_settings(spec: Mapping[str, Any]) -> AgentSettings:
     poll_s = section.get("poll_s", DEFAULT_POLL_S)
     if isinstance(poll_s, bool) or not isinstance(poll_s, (int, float)) or poll_s <= 0:
         raise AgentSpecError(f"spec.{AGENT_SECTION}.poll_s must be > 0, got {poll_s!r}")
+    tuning: dict[str, Any] = {}
+    for name, _default, minimum, integer in TUNING:
+        if name not in section:
+            continue
+        value = section[name]
+        ok = not isinstance(value, bool) and isinstance(value, int if integer else (int, float))
+        if not ok or value < minimum:
+            raise AgentSpecError(f"spec.{AGENT_SECTION}.{name} must be {'an integer' if integer else 'a number'} "
+                                 f">= {minimum:g}, got {value!r}")
+        tuning[name] = int(value) if integer else float(value)
     return AgentSettings(engine_id=engine_id, port=int(port), secret_path=Path(str(secret["path"])).expanduser(),
-                         poll_s=float(poll_s))
+                         poll_s=float(poll_s), tuning=tuning)
 
 
 def read_secret(path: str | os.PathLike[str]) -> str:
@@ -181,6 +242,8 @@ def _handler(agent: EngineAgent, secret: str, debug: bool) -> type[BaseHTTPReque
             self.send_response(int(status))
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
+            if self.close_connection:
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(data)
 
@@ -195,8 +258,15 @@ def _handler(agent: EngineAgent, secret: str, debug: bool) -> type[BaseHTTPReque
             return True
 
         def _body(self) -> dict[str, Any]:
-            length = int(self.headers.get("Content-Length") or 0)
-            if length > MAX_BODY_BYTES:
+            given = self.headers.get("Content-Length")
+            try:
+                length = int(given or 0)
+            except ValueError:
+                length = -1
+            if length < 0 or length > MAX_BODY_BYTES:
+                self.close_connection = True  # the unread body would be taken for the next request
+                if length < 0:
+                    raise AgentError(400, ERROR, f"Content-Length {given!r} is not a byte count")
                 raise AgentError(413, ERROR, f"body of {length} bytes is too large")
             raw = self.rfile.read(length) if length else b""
             if not raw:
@@ -296,6 +366,7 @@ def build_agent(spec: Mapping[str, Any], *, environ: Mapping[str, str], incarnat
         check_score_centering(spec, engine, environ)
     except SamplerSpecError as error:
         raise AgentSpecError(str(error)) from None
+    hide_store_credentials(engine, environ)
     limits = spec_breakers(spec)
     from .sampler_checks import PostLoadChecks  # noqa: PLC0415
 
@@ -310,7 +381,24 @@ def build_agent(spec: Mapping[str, Any], *, environ: Mapping[str, str], incarnat
         else str(spec["expert_selection_sha256"]),
         expected_trainable_sha256=None if spec.get("expert_trainable_sha256") is None
         else str(spec["expert_trainable_sha256"]),
-        poll_s=settings.poll_s, on_fatal=on_fatal)
+        poll_s=settings.poll_s, on_fatal=on_fatal, **settings.tuning)
+
+
+def hide_store_credentials(engine: Any, environ: Mapping[str, str]) -> list[str]:
+    """Blank the credentials of the agent's environment in the engine server's
+    (``server.extra_env`` wins over the inherited environment): the store client
+    of the agent needs them, the vLLM process must not hold them. Returns the
+    names blanked."""
+    from yeto.island_credential_guard import CLOUD_CREDENTIAL_ENV_NAMES  # noqa: PLC0415
+
+    config = getattr(engine, "config", None)
+    extra = getattr(config, "extra_env", None)
+    if not isinstance(extra, Mapping):
+        return []
+    hidden = sorted(n for n in STORE_CREDENTIAL_ENV | CLOUD_CREDENTIAL_ENV_NAMES if environ.get(n) and n not in extra)
+    if hidden:
+        config.extra_env = {**dict(extra), **{name: "" for name in hidden}}
+    return hidden
 
 
 def default_resource_sampler(spec: Mapping[str, Any]) -> Callable[[Callable[..., None]], Any]:
@@ -367,11 +455,12 @@ def run(spec: Mapping[str, Any], *, environ: Mapping[str, str] | None = None, in
     telemetry = (default_resource_sampler(spec) if resource_sampler is None else resource_sampler)(emit)
     code = 0
     try:
-        try:
-            agent.boot()
-        except AgentStartError as error:
-            print(f"[engine-agent] {error}", file=sys.stderr, flush=True)
-            emit("rl_engine_agent_start_failed", engine_id=settings.engine_id, error=str(error)[:600])
+        failure = _boot(agent, stop)
+        if stop.is_set() and agent.fatal is None:
+            return 0  # stopped during the start (the engine is stopped below)
+        if failure is not None:
+            print(f"[engine-agent] {failure}", file=sys.stderr, flush=True)
+            emit("rl_engine_agent_start_failed", engine_id=settings.engine_id, error=str(failure)[:600])
             return FATAL_EXIT_CODE
         agent.start_monitor()
         stop.wait()
@@ -396,11 +485,35 @@ def run(spec: Mapping[str, Any], *, environ: Mapping[str, str] | None = None, in
     return code
 
 
+def _boot(agent: EngineAgent, stop: threading.Event) -> BaseException | None:
+    """Boot the agent on its own thread so a stop (SIGTERM) is seen during a long
+    start; the boot's error (None: it booted, or the stop came first)."""
+    failure: list[BaseException] = []
+    booted = threading.Event()
+
+    def boot() -> None:
+        try:
+            agent.boot()
+        except BaseException as error:  # noqa: BLE001 - reported by run
+            failure.append(error)
+        finally:
+            booted.set()
+
+    threading.Thread(target=boot, name="engine-agent-boot", daemon=True).start()
+    while not booted.wait(0.2):
+        if stop.is_set():
+            return None
+    return failure[0] if failure else None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = ExactArgumentParser(prog="python -m yeto.rl.engine.engine_agent_entry",
                                  description="run the engine agent of a session host's engine node")
     parser.add_argument("--spec", required=True, help="the agent spec JSON (module doc)")
-    args = parser.parse_args(argv)
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exit_:
+        return 0 if exit_.code in (0, None) else USAGE_EXIT_CODE
     from .engine_sampler_entry import SamplerSpecError, load_spec  # noqa: PLC0415
 
     stop = threading.Event()

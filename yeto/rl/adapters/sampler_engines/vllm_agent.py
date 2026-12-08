@@ -9,14 +9,22 @@ It is :class:`~.vllm_remote.VllmRemoteEngine` split in two planes:
   ``abort_generations`` (the ``turn`` weight switch);
 * control plane, to the agent at ``options.agent_url`` through the same HTTP call
   (:meth:`~.server.AttachedServer.send`) with the shared secret
-  (``options.agent_secret_file``) in its header (only agent requests carry it; the
+  (``options.agent_secret_file``, or ``options.agent_secret_env``: the name of an
+  environment variable that holds it; exactly one) in its header (only agent requests carry it; the
   vLLM server gets none): ``start`` (``POST /agent/attach``,
-  again while the release downloads), ``load`` (``POST /agent/load``),
-  ``served_version`` (the agent's ``served.version`` while it reports ``checked``;
-  read at most every ``agent_state_ttl_s``; while this adapter's own load runs, the
-  version it served before), ``check_health`` (vLLM ``/health`` and the agent's
-  state answer) and ``healthy`` (also ``checked``, except while this adapter's own
-  load runs).
+  again while the agent starts or the release downloads), ``load`` (``POST
+  /agent/load``), ``served_version``, ``check_health`` (vLLM ``/health`` and the
+  agent's state answer, not going down) and ``healthy`` (also serving what was
+  ordered).
+
+``served_version`` is the version this adapter ordered, and only while the agent
+reports serving exactly that, checked: the same ``seq``, ``policy_hash`` and
+``version`` as the answer of the last ``start`` / ``load`` / ``rejoin``, from the
+same agent ``incarnation``. An agent that restarted (another incarnation, on its
+start weights), rolled back, or was told by anybody else to serve another release
+makes it None, so the pool's next probe takes the engine out instead of stamping
+its completions with the wrong version. The agent's state is read at most every
+``agent_state_ttl_s``, within ``agent_state_timeout_s`` (5).
 
 An :class:`~yeto.rl.engine.engine_pool.EnginePool` takes an engine whose
 ``served_version()`` is None out at its next probe, so an agent that reports
@@ -33,6 +41,17 @@ agent or a release still downloading fails it, and the next probe tries again.
 ``abort_generations`` is vLLM's (``/pause?mode=abort`` then ``/resume``, within
 the control-call timeout ``options.control_timeout_s``; needs
 ``server.in_place_reload``, i.e. the node's server runs the dev-mode routers).
+Those dev-mode routes have no authentication: the tunnel that brings the vLLM and
+agent ports to the session host must not make them reachable from the sandboxes.
+
+A ``start`` that fails anywhere (the agent, ``/health``, the served model or the
+R3 layer counts) leaves the adapter detached, so a later ``rejoin`` checks the
+server again instead of skipping the checks. ``start`` and ``rejoin`` send
+``/resume`` once they attached (idempotent, within the control-call timeout): a
+host ``/resume`` that failed earlier detached the adapter and may have left the
+server paused; a ``/resume`` that fails now fails the attach
+(:class:`EngineUnavailable`). The agent's watchdog is the node-side guard against
+the same.
 
 ``start`` / ``load`` take the release (a :class:`~yeto.rl.engine.policy_release.PolicyRelease`,
 its record, or a handle with a ``release`` attribute), not a directory: the engine
@@ -46,18 +65,21 @@ A release error the agent reports is raised as the follower's
 :class:`~yeto.rl.engine.release_delta.ReleaseDeltaError`, ``digest`` ->
 :class:`~yeto.rl.engine.policy_release.ReleaseDigestMismatch`, ``download`` /
 ``not_loaded`` -> :class:`~yeto.rl.engine.policy_release.ReleaseNotLoaded` (the
-loader's ``reason``); an agent that went fatal or does not answer ->
+loader's ``reason``; ``fields`` keeps ``engine_touched``, ``release_error``,
+``rolled_back`` and ``known_bad``); an agent that went fatal or does not answer ->
 :class:`~yeto.rl.engine.sampler_engine.EngineUnavailable`.
 
 The section takes the ``vllm-remote`` fields plus ``options.agent_url``,
 ``options.agent_secret_file``, ``options.agent_timeout_s`` (default 30: the
-state, attach-while-downloading and ready answers; a load waits up to
-``server.request_timeout_s``), ``options.agent_poll_s`` (5) and
+attach-while-downloading, rejoin and ready answers; a load waits up to
+``server.request_timeout_s``), ``options.agent_state_timeout_s`` (5: the state
+reads of ``served_version`` and the probes), ``options.agent_poll_s`` (5) and
 ``options.agent_state_ttl_s`` (1).
 """
 
 from __future__ import annotations
 
+import os
 import threading
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
@@ -111,6 +133,9 @@ def release_error(answer: Any, *, status: int = 0, what: str = "agent") -> Excep
     if kind == NOT_LOADED:
         fields = dict(doc.get("fields") or {})
         fields["engine_touched"] = bool(doc.get("engine_touched", True))
+        for name in ("release_error", "rolled_back"):
+            if name in doc:
+                fields[name] = doc[name]
         return ReleaseNotLoaded(message, reason=str(doc.get("reason") or NOT_LOADED), fields=fields)
     if kind == FATAL or status == 0 or status >= 500:
         return EngineUnavailable(message, status=503 if kind == FATAL else status)
@@ -132,11 +157,37 @@ def release_record(target: Any) -> dict[str, Any] | None:
                              f"(a PolicyRelease), not {type(target).__name__} {str(target)[:200]!r}")
 
 
+def agent_secret(options: "VllmAgentOptions", environ: Mapping[str, str] | None = None) -> str:
+    """The shared secret of ``options``: the content of ``agent_secret_file`` or the
+    value of the environment variable ``agent_secret_env`` (stripped; exactly one
+    of the two). Never printed."""
+    file, env_name = options.agent_secret_file, options.agent_secret_env
+    if file and env_name:
+        raise SamplerEngineError("vllm-agent: set one of options.agent_secret_file and options.agent_secret_env, "
+                                 "not both")
+    if not file and not env_name:
+        raise SamplerEngineError("vllm-agent: set options.agent_secret_file (a file) or options.agent_secret_env "
+                                 "(an environment variable) to the agent's shared secret")
+    if env_name:
+        value = (os.environ if environ is None else environ).get(str(env_name), "").strip()
+        if not value:
+            raise SamplerEngineError(f"vllm-agent: the environment variable {env_name} "
+                                     "(options.agent_secret_env) is not set or empty")
+        return value
+    try:
+        return Path(str(file)).expanduser().read_text(encoding="utf-8").strip()
+    except OSError as error:
+        raise SamplerEngineError(f"vllm-agent: cannot read options.agent_secret_file {file}: "
+                                 f"{error.strerror or error}") from None
+
+
 @dataclass
 class VllmAgentOptions(VllmRemoteOptions):
     agent_url: str | None = None  # the engine agent, e.g. http://127.0.0.1:32000 (the reverse tunnel's end)
     agent_secret_file: str | None = None  # the shared secret (the file's content, stripped)
+    agent_secret_env: str | None = None  # or the environment variable that holds it (exactly one of the two)
     agent_timeout_s: float = 30.0
+    agent_state_timeout_s: float = 5.0
     agent_poll_s: float = 5.0
     agent_state_ttl_s: float = 1.0
 
@@ -144,7 +195,7 @@ class VllmAgentOptions(VllmRemoteOptions):
 class AgentEngine(VllmRemoteEngine):
     """The adapter (module doc). ``http`` carries both planes (the agent requests
     with the secret header); ``secret``: the shared secret instead of reading
-    ``options.agent_secret_file``."""
+    ``options.agent_secret_file`` / ``options.agent_secret_env``."""
 
     ENGINE = "vllm"
 
@@ -155,16 +206,10 @@ class AgentEngine(VllmRemoteEngine):
             raise SamplerEngineError(f"vllm-agent: options.agent_url must be the agent's http URL, "
                                      f"got {options.agent_url!r}")
         if secret is None:
-            if not options.agent_secret_file:
-                raise SamplerEngineError("vllm-agent: set options.agent_secret_file (the agent's shared secret)")
-            try:
-                secret = Path(options.agent_secret_file).expanduser().read_text(encoding="utf-8").strip()
-            except OSError as error:
-                raise SamplerEngineError(f"vllm-agent: cannot read options.agent_secret_file "
-                                         f"{options.agent_secret_file}: {error.strerror or error}") from None
+            secret = agent_secret(options)
         if not secret:
             raise SamplerEngineError("vllm-agent: the agent secret is empty")
-        for name in ("agent_timeout_s", "agent_poll_s"):
+        for name in ("agent_timeout_s", "agent_state_timeout_s", "agent_poll_s"):
             if float(getattr(options, name)) <= 0:
                 raise SamplerEngineError(f"vllm-agent: options.{name} must be > 0")
         if float(options.agent_state_ttl_s) < 0:
@@ -175,7 +220,9 @@ class AgentEngine(VllmRemoteEngine):
         self._state_lock = threading.Lock()
         self._state: dict[str, Any] | None = None
         self._state_at: float | None = None
-        self._agent_loading = 0  # loads of this adapter in flight: the agent reports unchecked meanwhile
+        # what the agent answered serving after this adapter's last start / load / rejoin
+        # (incarnation, seq, policy_hash, version); None: nothing ordered (module doc)
+        self._expected: dict[str, Any] | None = None
         self.last_agent_state: dict[str, Any] | None = None
 
     # ------------------------------------------------------------------ control plane
@@ -201,7 +248,7 @@ class AgentEngine(VllmRemoteEngine):
             if (not fresh and self._state is not None and self._state_at is not None
                     and now - self._state_at < float(self.options.agent_state_ttl_s)):
                 return self._state
-        status, data = self.agent_call("GET", "/agent/state")
+        status, data = self.agent_call("GET", "/agent/state", timeout_s=float(self.options.agent_state_timeout_s))
         if status != 200 or not isinstance(data, Mapping):
             raise release_error(data, status=status, what=f"engine agent at {self.agent_url} /agent/state")
         state = dict(data)
@@ -214,21 +261,39 @@ class AgentEngine(VllmRemoteEngine):
         with self._state_lock:
             self._state, self._state_at = None, None
 
+    def _ordered(self, state: Mapping[str, Any], record: Mapping[str, Any] | None, version: int, *,
+                 what: str) -> dict[str, Any]:
+        """What the agent's ``state`` (the answer of a start / load / rejoin) serves,
+        checked; refused unless it is ``record`` (None: the start weights) at
+        ``version``."""
+        served = dict(state.get("served") or {})
+        want: dict[str, Any] = {"version": int(version)}
+        if record is not None:
+            want.update(seq=int(record["seq"]), policy_hash=record.get("policy_hash"))
+        if not state.get("checked") or any(served.get(key) != value for key, value in want.items()):
+            raise SamplerEngineError(f"engine agent at {self.agent_url} serves {served or None} "
+                                     f"({'checked' if state.get('checked') else 'unchecked'}) after the {what}, "
+                                     f"not {want}")
+        return {"incarnation": state.get("incarnation"), "seq": served.get("seq"),
+                "policy_hash": served.get("policy_hash"), "version": int(version)}
+
+    def _serves_ordered(self, state: Mapping[str, Any]) -> bool:
+        expected = self._expected
+        if expected is None or not state.get("checked") or state.get("incarnation") != expected["incarnation"]:
+            return False
+        served = state.get("served") or {}
+        return all(served.get(key) == expected[key] for key in ("seq", "policy_hash", "version"))
+
     def served_version(self) -> int | None:
-        """The version the agent reports serving, checked; None while detached,
-        unchecked or not answering."""
-        if self._process is None:
+        """The version this adapter ordered while the agent serves exactly that,
+        checked (module doc); None while detached, otherwise or not answering."""
+        if self._process is None or self._expected is None:
             return None
-        if self._agent_loading:
-            return self._version  # the agent reports unchecked until its load passes; the gate is closed
         try:
             state = self.agent_state()
         except SamplerEngineError:
             return None
-        served = state.get("served") or {}
-        if not state.get("checked") or served.get("version") is None:
-            return None
-        return int(served["version"])
+        return int(self._expected["version"]) if self._serves_ordered(state) else None
 
     def check_health(self, timeout_s: float | None = None) -> None:
         """vLLM ``/health`` answers 200 and the agent answers its state without going
@@ -240,18 +305,14 @@ class AgentEngine(VllmRemoteEngine):
             raise EngineUnavailable(f"engine agent at {self.agent_url} is going down: {state['fatal']}", status=503)
 
     def healthy(self) -> bool:
-        """Attached, both answer, and the agent reports ``checked`` (while this
-        adapter's own load runs the agent reports unchecked: answering is enough)."""
+        """Attached, both answer, and the agent serves what this adapter ordered."""
         if self._process is None:
             return False
         try:
             self.check_health()
         except SamplerEngineError:
             return False
-        if self._agent_loading:
-            return True
-        state = self._state or {}
-        return bool(state.get("checked")) and (state.get("served") or {}).get("version") is not None
+        return self._serves_ordered(self._state or {})
 
     # ------------------------------------------------------------------ lifecycle
     def start(self, release_dir: Any, version: int) -> LoadReport:
@@ -260,19 +321,18 @@ class AgentEngine(VllmRemoteEngine):
         (:meth:`~.server.AttachedServer.attach_checked`)."""
         record = release_record(release_dir)
         began = self._clock()
-        self._process, self._version = None, None
+        self._process, self._version, self._expected = None, None, None
         self._forget_state()
-        self.preflight(Path(self.config.base_dir))  # the R3 layer counts (vllm-remote's rule)
-        answer = self._attach_agent(record, int(version), deadline=began + float(self.config.start_timeout_s))
         try:
+            self.preflight(Path(self.config.base_dir))  # the R3 layer counts (vllm-remote's rule)
+            answer = self._attach_agent(record, int(version), deadline=began + float(self.config.start_timeout_s))
+            ordered = self._ordered(answer.get("state") or {}, record, int(version), what="attach")
             detail: dict[str, Any] = {"agent": self.agent_url, **self.attach_checked()}
-            served = ((answer.get("state") or {}).get("served") or {}).get("version")
-            if served is None or int(served) != int(version):
-                raise SamplerEngineError(f"engine agent at {self.agent_url} serves v{served} after the attach, "
-                                         f"not v{int(version)}")
+            detail.update(self._resume_after_attach())
         except BaseException:
-            self._version = None
+            self._process, self._version, self._expected = None, None, None  # detached: rejoin checks again
             raise
+        self._expected = ordered
         self._version = int(version)
         report = answer.get("report") or {}
         detail["agent_report"] = report
@@ -310,22 +370,37 @@ class AgentEngine(VllmRemoteEngine):
             self._forget_state()
         if status == 202:
             ready = (data or {}).get("ready") if isinstance(data, Mapping) else None
-            raise EngineUnavailable(f"engine agent at {self.agent_url}: the release still downloads on the node "
-                                    f"({ready}); the next probe tries again", status=0)
+            raise EngineUnavailable(f"engine agent at {self.agent_url}: the agent still starts or the release still "
+                                    f"downloads on the node ({ready}); the next probe tries again", status=0)
         if status != 200 or not isinstance(data, Mapping):
             raise release_error(data, status=status, what=f"engine agent at {self.agent_url} rejoin")
-        served = ((data.get("state") or {}).get("served") or {}).get("version")
-        if served is None or int(served) != int(version):
-            raise SamplerEngineError(f"engine agent at {self.agent_url} serves v{served} after the attach, "
-                                     f"not v{int(version)}")
+        ordered = self._ordered(data.get("state") or {}, record, int(version), what="rejoin")
         report = dict(data.get("report") or {})
         detail: dict[str, Any] = {"agent": self.agent_url, "agent_report": report or None,
                                   "rejoined": "serves it already" if not report else "the agent served it again"}
-        if self._process is None:
-            detail.update(self.attach_checked())
+        previous = self._expected
+        try:
+            if self._process is None or previous is None or previous.get("incarnation") != ordered["incarnation"]:
+                # detached (a failed start: checked again, never skipped), or another agent
+                # process (its vLLM restarted with it)
+                detail.update(self.attach_checked())
+            detail.update(self._resume_after_attach())
+        except BaseException:
+            self._process, self._version, self._expected = None, None, None
+            raise
+        self._expected = ordered
         self._version = int(version)
         return LoadReport(reload_mode=str(report.get("reload_mode") or RELOAD_IN_PLACE),
                           pause_s=self._clock() - began, detail=detail)
+
+    def _resume_after_attach(self) -> dict[str, Any]:
+        """``/resume`` once attached (module doc); a failure fails the attach."""
+        try:
+            self.call("POST", "/resume")
+        except SamplerEngineError as error:
+            raise EngineUnavailable(f"vllm at {self.config.url}: /resume after the attach failed (the server may "
+                                    f"be paused): {error}", status=int(getattr(error, "status", 0) or 0)) from None
+        return {"resumed_after_attach": True}
 
     def currently_serves(self) -> Path | None:
         """Unknown on the host (the release files are on the engine node): the agent
@@ -364,19 +439,14 @@ class AgentEngine(VllmRemoteEngine):
         if self._process is None:
             return self.start(release_dir, version)
         began = self._clock()
-        self._agent_loading += 1
         try:
             status, data = self.agent_call("POST", "/agent/load", {"record": record},
                                            timeout_s=float(self.config.request_timeout_s))
         finally:
-            self._agent_loading -= 1
             self._forget_state()
         if status != 200 or not isinstance(data, Mapping):
             raise release_error(data, status=status, what=f"engine agent at {self.agent_url} load")
-        served = ((data.get("state") or {}).get("served") or {}).get("version")
-        if served is None or int(served) != int(version):
-            raise SamplerEngineError(f"engine agent at {self.agent_url} serves v{served} after the load, "
-                                     f"not v{int(version)}")
+        self._expected = self._ordered(data.get("state") or {}, record, int(version), what="load")
         self._version = int(version)
         report = dict(data.get("report") or {})
         return LoadReport(reload_mode=str(report.get("reload_mode") or RELOAD_IN_PLACE),

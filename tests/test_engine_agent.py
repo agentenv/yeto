@@ -41,6 +41,8 @@ class CrashableEngine(FakeEngine):
     def __init__(self, **kw):
         super().__init__(**kw)
         self.fail_always: str | None = None
+        self.bad_names: set[str] = set()  # release directories whose weights answer far off (a bad release)
+        self.fail_names: set[str] = set()  # release directories the engine fails to load
 
     def crash(self):
         self._version = None
@@ -48,7 +50,12 @@ class CrashableEngine(FakeEngine):
     def _serve(self, release_dir, version, mode, *, detail=None):
         if self.fail_always is not None:
             raise SamplerEngineError(self.fail_always)
-        return super()._serve(release_dir, version, mode, detail=detail)
+        if release_dir is not None and Path(release_dir).name in self.fail_names:
+            self._version = None
+            raise SamplerEngineError(f"{release_dir}: vllm exited with code 1 during start")
+        report = super()._serve(release_dir, version, mode, detail=detail)
+        self.probe_shift = 5.0 if release_dir is not None and Path(release_dir).name in self.bad_names else 0.0
+        return report
 
 
 def _checks(**kw):
@@ -162,26 +169,6 @@ def test_a_load_of_a_release_not_on_disk_is_refused_with_409(tmp_path):
     assert engine.loads == [(None, 0)] and agent.state()["checked"]
 
 
-def test_a_failed_check_leaves_the_engine_unchecked_and_an_attach_restarts_it(tmp_path):
-    releases, (r1,) = _store(tmp_path)
-    agent, engine = _agent(releases, checks=_checks(max_probe_jump=0.01))
-    agent.boot()
-    agent.prefetch(_record(r1))
-    _wait_on_disk(agent, 1)
-    engine.probe_shift = 5.0  # the release answers far off: the log-prob probe fails
-    with pytest.raises(ea.AgentError) as failed:
-        agent.load(_record(r1))
-    assert failed.value.status == 422 and failed.value.body["reason"] == "check_failed:logprob_probe"
-    assert failed.value.body["engine_touched"] is True
-    state = agent.state()
-    assert state["checked"] is False and state["served"] is None
-    assert state["last_error"]["reason"] == "check_failed:logprob_probe"
-    engine.probe_shift = 0.0
-    status, answer = agent.attach(_record(r1), 1)
-    assert status == 200 and answer["state"]["checked"] and answer["state"]["served"]["seq"] == 1
-    assert engine.loads[-1][1] == 1
-
-
 def test_a_release_refused_before_the_engine_is_touched_keeps_the_served_weights(tmp_path):
     releases = PolicyReleaseStore(CheckpointStore(tmp_path / "store"), keep=8, clock=lambda: 1.0)
     r1 = releases.release(1, "h1", _write, manifest={"expert_selection_sha256": "other"})
@@ -277,7 +264,8 @@ def test_an_engine_that_exits_is_restarted_on_the_last_ordered_release(tmp_path)
 
 def test_checked_stays_false_until_a_restart_passes_its_checks(tmp_path):
     releases, _ = _store(tmp_path)
-    agent, engine = _agent(releases, max_consecutive_load_failures=5)
+    clock = _Clock()
+    agent, engine = _agent(releases, max_consecutive_load_failures=5, clock=clock)
     agent.boot()
     engine.crash()
     engine.fail_always = "vllm exited with code 137 during start"
@@ -285,6 +273,7 @@ def test_checked_stays_false_until_a_restart_passes_its_checks(tmp_path):
     state = agent.state()
     assert state["checked"] is False and state["engine_exited"] and state["served"] is None
     engine.fail_always = None
+    clock.now += ea.DEFAULT_HEAL_BACKOFF_S
     assert agent.heal_once() == "restarted"
     assert agent.state()["checked"] and agent.state()["served"]["version"] == 0
 
@@ -293,11 +282,16 @@ def test_consecutive_failures_make_the_agent_fatal(tmp_path):
     releases, _ = _store(tmp_path)
     fatal = []
     tape = _Tape()
-    agent, engine = _agent(releases, tape=tape, max_consecutive_load_failures=3, on_fatal=fatal.append)
+    clock = _Clock()
+    agent, engine = _agent(releases, tape=tape, max_consecutive_load_failures=3, on_fatal=fatal.append, clock=clock)
     agent.boot()
     engine.crash()
     engine.fail_always = "out of memory"
-    assert [agent.heal_once() for _ in range(3)] == ["failed", "failed", "failed"]
+    outcomes = []
+    for _ in range(3):
+        outcomes.append(agent.heal_once())
+        clock.now += ea.DEFAULT_HEAL_BACKOFF_MAX_S
+    assert outcomes == ["failed", "failed", "failed"]
     assert fatal and "3 times in a row" in fatal[0]
     assert agent.fatal_event.is_set() and agent.state()["fatal"] and not agent.state()["checked"]
     assert tape.events("rl_engine_agent_fatal") and tape.events("rl_breaker")
@@ -493,3 +487,605 @@ def test_the_score_centering_environment_check_runs_on_the_node(tmp_path):
     spec["engine"]["kwargs"]["top_logprobs_num"] = 4
     with pytest.raises(entry.AgentSpecError, match="score_centering"):
         entry.run(spec, environ={}, resource_sampler=lambda emit: None)
+
+
+# ------------------------------------------------------------------ review fixes
+class _Clock:
+    def __init__(self):
+        self.now = 100.0
+
+    def __call__(self):
+        return self.now
+
+
+def _loaded(agent, release):
+    agent.prefetch(_record(release))
+    _wait_on_disk(agent, int(release.seq))
+
+
+def test_a_release_that_fails_its_checks_is_rolled_back_and_never_makes_the_agent_fatal(tmp_path):
+    releases, rs = _store(tmp_path, versions=(1, 2, 3, 4))
+    tape = _Tape()
+    agent, engine = _agent(releases, tape=tape, checks=_checks(max_probe_jump=0.01), max_consecutive_load_failures=3)
+    agent.boot()
+    engine.bad_names = {r.path for r in rs}  # every release answers far off: the releases are bad, not the engine
+    for release in rs:
+        _loaded(agent, release)
+        with pytest.raises(ea.AgentError) as failed:
+            agent.load(_record(release))
+        body = failed.value.body
+        assert failed.value.status == 422 and body["reason"] == "check_failed:logprob_probe"
+        assert body["engine_touched"] is True and body["release_error"] is True
+        assert body["rolled_back"] == {"seq": None, "version": 0, "policy_hash": None}
+        state = agent.state()
+        assert state["checked"] and state["served"]["version"] == 0 and state["ordered"]["version"] == 0
+    assert agent.fatal is None and not tape.events("rl_breaker")  # 4 bad releases > the 3 failures limit
+    assert engine.loads[-1] == (None, 0)  # restarted on the start weights after the last one
+
+
+def test_a_known_bad_release_is_refused_without_running_the_loader(tmp_path):
+    releases = PolicyReleaseStore(CheckpointStore(tmp_path / "store"), keep=8, clock=lambda: 1.0)
+    r1 = releases.release(1, "h1", _write, manifest={"expert_selection_sha256": "other"})
+    tape = _Tape()
+    agent, engine = _agent(releases, tape=tape, expected_selection_sha256="mine")
+    agent.boot()
+    _loaded(agent, r1)
+    with pytest.raises(ea.AgentError):
+        agent.load(_record(r1))
+    failed_checks = len(tape.events("sampler_load_check_failed"))
+    for call in (lambda: agent.load(_record(r1)), lambda: agent.attach(_record(r1), 1)):
+        with pytest.raises(ea.AgentError) as again:
+            call()
+        assert again.value.status == 422 and again.value.body["reason"] == "release_refused:expert_selection"
+        assert again.value.body["fields"]["known_bad"] is True and again.value.body["engine_touched"] is False
+    assert len(tape.events("sampler_load_check_failed")) == failed_checks  # the loader did not run again
+    assert agent.state()["bad_releases"] == [{"seq": 1, "path": r1.path, "policy_hash": "h1",
+                                             "reason": "release_refused:expert_selection"}]
+
+
+@pytest.mark.parametrize("how", ["refused_by_checks", "fetch_failed"])
+def test_start_on_latest_falls_back_to_the_base_when_the_newest_release_is_bad(tmp_path, how):
+    errors = {3: ReleaseDigestMismatch("bytes differ", file="m.safetensors")} if how == "fetch_failed" else {}
+    releases = FakeReleases(tmp_path / "cache", latest=_release(3), errors=errors)
+    tape = _Tape()
+    agent, engine = _agent(releases, tape=tape, start_on_latest=True)
+    engine.fail_names = {"r3-v3"}
+    agent.boot()  # no AgentStartError: the node serves its base and says why
+    state = agent.state()
+    assert state["checked"] and state["served"] == {"seq": None, "version": 0, "policy_hash": None}
+    fallback = tape.events("rl_engine_agent_start_fallback")
+    assert fallback and fallback[0]["seq"] == 3 and fallback[0]["reason"]
+    assert agent.attach(None, 0)[0] == 200
+
+
+def test_an_unexpected_error_before_the_engine_is_touched_keeps_the_served_release(tmp_path):
+    releases, (r1,) = _store(tmp_path)
+    agent, engine = _agent(releases)
+    agent.boot()
+    _loaded(agent, r1)
+    real = agent.loader.__class__.__call__
+
+    def no_space(self, release, directory):
+        raise OSError(28, "No space left on device")  # e.g. the overlay of a partial release
+
+    agent.loader.__class__.__call__ = no_space
+    try:
+        with pytest.raises(ea.AgentError) as failed:
+            agent.load(_record(r1))
+    finally:
+        agent.loader.__class__.__call__ = real
+    assert failed.value.status == 500 and failed.value.body["engine_touched"] is False
+    state = agent.state()
+    assert state["checked"] and state["served"]["version"] == 0 and state["ordered"]["version"] == 0
+    assert state["heal_failures"] == 1  # a node-side failure: counted
+
+
+def test_an_unexpected_error_after_the_engine_is_touched_restarts_the_served_release(tmp_path):
+    releases, (r1,) = _store(tmp_path)
+    agent, engine = _agent(releases)
+    agent.boot()
+    _loaded(agent, r1)
+    real_load = engine.load
+
+    def broken(release_dir, version):
+        engine._version = None
+        raise RuntimeError("worker died mid-reload")
+
+    engine.load = broken
+    with pytest.raises(ea.AgentError):
+        agent.load(_record(r1))
+    engine.load = real_load
+    state = agent.state()
+    assert state["checked"] is False and state["ordered"]["version"] == 0  # not the release that broke it
+    assert agent.heal_once() == "restarted"
+    assert agent.state()["checked"] and agent.state()["served"]["version"] == 0
+
+
+def test_repeated_node_side_errors_make_the_agent_fatal(tmp_path):
+    releases, rs = _store(tmp_path, versions=(1, 2, 3))
+    fatal = []
+    agent, _ = _agent(releases, max_consecutive_load_failures=3, on_fatal=fatal.append)
+    agent.boot()
+    for release in rs:
+        _loaded(agent, release)
+    real = agent.loader.__class__.__call__
+    agent.loader.__class__.__call__ = lambda self, release, directory: (_ for _ in ()).throw(OSError(28, "full"))
+    try:
+        for release in rs:
+            with pytest.raises(ea.AgentError):
+                agent.load(_record(release))
+    finally:
+        agent.loader.__class__.__call__ = real
+    assert fatal and agent.fatal is not None
+
+
+def test_a_download_never_prunes_the_release_being_loaded_nor_mark_served_during_a_load(tmp_path):
+    from yeto.rl.engine.object_store import DirectoryObjectStore
+
+    root = tmp_path / "bucket"
+    store = CheckpointStore(root)
+    store.objects = DirectoryObjectStore(root)
+    releases = PolicyReleaseStore(store, keep=8, clock=lambda: 1.0, cache_dir=tmp_path / "cache")
+    r1, r2, r3 = (releases.release(v, f"h{v}", _write) for v in (1, 2, 3))
+    agent, engine = _agent(releases)
+    agent.boot()
+    _loaded(agent, r1)
+    agent.load(_record(r1))
+    _loaded(agent, r2)
+    entered, gate = threading.Event(), threading.Event()
+    real_load = engine.load
+
+    def slow_load(release_dir, version):
+        entered.set()
+        gate.wait(10)
+        assert Path(release_dir).is_dir(), "the release being loaded was pruned"
+        return real_load(release_dir, version)
+
+    engine.load = slow_load
+    done = []
+    loading = threading.Thread(target=lambda: done.append(agent.load(_record(r2))), daemon=True)
+    loading.start()
+    assert entered.wait(10)
+    agent.prefetch(_record(r3))
+    _wait_on_disk(agent, 3)  # this download prunes the cache
+    assert (tmp_path / "cache" / r2.path).is_dir()
+    marked = []
+    marking = threading.Thread(target=lambda: marked.append(_try(agent.mark_served, 1)), daemon=True)
+    marking.start()
+    marking.join(0.3)
+    assert not marked  # waits for the load
+    gate.set()
+    loading.join(10)
+    marking.join(10)
+    assert done and done[0]["state"]["served"]["seq"] == 2
+    assert marked == [409]  # the engine serves r2 now
+
+
+def _try(call, *args):
+    try:
+        call(*args)
+        return 200
+    except ea.AgentError as error:
+        return error.status
+
+
+def test_attach_during_the_boot_answers_202_without_waiting(tmp_path):
+    releases, (r1,) = _store(tmp_path)
+    gate = threading.Event()
+
+    class SlowStart(CrashableEngine):
+        def start(self, release_dir, version):
+            gate.wait(10)
+            return super().start(release_dir, version)
+
+    agent, engine = _agent(releases, engine=SlowStart())
+    status, answer = agent.attach(None, 0)
+    assert status == 202 and answer["ready"]["booting"] is True
+    booting = threading.Thread(target=agent.boot, daemon=True)
+    booting.start()
+    began = time.monotonic()
+    assert agent.attach(_record(r1), 1)[0] == 202 and time.monotonic() - began < 2
+    gate.set()
+    booting.join(10)
+    assert agent.attach(None, 0)[0] == 200
+
+
+def test_heal_backs_off_and_counts_its_own_failures(tmp_path):
+    releases, _ = _store(tmp_path)
+    clock = _Clock()
+    fatal = []
+    agent, engine = _agent(releases, clock=clock, max_heal_failures=4, heal_backoff_s=5.0, heal_backoff_max_s=20.0,
+                           on_fatal=fatal.append)
+    agent.boot()
+    engine.crash()
+    engine.fail_always = "vllm exited with code 137 during start"
+    assert agent.heal_once() == "failed"
+    assert agent.heal_once() is None  # backing off
+    clock.now += 5.0
+    assert agent.heal_once() == "failed"
+    clock.now += 14.0
+    assert agent.heal_once() is None
+    clock.now += 1.0
+    assert agent.heal_once() == "failed"
+    clock.now += 19.0
+    assert agent.heal_once() is None  # capped at 20 s
+    clock.now += 1.0
+    assert agent.heal_once() == "failed" and fatal and agent.state()["heal_failures"] == 4
+
+
+def test_a_successful_heal_resets_the_backoff(tmp_path):
+    releases, _ = _store(tmp_path)
+    clock = _Clock()
+    agent, engine = _agent(releases, clock=clock, max_heal_failures=3, heal_backoff_s=5.0)
+    agent.boot()
+    engine.crash()
+    engine.fail_always = "out of memory"
+    assert agent.heal_once() == "failed"
+    engine.fail_always = None
+    clock.now += 5.0
+    assert agent.heal_once() == "restarted" and agent.state()["heal_failures"] == 0
+    engine.crash()
+    assert agent.heal_once() == "restarted"  # no backoff left
+
+
+def test_the_watchdog_resumes_then_kills_a_stalled_engine(tmp_path):
+    releases, _ = _store(tmp_path)
+    tape = _Tape()
+    calls = []
+
+    def liveness(engine, timeout_s):
+        calls.append(("probe", timeout_s))
+        raise SamplerEngineError("generation timed out")
+
+    agent, engine = _agent(releases, tape=tape, liveness=liveness, unpause=lambda e, t: calls.append(("resume", t)),
+                           watchdog_timeout_s=1.0, watchdog_resume_after=2, watchdog_kill_after=4)
+    agent.boot()
+    assert [agent.watchdog_once() for _ in range(4)] == ["failed", "resumed", "failed", "killed"]
+    assert [c[0] for c in calls].count("resume") == 1
+    assert engine.served_version() is None and not agent.state()["checked"]
+    assert tape.events("rl_engine_agent_engine_stalled")
+    assert agent.heal_once() == "restarted" and agent.state()["checked"]
+
+
+def test_the_watchdog_skips_while_an_operation_runs_and_resets_on_a_good_probe(tmp_path):
+    releases, _ = _store(tmp_path)
+    answers = []
+
+    def liveness(engine, timeout_s):
+        if answers.pop(0):
+            raise SamplerEngineError("stalled")
+
+    agent, _ = _agent(releases, liveness=liveness, unpause=lambda e, t: None, watchdog_kill_after=2,
+                      watchdog_resume_after=5)
+    agent.boot()
+    answers.extend([True, False, True])
+    assert agent.watchdog_once() == "failed"
+    assert agent.watchdog_once() is None  # healthy again: the count starts over
+    assert agent.watchdog_once() == "failed" and agent.state()["checked"]
+    with agent._lock:
+        agent._busy = "load"
+    assert agent.watchdog_once() is None and not answers  # not probed during a load
+
+
+def test_the_watchdog_does_not_pile_up_probes_on_a_hung_engine(tmp_path):
+    releases, _ = _store(tmp_path)
+    hung = threading.Event()
+    started = []
+
+    def liveness(engine, timeout_s):
+        started.append(1)
+        hung.wait(10)
+
+    agent, _ = _agent(releases, liveness=liveness, unpause=lambda e, t: None, watchdog_timeout_s=0.05,
+                      watchdog_resume_after=9, watchdog_kill_after=9)
+    agent.boot()
+    try:
+        assert agent.watchdog_once() == "failed"
+        assert agent.watchdog_once() == "failed"
+        assert started == [1]  # the first probe still hangs: no second one
+    finally:
+        hung.set()
+
+
+def test_the_default_liveness_probe_passes_on_a_serving_engine(tmp_path):
+    engine = CrashableEngine()
+    engine.start(None, 0)
+    ea.engine_liveness(engine, 5.0)
+    engine.crash()
+    with pytest.raises(SamplerEngineError):
+        ea.engine_liveness(engine, 5.0)
+
+
+def test_load_answers_the_state_taken_under_the_op_lock(tmp_path):
+    releases, (r1,) = _store(tmp_path)
+    agent, engine = _agent(releases)
+    agent.boot()
+    _loaded(agent, r1)
+    lock = agent._op
+
+    class Racy:
+        """The op lock; right after a release another operation changes the state."""
+
+        def __enter__(self):
+            lock.acquire()
+
+        def __exit__(self, *exc):
+            lock.release()
+            with agent._lock:
+                agent.served = None
+
+        def acquire(self, *a, **kw):
+            return lock.acquire(*a, **kw)
+
+        def release(self):
+            lock.release()
+
+        def locked(self):
+            return lock.locked()
+
+    agent._op = Racy()
+    answer = agent.load(_record(r1))
+    assert answer["state"]["served"]["seq"] == 1
+
+
+def test_boot_waits_for_a_download_already_running(tmp_path):
+    gate = threading.Event()
+
+    class Slow(FakeReleases):
+        def resolve(self, release, *, from_store=False, only=None):
+            if release.seq == 9:
+                gate.wait(10)
+            return super().resolve(release, from_store=from_store)
+
+    releases = Slow(tmp_path / "cache", latest=_release(3))
+    agent, engine = _agent(releases, start_on_latest=True)
+    agent.prefetch(_record(_release(9)))  # the host's prefetch arrived before the boot
+    threading.Timer(0.2, gate.set).start()
+    agent.boot()
+    assert agent.state()["served"]["seq"] == 3 and engine.loads == [(str(tmp_path / "cache" / "r3-v3"), 3)]
+
+
+class _Spawning(CrashableEngine):
+    """An engine whose start blocks until ``proceed`` and whose stop really stops it
+    (a server process that exists until stopped)."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.entered = threading.Event()
+        self.proceed = threading.Event()
+        self.block = False
+
+    def start(self, release_dir, version):
+        if self.block:
+            self.entered.set()
+            if not self.proceed.wait(10):
+                raise SamplerEngineError("start timed out")
+        return super().start(release_dir, version)
+
+    def stop(self):
+        super().stop()
+        self._version = None
+        self.proceed.set()
+
+
+def test_stop_during_a_heal_leaves_no_engine_running(tmp_path):
+    releases, _ = _store(tmp_path)
+    engine = _Spawning()
+    agent, _ = _agent(releases, engine=engine, stop_wait_s=5.0)
+    agent.boot()
+    engine.crash()
+    engine.block = True
+    healing = threading.Thread(target=agent.heal_once, daemon=True)
+    healing.start()
+    assert engine.entered.wait(10)
+    agent.stop()
+    healing.join(10)
+    assert engine.served_version() is None  # the start that raced the stop was stopped too
+
+
+def test_a_stop_signal_during_the_boot_ends_the_process(tmp_path):
+    spec = _spec(tmp_path)
+    engine = _Spawning(expert_matrices=None)
+    engine.block = True
+    stop = threading.Event()
+    codes = []
+    thread = threading.Thread(target=lambda: codes.append(entry.run(
+        spec, environ={}, incarnation="inc3", engine=engine, stop=stop, resource_sampler=lambda emit: None)),
+        daemon=True)
+    thread.start()
+    assert engine.entered.wait(10)
+    stop.set()
+    thread.join(5)
+    assert codes == [0] and engine.served_version() is None
+
+
+def _raw(url, request: bytes, timeout=3.0):
+    import socket
+
+    host, port = url.removeprefix("http://").split(":")
+    sock = socket.create_connection((host, int(port)), timeout=timeout)
+    try:
+        sock.sendall(request)
+        data = b""
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                return data, True
+            data += chunk
+            if b"\r\n\r\n" in data:
+                head, _, body = data.partition(b"\r\n\r\n")
+                length = int(next((line.split(b":")[1] for line in head.split(b"\r\n")
+                                   if line.lower().startswith(b"content-length")), b"0"))
+                if len(body) >= length:
+                    try:
+                        closed = sock.recv(1) == b""
+                    except TimeoutError:
+                        closed = False
+                    return data, closed
+    finally:
+        sock.close()
+
+
+@pytest.mark.parametrize("length, status", [(b"-1", b"400"), (b"abc", b"400"), (b"99999999999", b"413")])
+def test_a_bad_content_length_is_refused_and_the_connection_closed(tmp_path, length, status):
+    releases, _ = _store(tmp_path)
+    agent, _ = _agent(releases)
+    agent.boot()
+    server, url = _serve(agent)
+    try:
+        request = (b"POST /agent/load HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                   + f"{ea.SECRET_HEADER}: {SECRET}\r\n".encode() + b"Content-Length: " + length + b"\r\n\r\n")
+        data, closed = _raw(url, request)
+        assert data.split(b" ")[1] == status and closed
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_extra_arguments_exit_with_the_usage_code_not_the_spec_code(tmp_path):
+    spec = tmp_path / "spec.json"
+    spec.write_text("{}")
+    assert entry.main(["--spec", str(spec), "--bogus"]) == entry.USAGE_EXIT_CODE != entry.SPEC_EXIT_CODE
+
+
+def test_the_store_credentials_are_kept_from_the_engine_server(tmp_path):
+    from types import SimpleNamespace
+
+    spec = _spec(tmp_path)
+    engine = CrashableEngine(expert_matrices=None)
+    engine.config = SimpleNamespace(extra_env={"VLLM_LOGGING_LEVEL": "INFO"}, base_dir=None)
+    environ = {"AWS_ACCESS_KEY_ID": "id", "AWS_SECRET_ACCESS_KEY": "secret", "HOME": "/root",
+               "YETO_RL_STORE_S3_SECRET_ACCESS_KEY": "s2"}
+    entry.build_agent(spec, environ=environ, incarnation="i", emit=_Tape(), engine=engine,
+                      releases=FakeReleases(tmp_path / "cache"))
+    assert engine.config.extra_env == {"VLLM_LOGGING_LEVEL": "INFO", "AWS_ACCESS_KEY_ID": "",
+                                       "AWS_SECRET_ACCESS_KEY": "", "YETO_RL_STORE_S3_SECRET_ACCESS_KEY": ""}
+
+
+@pytest.mark.parametrize("where", ["environ", "extra_args", "extra_env"])
+def test_the_score_centering_check_reads_the_engine_environment_and_args(tmp_path, where):
+    spec = _spec(tmp_path, rollout_fields={"top_logprobs_num": 4},
+                 sampling={"max_tokens": 8, "temperature": 1.0})
+    spec["engine"]["kwargs"]["top_logprobs_num"] = 4
+    environ = {}
+    if where == "environ":
+        environ = {"SGLANG_RETURN_ORIGINAL_LOGPROB": "1"}
+    elif where == "extra_args":
+        spec["engine"]["server"] = {"extra_args": ["--logprobs-mode=processed_logprobs"]}
+    else:
+        spec["engine"]["server"] = {"extra_env": {"SGLANG_RETURN_ORIGINAL_LOGPROB": "true"}}
+    engine = CrashableEngine(expert_matrices=None, top_logprobs_num=4)
+    with pytest.raises(entry.AgentSpecError, match="score_centering"):
+        entry.build_agent(spec, environ=environ, incarnation="i", emit=_Tape(), engine=engine,
+                          releases=FakeReleases(tmp_path / "cache"))
+    entry.build_agent(_spec(tmp_path, rollout_fields={"top_logprobs_num": 4},
+                            sampling={"max_tokens": 8, "temperature": 1.0}),
+                      environ={}, incarnation="i", emit=_Tape(), engine=engine,
+                      releases=FakeReleases(tmp_path / "cache"))  # neutral: accepted
+
+
+def test_the_resource_sampler_carries_the_vram_watch_of_the_breakers(tmp_path, monkeypatch):
+    from yeto.rl.engine import telemetry
+    from yeto.rl.engine.vram_guard import VramWatch
+
+    seen = {}
+
+    class Sampler:
+        def __init__(self, emit, *, vram_watch=None, **kw):
+            seen.update(vram_watch=vram_watch, kw=kw, emit=emit)
+
+        def start(self):
+            return self
+
+    monkeypatch.setattr(telemetry, "ResourceSampler", Sampler)
+    spec = _spec(tmp_path, breakers={"sampler": {"vram_guard": {"high_frac_ratio": 0.9, "interval_s": 7}}})
+    tape = _Tape()
+    started = entry.default_resource_sampler(spec)(tape)
+    assert isinstance(started, Sampler) and isinstance(seen["vram_watch"], VramWatch)
+    assert seen["vram_watch"].high_frac == 0.9 and seen["kw"] == {"interval_s": 7}
+    seen["emit"]("rl_resource_sample", cards=[])
+    assert tape.events("rl_resource_sample")
+
+
+def test_heal_restarts_a_real_server_engine_that_exited(tmp_path):
+    from yeto.rl.adapters.sampler_engines.server import ServerConfig, ServerEngine
+
+    class Proc:
+        pid = -1
+
+        def __init__(self):
+            self.code = None
+
+        def poll(self):
+            return self.code
+
+        def send_signal(self, sig):
+            self.code = -15
+
+        def wait(self, timeout=None):
+            return self.code
+
+        def kill(self):
+            self.code = -9
+
+    procs = []
+
+    class Server(ServerEngine):
+        ENGINE = "srv"
+
+        def argv(self, model_dir):
+            return ["serve", str(model_dir)]
+
+        def preflight(self, model_dir):
+            return None
+
+    def spawn(argv, env):
+        procs.append((Proc(), argv))
+        return procs[-1][0]
+
+    class NoChecks:
+        def run(self, engine, *, expected_experts):
+            return []
+
+        def accept(self):
+            return None
+
+    config = ServerConfig(base_dir=tmp_path / "base", card_model="cpu", device_family="cpu", engine_version="0",
+                          precision="bf16", quant_scheme="bf16", topology="tp1", max_model_len=16)
+    engine = Server(config, spawn=spawn, http=lambda *a: (200, {}), sleep=lambda s: None)
+    releases, (r1,) = _store(tmp_path)
+    agent, _ = _agent(releases, engine=engine, checks=NoChecks())
+    agent.boot()
+    _loaded(agent, r1)
+    agent.load(_record(r1))  # not in place: a restart on the release
+    assert len(procs) == 2 and engine.served_version() == 1
+    procs[-1][0].code = 137  # the server exits on its own
+    assert agent.heal_once() == "restarted"
+    assert engine.last_exit["code"] == 137 and len(procs) == 3 and procs[-1][1][-1].endswith(r1.path)
+    assert agent.state()["checked"] and engine.served_version() == 1
+
+
+def test_the_launcher_reports_an_agent_that_dies_at_start(tmp_path):
+    import importlib.util
+    import os
+    import subprocess
+    import sys
+
+    if any(importlib.util.find_spec(m) is None for m in ("safetensors", "boto3", "httpx")):
+        pytest.skip("the launcher's module check needs safetensors, boto3 and httpx")
+    script = Path(__file__).resolve().parents[1] / "scripts" / "sampler_node" / "run_engine_agent.sh"
+    secret = tmp_path / "agent.secret"
+    secret.write_text("x")
+    secret.chmod(0o600)
+    spec = tmp_path / "spec.json"
+    spec.write_text(json.dumps({"engine_agent": {"secret": {"path": str(secret)}}}))
+    python = tmp_path / "python"
+    python.write_text(f'#!/usr/bin/env bash\nif [ "$1" = "-m" ]; then echo "boom at start" >&2; exit 3; fi\n'
+                      f'exec "{sys.executable}" "$@"\n')
+    python.chmod(0o755)
+    log = tmp_path / "agent.log"
+    out = subprocess.run(["bash", str(script), "--spec", str(spec), "--python", str(python), "--log", str(log)],
+                         capture_output=True, text=True, timeout=60,
+                         env={**os.environ, "YETO_ENGINE_AGENT_START_CHECK_S": "1"})
+    assert out.returncode == 3, out
+    assert "started engine agent" not in out.stdout and "boom at start" in out.stdout + out.stderr

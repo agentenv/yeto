@@ -843,10 +843,12 @@ class PolicyReleaseStore:
                 shutil.rmtree(old, ignore_errors=True)
 
     def _prune_cache(self, keep: tuple[str, ...]) -> None:
-        """Drop the cached downloads except ``keep`` and the served release
-        (``serving``): until a new release is loaded, a restart or a whole reload
-        of the engines reads the served one's files."""
+        """Drop the cached downloads except ``keep``, the served release
+        (``serving``: until a new release is loaded, a restart or a whole reload
+        of the engines reads the served one's files) and the releases a reader of
+        this process pinned (:meth:`pinned`: e.g. one an engine is loading)."""
         keep = (*keep, self.serving) if self.serving else keep
+        keep = (*keep, *self._pinned_names())
         for old in self.cache_dir.iterdir() if self.cache_dir.is_dir() else ():
             # The cache of another release directory (e.g. W4A8_RELEASE_DIR under the
             # default one) belongs to another store: never drop it here.
