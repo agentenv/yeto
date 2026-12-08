@@ -109,7 +109,11 @@ Delta releases (``--rl-release-delta-full-every N``): a staged full
 release may be uploaded as the bf16 delta against the trainer's previous release
 (:class:`DeltaBase`, its files kept on the trainer's local disk;
 :mod:`.release_delta`). The record's ``delta`` names the base and the digest of
-every rebuilt file; ``files`` lists the delta files in the store. A reader with a
+every rebuilt file; ``files`` lists the delta files in the store. Each file is a
+delta or whole on its own (a file whose delta is above half its size goes whole).
+A release uploaded by node is encoded on the nodes, each against its own copy of
+the base (:func:`node_encoding`, :mod:`.release_nodes`), into a record of the same
+form. A reader with a
 :class:`~.release_delta.DeltaMirror` rebuilds the release on its local disk
 (:meth:`PolicyReleaseStore.resolve`) and loads that copy. Pruning keeps every
 base a kept release needs.
@@ -138,7 +142,7 @@ from yeto.rl.quant.schemes import BF16, RELEASE_DIR, W4A8_INT4_CHANNEL, release_
 from . import file_verify
 from .hf_export import COMPLETE_MARKER
 from .object_store import DOWNLOAD_SUFFIX, ObjectStore, download_file, is_fatal_store_error, object_size
-from .release_delta import DeltaMirror, ReleaseDeltaError, encode_directory
+from .release_delta import DELTA, DeltaMirror, FileEntry, ReleaseDeltaError, delta_format, encode_directory
 from .resume import CheckpointStore, _write_json_atomic, commit_paths
 
 SCHEMA = "yeto.rl.policy-release/v1"
@@ -483,10 +487,56 @@ def check_release_digest(release: PolicyRelease, actual: str) -> None:
 @dataclass(frozen=True)
 class DeltaBase:
     """The previous release of this trainer and its full weight files on local
-    disk: the base of the next delta release (``release_delta`` module doc)."""
+    disk: the base of the next delta release (``release_delta`` module doc). A
+    release uploaded by node encodes on each node against its own copy of the
+    release (``release_nodes``); ``directory`` is then the head node's copy."""
 
     release: PolicyRelease
     directory: Path
+
+
+def delta_field(base: PolicyRelease, entries: Mapping[str, FileEntry], ratio: float) -> dict[str, Any]:
+    """The record's ``delta`` of a release whose files ``entries`` are deltas against
+    ``base`` or whole (``PolicyRelease.delta``)."""
+    return {"base_seq": base.seq, "base_path": base.path, "base_version": base.version,
+            "ratio": round(float(ratio), 6), "files": {n: e.to_dict() for n, e in sorted(entries.items())}}
+
+
+def release_file_digests(release: PolicyRelease) -> dict[str, str] | None:
+    """{file: sha256} of the files a release holds (rebuilt, for a delta release),
+    None when the record has no digest of each file."""
+    if release.delta is not None:
+        return {name: str(entry["sha256"]) for name, entry in release.delta["files"].items()}
+    return None if not release.file_sha256 else dict(release.file_sha256)
+
+
+def node_encoding(base: DeltaBase | None, *, fmt: int | None = None) -> dict[str, Any]:
+    """What each node does with its files before it uploads them, for a release of a
+    delta chain uploaded by node (``release_nodes.upload_node_share(encode=...)``;
+    JSON, it travels to the nodes): ``base`` (the stamp ``{"seq", "path"}`` of the
+    release the deltas go against, None: a full release, every file whole),
+    ``base_sha256`` (each file's digest in that release, None: unknown, not checked)
+    and ``fmt`` (the delta format, :func:`.release_delta.delta_format` of this process).
+    Every node reports each file's sha256 either way."""
+    fmt = delta_format() if fmt is None else int(fmt)
+    if base is None:
+        return {"base": None, "base_sha256": None, "fmt": fmt}
+    return {"base": {"seq": int(base.release.seq), "path": str(base.release.path)},
+            "base_sha256": release_file_digests(base.release), "fmt": fmt}
+
+
+@dataclass(frozen=True)
+class NodeUpload:
+    """What the nodes put into the store for one release
+    (``release_nodes.publish_node_shares``; ``release_staged(uploader=...)``):
+    ``files`` = {object name: size} (the record's ``files``); ``entries`` =
+    {release file: its :class:`~.release_delta.FileEntry`} when the nodes encoded or
+    digested their files (a release of a delta chain), else None; ``nodes`` =
+    {host: what that node did} (files, deltas, reasons, seconds), for the event."""
+
+    files: dict[str, int]
+    entries: dict[str, FileEntry] | None = None
+    nodes: dict[str, dict[str, Any]] | None = None
 
 
 class DeltaChain:
@@ -599,6 +649,8 @@ class PolicyReleaseStore:
         # seconds per phase of the last release() that wrote a release (module doc)
         self.last_timings: dict[str, float] = {}
         self.last_visible_at: float | None = None  # wall time LATEST named the last staged release
+        # {host: what that node did} of the last release uploaded by node (NodeUpload.nodes)
+        self.last_node_upload: dict[str, dict[str, Any]] | None = None
         # the release the engines serve (``mark_served``): a download never drops it,
         # its files are what a restart or a whole reload reads
         self.serving: str | None = None
@@ -915,9 +967,10 @@ class PolicyReleaseStore:
         keeps its files.
 
         ``delta_base``: upload the bf16 delta of ``staged`` against this earlier
-        release instead of the weights (``release_delta``), unless the delta is
-        above :data:`MAX_DELTA_RATIO` of the weights; the record's ``delta`` names
-        the base. The base stays in the store while a kept release needs it.
+        release instead of the weights (``release_delta``); a file whose delta is
+        above :data:`MAX_DELTA_RATIO` of it goes whole, and a release where no file
+        took a delta is a full release. The record's ``delta`` names the base. The
+        base stays in the store while a kept release needs it.
 
         ``digest_full``: a full release records the sha256 of each weight file
         (``file_sha256``), which the follower checks before it loads the release.
@@ -925,8 +978,12 @@ class PolicyReleaseStore:
         ``uploader(prefix)``: the weight files are on several nodes
         (:mod:`.release_nodes`); it puts every node's share under the store key
         ``prefix`` (the release directory), checks the objects and returns
-        ``{name: size}`` for the record, instead of one put of ``staged``. It
-        raises when a node's share did not arrive whole: nothing more is written.
+        ``{name: size}`` or a :class:`NodeUpload` for the record, instead of one put
+        of ``staged``. It raises when a node's share did not arrive whole: nothing
+        more is written. With ``delta_base`` or ``digest_full`` it is called as
+        ``uploader(prefix, encode=node_encoding(delta_base))``: each node encodes
+        its files against its own copy of ``delta_base`` (a file without a good
+        copy goes whole) and returns a :class:`NodeUpload` with every file's entry.
 
         Returns None (puts nothing) when the latest release is this version and hash."""
         version = int(version)
@@ -934,8 +991,9 @@ class PolicyReleaseStore:
             raise ValueError("policy_hash must be non-empty")
         if weights not in WEIGHT_FORMATS:
             raise ValueError(f"weights must be one of {WEIGHT_FORMATS}, not {weights!r}")
-        if uploader is not None and (delta_base is not None or digest_full or weights != FULL):
-            raise ValueError("a release uploaded by node is a full release without delta or digests")
+        if uploader is not None and weights != FULL:
+            raise ValueError("a release uploaded by node is a full-weight release")
+        self.last_node_upload = None
         staged = Path(staged)
         timer = PhaseTimer(self.timer)
         with timer.phase("read_latest_s"):
@@ -968,14 +1026,18 @@ class PolicyReleaseStore:
             self.store.remove_tree(f"{self.release_dir}/{name}")
         drop_writer_marker(staged)  # never put: module doc
         upload, delta = staged, None
-        if delta_base is not None and weights == FULL:
+        if delta_base is not None and weights == FULL and uploader is None:
             with timer.phase("delta_s"):
                 upload, delta = self._stage_delta(staged, delta_base)
         try:
             if uploader is not None:
-                sha256 = digests = None
+                sha256 = None
+                encode = node_encoding(delta_base) if delta_base is not None or digest_full else None
                 with timer.phase("upload_s"):
-                    files = dict(uploader(f"{self.release_dir}/{name}"))
+                    result = (uploader(f"{self.release_dir}/{name}") if encode is None
+                              else uploader(f"{self.release_dir}/{name}", encode=encode))
+                files, delta, digests = self._node_upload(result, delta_base, encoded=encode is not None,
+                                                          digest_full=digest_full, timer=timer)
             else:
                 with timer.phase("digest_s"):
                     sha256 = directory_digest(staged) if weights == LORA else None
@@ -1022,25 +1084,49 @@ class PolicyReleaseStore:
         self.last_visible_at = round(self.clock(), 3)  # LATEST names it
         return record
 
+    def _node_upload(self, result: Any, delta_base: DeltaBase | None, *, encoded: bool, digest_full: bool,
+                     timer: PhaseTimer) -> tuple[dict[str, int], dict[str, Any] | None, dict[str, str] | None]:
+        """(record ``files``, ``delta``, ``file_sha256``) of a release the nodes uploaded
+        (``release_staged(uploader=...)``): a delta release when a node sent any file as
+        a delta, else a full release (with each file's digest under ``digest_full``)."""
+        if not isinstance(result, NodeUpload):
+            result = NodeUpload(files={str(name): int(size) for name, size in dict(result).items()})
+        self.last_node_upload = None if result.nodes is None else dict(result.nodes)
+        files = dict(result.files)
+        if not encoded:
+            return files, None, None
+        if result.entries is None:
+            raise PolicyReleaseError("the nodes uploaded a release of a delta chain without its file entries")
+        if result.nodes:
+            timer.add("node_encode_s", max(float(node.get("encode_s") or 0.0) for node in result.nodes.values()))
+        entries = dict(result.entries)
+        if any(entry.mode == DELTA for entry in entries.values()):
+            if delta_base is None:
+                raise PolicyReleaseError("the nodes uploaded deltas of a release without a delta base")
+            ratio = sum(files.values()) / max(1, sum(entry.size for entry in entries.values()))
+            return files, delta_field(delta_base.release, entries, ratio), None
+        digests = {name: entry.sha256 for name, entry in sorted(entries.items())} if digest_full else None
+        return files, None, digests
+
     def _stage_delta(self, staged: Path, base: DeltaBase) -> tuple[Path, dict[str, Any] | None]:
         """(directory to upload, the record's ``delta`` field): the delta of
-        ``staged`` against ``base`` when its files are still there and the delta
-        is small enough, else ``staged``."""
+        ``staged`` against ``base`` when its files are still there, a file whose
+        delta is above :data:`MAX_DELTA_RATIO` of it whole; ``staged`` (a full
+        release) when no file took a delta."""
         if not Path(base.directory).is_dir():
             return staged, None
         out = staged.parent / f".{staged.name}.delta"
         shutil.rmtree(out, ignore_errors=True)
         try:
-            result = encode_directory(base.directory, staged, out, skip=lambda name: name == RECORD)
+            result = encode_directory(base.directory, staged, out, skip=lambda name: name == RECORD,
+                                      max_ratio=MAX_DELTA_RATIO)
         except BaseException:
             shutil.rmtree(out, ignore_errors=True)
             raise
-        if result.ratio > MAX_DELTA_RATIO:
+        if not any(entry.mode == DELTA for entry in result.entries.values()):
             shutil.rmtree(out, ignore_errors=True)
             return staged, None
-        return out, {"base_seq": base.release.seq, "base_path": base.release.path,
-                     "base_version": base.release.version, "ratio": round(result.ratio, 6),
-                     "files": {n: e.to_dict() for n, e in sorted(result.entries.items())}}
+        return out, delta_field(base.release, result.entries, result.ratio)
 
     def _kept_names(self, names: list[str]) -> set[str]:
         """The newest ``keep`` releases and every base their deltas need.

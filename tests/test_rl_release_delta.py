@@ -227,6 +227,53 @@ def test_a_large_delta_is_released_in_full(tmp_path, monkeypatch):
     assert second.delta is None and chain.base().release == second
 
 
+def test_a_file_whose_delta_is_above_half_goes_whole_and_only_that_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(rd, "MIN_DELTA_BYTES", 1024)
+    trainer = PolicyReleaseStore(CheckpointStore(tmp_path / "store"), keep=4)
+    chain = DeltaChain(full_every=8)
+    first = {"model-1.safetensors": _words(20_000, 1), "model-2.safetensors": _words(20_000, 2)}
+    second = {"model-1.safetensors": _changed(first["model-1.safetensors"], 0.01),
+              "model-2.safetensors": _words(20_000, 9)}  # rewritten: its delta is larger than half of it
+    staged = []
+    for version, files in enumerate((first, second)):
+        directory = tmp_path / "s" / f"v{version}"
+        for name, words in files.items():
+            _write(directory / name, words)
+        staged.append(_release(trainer, chain, directory, version))
+    entries = staged[1].delta["files"]
+    assert entries["model-1.safetensors"]["mode"] == "delta" and entries["model-2.safetensors"]["mode"] == "full"
+    assert entries["model-1.safetensors"]["changed_words"] == 200
+    assert "changed_words" not in entries["model-2.safetensors"]
+    assert sorted(staged[1].files) == ["model-1.safetensors.ydelta", "model-2.safetensors"]
+    sampler = PolicyReleaseStore(CheckpointStore(tmp_path / "store"), mirror=rd.DeltaMirror(tmp_path / "mirror"))
+    rebuilt = sampler.resolve(sampler.latest())
+    for name, words in second.items():
+        assert (rebuilt / name).read_bytes() == words.astype("<u2").tobytes()
+
+
+def test_file_entries_carry_the_changed_words_and_read_records_without_them():
+    entry = rd.FileEntry("delta", 10, "a" * 64, changed_words=3)
+    assert entry.to_dict() == {"mode": "delta", "size": 10, "sha256": "a" * 64, "changed_words": 3}
+    assert rd.FileEntry.from_dict(entry.to_dict()) == entry
+    assert rd.FileEntry("full", 10, "b" * 64).to_dict() == {"mode": "full", "size": 10, "sha256": "b" * 64}
+    assert rd.FileEntry.from_dict({"mode": "delta", "size": 10, "sha256": "c" * 64}).changed_words is None
+    assert rd.delta_files({"a": entry, "b": {"mode": "full"}}) == {"delta": 1, "full": 1}
+
+
+def test_a_base_of_another_digest_is_refused_once_encoded(tmp_path, monkeypatch):
+    monkeypatch.setattr(rd, "MIN_DELTA_BYTES", 1024)
+    base = _write(tmp_path / "a.safetensors", _words(5000))
+    target = _write(tmp_path / "b.safetensors", _changed(_words(5000), 0.01))
+    changed, digest = rd.encode_file(base, target, tmp_path / "d", base_sha256=_sha(base))
+    assert changed == 50 and digest == _sha(target)
+    with pytest.raises(rd.BaseDigestMismatch, match="the base copy has sha256"):
+        rd.encode_file(base, target, tmp_path / "d", base_sha256="0" * 64)
+    entry, path, why = rd.encode_one("b.safetensors", target, base, tmp_path / "out", fmt=1, base_sha256="0" * 64)
+    assert (entry.mode, why, path) == ("full", rd.BASE_DIGEST, tmp_path / "out" / "b.safetensors")
+    assert path.read_bytes() == target.read_bytes() and entry.sha256 == _sha(target)
+    assert not (tmp_path / "out" / "b.safetensors.ydelta").exists()
+
+
 def test_chain_needs_full_every_two_or_more():
     with pytest.raises(ValueError):
         DeltaChain(1)

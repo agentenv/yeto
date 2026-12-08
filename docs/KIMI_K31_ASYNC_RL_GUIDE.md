@@ -512,6 +512,7 @@ The full trainer command, with comments for every flag, is in
 | `--rl-cut-every N` | Keep a round cut every `N` rounds (plus the last round). Not with `--rl-round-cuts off`. See also `--rl-cut-keep`, `--rl-cut-auto-mtbf-s`. |
 | `--rl-release-every N` | Release every N-th policy version to the samplers (default 1). Needs `--rl-max-policy-age >= N`. |
 | `--rl-release-skip-busy` | Skip a release while the previous upload is still in flight (latest wins; the trainer never waits for an upload). Needs staged full-weight releases (`--tuning full`, no `--rl-release-inline`) and `--rl-max-policy-age >= 3`. See section 3.5. |
+| `--rl-release-delta-full-every N` | Upload each release as its delta against the previous release, every N-th in full; on several nodes each node encodes and uploads its own files. `--rl-release-no-node-delta` keeps the deltas on one writer. See "Release transfer" in section 3.5. |
 | `--rl-stall-timeout` | Trainer hang detection in seconds. `yeto run up` refuses `0`. |
 | `--rl-sample-wait-s` | How long the trainer waits for enough groups before it gives up (default 3600). The K3.1 examples set `10800`: one agentic round can take 7800 s plus 2400 s of drain. While it waits, the trainer writes an `rl_sample_wait` heartbeat every max(60 s, stall / 4). So a wait longer than `--rl-stall-timeout` is fine; the examples keep stall at `7200`. A real hang still trips the stall clock at the configured time. |
 | `--rl-stop-after-rounds N` | Stop after N rounds with a final cut. |
@@ -846,6 +847,38 @@ groups per step versions, so a 12-20 minute K3.1 upload over ~200 s steps is
 on the Miles backend. Skipped versions are reported as
 `rl_policy_release_skipped`. Raise `--rl-max-policy-age` with them and watch
 `rl_buffer_stale_skipped` and KL (throughput gain *not verified*).
+
+**Release transfer** (`--rl-release-delta-full-every N`). A K3.1 release holds
+the trained experts in MXFP4, about 207 GB for 128 experts. On a trainer of
+several nodes every node writes and uploads its own share of each release. With
+`--rl-release-delta-full-every N` each node uploads only the delta of its files
+against its copy of the last published release, and every N-th release goes in
+full. The samplers rebuild each delta release on local disk
+(`YETO_RL_RELEASE_MIRROR`) and check every file's sha256 against the trainer's
+record. A file goes in full on its own when its node has no good copy of the
+previous release (a restarted or replaced node) or when its delta is above half
+the file. Each node keeps one share of a release as that copy (`current/` in the
+release staging, about 35 GB per node for 128 experts on 6 nodes); a release
+becomes the copy only once it is published, so a failed upload leaves every node
+on the last published release. `rl_policy_released` reports `delta_ratio`,
+`delta_files` (files sent as deltas and in full) and `node_uploads` (per node:
+why files went in full, encoding and upload seconds). `--rl-release-no-node-delta`
+keeps the deltas on one writer (node 0 encodes and uploads the whole release);
+`--island-env YETO_RL_RELEASE_EXPORT=miles` uses one writer for every release.
+The dry-run plan's `k31_release_lag` lists a full release and, under
+`delta_release`, a delta release at `--rl-release-delta-ratio` of its size
+(default 0.15; measured on K3.1 releases 1-2 steps apart). Bare-metal details:
+[K31_BARE_METAL_B300.md](K31_BARE_METAL_B300.md) section 10.3.
+
+**MXFP4 flips advisory.** A K3.1 launch with `--rl-routed-expert-qat mxfp4` and
+`--inner-lr` at or below 1e-5 prints a `[launcher] advisory` line in the dry run
+and in the launch log, and the dry-run plan lists it under
+`kimi_k31_full.advisories`: at such a learning rate the released MXFP4 experts
+are expected to stay unchanged for many steps. The advisory is information only
+and never stops the launch. Each release's `fp4_value_changed_frac` in
+`rl_policy_released` (the dashboard's MXFP4 flips chart) is the fraction of
+decoded MXFP4 values that changed, and the `monitor.health_flips_floor` alert
+(`yeto breaker check`) warns when several releases in a row changed almost none.
 
 **4 h lease.** An NC node is released at its 4 h lease end. A pool with only
 one account has no replacement and the node is simply gone (*measured*). For

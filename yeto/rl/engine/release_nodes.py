@@ -34,32 +34,51 @@ drops a baseline of any release but the one the head expects (``baseline``) and
 reports the census of the MXFP4 tensors it wrote (names and dtypes, no extra pass over
 the data: :mod:`.release_flips`). Each node then measures the flips of its files against
 its baseline beside its own upload and reports them with it; a measurement still
-running when the upload ends is stopped (late), never waited for. A release with a
-delta chain (``--rl-release-delta-full-every``) stays with one writer: its encoder needs
-the whole release on the driver's disk.
+running when the upload ends is stopped (late), never waited for.
+
+A release of a delta chain (``--rl-release-delta-full-every``) is encoded on the
+nodes too: before its upload each node writes the delta of each of its files
+against its baseline's copy of the same file (``release_delta.encode_one``) and
+uploads that instead (``upload_node_share(encode=...)``,
+``policy_release.node_encoding``). A file goes whole when the node's baseline is not
+the delta's base release (or the base release carries no sha256 to check the copy
+against), holds no file of that name and size, holds one whose sha256 is not the
+base release's, or when its delta is above half its size; the other files stay
+deltas. Every node reports each file's entry (mode, size, sha256,
+changed words) and the driver puts them into the record (``NodeUpload``), so a
+sampler rebuilds the release as from one writer's delta. A full release of the chain
+carries each file's sha256 the same way. ``--rl-release-no-node-delta`` (or
+``YETO_RL_RELEASE_EXPORT=miles``) keeps the chain on one writer: rank 0 writes the
+release and the driver encodes it on node 0.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import socket
+import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import release_baseline
+from . import release_baseline, release_delta
 from .hf_export import COMPLETE_MARKER
 from .object_store import object_size, upload_file
-from .policy_release import PolicyReleaseError
+from .policy_release import MAX_DELTA_RATIO, NodeUpload, PolicyReleaseError
 from . import release_flips
 
 INDEX_FILE = "model.safetensors.index.json"
 HF_WEIGHT_SUFFIXES = (".safetensors", ".bin", ".pt", ".pth", ".gguf")
 # the staging directories ReleasingPublisher creates (tempfile.mkdtemp(prefix=f"v{version}-"))
 _STAGE_NAME = release_baseline.PENDING_NAME
+# the deltas a node encodes before its upload, beside its staging directory (gone after it)
+_DELTA_NAME = re.compile(r"\.v\d+-\w+\.[\w-]+\.delta")
+NO_BASELINE = "no_baseline"  # a whole file: the node holds no copy of the delta's base release
 
 
 class NodeUploadError(PolicyReleaseError):
@@ -93,10 +112,11 @@ def is_hf_metadata_file(path: Path) -> bool:
 def _prepare(path: Path) -> None:
     """A new, empty ``path``; earlier staging directories beside it are removed (the
     pending copies of releases that are settled, or of an export that was stopped part
-    way). The node's baseline (``release_baseline.CURRENT``) stays."""
+    way, and the deltas of an upload that was). The node's baseline
+    (``release_baseline.CURRENT``) stays."""
     if path.parent.is_dir():
         for old in path.parent.iterdir():
-            if old != path and old.is_dir() and (_STAGE_NAME.fullmatch(old.name)
+            if old != path and old.is_dir() and (_STAGE_NAME.fullmatch(old.name) or _DELTA_NAME.fullmatch(old.name)
                                                  or old.name.startswith(release_baseline.RETIRED_PREFIX)):
                 shutil.rmtree(old, ignore_errors=True)
     if path.exists():
@@ -262,21 +282,82 @@ def node_shares(results: Iterable[Mapping[str, Any] | None]) -> list[NodeShare]:
     return shares
 
 
+def _delta_scratch(staged: Path) -> Path:
+    """Where a node writes the deltas of its files of ``staged``: beside it, named for
+    this host and process (two nodes can share a staging directory)."""
+    tag = re.sub(r"[^\w-]", "_", f"{socket.gethostname()}-{os.getpid()}")
+    return staged.parent / f".{staged.name}.{tag}.delta"
+
+
+def encode_share(staged: Path, names: Sequence[str], encode: Mapping[str, Any], *,
+                 workers: int = release_delta.DEFAULT_WORKERS
+                 ) -> tuple[dict[str, release_delta.FileEntry], dict[str, Path], dict[str, int], Path]:
+    """On the node, before its upload (module doc): each file of ``names`` in
+    ``staged`` as a delta against the node's baseline copy of ``encode["base"]``, or
+    whole (``policy_release.node_encoding``). Returns ``(entries, {object name: path to
+    upload}, {why a file went whole: files}, delta directory)``; the deltas are in the
+    delta directory beside ``staged``, which the caller removes. Without the base
+    release's sha256 (``base_sha256``) to check the copy against, every file goes
+    whole as without a baseline."""
+    base = release_baseline.BaselineStamp.coerce(encode.get("base"))
+    found = None if base is None else release_baseline.current(staged.parent)
+    base_dir = found[0] if found is not None and found[1] == base else None
+    digests = encode.get("base_sha256")
+    if digests is None:
+        base_dir = None
+    fmt = int(encode.get("fmt") or 1)
+    out = _delta_scratch(staged)
+    shutil.rmtree(out, ignore_errors=True)
+    out.mkdir(parents=True, exist_ok=True)
+
+    def one(name: str) -> tuple[str, release_delta.FileEntry, Path, str | None]:
+        if base_dir is None:
+            entry, path, why = release_delta.encode_one(name, staged / name, None, out, fmt=fmt, copy=False)
+            return name, entry, path, NO_BASELINE if base is not None else None
+        expected = digests.get(name)
+        if expected is None:  # the base release holds no such file
+            entry, path, _why = release_delta.encode_one(name, staged / name, None, out, fmt=fmt, copy=False)
+            return name, entry, path, release_delta.NO_BASE
+        entry, path, why = release_delta.encode_one(name, staged / name, base_dir / name, out, fmt=fmt,
+                                                    max_ratio=MAX_DELTA_RATIO, base_sha256=expected, copy=False)
+        return name, entry, path, why
+
+    with ThreadPoolExecutor(max_workers=max(1, int(workers)), thread_name_prefix="yeto-release-delta") as pool:
+        results = list(pool.map(one, sorted(names)))
+    entries = {name: entry for name, entry, _path, _why in results}
+    items = {(name + release_delta.DELTA_SUFFIX if entry.mode == release_delta.DELTA else name): path
+             for name, entry, path, _why in results}
+    reasons: dict[str, int] = {}
+    for _name, _entry, _path, why in results:
+        if why is not None:
+            reasons[why] = reasons.get(why, 0) + 1
+    return entries, items, dict(sorted(reasons.items())), out
+
+
 def upload_node_share(staged: str | os.PathLike[str], files: Mapping[str, int], key_prefix: str,
-                      objects: Any, *, remove: bool = True, measure: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                      objects: Any, *, remove: bool = True, measure: Mapping[str, Any] | None = None,
+                      encode: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """On the node: upload ``files`` of ``staged`` as ``<key_prefix>/<name>`` and
-    report ``{"sizes": {name: bytes on this disk}, "errors": {name: error}, "flips"}``.
-    Uses the object store's many-file upload when it has one (``write_files``:
-    parallel processes on an ``s3://`` store). ``remove``: drop ``staged`` after; else
-    it stays the node's pending copy, marked with the release ``key_prefix`` names
-    (``release_baseline.mark_pending``), until the head settles it. ``measure``
-    (``{"baseline": stamp}``, with ``remove`` off): measure the MXFP4 flips of these
-    files against the node's baseline of that release beside the upload; ``flips`` is
-    ``{"status", "report"}`` (``release_flips``: late when the upload ended first), None
-    without ``measure``."""
+    report ``{"sizes": {object name: bytes on this disk}, "errors": {object name:
+    error}, "flips", "upload_s"}``. Uses the object store's many-file upload when it has
+    one (``write_files``: parallel processes on an ``s3://`` store). ``remove``: drop
+    ``staged`` after; else it stays the node's pending copy, marked with the release
+    ``key_prefix`` names (``release_baseline.mark_pending``), until the head settles it.
+    An empty share (a staging directory another node's share covers) encodes nothing
+    and leaves ``staged`` in place. ``measure`` (``{"baseline": stamp}``, with ``remove``
+    off): measure the MXFP4 flips of these files against the node's baseline of that
+    release beside the upload; ``flips`` is ``{"status", "report"}`` (``release_flips``:
+    late when the upload ended first), None without ``measure``.
+
+    ``encode`` (a release of a delta chain, ``policy_release.node_encoding``): each file
+    goes as its delta (``<name>.ydelta``) or whole (:func:`encode_share`, module doc);
+    the report adds ``entries`` ({name: ``FileEntry`` dict}), ``reasons`` ({why a file
+    went whole: files}) and ``encode_s``."""
     staged = Path(staged)
     sizes: dict[str, int] = {}
     errors: dict[str, str] = {}
+    report: dict[str, Any] = {}
+    out = None
     running, flips = None, None
     if measure is not None and not remove:
         try:
@@ -286,7 +367,7 @@ def upload_node_share(staged: str | os.PathLike[str], files: Mapping[str, int], 
         except Exception as exc:  # noqa: BLE001 - a measurement never fails an upload
             flips = {"status": release_flips.ERROR, "report": None, "error": f"{type(exc).__name__}: {exc}"}
     try:
-        items = []
+        sources: dict[str, Path] = {}
         for name, expected in sorted(files.items()):
             source = staged / name
             if not source.is_file():
@@ -296,8 +377,15 @@ def upload_node_share(staged: str | os.PathLike[str], files: Mapping[str, int], 
             if size != int(expected):
                 errors[name] = f"{size} bytes on this node's disk, the export reported {int(expected)}"
                 continue
-            sizes[name] = size
-            items.append((f"{key_prefix}/{name}", source))
+            sources[name] = source
+        if encode is not None and not errors and sources:
+            started = time.perf_counter()
+            entries, sources, reasons, out = encode_share(staged, list(sources), encode)
+            report.update(entries={name: entry.to_dict() for name, entry in entries.items()}, reasons=reasons,
+                          encode_s=round(time.perf_counter() - started, 3))
+        items = [(f"{key_prefix}/{name}", source) for name, source in sorted(sources.items())]
+        sizes = {name: source.stat().st_size for name, source in sorted(sources.items())}
+        started = time.perf_counter()
         write_files = getattr(objects, "write_files", None)
         if callable(write_files) and items:
             _written, failed = write_files(items)
@@ -309,17 +397,20 @@ def upload_node_share(staged: str | os.PathLike[str], files: Mapping[str, int], 
                     upload_file(objects, key, source)
                 except Exception as exc:  # noqa: BLE001 - reported per file
                     errors[key.rsplit("/", 1)[-1]] = f"{type(exc).__name__}: {exc}"
+        report["upload_s"] = round(time.perf_counter() - started, 3)
     finally:
         if running is not None:
-            status, report, error = running.collect()  # never waits for it
-            flips = {"status": status, "report": report, **({"error": error} if error else {})}
-        if remove:
-            shutil.rmtree(staged, ignore_errors=True)
-        else:
+            status, measured, error = running.collect()  # never waits for it
+            flips = {"status": status, "report": measured, **({"error": error} if error else {})}
+        if out is not None:
+            shutil.rmtree(out, ignore_errors=True)
+        if not remove:
             release_baseline.mark_pending(staged, release_baseline.BaselineStamp.from_key(key_prefix))
+        elif files:
+            shutil.rmtree(staged, ignore_errors=True)
     for name in errors:
         sizes.pop(name, None)
-    return {"sizes": sizes, "errors": errors, "flips": flips}
+    return {"sizes": sizes, "errors": errors, "flips": flips, **report}
 
 
 def settle_node_shares(shares: Sequence[NodeShare], staged: str | os.PathLike[str],
@@ -342,15 +433,39 @@ def settle_node_shares(shares: Sequence[NodeShare], staged: str | os.PathLike[st
     return out
 
 
+def _share_entries(share: NodeShare, result: Mapping[str, Any],
+                   problems: list[str]) -> dict[str, release_delta.FileEntry]:
+    """The file entries a node reported for its share (an encoded upload); a file of
+    the share without one, or of another size, is a problem."""
+    entries = {}
+    for name, value in (result.get("entries") or {}).items():
+        try:
+            entries[str(name)] = release_delta.FileEntry.from_dict(value)
+        except (KeyError, TypeError, ValueError) as error:
+            problems.append(f"node {share.host}: file {name}: unreadable entry: {error!r}")
+    for name, size in sorted(share.files.items()):
+        entry = entries.get(name)
+        if entry is None:
+            problems.append(f"node {share.host}: file {name}: no entry (delta or whole) reported")
+        elif entry.size != int(size):
+            problems.append(f"node {share.host}: file {name}: the entry is of {entry.size} bytes, "
+                            f"the export wrote {int(size)}")
+    return {name: entry for name, entry in entries.items() if name in share.files}
+
+
 def publish_node_shares(shares: Sequence[NodeShare], key_prefix: str, objects: Any,
                         run_on_node: Callable[[Sequence[NodeShare]], list[Any]],
                         log: Callable[[str], None] | None = None,
-                        on_results: Callable[[list[Any]], None] | None = None) -> dict[str, int]:
+                        on_results: Callable[[list[Any]], None] | None = None, *,
+                        encoded: bool = False) -> NodeUpload:
     """Upload every node's share (``run_on_node(shares)``: each share's
     :func:`upload_node_share` result, or the exception its node raised, in order) and
     check the objects (module doc). ``on_results(results)``: sees those results first
-    (the nodes' flips). Returns ``{name: size}`` of the release's files for its record;
-    raises :class:`NodeUploadError` naming each failed node and file."""
+    (the nodes' flips). ``encoded``: the nodes encoded their files
+    (``upload_node_share(encode=...)``): each file is in the store as its delta or
+    whole, as its entry says. Returns the :class:`~.policy_release.NodeUpload` of the
+    record (``entries`` with ``encoded``); raises :class:`NodeUploadError` naming each
+    failed node and file."""
     say = log or (lambda line: print(line, flush=True))
     results = run_on_node(shares)
     if on_results is not None:
@@ -360,6 +475,8 @@ def publish_node_shares(shares: Sequence[NodeShare], key_prefix: str, objects: A
             say(f"[yeto-release] node upload of {key_prefix}: flips not read: {type(exc).__name__}: {exc}")
     problems: list[str] = []
     files: dict[str, int] = {}
+    entries: dict[str, release_delta.FileEntry] = {}
+    nodes: dict[str, dict[str, Any]] = {}
     for share, result in zip(shares, results, strict=True):
         if isinstance(result, BaseException):
             problems.append(f"node {share.host}: upload failed: {type(result).__name__}: {result}")
@@ -368,19 +485,33 @@ def publish_node_shares(shares: Sequence[NodeShare], key_prefix: str, objects: A
             problems.append(f"node {share.host}: file {name}: {message}")
         for name, size in (result.get("sizes") or {}).items():
             files[name] = int(size)
+        mine = _share_entries(share, result, problems) if encoded else {}
+        entries.update(mine)
+        node = nodes[share.host] = {"files": len(share.files), "upload_s": result.get("upload_s"),
+                                    "bytes": sum(int(v) for v in (result.get("sizes") or {}).values())}
+        if encoded:
+            modes = release_delta.delta_files(mine)
+            node.update(delta=modes[release_delta.DELTA], full=modes[release_delta.FULL_COPY],
+                        reasons=dict(result.get("reasons") or {}), encode_s=result.get("encode_s"))
     if not problems:
         for share in shares:
             for name, size in sorted(share.files.items()):
-                stored = object_size(objects, f"{key_prefix}/{name}")
+                entry = entries.get(name)
+                stored_name = name + release_delta.DELTA_SUFFIX if entry is not None and \
+                    entry.mode == release_delta.DELTA else name
+                # a whole file is the exported one; a delta is what its node encoded
+                want = int(size) if stored_name == name else files.get(stored_name)
+                stored = object_size(objects, f"{key_prefix}/{stored_name}")
                 if stored is None:
-                    problems.append(f"node {share.host}: file {name}: not in the object store after its upload")
-                elif int(stored) != int(size) or files.get(name) != int(size):
-                    problems.append(f"node {share.host}: file {name}: the object store holds {stored} bytes, "
-                                    f"the node uploaded {files.get(name)} of {int(size)}")
+                    problems.append(f"node {share.host}: file {stored_name}: not in the object store after its upload")
+                elif want is None or int(stored) != want or files.get(stored_name) != want:
+                    problems.append(f"node {share.host}: file {stored_name}: the object store holds {stored} bytes, "
+                                    f"the node uploaded {files.get(stored_name)} of {want}")
+    released = set(entries) if encoded else set(files)  # the release's files (a delta stands for its file)
     if not problems and INDEX_FILE in files:
         raw = objects.read(f"{key_prefix}/{INDEX_FILE}")
         named = set(json.loads(raw)["weight_map"].values()) if raw is not None else set()
-        missing = sorted(named - set(files))
+        missing = sorted(named - released)
         if raw is None:
             problems.append(f"{INDEX_FILE}: not readable from the object store")
         elif missing:
@@ -389,6 +520,9 @@ def publish_node_shares(shares: Sequence[NodeShare], key_prefix: str, objects: A
         for line in problems:
             say(f"[yeto-release] node upload of {key_prefix}: {line}")
         raise NodeUploadError(f"release {key_prefix} not published: " + "; ".join(problems))
+    modes = release_delta.delta_files(entries)
     say(f"[yeto-release] {key_prefix}: {len(files)} files from {len(shares)} node(s) checked in the store "
-        f"({', '.join(f'{s.host}: {len(s.files)}' for s in shares)})")
-    return dict(sorted(files.items()))
+        f"({', '.join(f'{s.host}: {len(s.files)}' for s in shares)})"
+        + (f"; {modes[release_delta.DELTA]} deltas, {modes[release_delta.FULL_COPY]} whole" if encoded else ""))
+    return NodeUpload(files=dict(sorted(files.items())), entries=dict(sorted(entries.items())) if encoded else None,
+                      nodes=nodes)

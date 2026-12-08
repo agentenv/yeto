@@ -477,7 +477,7 @@ LEAF_POLICY: dict[str, _Check] = {
        for name in ("role", "store", "max_backlog_groups", "wait_s", "min_round_s",
                     "fused_stage", "release_legacy", "release_inline",
                     "release_delta_full_every", "release_every", "release_skip_busy",
-                    "release_flip_baseline", "release_keep",
+                    "release_flip_baseline", "release_node_delta", "release_keep",
                     "until_trainers_end", "feeds_learner")},
 }
 

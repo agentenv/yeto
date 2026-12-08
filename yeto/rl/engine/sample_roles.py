@@ -166,6 +166,9 @@ class SampleBufferConfig:
     release's flips against each writing node's files of the last published release,
     kept for that (``release_baseline``; off with ``--rl-release-no-flip-baseline``; a
     delta chain keeps the files as its base all the same);
+    ``release_node_delta``: trainer on several nodes with a delta chain, each node
+    encodes and uploads its own files (``release_nodes``; off with
+    ``--rl-release-no-node-delta``: rank 0 writes, node 0 encodes and uploads);
     ``release_keep``: trainer or convertible node, the releases its store keeps
     (``policy_release.release_keep`` of ``--rl-max-policy-age`` and
     ``--rl-release-every``);
@@ -188,6 +191,7 @@ class SampleBufferConfig:
     release_every: int = 1
     release_skip_busy: bool = False
     release_flip_baseline: bool = True
+    release_node_delta: bool = True
     release_keep: int = 2
     until_trainers_end: int = 0
     feeds_learner: int | None = None
@@ -1062,6 +1066,7 @@ def island_args(args: Any, island: int, num_islands: int) -> Any:
         out.rl_release_every = 1
         out.rl_release_skip_busy = False
         out.rl_release_no_flip_baseline = False
+        out.rl_release_no_node_delta = False
     return out
 
 
@@ -1107,6 +1112,7 @@ def _synced_group_island_args(args: Any, island: int, num_islands: int, roles: d
     out.rl_release_every = 1
     out.rl_release_skip_busy = False
     out.rl_release_no_flip_baseline = False
+    out.rl_release_no_node_delta = False
     out.rl_sampler_until_trainers_end = sampler_stop_trainers(args, num_islands).get(island, 0)
     if out.rl_sample_substore is not None:
         out.rl_checkpoint_store = substore_uri(args.rl_checkpoint_store, out.rl_sample_substore)
@@ -1427,6 +1433,8 @@ def check_launch(args: Any) -> None:
             raise ValueError("--rl-release-every / --rl-release-skip-busy need --rl-sample-role trainer")
         if getattr(args, "rl_release_no_flip_baseline", False):
             raise ValueError("--rl-release-no-flip-baseline needs --rl-sample-role trainer")
+        if getattr(args, "rl_release_no_node_delta", False):
+            raise ValueError("--rl-release-no-node-delta needs --rl-sample-role trainer")
         return
     if not getattr(args, "rl_single_island_no_sync", False) and role != TRAINER:
         raise ValueError(f"--rl-sample-role {role} needs --rl-single-island-no-sync: a sampler "
@@ -1525,6 +1533,8 @@ def _check_release_cadence(args: Any, role: str) -> None:
 
 
 # ---------------------------------------------------------------- release lag (Kimi-K3.1)
+# why a delta chain stays with one writer (the lag estimate, sampler_island.release_by_node_blocker)
+NO_NODE_DELTA_REASON = "--rl-release-no-node-delta: delta releases are written, encoded and uploaded by node 0"
 # Defaults of the estimate (each one a launch flag): per uploading node, the
 # 128-expert K3.1 release (207 GB) node 0 pushed at about 270 MB/s with 4 upload
 # processes (ssh_node_storage.UPLOAD_PROCESSES); a MI355X sampler downloaded it at
@@ -1540,6 +1550,11 @@ RELEASE_LAG_SOURCES = {
     "download_mbps": "a MI355X sampler's download of the 128-expert release",
     "step_s": "a 262k Kimi-K3.1 step on 6 x 8 B300",
 }
+# A delta release's bytes over the full release's (--rl-release-delta-full-every), per delta
+# format (YETO_RL_DELTA_FORMAT): K3.1 releases 1-2 steps apart measured 0.10-0.18 (v1) and
+# 0.023-0.08 (v2) over lr 1e-6 to 3e-4; the defaults sit at the top of those ranges.
+RELEASE_DELTA_RATIO = {1: 0.15, 2: 0.05}
+RELEASE_DELTA_RATIO_SOURCE = "delta format v{fmt}: measured 2026-12 on K3.1 releases, 1-2 steps apart"
 
 
 def release_bytes(num_trainable: int, moe_layers: int, expert_params: int) -> float:
@@ -1552,15 +1567,18 @@ def release_bytes(num_trainable: int, moe_layers: int, expert_params: int) -> fl
 
 
 def release_lag(*, num_trainable: int, moe_layers: int, expert_params: int, upload_nodes: int,
-                upload_mbps: float, download_mbps: float, step_s: float, release_every: int) -> dict[str, Any]:
+                upload_mbps: float, download_mbps: float, step_s: float, release_every: int,
+                ratio: float = 1.0) -> dict[str, Any]:
     """A sample's policy-age lag behind a full-parameter trainer whose releases hold
     the trained experts only (``_check_release_cadence`` docstring): the release
     (:func:`release_bytes`) takes ``ceil(upload_s / step_s)`` versions to reach the store,
     the samplers ``ceil(download_s / step_s)`` more to load it, and a release every N
-    versions adds N - 1. ``upload_nodes`` push their shares at once (release_nodes)."""
+    versions adds N - 1. ``upload_nodes`` push their shares at once (release_nodes).
+    ``ratio``: the bytes of the release over the full release's (a delta release; its
+    rebuild on the sampler is not counted)."""
     import math
 
-    size = release_bytes(num_trainable, moe_layers, expert_params)
+    size = release_bytes(num_trainable, moe_layers, expert_params) * float(ratio)
     upload_s = size / (float(upload_mbps) * 1e6 * max(1, int(upload_nodes)))
     download_s = size / (float(download_mbps) * 1e6)
     lag = math.ceil(upload_s / float(step_s)) + math.ceil(download_s / float(step_s)) + (int(release_every) - 1)
@@ -1580,7 +1598,8 @@ def _launch_env(args: Any) -> dict[str, str]:
 def release_writer_reason(args: Any, nodes: int) -> str | None:
     """Why a trainer of ``nodes`` nodes writes and uploads its staged releases from node 0
     alone; None when every node writes and uploads its share (release_nodes: several
-    nodes, an object store, no delta chain, ``YETO_RL_RELEASE_EXPORT`` not ``miles``)."""
+    nodes, an object store, ``YETO_RL_RELEASE_EXPORT`` not ``miles``, and with a delta
+    chain no ``--rl-release-no-node-delta``)."""
     from yeto.launch.storage import is_object_store_uri
 
     store = str(getattr(args, "rl_checkpoint_store", None) or "")
@@ -1588,8 +1607,9 @@ def release_writer_reason(args: Any, nodes: int) -> str | None:
         return "one trainer node"
     if _launch_env(args).get("YETO_RL_RELEASE_EXPORT", "") == "miles":
         return "YETO_RL_RELEASE_EXPORT=miles"
-    if int(getattr(args, "rl_release_delta_full_every", 0) or 0) > 0:
-        return "delta releases (--rl-release-delta-full-every) are written and uploaded by node 0"
+    delta = int(getattr(args, "rl_release_delta_full_every", 0) or 0) > 0
+    if delta and getattr(args, "rl_release_no_node_delta", False):
+        return NO_NODE_DELTA_REASON
     if not (is_object_store_uri(store) or store.startswith("oss://")):
         return "the store has no object API: node 0 uploads"
     return None
@@ -1602,8 +1622,13 @@ def k31_release_lag(args: Any, k31_full: Mapping[str, Any] | None, specs: Any) -
     releases merged versions and counts a sample's age in them). A lag above ``--rl-max-policy-age`` or the buffer trainer's age limit is
     refused (``--preflight-memory error``), warned about (``warn``) or only recorded
     (``off``). Uploading nodes: every trainer node when its releases go out by node
-    (release_nodes: several nodes, an object store, no delta chain,
-    ``YETO_RL_RELEASE_EXPORT`` not ``miles``), else one."""
+    (release_nodes: several nodes, an object store, ``YETO_RL_RELEASE_EXPORT`` not
+    ``miles``, and with a delta chain no ``--rl-release-no-node-delta``), else one.
+    With a delta chain (``--rl-release-delta-full-every``) the plan also carries
+    ``delta_release``: the same estimate for a delta release, ``--rl-release-delta-ratio``
+    (default :data:`RELEASE_DELTA_RATIO` of the delta format) of the full release's bytes.
+    The top-level numbers stay the full release's (every N-th release is one, and it
+    decides ``over``)."""
     import sys
 
     if (getattr(args, "rl_model_recipe", None) != "kimi_k31" or getattr(args, "tuning", None) != "full"
@@ -1620,7 +1645,9 @@ def k31_release_lag(args: Any, k31_full: Mapping[str, Any] | None, specs: Any) -
     SUPPORT = backends.module("policy_age", "miles").SUPPORT  # noqa: N806 - the backend's constant
     specs = list(specs or ())
     nodes = int(rl_trainer_shape(args, specs[0])[0]) if specs else 1
-    delta = int(getattr(args, "rl_release_delta_full_every", 0) or 0) > 0
+    full_every = int(getattr(args, "rl_release_delta_full_every", 0) or 0)
+    delta = full_every > 0
+    env = _launch_env(args)
     reason = release_writer_reason(args, nodes)
     upload_nodes = nodes if reason is None else 1
     given = {"upload_mbps": getattr(args, "rl_release_upload_mbps", None),
@@ -1632,10 +1659,24 @@ def k31_release_lag(args: Any, k31_full: Mapping[str, Any] | None, specs: Any) -
     if min(used.values()) <= 0:
         raise ValueError("--rl-release-upload-mbps, --rl-release-download-mbps and --rl-expected-step-s "
                          "must be > 0")
+    sources = {name: "launch flag" if given[name] else RELEASE_LAG_SOURCES[name] for name in used}
     every = _release_every(args)
-    estimate = release_lag(num_trainable=int(selection["num_trainable"]),
-                           moe_layers=int(selection["moe_layers"]), expert_params=int(k31.EXPERT_PARAMETERS),
-                           upload_nodes=upload_nodes, release_every=every, **used)
+    shape = {"num_trainable": int(selection["num_trainable"]), "moe_layers": int(selection["moe_layers"]),
+             "expert_params": int(k31.EXPERT_PARAMETERS), "upload_nodes": upload_nodes, "release_every": every}
+    estimate = release_lag(**shape, **used)
+    delta_release = None
+    if delta:
+        from .release_delta import FORMAT_ENV, delta_format
+
+        fmt = delta_format({FORMAT_ENV: env.get(FORMAT_ENV) or "v1"})
+        flag = getattr(args, "rl_release_delta_ratio", None)
+        ratio = float(flag) if flag is not None else RELEASE_DELTA_RATIO[fmt]
+        if not 0 < ratio <= 1:
+            raise ValueError(f"--rl-release-delta-ratio {ratio:g}: must be > 0 and <= 1")
+        delta_release = {**release_lag(**shape, **used, ratio=ratio), "ratio": ratio, "format": f"v{fmt}",
+                         "full_every": full_every}
+        sources["delta_ratio"] = "launch flag" if flag is not None else RELEASE_DELTA_RATIO_SOURCE.format(fmt=fmt)
+        used["delta_ratio"] = ratio
     age = int(getattr(args, "rl_max_policy_age", 0) or 0)
     cap = int(SUPPORT.buffer_trainer_max_policy_age)
     limit = min(age, cap) if age else cap
@@ -1645,18 +1686,22 @@ def k31_release_lag(args: Any, k31_full: Mapping[str, Any] | None, specs: Any) -
               "delta": delta, "by_node": reason is None, "by_node_reason": reason, "release_every": every,
               "max_policy_age": age, "age_limit": limit, "over": estimate["lag_versions"] > limit,
               "mode": mode,
-              "assumptions": {name: {"value": used[name],
-                                     "source": "launch flag" if given[name] else RELEASE_LAG_SOURCES[name]}
-                              for name in used}}
+              "assumptions": {name: {"value": used[name], "source": sources[name]} for name in used}}
+    if delta_release is not None:
+        record["delta_release"] = delta_release
     if record["over"] and mode != "off":
-        message = (f"Kimi-K3.1 release lag: {estimate['release_gb']} GB per release "
+        delta_note = "" if delta_release is None else (
+            f" after a full release (one in {full_every}); a delta release ({delta_release['ratio']:g} of it) is "
+            f"{delta_release['release_gb']} GB, {delta_release['upload_s']:.0f} s up and "
+            f"{delta_release['download_s']:.0f} s down, about {delta_release['lag_versions']} versions")
+        message = (f"Kimi-K3.1 release lag: {estimate['release_gb']} GB per {'full ' if delta else ''}release "
                    f"({selection['num_trainable']} trainable experts x {selection['moe_layers']} MoE layers, MXFP4) "
                    f"uploads in {estimate['upload_s']:.0f} s from {upload_nodes} node(s) at "
                    f"{used['upload_mbps']:g} MB/s each"
                    + ("" if reason is None else f" ({reason})")
                    + f" and downloads in {estimate['download_s']:.0f} s at {used['download_mbps']:g} MB/s; with "
                    f"{used['step_s']:g} s steps and --rl-release-every {every} a sample trails the trainer by "
-                   f"about {estimate['lag_versions']} versions, above the limit {limit} "
+                   f"about {estimate['lag_versions']} versions{delta_note}, above the limit {limit} "
                    f"(--rl-max-policy-age {age}, buffer trainer limit {cap}): most samples would be dropped as "
                    "stale. Lower the trainable experts, raise --rl-max-policy-age (<= "
                    f"{cap}), lower --rl-release-every, or set the measured --rl-release-upload-mbps / "
@@ -1843,6 +1888,7 @@ def resolve(args: Any, *, groups_per_round: int) -> SampleBufferConfig | None:
         release_skip_busy=role == TRAINER and bool(getattr(args, "rl_release_skip_busy", False)),
         release_flip_baseline=not (role == TRAINER
                                    and bool(getattr(args, "rl_release_no_flip_baseline", False))),
+        release_node_delta=not (role == TRAINER and bool(getattr(args, "rl_release_no_node_delta", False))),
         release_keep=(release_keep(getattr(args, "rl_max_policy_age", 0), _release_every(args))
                       if role in (TRAINER, CONVERTIBLE) else DEFAULT_KEEP),
         until_trainers_end=(int(getattr(args, "rl_sampler_until_trainers_end", 0) or 0)
@@ -1893,6 +1939,8 @@ def island_flags(args: Any) -> str:
         flags += " --rl-release-skip-busy"
     if role == TRAINER and getattr(args, "rl_release_no_flip_baseline", False):
         flags += " --rl-release-no-flip-baseline"
+    if role == TRAINER and getattr(args, "rl_release_no_node_delta", False):
+        flags += " --rl-release-no-node-delta"
     if getattr(args, "rl_sampler_node", None):
         flags += f" --rl-sampler-node {args.rl_sampler_node}"
     if getattr(args, "rl_buffer_shards", None):

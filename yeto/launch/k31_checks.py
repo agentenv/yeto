@@ -645,7 +645,8 @@ BASELINE_SHARE, BASELINE_WHOLE, BASELINE_DELTA_BASE, BASELINE_NONE = "share", "w
 def node_baseline(args, nodes: int) -> str:
     """Where the trainer keeps its baseline copy of the last published release
     (``yeto.rl.engine.release_baseline``) and so what it adds to a node's scratch: every
-    node writes its share (:data:`BASELINE_SHARE`: the release over the nodes); one node
+    node writes its share (:data:`BASELINE_SHARE`: the release over the nodes; with a
+    delta chain it is also the node's delta base, ``release_nodes``); one node
     writes the whole release (``sample_roles.release_writer_reason``) without a delta chain
     (:data:`BASELINE_WHOLE`) or with one (:data:`BASELINE_DELTA_BASE`: nothing more, node
     0's baseline is its delta base, one of the two staged releases);

@@ -880,9 +880,18 @@ _RESUME = (
     shared_flag("--rl-release-delta-full-every", type=int, default=0, metavar="N",
                 help="--rl-sample-role trainer with staged full-weight releases: upload "
                 "each release as the bf16 words that changed since the previous release; every "
-                "N-th release (and a delta above half the full size) goes in full. The samplers "
-                "rebuild the weights on local disk and check every file's sha256. 0 (default): "
-                "every release in full"),
+                "N-th release goes in full, and so does each file whose delta is above half its "
+                "size. On several nodes each node encodes and uploads its own files against its "
+                "copy of the previous release (a file the node holds no good copy of goes in "
+                "full; see --rl-release-no-node-delta). The samplers rebuild the weights on "
+                "local disk and check every file's sha256. 0 (default): every release in full"),
+    shared_flag("--rl-release-no-node-delta", action="store_true", default=False,
+                help="--rl-sample-role trainer with --rl-release-delta-full-every on several "
+                "nodes: write each release from rank 0 and encode and upload it from node 0 "
+                "alone, instead of each node encoding and uploading the delta of its own files "
+                "(the default). Ignored without --rl-release-delta-full-every. "
+                "The framework's own release export (YETO_RL_RELEASE_EXPORT) also goes back to "
+                "one writer, for every release"),
     shared_flag("--rl-release-every", type=int, default=1, metavar="N",
                 help="--rl-sample-role trainer: release every N-th policy version only (the "
                 "trainer's own engines still take every one; the last version of the run is "
@@ -909,6 +918,11 @@ _RESUME = (
     cli_flag("--rl-release-download-mbps", type=float, default=None, metavar="MB/S",
              help="Kimi-K3.1 full-parameter trainer: a sampler's release download rate in MB/s for the "
              "release lag estimate (default 1430, measured on MI355X)"),
+    cli_flag("--rl-release-delta-ratio", type=float, default=None, metavar="R",
+             help="Kimi-K3.1 full-parameter trainer with --rl-release-delta-full-every: a delta "
+             "release's bytes over the full release's, for the release lag estimate of a delta "
+             "release (default 0.15 with delta format v1, 0.05 with YETO_RL_DELTA_FORMAT=v2; measured "
+             "2026-12 on K3.1 releases, 1-2 steps apart)"),
     cli_flag("--rl-expected-step-s", type=float, default=None, metavar="S",
              help="Kimi-K3.1 full-parameter trainer: the expected seconds per training step for the "
              "release lag estimate (default 200); a lag above --rl-max-policy-age (or 16) is refused "

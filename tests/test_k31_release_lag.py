@@ -3,8 +3,11 @@
 
 Release size = trained experts x MoE layers x expert parameters x 4.25 bits (MXFP4);
 lag = ceil(upload / step) + ceil(download / step) + (release_every - 1), the upload
-spread over every trainer node when releases go out by node, else node 0 alone. A lag
-above --rl-max-policy-age (or the buffer trainer's 16) follows --preflight-memory."""
+spread over every trainer node when releases go out by node (with a delta chain too:
+each node encodes its own files), else node 0 alone. With a delta chain the plan also
+estimates a delta release at --rl-release-delta-ratio of the full size (default 0.15
+for delta format v1, 0.05 for v2, measured). A lag above --rl-max-policy-age (or the
+buffer trainer's 16) follows --preflight-memory."""
 
 from __future__ import annotations
 
@@ -22,7 +25,7 @@ def _args(**fields):
                 rl_release_every=6, rl_release_delta_full_every=0, rl_checkpoint_store="s3://bucket/runs/r",
                 rl_placement="colocated", preflight_memory=None, preflight_memory_margin=None,
                 island_env=[], modal_env=[], rl_release_upload_mbps=None, rl_release_download_mbps=None,
-                rl_expected_step_s=None)
+                rl_expected_step_s=None, rl_release_no_node_delta=False, rl_release_delta_ratio=None)
     return SimpleNamespace(**{**base, **fields})
 
 
@@ -43,20 +46,55 @@ def test_the_estimated_size_matches_the_measured_128_expert_release():
 
 
 def test_512_experts_from_one_uploader_over_age_12_is_refused_with_the_assumptions(capsys):
-    args = _args(rl_release_delta_full_every=2)  # delta releases: node 0 writes and uploads
+    one = {"rl_release_delta_full_every": 2, "rl_release_no_node_delta": True}  # node 0 writes and uploads
     with pytest.raises(PreflightError) as refused:
-        sr.k31_release_lag(args, _full(512), _spec(6))
+        sr.k31_release_lag(_args(**one), _full(512), _spec(6))
     message = str(refused.value)
-    for part in ("826.5 GB", "from 1 node(s) at 270 MB/s", "1430 MB/s", "200 s steps", "--rl-max-policy-age 12",
-                 "--rl-release-every", "--rl-release-upload-mbps", "--preflight-memory warn", "delta releases"):
+    for part in ("826.5 GB per full release", "from 1 node(s) at 270 MB/s", "1430 MB/s", "200 s steps",
+                 "--rl-max-policy-age 12", "--rl-release-every", "--rl-release-upload-mbps",
+                 "--preflight-memory warn", "--rl-release-no-node-delta", "a delta release (0.15 of it)"):
         assert part in message, part
-    warned = sr.k31_release_lag(_args(rl_release_delta_full_every=2, preflight_memory="warn"), _full(512), _spec(6))
+    warned = sr.k31_release_lag(_args(**one, preflight_memory="warn"), _full(512), _spec(6))
     assert warned["over"] and warned["lag_versions"] == 16 + 3 + 5 and warned["upload_nodes"] == 1
+    assert warned["by_node_reason"] == sr.NO_NODE_DELTA_REASON
     assert "[launcher] warning: Kimi-K3.1 release lag" in capsys.readouterr().err
-    off = sr.k31_release_lag(_args(rl_release_delta_full_every=2, preflight_memory="off"), _full(512), _spec(6))
+    off = sr.k31_release_lag(_args(**one, preflight_memory="off"), _full(512), _spec(6))
     assert off["over"] and capsys.readouterr().err == ""
-    with pytest.raises(PreflightError):  # one node is one uploader too
+    with pytest.raises(PreflightError) as plain:  # one node is one uploader too
         sr.k31_release_lag(_args(), _full(512), _spec(1))
+    assert "826.5 GB per release" in str(plain.value) and "delta" not in str(plain.value)
+
+
+def test_a_6_node_128_expert_delta_trainer_lists_full_and_delta_releases_from_6_uploaders():
+    record = sr.k31_release_lag(_args(rl_release_delta_full_every=2), _full(128), _spec(6))
+    assert record["delta"] and record["by_node"] and record["by_node_reason"] is None
+    assert record["upload_nodes"] == 6 and record["trainer_nodes"] == 6
+    # the full release (every 2nd): 206.6 GB from 6 nodes at 270 MB/s each
+    assert record["release_gb"] == 206.6 and record["upload_s"] == pytest.approx(206.6e9 / (6 * 270e6), abs=0.1)
+    assert record["lag_versions"] == 1 + 1 + 5 and not record["over"]
+    delta = record["delta_release"]
+    assert delta["ratio"] == 0.15 and delta["format"] == "v1" and delta["full_every"] == 2
+    assert delta["release_gb"] == pytest.approx(206.6 * 0.15, abs=0.1)
+    assert delta["upload_s"] == pytest.approx(record["upload_s"] * 0.15, abs=0.2)
+    assert delta["download_s"] == pytest.approx(record["download_s"] * 0.15, abs=0.2)
+    assert delta["lag_versions"] == 1 + 1 + 5
+    assert record["assumptions"]["delta_ratio"] == {
+        "value": 0.15, "source": "delta format v1: measured 2026-12 on K3.1 releases, 1-2 steps apart"}
+
+
+def test_the_delta_ratio_follows_the_format_and_the_flag():
+    v2 = sr.k31_release_lag(_args(rl_release_delta_full_every=2, island_env=["YETO_RL_DELTA_FORMAT=v2"]),
+                            _full(128), _spec(6))
+    assert v2["delta_release"]["ratio"] == 0.05 and v2["delta_release"]["format"] == "v2"
+    assert v2["assumptions"]["delta_ratio"]["source"].startswith("delta format v2: measured 2026-12")
+    flag = sr.k31_release_lag(_args(rl_release_delta_full_every=2, rl_release_delta_ratio=0.3), _full(128), _spec(6))
+    assert flag["delta_release"]["ratio"] == 0.3
+    assert flag["assumptions"]["delta_ratio"] == {"value": 0.3, "source": "launch flag"}
+    for bad in (0.0, 1.5):
+        with pytest.raises(ValueError, match="--rl-release-delta-ratio"):
+            sr.k31_release_lag(_args(rl_release_delta_full_every=2, rl_release_delta_ratio=bad), _full(128), _spec(6))
+    plain = sr.k31_release_lag(_args(), _full(128), _spec(6))  # no delta chain: no delta estimate
+    assert "delta_release" not in plain and "delta_ratio" not in plain["assumptions"]
 
 
 def test_512_experts_uploaded_by_16_nodes_pass_and_name_the_uploaders():
@@ -97,7 +135,8 @@ def test_the_flags_are_launch_flags_with_help():
     from yeto.rl.engine.run_flags import CLI, flags_for
 
     flags = {flag.option: flag for flag in flags_for(CLI)}
-    for option in ("--rl-release-upload-mbps", "--rl-release-download-mbps", "--rl-expected-step-s"):
+    for option in ("--rl-release-upload-mbps", "--rl-release-download-mbps", "--rl-expected-step-s",
+                   "--rl-release-delta-ratio"):
         assert option in flags and "release lag" in flags[option].kwargs["help"]
 
 
