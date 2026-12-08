@@ -10,7 +10,8 @@
                                          # prefer: own host first, then sidecar-free tasks ready elsewhere
       "pull_parallel": 4, "build_parallel": 2, "validate_parallel": 4,
       "hosts": [{"name": "h1", "docker_host": "ssh://user@h1", "ssh": "user@h1",
-                 "max_sandboxes": 96, "port_range": [19100, 19999], "sync_to": "/data/tasks"}],
+                 "max_sandboxes": 96, "port_range": [19100, 19999], "sync_to": "/data/tasks",
+                 "preemptible": false}],     # true: a spot machine (no session host on it)
       "tasksets": [{"name": "set", "tasks_dir": "./tasks", "ids": ["..."],
                     "image_source": "auto",          # auto (pull, else build) | pull | build
                     "image_repo": "yeto-sbx-set",    # tag of images built from environment/
@@ -116,6 +117,7 @@ class HostConfig:
     sync_to: str | None = None
     tunnel_listen_host: str | None = None  # the sampler's reverse-tunnel address on this host
     trial_memory_gib: float | None = None  # --memory of one trial container (the task p95), for the room check
+    preemptible: bool = False  # the cloud may reclaim it (spot): no session host on it (yeto.rl.engine.session_host)
 
 
 @dataclass(frozen=True)
@@ -232,6 +234,14 @@ class EnvsConfig:
         return None
 
 
+def _flag(doc: Mapping[str, Any], key: str) -> bool:
+    """A true/false key of a host entry (absent: false)."""
+    value = doc.get(key, False)
+    if not isinstance(value, bool):
+        raise ValueError(f"{key} must be true or false, got {value!r}")
+    return value
+
+
 def _norm_docker(value: str | None) -> str:
     return str(value or "").strip().rstrip("/")
 
@@ -262,7 +272,7 @@ def parse_envs(section: Mapping[str, Any], *, base_dir: str | os.PathLike[str] |
                                     port_range=(int(pr[0]), int(pr[1])), sync_to=h.get("sync_to"),
                                     tunnel_listen_host=h.get("tunnel_listen_host"),
                                     trial_memory_gib=None if h.get("trial_memory_gib") is None
-                                    else float(h["trial_memory_gib"])))
+                                    else float(h["trial_memory_gib"]), preemptible=_flag(h, "preemptible")))
         except (KeyError, TypeError, ValueError, IndexError) as exc:
             raise EnvsError(f"agentic.envs.hosts: bad entry {h!r}: {exc}") from exc
     if len({h.name for h in hosts}) != len(hosts):

@@ -1,0 +1,501 @@
+"""The session host of an agentic engine sampler: the ``session_host`` spec section.
+
+A session host is the long-lived process that owns the agentic sessions (the
+records gateway, the Harbor trials, the sandbox labels, leases and buffer writes)
+while the engines it generates on (vLLM, each behind an engine agent) may be
+replaced underneath it. It runs on a ``remote-docker`` sandbox host: that machine
+is long-lived and not preemptible, the trial containers are local to it, and the
+sandboxes reach the records proxy on its docker bridge address instead of through
+a reverse tunnel to a sampler node.
+
+This module holds the section's shape and every refusal that can be decided
+before the host runs. The host runtime itself is not part of this module: a
+spec that declares ``session_host`` passes these checks and is then refused at
+start (:func:`refuse_session_host_start`) until the runtime lands. A spec without
+``session_host`` is untouched by every function here.
+
+Spec section (top level of the sampler spec)::
+
+    "session_host": {
+      "host": "<agentic.envs.hosts[].name>" | "setup",   # required
+      "docker_host": "unix:///var/run/docker.sock",       # the host's own docker daemon
+      "proxy_listen": "<docker bridge address>:18080",    # required: the records proxy
+      "tokenizer": "<tokenizer directory on the host>",   # required
+      "engines": {                                         # required
+        "static": [{"id": "e0", "vllm": "http://127.0.0.1:31000",
+                    "agent": "http://127.0.0.1:32000"}],
+        # or, engines registered by an engine pool, one port pair per engine shard:
+        # "pool": {"vllm_ports": "31000-31015", "agent_ports": "32000-32015"},
+        "agent_secret": {"path": "<file>"} | {"env": "<VAR>"},  # required
+        "wait_limit_s": 900, "health_failures": 3, "prefetch_quorum_s": 600
+      }
+    }
+
+``host`` names the sandbox host entry the session host runs on: an entry of
+``agentic.envs.hosts`` by name, or ``"setup"`` for the host of
+``agentic.setup.sandbox.docker_host`` (its ``agentic.envs.hosts`` entry when the
+spec has that section; ``docker_host: "envs"`` takes the sampler's assigned
+entry). ``engines.static`` and ``engines.pool`` exclude each other. The ``engine``
+section keeps its meaning of how vLLM runs, now on the engine nodes.
+
+Refused (:func:`check_session_host_static`, run by the sampler's start check and
+by ``pool --dry-run``):
+
+* a host entry that does not resolve, or one marked ``preemptible: true``;
+* a pool that would start the host on its own nodes (every pool provider; the
+  message names a spot pool as such);
+* ``agentic.setup.tunnel`` (the sandboxes reach the proxy on the host itself);
+* an engine adapter other than ``vllm-server``, or ``engine.server.in_place_reload``
+  not true;
+* a sandbox provider other than ``remote-docker``.
+
+``agentic.setup`` stays on the launcher (:func:`yeto.launch.agentic_setup.strip`):
+on a spec without it, the checks that read it (the tunnel, ``host: "setup"``) are
+the launcher's. A spot reclaim marker in the host's environment, and the host-local
+paths (docker socket, tokenizer, agent secret), are checked at start
+(:func:`check_session_host_runtime`).
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import urlsplit
+
+SESSION_HOST_KEY = "session_host"
+SETUP_HOST = "setup"  # host: the host of agentic.setup.sandbox.docker_host
+ENVS_DOCKER_HOST = "envs"  # yeto.launch.agentic_setup.ENVS_DOCKER_HOST
+REMOTE_DOCKER = "remote-docker"  # yeto.launch.agentic_setup.REMOTE_DOCKER
+ENGINE_ADAPTER = "vllm-server"
+DEFAULT_DOCKER_HOST = "unix:///var/run/docker.sock"
+DEFAULT_WAIT_LIMIT_S = 900.0  # one engine node replacement (9-12 min measured) and margin
+DEFAULT_HEALTH_FAILURES = 3
+DEFAULT_PREFETCH_QUORUM_S = 600.0
+RECLAIM_MARKER_ENV = "YETO_SPOT_RECLAIM_MARKER"  # yeto.rl.engine.sampler_resume.RECLAIM_MARKER_ENV
+RUNTIME_PENDING = ("session_host is validated but the host runtime lands in a later change: this yeto "
+                   "cannot run a session host yet. Drop session_host to run the sampler with its engine "
+                   "in-process (the current topology)")
+
+SECTION_KEYS = frozenset({"host", "docker_host", "proxy_listen", "tokenizer", "engines"})
+ENGINES_KEYS = frozenset({"static", "pool", "agent_secret", "wait_limit_s", "health_failures",
+                          "prefetch_quorum_s"})
+STATIC_KEYS = frozenset({"id", "vllm", "agent"})
+POOL_KEYS = frozenset({"vllm_ports", "agent_ports"})
+_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}")
+_RANGE = re.compile(r"(\d+)-(\d+)")
+
+
+class SessionHostError(ValueError):
+    """The ``session_host`` section is malformed, or the host it names may not run sessions."""
+
+
+@dataclass(frozen=True)
+class EngineEntry:
+    """One engine of ``engines.static``: its vLLM endpoint (data plane) and its
+    engine agent (control plane), both as the host reaches them."""
+
+    id: str
+    vllm: str
+    agent: str
+
+
+@dataclass(frozen=True)
+class EnginePorts:
+    """``engines.pool``: the host-side port ranges engine shards forward to, one
+    vLLM port and one agent port per shard (the n-th of each range)."""
+
+    vllm_ports: tuple[int, int]
+    agent_ports: tuple[int, int]
+
+    @property
+    def size(self) -> int:
+        return self.vllm_ports[1] - self.vllm_ports[0] + 1
+
+
+@dataclass(frozen=True)
+class SessionHostSpec:
+    host: str
+    docker_host: str
+    proxy_host: str
+    proxy_port: int
+    tokenizer: str
+    static: tuple[EngineEntry, ...]
+    pool: EnginePorts | None
+    agent_secret: tuple[str, str]  # ("path" | "env", value)
+    wait_limit_s: float
+    health_failures: int
+    prefetch_quorum_s: float
+
+    @property
+    def proxy_listen(self) -> str:
+        return f"{self.proxy_host}:{self.proxy_port}"
+
+
+def declared(spec: Mapping[str, Any]) -> bool:
+    """Whether ``spec`` declares a session host (the gate of every other function here)."""
+    return isinstance(spec, Mapping) and spec.get(SESSION_HOST_KEY) is not None
+
+
+def parse_session_host(spec: Mapping[str, Any]) -> SessionHostSpec | None:
+    """The ``session_host`` section of ``spec`` (None without one). Checks the
+    section's own shape only; :func:`check_session_host_static` checks it against
+    the rest of the spec."""
+    if not declared(spec):
+        return None
+    doc = spec[SESSION_HOST_KEY]
+    if not isinstance(doc, Mapping) or not doc:
+        raise SessionHostError("session_host must be an object (host, tokenizer, engines); drop the key to run "
+                               "without a session host")
+    _unknown(doc, SECTION_KEYS, "session_host")
+    host = doc.get("host")
+    if not isinstance(host, str) or not host.strip():
+        raise SessionHostError('session_host.host is required: the name of an agentic.envs.hosts entry, or "setup" '
+                               "for the host of agentic.setup.sandbox.docker_host")
+    docker_host = doc.get("docker_host", DEFAULT_DOCKER_HOST)
+    if not isinstance(docker_host, str) or not docker_host.startswith("unix:///"):
+        raise SessionHostError(f"session_host.docker_host must be the host's own docker socket, unix:///<path> "
+                               f"(default {DEFAULT_DOCKER_HOST}), got {docker_host!r}: the session host runs on the "
+                               "sandbox host and starts the trial containers locally")
+    proxy_host, proxy_port = _listen(doc.get("proxy_listen"))
+    tokenizer = doc.get("tokenizer")
+    if not isinstance(tokenizer, str) or not tokenizer.startswith("/"):
+        raise SessionHostError(f"session_host.tokenizer must be an absolute directory on the host, got {tokenizer!r}: "
+                               "the host renders and counts tokens without the model weights")
+    engines = doc.get("engines")
+    if not isinstance(engines, Mapping):
+        raise SessionHostError('session_host.engines is required: {"static": [...]} or {"pool": {...}}, with '
+                               "agent_secret")
+    _unknown(engines, ENGINES_KEYS, "session_host.engines")
+    has_static, has_pool = engines.get("static") is not None, engines.get("pool") is not None
+    if has_static == has_pool:
+        raise SessionHostError("session_host.engines needs exactly one of static (a fixed engine list) and pool "
+                               "(port ranges the engine pool registers its engines on), got "
+                               + ("both" if has_static else "neither"))
+    static = _static(engines["static"]) if has_static else ()
+    pool = _pool(engines["pool"], proxy_port) if has_pool else None
+    if static and proxy_port in {urlsplit(u).port for e in static for u in (e.vllm, e.agent)
+                                 if _loopback(urlsplit(u).hostname)}:
+        raise SessionHostError(f"session_host.proxy_listen port {proxy_port} is also an engine port of "
+                               "engines.static; give the records proxy its own port")
+    return SessionHostSpec(
+        host=host.strip(), docker_host=docker_host.rstrip("/"), proxy_host=proxy_host, proxy_port=proxy_port,
+        tokenizer=tokenizer.rstrip("/") or "/", static=static, pool=pool,
+        agent_secret=_secret(engines.get("agent_secret")),
+        wait_limit_s=_positive(engines, "wait_limit_s", DEFAULT_WAIT_LIMIT_S),
+        health_failures=int(_positive(engines, "health_failures", DEFAULT_HEALTH_FAILURES, integer=True)),
+        prefetch_quorum_s=_positive(engines, "prefetch_quorum_s", DEFAULT_PREFETCH_QUORUM_S))
+
+
+def check_session_host_static(spec: Mapping[str, Any], *, pool_config: Mapping[str, Any] | None = None,
+                              ) -> SessionHostSpec | None:
+    """Every refusal of a session host that the spec (and, from ``pool --dry-run``,
+    the pool config ``pool_config`` that would start it) decides; None without
+    ``session_host``. Raises :class:`SessionHostError` with the reason and the fix."""
+    parsed = parse_session_host(spec)
+    if parsed is None:
+        return None
+    agentic = spec.get("agentic")
+    if not isinstance(agentic, Mapping) or not agentic:
+        raise SessionHostError("session_host hosts agentic sessions: the spec has no agentic section "
+                               "(drop session_host, or make the spec agentic)")
+    setup = agentic.get("setup") if isinstance(agentic.get("setup"), Mapping) else None
+    provider = _provider(agentic, setup)
+    if provider != REMOTE_DOCKER:
+        raise SessionHostError(f"session_host runs on a remote-docker sandbox host; this spec's sandbox provider is "
+                               f"{provider!r}. Use provider remote-docker (agentic.setup.provider / "
+                               "agentic.task_defaults.provider), or drop session_host")
+    if setup is not None and setup.get("tunnel"):
+        raise SessionHostError("session_host and agentic.setup.tunnel exclude each other: on a session host the "
+                               "sandboxes reach the records proxy on the host itself (session_host.proxy_listen, the "
+                               "docker bridge address); drop agentic.setup.tunnel")
+    engine = spec.get("engine") if isinstance(spec.get("engine"), Mapping) else {}
+    adapter = engine.get("adapter")
+    if adapter != ENGINE_ADAPTER:
+        raise SessionHostError(f"session_host needs engine.adapter {ENGINE_ADAPTER!r} (the host drives the engines "
+                               f"over vLLM's HTTP server and reloads them in place), got {adapter!r}")
+    server = engine.get("server") if isinstance(engine.get("server"), Mapping) else {}
+    if server.get("in_place_reload") is not True:
+        raise SessionHostError("session_host needs engine.server.in_place_reload true: the host switches an engine's "
+                               "weights between turns of live sessions, which a restart of vLLM would end; set it "
+                               f"(got {server.get('in_place_reload')!r})")
+    entry = resolve_host(spec, parsed)
+    if entry is not None and getattr(entry, "preemptible", False):
+        raise SessionHostError(f"session_host.host {parsed.host!r} resolves to sandbox host {entry.name!r}, marked "
+                               "preemptible: true in agentic.envs.hosts. A session host owns every live session and "
+                               "its sandboxes, and a reclaim ends them all; put it on a host that is not preemptible "
+                               "(an on-demand or own machine), or drop session_host")
+    if pool_config is not None:
+        kind, spot = pool_preemption(pool_config)
+        raise SessionHostError(
+            f"session_host: this pool (provider {kind}{', spot' if spot else ''}) would start the sampler spec, and "
+            "with it the session host, on its own nodes, which the pool replaces at lease end"
+            + (" and the cloud reclaims" if spot else "")
+            + ". Run the session host on its sandbox host instead; a pool supplies only the engines (an engine "
+              "pool, a later change), or drop session_host from the pool's spec")
+    return parsed
+
+
+def resolve_host(spec: Mapping[str, Any], parsed: SessionHostSpec) -> Any:
+    """The sandbox host entry (:class:`yeto.sandbox.envs.HostConfig`) of
+    ``session_host.host``. ``"setup"`` on a spec without ``agentic.setup`` (the
+    sampler's own copy, :func:`yeto.launch.agentic_setup.strip`) returns None: the
+    launcher resolved it. Raises :class:`SessionHostError` when the entry does not resolve."""
+    from yeto.sandbox.envs import EnvsError, HostConfig, assign_host, parse_envs  # noqa: PLC0415
+
+    agentic = spec.get("agentic") if isinstance(spec.get("agentic"), Mapping) else {}
+    section = agentic.get("envs")
+    cfg = None
+    if section:
+        try:
+            cfg = parse_envs(section, run=str(section.get("run") or spec.get("run_prefix") or "run"))
+        except EnvsError as error:
+            raise SessionHostError(f"session_host.host: agentic.envs does not parse ({error})") from None
+    setup = agentic.get("setup") if isinstance(agentic.get("setup"), Mapping) else None
+    sandbox = (setup or {}).get("sandbox") if isinstance((setup or {}).get("sandbox"), Mapping) else {}
+    setup_docker = str(sandbox.get("docker_host") or "").strip()
+
+    setup_entry = None  # the entry of agentic.setup.sandbox.docker_host, when it has one
+    if setup_docker == ENVS_DOCKER_HOST:
+        if cfg is None or not cfg.hosts:
+            raise SessionHostError('session_host.host: agentic.setup.sandbox.docker_host "envs" needs '
+                                   "agentic.envs.hosts")
+        try:
+            setup_entry = assign_host(cfg, spec.get("sampler_id"))
+        except EnvsError as error:
+            raise SessionHostError(f'session_host.host: agentic.setup.sandbox.docker_host "envs": {error}') from None
+    elif setup_docker and cfg is not None:
+        setup_entry = _entry_of_docker(cfg, setup_docker)
+
+    if parsed.host == SETUP_HOST:
+        if setup is None:
+            return None
+        if not setup_docker:
+            raise SessionHostError('session_host.host "setup" names the host of agentic.setup.sandbox.docker_host, '
+                                   "which is unset; set it, or name an agentic.envs.hosts entry")
+        if setup_entry is not None:
+            return setup_entry
+        if cfg is not None and cfg.hosts:
+            known = ", ".join(h.name for h in cfg.hosts)
+            raise SessionHostError(f'session_host.host "setup": agentic.setup.sandbox.docker_host {setup_docker!r} '
+                                   f"is no entry of agentic.envs.hosts ({known}); add an entry for it (with its "
+                                   "preemptible flag) or name one")
+        # no agentic.envs: the setup's host is the only one, with the entry defaults (not preemptible)
+        return HostConfig(name=SETUP_HOST, docker_host=setup_docker)
+    if cfg is None or not cfg.hosts:
+        raise SessionHostError(f"session_host.host {parsed.host!r} names an agentic.envs.hosts entry, but the spec "
+                               'has no agentic.envs.hosts; add the host there, or use "setup" for the host of '
+                               "agentic.setup.sandbox.docker_host")
+    try:
+        entry = cfg.host(parsed.host)
+    except EnvsError:
+        known = ", ".join(h.name for h in cfg.hosts)
+        raise SessionHostError(f"session_host.host {parsed.host!r} is no entry of agentic.envs.hosts ({known})"
+                               ) from None
+    if setup_docker and (setup_entry is None or setup_entry.name != entry.name) \
+            and not _same_host(entry.docker_host, setup_entry.docker_host if setup_entry else setup_docker):
+        raise SessionHostError(f"session_host.host {entry.name!r} is not the sandbox host of "
+                               f"agentic.setup.sandbox.docker_host ({setup_docker!r}): the session host starts "
+                               "the trial containers on its own docker daemon; make the two the same host")
+    return entry
+
+
+def pool_preemption(cfg: Mapping[str, Any]) -> tuple[str, bool]:
+    """``(provider kind, spot)`` of a pool config, for the refusal's text: Daytona
+    (``spot``, default true), a sky pool with a ``use_spot`` offer or ``spot_only``
+    candidates, and Modal (GPU calls are preempted) count as spot."""
+    section = cfg.get("provider") if isinstance(cfg.get("provider"), Mapping) else {"kind": "nc"}
+    if section.get("factory"):
+        return str(section["factory"]), False
+    kind = str(section.get("kind") or "nc")
+    if kind == "daytona":
+        return kind, bool(section.get("spot", True))
+    if kind == "modal":
+        return kind, True
+    if kind == "sky":
+        candidates = section.get("candidates")
+        if isinstance(candidates, Mapping) and candidates.get("spot_only"):
+            return kind, True
+        try:
+            from yeto.launch.rollout.offers import offers_from_config  # noqa: PLC0415
+
+            return kind, any(o.resources.get("use_spot") for o in offers_from_config(dict(section)))
+        except Exception:  # noqa: BLE001 - the pool's own checks name a bad offer list
+            return kind, False
+    return kind, False
+
+
+def check_session_host_runtime(spec: Mapping[str, Any], environ: Mapping[str, str], *,
+                               exists: Callable[[str], bool] = os.path.exists) -> SessionHostSpec | None:
+    """The refusals a session host can only decide where it runs: a spot reclaim
+    marker in its environment (a pool or spot route started it: they arm
+    ``YETO_SPOT_RECLAIM_MARKER``; a marker file that exists is a reclaim signal
+    already received), and the host-local paths of the section. None without
+    ``session_host``."""
+    parsed = parse_session_host(spec)
+    if parsed is None:
+        return None
+    from .sampler_resume import reclaim_requested  # noqa: PLC0415
+
+    if environ.get(RECLAIM_MARKER_ENV) or reclaim_requested(environ):
+        raise SessionHostError(
+            f"session_host: this process runs with a spot reclaim marker ({RECLAIM_MARKER_ENV}="
+            f"{environ.get(RECLAIM_MARKER_ENV) or '<default>'}): it was started by a pool or spot route, or its "
+            "machine was told it is reclaimed. A session host must run on a sandbox host that is not preemptible; "
+            "start it there without the marker, or drop session_host")
+    socket = parsed.docker_host[len("unix://"):]
+    if not exists(socket):
+        raise SessionHostError(f"session_host.docker_host {parsed.docker_host}: no socket at {socket} on this "
+                               "machine; run the session host on its sandbox host, or point docker_host at its "
+                               "daemon's socket")
+    if not exists(parsed.tokenizer):
+        raise SessionHostError(f"session_host.tokenizer {parsed.tokenizer} does not exist on this machine; copy the "
+                               "model's tokenizer files there")
+    how, value = parsed.agent_secret
+    if (how == "path" and not exists(os.path.expanduser(value))) or (how == "env" and not environ.get(value)):
+        missing = f"file {value} does not exist" if how == "path" else f"variable {value} is unset"
+        raise SessionHostError(f"session_host.engines.agent_secret: {missing} on this machine; the host signs its "
+                               "engine agent calls with it")
+    return parsed
+
+
+def refuse_session_host_start(spec: Mapping[str, Any], environ: Mapping[str, str], *,
+                              exists: Callable[[str], bool] = os.path.exists) -> None:
+    """The sampler's start with ``session_host``: the runtime refusals first, then
+    :data:`RUNTIME_PENDING` (no host runtime in this yeto). Nothing without ``session_host``."""
+    if check_session_host_runtime(spec, environ, exists=exists) is not None:
+        raise SessionHostError(RUNTIME_PENDING)
+
+
+# -- the section's pieces -----------------------------------------------------------------
+
+def _unknown(doc: Mapping[str, Any], known: frozenset[str], where: str) -> None:
+    extra = sorted(set(doc) - known)
+    if extra:
+        raise SessionHostError(f"{where}: unknown keys {extra} (known: {sorted(known)})")
+
+
+def _listen(value: Any) -> tuple[str, int]:
+    text = str(value or "")
+    host, _, port = text.rpartition(":")
+    if not host or not port.isdigit() or not 0 < int(port) < 65536:
+        raise SessionHostError("session_host.proxy_listen is required as <address>:<port>: where the records proxy "
+                               "listens, the host's docker bridge address (the gateway of the trial containers' "
+                               f"network), got {value!r}")
+    return host.strip("[]"), int(port)
+
+
+def _url(value: Any, where: str) -> str:
+    text = str(value or "").strip().rstrip("/")
+    try:
+        url = urlsplit(text)
+        port = url.port
+    except ValueError:
+        url, port = None, None
+    if url is None or url.scheme not in ("http", "https") or not url.hostname or port is None:
+        raise SessionHostError(f"{where} must be an http(s)://<host>:<port> URL, got {value!r}")
+    return text
+
+
+def _loopback(host: str | None) -> bool:
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _static(rows: Any) -> tuple[EngineEntry, ...]:
+    if not isinstance(rows, list) or not rows:
+        raise SessionHostError("session_host.engines.static must be a non-empty list of "
+                               '{"id", "vllm", "agent"}')
+    out: list[EngineEntry] = []
+    for i, row in enumerate(rows):
+        where = f"session_host.engines.static[{i}]"
+        if not isinstance(row, Mapping):
+            raise SessionHostError(f"{where} must be an object with id, vllm and agent")
+        _unknown(row, STATIC_KEYS, where)
+        eid = row.get("id")
+        if not isinstance(eid, str) or not _ID.fullmatch(eid):
+            raise SessionHostError(f"{where}.id must be a label of [A-Za-z0-9_.-], got {eid!r}")
+        entry = EngineEntry(id=eid, vllm=_url(row.get("vllm"), f"{where}.vllm"),
+                            agent=_url(row.get("agent"), f"{where}.agent"))
+        if entry.vllm == entry.agent:
+            raise SessionHostError(f"{where}: vllm and agent are the same endpoint {entry.vllm}")
+        out.append(entry)
+    ids = [e.id for e in out]
+    if len(set(ids)) != len(ids):
+        twice = sorted({i for i in ids if ids.count(i) > 1})
+        raise SessionHostError(f"session_host.engines.static: duplicate engine ids {twice}")
+    endpoints = [u for e in out for u in (e.vllm, e.agent)]
+    if len(set(endpoints)) != len(endpoints):
+        raise SessionHostError("session_host.engines.static: two engines share an endpoint "
+                               f"{sorted({u for u in endpoints if endpoints.count(u) > 1})}")
+    return tuple(out)
+
+
+def _range(value: Any, where: str) -> tuple[int, int]:
+    match = _RANGE.fullmatch(str(value or "").strip())
+    lo, hi = (int(match.group(1)), int(match.group(2))) if match else (0, -1)
+    if not match or not 1024 <= lo <= hi <= 65535:
+        raise SessionHostError(f"{where} must be a port range <lo>-<hi> within 1024-65535, got {value!r}")
+    return lo, hi
+
+
+def _pool(doc: Any, proxy_port: int) -> EnginePorts:
+    if not isinstance(doc, Mapping):
+        raise SessionHostError('session_host.engines.pool must be {"vllm_ports": "<lo>-<hi>", '
+                               '"agent_ports": "<lo>-<hi>"}')
+    _unknown(doc, POOL_KEYS, "session_host.engines.pool")
+    vllm = _range(doc.get("vllm_ports"), "session_host.engines.pool.vllm_ports")
+    agent = _range(doc.get("agent_ports"), "session_host.engines.pool.agent_ports")
+    if vllm[1] - vllm[0] != agent[1] - agent[0]:
+        raise SessionHostError("session_host.engines.pool: vllm_ports and agent_ports must be ranges of one size "
+                               f"(one pair per engine shard), got {vllm[1] - vllm[0] + 1} and "
+                               f"{agent[1] - agent[0] + 1}")
+    if vllm[0] <= agent[1] and agent[0] <= vllm[1]:
+        raise SessionHostError("session_host.engines.pool: vllm_ports and agent_ports overlap")
+    if any(lo <= proxy_port <= hi for lo, hi in (vllm, agent)):
+        raise SessionHostError(f"session_host.proxy_listen port {proxy_port} lies in an engines.pool port range")
+    return EnginePorts(vllm_ports=vllm, agent_ports=agent)
+
+
+def _secret(value: Any) -> tuple[str, str]:
+    if not isinstance(value, Mapping) or len(value) != 1 or next(iter(value)) not in ("path", "env") \
+            or not isinstance(next(iter(value.values())), str) or not next(iter(value.values())).strip():
+        raise SessionHostError('session_host.engines.agent_secret is required: {"path": "<file>"} or '
+                               '{"env": "<VAR>"} (the shared key of the engine agents)')
+    how, ref = next(iter(value.items()))
+    return str(how), str(ref).strip()
+
+
+def _positive(doc: Mapping[str, Any], key: str, default: float, *, integer: bool = False) -> float:
+    value = doc.get(key, default)
+    ok = isinstance(value, int) if integer else isinstance(value, (int, float))
+    if isinstance(value, bool) or not ok or value <= 0:
+        raise SessionHostError(f"session_host.engines.{key} must be a positive {'integer' if integer else 'number'} "
+                               f"(default {default:g}), got {value!r}")
+    return float(value)
+
+
+def _provider(agentic: Mapping[str, Any], setup: Mapping[str, Any] | None) -> str:
+    """``agentic.setup.provider``, else ``task_defaults.provider``, else remote-docker
+    (:func:`yeto.launch.agentic_setup._provider`, whose disagreement refusal stands)."""
+    defaults = agentic.get("task_defaults") if isinstance(agentic.get("task_defaults"), Mapping) else {}
+    return str((setup or {}).get("provider") or defaults.get("provider") or REMOTE_DOCKER)
+
+
+def _entry_of_docker(cfg: Any, docker_host: str) -> Any:
+    for h in cfg.hosts:
+        if _same_host(h.docker_host, docker_host):
+            return h
+    return None
+
+
+def _same_host(a: str, b: str) -> bool:
+    """Two ``ssh://`` docker endpoints of one machine (host name and port), else the same text."""
+    try:
+        ua, ub = urlsplit(str(a)), urlsplit(str(b))
+        if ua.scheme == ub.scheme == "ssh" and ua.hostname and ub.hostname:
+            return ua.hostname == ub.hostname and (ua.port or 22) == (ub.port or 22)
+    except ValueError:
+        pass
+    return str(a).strip().rstrip("/") == str(b).strip().rstrip("/")
