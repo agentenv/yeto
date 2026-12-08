@@ -1430,6 +1430,8 @@
   "monitor.dashboard.trial_fail_window_rounds": 10,
   "monitor.health.aborted": 0.2,
   "monitor.health.flips": 0.01,
+  "monitor.health.flips_floor_min_ratio": 1e-05,
+  "monitor.health.flips_floor_releases_n": 3,
   "monitor.health.is_clipped": 0.05,
   "monitor.health.is_weight": 0.9,
   "monitor.health.logprob_amd_act": 0.15,

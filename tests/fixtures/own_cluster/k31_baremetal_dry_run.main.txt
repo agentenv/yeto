@@ -499,6 +499,9 @@ preflight: WARNING: one buffer group can reach 41.6 GiB (8 trials x 4 segments x
     "upload_s": 127.6
   },
   "kimi_k31_full": {
+    "advisories": [
+      "--inner-lr 1e-06 with --rl-routed-expert-qat mxfp4: at lr <= 1e-05 the released MXFP4 experts are expected not to change for hundreds of steps: the fp32 master's updates stay below half a quantization step, so the samplers and the QAT forward keep the same values. Measured on stored Kimi-K3.1 releases: 0 of 4.0e9 values changed at lr 1e-6 and 1e-5; one step at lr 2.5e-5 changed 9.4e-4 of them, one at 3e-4 0.5-0.7 %. Watch fp4_value_changed_frac of rl_policy_released (the dashboard's MXFP4 flips chart) and the monitor.health_flips_floor alert (yeto breaker check: flips_floor). The run starts as configured"
+    ],
     "cost_guard": {
       "load_grace_minutes": 90.0,
       "warnings": []
@@ -661,6 +664,7 @@ dry run: preflight ok, nothing ordered
 [launcher] data split (roles): sampler islands read disjoint row slots (sampler k of S: rows i with i % S == k); buffer trainers read buffer lanes, not --data
 [launcher] WARNING: --rl-allow-cross-node-tp: the trainer TP*CP group (16) spans nodes: every TP group (tp=8) stays inside a node; only the CP groups (cp=2) span nodes (Megatron rank order tp-cp-ep-dp-pp); journaled as topology.layout.cross_node_tp=1
 [launcher] warning: Kimi-K3.1 full form (128 trainable experts/layer, 16384 tokens per GPU, TP8 PP3 (31/31/31) EP16 CP2): stage 1 peaks at about 158 GiB allocated per GPU, +8 GiB from the 166 GiB budget (without expandable segments; the model is within about 6 %); watch nvidia-smi on that stage and stop before it runs out
+[launcher] advisory: --inner-lr 1e-06 with --rl-routed-expert-qat mxfp4: at lr <= 1e-05 the released MXFP4 experts are expected not to change for hundreds of steps: the fp32 master's updates stay below half a quantization step, so the samplers and the QAT forward keep the same values. Measured on stored Kimi-K3.1 releases: 0 of 4.0e9 values changed at lr 1e-6 and 1e-5; one step at lr 2.5e-5 changed 9.4e-4 of them, one at 3e-4 0.5-0.7 %. Watch fp4_value_changed_frac of rl_policy_released (the dashboard's MXFP4 flips chart) and the monitor.health_flips_floor alert (yeto breaker check: flips_floor). The run starts as configured
 [yeto] dry run: the launch would first run the cluster preflight: yeto preflight --gpu ssh:6x8xb300 --rl-node-inventory <TMP>/inventory.b300-6x8-baremetal.yaml --image docker:ghcr.io/agentenv/yeto-miles-k31@sha256:<SHA256> --no-bench --cluster-prefix bmkit
 [preflight] island 0 B300: Kimi-K3.1 full form: estimated per pipeline stage by its own model (the plan's kimi_k31_full.memory; the launch refuses an over-budget stage there)
 [launch] --rl-round-cuts off: every trainer node continues from the store's newest policy release when it holds one (--rl-init-from-release latest, added on the node before Ray starts); a first launch starts from the base

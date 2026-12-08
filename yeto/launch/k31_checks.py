@@ -22,6 +22,8 @@ Both run before any cloud resource (``yeto launch`` and ``--dry-run``):
   no ``config.json``; the launch's host-memory preflight
   (``launch_preflight.host_memory_preflight``) and ``yeto preflight --plan``
   read it, and the node scratch floor (:func:`scratch_need`) follows from it.
+* :func:`qat_lr_advisory`: routed-expert MXFP4 QAT at a learning rate whose updates stay
+  inside the MXFP4 grid; an advisory in the plan and on stderr, never a refusal.
 """
 
 from __future__ import annotations
@@ -719,6 +721,28 @@ def scratch_need_for_launch(args, spec) -> dict[str, Any] | None:
                         baseline=node_baseline(args, _trainer_nodes(host)))
 
 
+# --rl-routed-expert-qat mxfp4 with --inner-lr at or below this: stored Kimi-K3.1 releases at
+# lr 1e-6 and 1e-5 changed none of 4.0e9 decoded MXFP4 values (offline, 2026-12-08)
+QAT_FROZEN_LR = 1e-5
+
+
+def qat_lr_advisory(args) -> str | None:
+    """The advisory of a K3.1 run that trains its routed experts with MXFP4 QAT at
+    ``--inner-lr`` <= :data:`QAT_FROZEN_LR`, else None. It never refuses the launch."""
+    if getattr(args, "rl_model_recipe", None) != "kimi_k31" or getattr(args, "rl_routed_expert_qat", None) != "mxfp4":
+        return None
+    lr = getattr(args, "inner_lr", None)
+    if lr is None or float(lr) > QAT_FROZEN_LR:
+        return None
+    return (f"--inner-lr {float(lr):g} with --rl-routed-expert-qat mxfp4: at lr <= {QAT_FROZEN_LR:g} the released "
+            "MXFP4 experts are expected not to change for hundreds of steps: the fp32 master's updates stay below "
+            "half a quantization step, so the samplers and the QAT forward keep the same values. Measured on stored "
+            "Kimi-K3.1 releases: 0 of 4.0e9 values changed at lr 1e-6 and 1e-5; one step at lr 2.5e-5 changed "
+            "9.4e-4 of them, one at 3e-4 0.5-0.7 %. Watch fp4_value_changed_frac of rl_policy_released (the "
+            "dashboard's MXFP4 flips chart) and the monitor.health_flips_floor alert (yeto breaker check: "
+            "flips_floor). The run starts as configured")
+
+
 def _refusal(estimate: dict[str, Any], gpu: str | None) -> str:
     """The text of a refused busiest stage: its estimate, the budget, what to change."""
     budget = estimate["budget_gib"] or {}
@@ -744,7 +768,7 @@ def check_full_form(args, specs) -> dict[str, Any] | None:
     ``--preflight-memory error`` (the default; ``warn``: a warning, ``off``: not checked), prints
     every other warning to stderr and returns the record the dry-run plan carries
     (``kimi_k31_full``; ``memory.host_need_gib_per_node`` is the host floor ``yeto preflight
-    --plan`` reads)."""
+    --plan`` reads; ``advisories``: :func:`qat_lr_advisory`, also on stderr)."""
     import sys
 
     if getattr(args, "rl_model_recipe", None) != "kimi_k31" or getattr(args, "tuning", None) != "full":
@@ -789,12 +813,17 @@ def check_full_form(args, specs) -> dict[str, Any] | None:
             f"(default for this recipe {K31_FULL_LOAD_GRACE_MINUTES:g})")
     record = {"expert_selection": summary, "memory": estimate,
               "cost_guard": {"load_grace_minutes": grace, "warnings": load_warnings}}
+    advisory = qat_lr_advisory(args)
+    if advisory is not None:
+        record["advisories"] = [advisory]
     for message in (*summary["warnings"], *estimate["warnings"], *host_warnings, *load_warnings):
         print(f"[launcher] warning: {message}", file=sys.stderr)
+    if advisory is not None:
+        print(f"[launcher] advisory: {advisory}", file=sys.stderr)
     return record
 
 
 __all__ = ["SYNCED_ANCHOR_PLACEMENT", "SYNCED_ANCHOR_PLACEMENTS", "check_expert_selection", "check_full_form",
-           "host_estimate", "host_estimate_for_launch", "memory_estimate", "node_baseline", "release_bytes",
-           "scratch_need",
+           "host_estimate", "host_estimate_for_launch", "memory_estimate", "node_baseline", "qat_lr_advisory",
+           "release_bytes", "scratch_need",
            "scratch_need_for_launch", "synced_full_parameter_island"]

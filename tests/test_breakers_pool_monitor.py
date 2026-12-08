@@ -138,6 +138,17 @@ def test_monitor_health_limits_are_the_check_constants():
     for hw, (warn, act) in health.LOGPROB_LIMITS.items():
         assert (logprob.param(f"{hw}_warn_abs_diff").default, logprob.param(f"{hw}_act_abs_diff").default) == (
             warn, act)
+    floor = REG.get("monitor.health_flips_floor")
+    assert floor.direction == "min" and floor.actions == ("warn",)
+    assert (floor.param("min_ratio").default, floor.param("releases_n").default) == health.FLIPS_FLOOR == (1e-5, 3)
+
+
+def test_breaker_list_shows_the_flips_floor(capsys):
+    from yeto import cli
+
+    assert cli.main(["breaker", "list", "--layer", "monitor"]) == 0
+    row = next(line for line in capsys.readouterr().out.splitlines() if "monitor.health_flips_floor" in line)
+    assert "min_ratio=1e-05" in row and "releases_n=3" in row and "warn" in row
 
 
 # -- dashboard thresholds -----------------------------------------------------

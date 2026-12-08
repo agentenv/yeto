@@ -40,11 +40,18 @@ yeto breaker check --trainer-log ~/.yeto/runs/<run>/launcher.log \
 | `stale` | stale groups / (stale + trained) | > 0.30 |
 | `aborted` | agentic trials lost / trials (last 3 x window sampler rounds) | > 0.20 |
 | `zero_call` | agentic trials retried before any model call / trials | > 0.05 |
-| `flips` | changed / total weights of the last release (`--flips`, `{release: {changed, total}}`) | > 0.01 |
+| `flips` | `fp4_value_changed_frac` of the last judged `rl_policy_released`: decoded MXFP4 values changed against the previous release (`--flips`, `{release: {changed, total}}`, replaces the events) | > 0.01 |
+| `flips_floor` | the largest `fp4_value_changed_frac` of the last 3 judged releases (a release with nothing compared is skipped and does not break the run) | never; warns < 1e-05 with the release range and the trainer's lr |
 | `nan_skip_consecutive` | rounds skipped in a row for a non-finite grad norm | > 2 |
 | `nan_skip_fraction` | skipped / trained rounds (judged from 20 trained rounds on) | > 0.05 |
 | `r3_rows` | sampler records reporting a routed-experts row mismatch | > 0 |
 | `xhw <sampler>/<card>` | the last `rl_xhw_mismatch` row of each source | level `act`, or the guard stopped |
+
+`flips_floor` says that the samplers keep getting the same policy: with a small
+learning rate the fp32 master's updates stay below half an MXFP4 step, so the
+released (and the QAT forward's) values do not move. Stored Kimi-K3.1 releases
+at lr <= 1e-5 changed exactly 0 values; the smallest change measured on an
+unfrozen release was 9.4e-4.
 
 ### Log-prob mismatch limits by sampler hardware
 

@@ -165,6 +165,28 @@ def test_full_form_record_reports_the_load_grace_and_warns_when_short(tmp_path, 
     assert rec["cost_guard"]["warnings"] and "--load-grace-minutes 45" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("lr, qat, shown", [(1e-6, "mxfp4", True), (1e-5, "mxfp4", True), (1e-4, "mxfp4", False),
+                                             (1e-6, None, False)])
+def test_mxfp4_qat_at_a_small_lr_prints_an_advisory_and_still_launches(tmp_path, capsys, lr, qat, shown):
+    sel = _selection(tmp_path)
+    args = _args(sel, load_grace_minutes=None, inner_lr=lr, rl_routed_expert_qat=qat)
+    rec = k31_checks.check_full_form(args, [SimpleNamespace(gpu="B300")])
+    err = capsys.readouterr().err
+    advisory = k31_checks.qat_lr_advisory(args)
+    assert (advisory is not None) == shown and rec is not None
+    if not shown:
+        assert "advisories" not in rec and "advisory" not in err
+        return
+    assert rec["advisories"] == [advisory] and f"[launcher] advisory: {advisory}" in err
+    assert advisory.startswith(f"--inner-lr {lr:g} with --rl-routed-expert-qat mxfp4")
+    for name in ("fp4_value_changed_frac", "rl_policy_released", "monitor.health_flips_floor", "flips_floor",
+                 "0 of 4.0e9", "9.4e-4"):
+        assert name in advisory
+    # the other K3.1 recipes' forms (LoRA, the generic recipe) never print it
+    assert k31_checks.qat_lr_advisory(SimpleNamespace(rl_model_recipe="generic", rl_routed_expert_qat="mxfp4",
+                                                      inner_lr=1e-6)) is None
+
+
 # --- k31-scale-chain-fixes PR-A: environment sources, GPU verdicts, host memory, scratch -------------
 SPLIT_30_33 = "YETO_MILES_TRAIN_EXTRA_ARGV=--decoder-first-pipeline-num-layers 30 --decoder-last-pipeline-num-layers 33"
 
