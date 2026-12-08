@@ -28,12 +28,12 @@ Two passes, never on a release's critical path:
   (:func:`census_tensors` on a writer's tensors, :func:`census_files` from safetensors
   headers); it decides whether the nodes keep their copies (``release_baseline``);
 * the *measurement* (:func:`start_measure`) compares the written files with the
-  baseline's on a thread pool beside the upload. When the upload ends first the
-  measurement is stopped and the release reports it as :data:`LATE`; the upload and the
-  trainer never wait for it. A comparison looks closer only at what differs: packed
-  codes are compared 8 bytes at a time, the differing words through a table of each
-  byte's canonical codes, and only blocks whose scale changed are decoded
-  (:func:`compare_weight`).
+  baseline's beside the upload, on a thread pool at the lowest CPU priority. When the
+  upload ends first the measurement is stopped and the release reports it as
+  :data:`LATE`; the upload and the trainer never wait for it. A comparison looks closer
+  only at what differs: packed codes are compared 8 bytes at a time, the differing
+  words through a table of each byte's canonical codes, and only blocks whose scale
+  changed are decoded (:func:`compare_weight`).
 
 :func:`merge_reports` joins the census and the nodes' measurements; :func:`event_fields`
 names what ``rl_policy_released`` carries: :data:`FLIP_FIELDS`, :data:`MEASURE_FIELD`
@@ -48,6 +48,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import sys
 import threading
 import time
 from collections.abc import Iterable, Mapping
@@ -365,13 +366,25 @@ class _Reader:
         return handle.get_tensor(name)
 
 
+def _yield_cpu() -> None:
+    """A comparison thread runs at the lowest priority (nice 19), so the trainer and the
+    upload on the node always come first. Linux only: there a thread id names that
+    thread alone."""
+    if sys.platform.startswith("linux"):
+        try:
+            os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 19)
+        except OSError:
+            pass
+
+
 def measure_files(new: str | os.PathLike[str], old: str | os.PathLike[str], names: Iterable[str] | None = None,
                   *, cancel: threading.Event | None = None, workers: int | None = None) -> dict[str, Any]:
     """The measurement report (module doc) of the MXFP4 tensors of the safetensors files
     ``names`` in ``new`` (default every one) against the same tensors in ``old``: one
     task per packed tensor (with its scale when the scale is in the same file) or lone
-    scale tensor, on up to ``workers`` threads, at most two tasks a thread in flight.
-    ``cancel``: stop between tasks (the report then counts what finished)."""
+    scale tensor, on up to ``workers`` threads (at the lowest CPU priority), at most two
+    tasks a thread in flight. ``cancel``: stop between tasks (the report then counts what
+    finished)."""
     from safetensors import safe_open
 
     new, started, tally = Path(new), time.perf_counter(), FlipTally()
@@ -411,7 +424,7 @@ def measure_files(new: str | os.PathLike[str], old: str | os.PathLike[str], name
         return codes, (None if prev_s is None else compare_scales(cur_s, prev_s))
 
     workers = max(1, min(int(workers or MAX_WORKERS), MAX_WORKERS, os.cpu_count() or 1))
-    with ThreadPoolExecutor(workers, thread_name_prefix="yeto-release-flips") as pool:
+    with ThreadPoolExecutor(workers, thread_name_prefix="yeto-release-flips", initializer=_yield_cpu) as pool:
         pending, todo = set(), iter(jobs)
         while True:
             while len(pending) < 2 * workers and not (cancel is not None and cancel.is_set()):

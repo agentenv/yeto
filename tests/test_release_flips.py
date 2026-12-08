@@ -15,6 +15,8 @@ gloo ranks standing for 2 nodes, and each node measures its files against its ba
 from __future__ import annotations
 
 import json
+import os
+import sys
 import threading
 from pathlib import Path
 
@@ -362,6 +364,23 @@ def test_a_measurement_of_many_files_matches_the_plain_comparison(tmp_path):
     stopped = threading.Event()
     stopped.set()
     assert not rf.measure_files(tmp_path / "new", tmp_path / "old", cancel=stopped)["counts"]["fp4_tensors_compared"]
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="a thread's own priority is Linux only")
+def test_the_comparison_threads_yield_the_cpu(tmp_path, monkeypatch):
+    (p1, s1), (p2, s2) = weight(1), weight(2)
+    for name, (p, s) in (("old", (p1, s1)), ("new", (p2, s2))):
+        _release_files(tmp_path / name, {rn.shard_name(1): {f"{expert(1, 0)}.weight_packed": _t(p),
+                                                            f"{expert(1, 0)}.weight_scale": _t(s)}})
+    mine, seen, real = os.getpriority(os.PRIO_PROCESS, threading.get_native_id()), [], rf.compare_weight
+
+    def spy(*args):
+        seen.append(os.getpriority(os.PRIO_PROCESS, threading.get_native_id()))
+        return real(*args)
+
+    monkeypatch.setattr(rf, "compare_weight", spy)
+    rf.measure_files(tmp_path / "new", tmp_path / "old")
+    assert seen == [19] and os.getpriority(os.PRIO_PROCESS, threading.get_native_id()) == mine
 
 
 def test_a_measurement_still_running_when_the_upload_ends_is_late(tmp_path, monkeypatch):
