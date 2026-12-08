@@ -329,21 +329,21 @@ def require_modal_for_gpu_exact(args, specs: list[ClusterSpec]) -> None:
 
 def _tail_modal(modal_ops, call_id: str, prefix: str, collector=None, guard=None) -> int:
     """Stream a Modal island's container logs (the Modal twin of _tail).
-    `guard` (modal_runner.ContainerIdGuard) sees every line to catch container changes."""
+    `guard` (modal_runner.ContainerIdGuard) sees every line to catch container changes.
+    A re-run of the call in the same container is followed too (modal_runner.RerunLogFollow)."""
+    from ..modal_runner import RerunLogFollow
+
+    lines = RerunLogFollow(modal_ops, call_id, prefix, collector, guard)
     while True:
         try:
             for line in modal_ops.stream_logs(call_id):
-                # a Modal log entry may hold several lines: prefix each one
-                for part in str(line).rstrip("\n").split("\n"):
-                    print(f"[{prefix}] {part.rstrip()}", flush=True)
-                if collector is not None:
-                    collector.feed(line)
-                if guard is not None:
-                    guard.feed(line)
-            return 0
+                lines.emit(line)  # a Modal log entry may hold several lines: prefix each one
+            break
         except Exception as e:  # transient stream drops: reconnect
             print(f"[{prefix}] log stream error: {e}; retrying", flush=True)
             time.sleep(5)
+    lines.stream_ended()
+    return 0
 # After `modal app stop` an island container gets up to 30 s to answer the input
 # cancellation and up to 30 s more to shut its runner down (Modal system log: "failed to
 # respond to cancellation for too long: 30 seconds", "shutting down for too long (grace

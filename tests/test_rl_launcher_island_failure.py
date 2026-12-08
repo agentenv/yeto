@@ -337,14 +337,19 @@ def test_stalled_run_exits_6_and_tears_down(monkeypatch, tmp_path, capsys):
     assert not [r for r in record if r[0] == "relaunch"]
 
 
-def test_modal_container_change_exits_7_and_stops_the_app(monkeypatch, tmp_path, capsys):
+@pytest.mark.parametrize("lines,said", [
+    # Modal re-ran the island in a second container
+    (("container ta-A", "container ta-B"), ("Modal container changed", "ta-A -> ta-B")),
+    # the function's retries re-ran it in the same container (no resume store: from scratch)
+    (("container ta-A attempt a1", "container ta-A attempt b2"), ("same container ta-A", "a1 -> b2")),
+])
+def test_modal_container_change_exits_7_and_stops_the_app(monkeypatch, tmp_path, capsys, lines, said):
     record, clock = [], Clock()
     _setup(monkeypatch, tmp_path, failing=set(), clock=clock, record=record)
 
-    def moved(*args, **kwargs):  # Modal re-ran the island in a second container
-        guard = kwargs["guard"]
-        guard.feed("[modal-island 0] rank 0 container ta-A")
-        guard.feed("[modal-island 0] rank 0 container ta-B")
+    def moved(*args, **kwargs):
+        for line in lines:
+            kwargs["guard"].feed("[modal-island 0] rank 0 " + line)
 
     monkeypatch.setattr(launcher, "_tail_modal", moved)
     args = _launcher_args("ports", ("--controller", "local", "--rl-image",
@@ -354,7 +359,7 @@ def test_modal_container_change_exits_7_and_stops_the_app(monkeypatch, tmp_path,
     args.rl_stall_timeout = 900.0
     assert launcher.run(args) == launcher.CONTAINER_CHANGED_EXIT == 7
     err = capsys.readouterr().err
-    assert "Modal container changed" in err and "ta-A -> ta-B" in err
+    assert all(text in err for text in said)
     assert ("stop_app",) in record
 
 
