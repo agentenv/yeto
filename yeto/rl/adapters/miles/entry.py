@@ -1043,8 +1043,8 @@ def _wire_droppable_reclaim(sync: Any, driver: Any, environ: Any = None) -> Any:
 RUN_FINGERPRINT_ARGS = (
     "hf_checkpoint", "ref_load", "lora_rank", "lora_alpha", "lora_dropout", "target_modules",
     "lr", "lr_decay_style", "min_lr", "lr_warmup_iters", "lr_decay_iters", "weight_decay",
-    "adam_beta1", "adam_beta2", "clip_grad", "optimizer", "seed", "prompt_data", "input_key",
-    "label_key", "rollout_shuffle", "rollout_batch_size", "n_samples_per_prompt",
+    "adam_beta1", "adam_beta2", "adam_eps", "clip_grad", "optimizer", "seed", "prompt_data",
+    "input_key", "label_key", "rollout_shuffle", "rollout_batch_size", "n_samples_per_prompt",
     "global_batch_size", "rollout_max_response_len", "rollout_temperature",
     "tensor_model_parallel_size", "pipeline_model_parallel_size", "context_parallel_size",
     "expert_model_parallel_size", "advantage_estimator", "eps_clip", "eps_clip_high", "kl_coef",

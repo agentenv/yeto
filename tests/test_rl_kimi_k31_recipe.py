@@ -89,10 +89,22 @@ def test_recipe_argv_snapshot():
         assert fragment in text, fragment
     assert text.count("--moe-router-bias-update-rate") == 1
     assert "--num-layers-per-virtual-pipeline-stage" not in text
+    # the AdamW eps the trainer inherited from Megatron-LM, now explicit and first in the recipe
+    assert ports_recipe.RECIPE_ARGV[:2] == ("--adam-eps", "1e-08")
+    assert argv.count("--adam-eps") == 1 and argv[argv.index("--adam-eps") + 1] == "1e-08"
     # once, in a fixed order: the snapshot other workflows build on
     assert len(argv) == len(ports_recipe.MODEL_ARGV) + len(ports_recipe.RECIPE_ARGV) + 2
     short = ports_recipe.recipe_argv(selection_path="s.json", seq_length=4096, include_model_argv=False)
     assert short == [*ports_recipe.RECIPE_ARGV, "--partial-experts-selection", "s.json"]
+
+
+@pytest.mark.parametrize("extra", [("--adam-eps", "1e-06"), ("--adam-eps=1e-06",)])
+def test_extra_argv_sets_its_own_adam_eps(extra):
+    short = ports_recipe.recipe_argv(selection_path="s.json", seq_length=4096, include_model_argv=False,
+                                     extra_argv=extra)
+    # the recipe leaves the flag to the extra argv, so the trainer argv carries one value
+    assert "--adam-eps" not in short
+    assert short == [*ports_recipe.RECIPE_ARGV[2:], "--partial-experts-selection", "s.json"]
 
 
 @pytest.mark.parametrize("ep", [1, 2, 4, 8, 16, 32, 64, 128])

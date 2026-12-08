@@ -710,8 +710,18 @@ def fingerprint_digest(fields: Mapping[str, Any]) -> str:
     return hashlib.sha256(json.dumps(dict(fields), sort_keys=True, default=str).encode()).hexdigest()
 
 
+# run-fingerprint keys added after cuts already existed, with the value every run had
+# before the key was recorded: a cut without the key compares as that value.
+# adam_eps: Megatron-LM's --adam-eps default (the Miles recipes inherited it or set the
+# same value).
+FINGERPRINT_KEYS_BEFORE_RECORDED: Mapping[str, Any] = {"adam_eps": 1e-08}
+
+
 def fingerprint_diff(saved: Mapping[str, Any] | None, now: Mapping[str, Any]) -> dict[str, Any]:
     saved = dict(saved or {})
+    for key, value in FINGERPRINT_KEYS_BEFORE_RECORDED.items():
+        if key in now and key not in saved:
+            saved[key] = value
     keys = sorted(set(saved) | set(now))
     return {k: {"cut": saved.get(k), "now": now.get(k)} for k in keys if saved.get(k) != now.get(k)}
 
