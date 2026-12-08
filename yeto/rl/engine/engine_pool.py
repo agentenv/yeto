@@ -47,7 +47,10 @@ same call again elsewhere:
   of waiting in that call; a call whose affinity key is forgotten (before it was
   sent or while it waits; :meth:`EnginePool.forget`: its trajectory ended) gives up
   with :class:`CallForgotten` instead of waiting (a call without a key waits as before;
-  with an engine up a forgotten key is served and remembered again).
+  with an engine up a forgotten key is served and remembered again). Once
+  ``stop_waiting()`` says so (the pool's owner stops: a session host stopped by a
+  signal), a call that finds no engine up raises :class:`NoHealthyEngine` at once,
+  as at the wait limit, instead of waiting it out (a call on an engine is untouched);
   ``served_version()`` is the version of the release the pool serves (the last
   start / load) even then: an engine is put back only once it
   serves that release, so it is the version of whatever a waiting call returns;
@@ -329,6 +332,9 @@ class EnginePool:
         self.on_event: Callable[..., None] | None = None
         self.stats_interval_s = DEFAULT_STATS_INTERVAL_S
         self._stopping = threading.Event()
+        # stop_waiting(): the owner stops: a call with no engine up ends as at the wait limit (module doc).
+        # Read without the lock on every wait poll: keep it cheap
+        self.stop_waiting: Callable[[], bool] = lambda: False
         self._stats = {"calls": 0, "affinity_hits": 0, "migrations": 0, "resends": 0, "request_failures": 0,
                        "aborted": 0, "waits": 0, "wait_s": 0.0, "wait_max_s": 0.0, "marked_down": 0,
                        "readmitted": 0}
@@ -1096,7 +1102,8 @@ class EnginePool:
                     with self._cond:
                         self._stats["waits"] += 1
                         self._held[held], held.waiting = now, True
-                if waited + (now - waiting_since) >= self.wait_limit_s:
+                given_up = self.stop_waiting()
+                if given_up or waited + (now - waiting_since) >= self.wait_limit_s:
                     waited += now - waiting_since
                     with self._cond:
                         self._stats["wait_s"] += now - waiting_since
@@ -1106,8 +1113,9 @@ class EnginePool:
                         aborted = self._aborted(abort_epoch)
                     if aborted is not None:
                         raise aborted
+                    why = "the pool's owner stops" if given_up else f"wait_limit_s {self.wait_limit_s:g}"
                     raise NoHealthyEngine(f"engine pool: no engine up after waiting {waited:.0f} s "
-                                          f"(wait_limit_s {self.wait_limit_s:g}); engines: {self.engine_states()}")
+                                          f"({why}); engines: {self.engine_states()}")
                 self._pause(max(min(self.poll_s, self.wait_limit_s - waited - (now - waiting_since)), 0.0))
                 continue
             if waiting_since is not None:

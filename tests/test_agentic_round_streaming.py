@@ -194,6 +194,65 @@ def test_the_next_round_is_drawn_while_an_earlier_one_runs(tmp_path):
     assert [e.sample_id for e in _entries(tmp_path)[0]] == ["s-r1-fast", "s-r0-slow"]
 
 
+# ---------------------------------------------------------------------- a session host's signal stop
+def _in_thread(fn):
+    out: dict[str, Any] = {}
+    thread = threading.Thread(target=lambda: out.setdefault("value", fn()), daemon=True)
+    thread.start()
+    return thread, out
+
+
+def test_a_signalled_host_starts_no_new_group_and_settles_the_started_one(tmp_path):
+    """``stops_new_groups`` (a session host's first signal): the round call hands back
+    at once instead of waiting for room, the queued groups that never started are left
+    unrun, and the started group runs its trials to the end and is written."""
+    harness = Harness({"b": 0.0, "c": 0.0})
+    harness.gates["a"] = threading.Event()
+    stopping = threading.Event()
+    rnd, engine, events = _round(tmp_path, harness, Prompts({0: ["a", "b", "c"]}), max_in_flight=N)
+    rnd.stops_new_groups = stopping.is_set
+    try:
+        call, _ = _in_thread(lambda: rnd(0))  # a fills every slot; b and c wait in the queue
+        _wait(lambda: len(harness.started) == N)
+        stopping.set()
+        call.join(10)
+        assert not call.is_alive()  # handed back without room for b and c
+        settle, out = _in_thread(rnd.settle_stopped)
+        time.sleep(0.05)
+        assert settle.is_alive()  # a's trials still run: the stop waits for them
+        harness.gates["a"].set()
+        settle.join(10)
+        assert not settle.is_alive() and out["value"] == 2  # b and c left unrun
+    finally:
+        harness.gates["a"].set()
+        rnd.close()
+    assert all("-a-" in t for t in harness.started)
+    assert [e.sample_id for e in _entries(tmp_path)[0]] == ["s-r0-a"]
+
+
+def test_a_second_signal_cuts_the_settle_short_as_a_reclaim_does(tmp_path):
+    harness = Harness()
+    harness.gates["a"] = threading.Event()
+    stopping, abandoning = threading.Event(), threading.Event()
+    rnd, engine, events = _round(tmp_path, harness, Prompts({0: ["a"]}), max_in_flight=2 * N,
+                                 reclaimed=abandoning.is_set)
+    rnd.stops_new_groups = stopping.is_set
+    try:
+        rnd(0)  # room for more: hands back with a running
+        _wait(lambda: len(harness.started) == N)
+        stopping.set()
+        settle, _ = _in_thread(rnd.settle_stopped)
+        time.sleep(0.05)
+        assert settle.is_alive()
+        abandoning.set()  # the second signal: the island's reclaimed() says so
+        settle.join(10)
+        assert not settle.is_alive()
+    finally:
+        rnd.close()  # cancels a's trials
+        harness.gates["a"].set()
+    assert _entries(tmp_path)[0] == []
+
+
 # ---------------------------------------------------------------------- drain
 def test_drain_stops_new_groups_until_the_running_ones_end_and_keeps_one_version_per_group(tmp_path):
     harness = Harness({"b": 0.0, "c": 0.0})

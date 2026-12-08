@@ -531,23 +531,36 @@ engines that come up later are added. A practical order:
 - **SIGTERM (or SIGINT) to the session host = the host stops, the engines stay,
   and the host can be started again to continue.** Use it to restart or upgrade
   the host. The host runs without a reclaim marker, so the signal is not a
-  reclaim: no new round or trial starts, the trials in flight settle as on any
-  stop (the trajectories finish and their groups are written; trials held while
-  no engine is up end as lost), the host leaves `STOPPED` with `signal` in its
-  leave detail, gives its dispensed rows back (`rl_dispense_close`), stops its
-  engine registry and its side of the pool, and exits 0 (no reclaim hold, no
-  exit 75, no `rl_learner_finalized`). Stopping the host's pool only detaches
-  it from the engines: no engine agent is called, every engine keeps serving
-  its release and its registration stays. An engine pool's run end counts only
-  the host's `FINISHED`, so the engines keep running. Start the host again with
-  the same command: the new incarnation joins, continues from the next round
-  and takes over the registered engines without loading again. A second signal
-  changes nothing; SIGKILL ends the process at once, as a crash
+  reclaim. On the first signal:
+  - no new round starts, and no new agentic group starts: the groups of the
+    current round whose trials never started are left unrun (their dispensed
+    rows go back, the round stays partial for the next incarnation);
+  - the groups already started run their remaining trials to the end, settle by
+    the usual rules and are written;
+  - a model call that finds no engine up ends at once, as at `wait_limit_s`
+    (its trajectory ends as an infrastructure failure), instead of waiting for
+    an engine; calls on an engine are untouched;
+  - so the stop lasts as long as the longest started trial still has to run on
+    an engine.
+
+  A **second signal** cuts that short as a reclaim would: the trials still
+  running are cancelled and their groups are not written (their rows go back),
+  and the host leaves at once. Either way the host leaves `STOPPED` with
+  `signal` in its leave detail, gives its dispensed rows back
+  (`rl_dispense_close`), stops its engine registry and its side of the pool,
+  and exits 0 (no reclaim hold, no exit 75, no `rl_learner_finalized`). Stopping
+  the host's pool only detaches it from the engines: no engine agent is called,
+  every engine keeps serving its release and its registration stays. An engine
+  pool's run end counts only the host's `FINISHED`, so the engines keep running.
+  Start the host again with the same command: the new incarnation joins,
+  continues from the next round and takes over the registered engines without
+  loading again. SIGKILL ends the process at once, as a crash
   ([section 5.5](#55-the-session-host-fails)).
 - **To end the run**, let it end as any sampler run ends: the island's stop
   (its `num_rollouts`, the end of its data, a stop of its data path) or the end
-  of the trainers (`until_trainers_end`). The host then leaves `FINISHED` (also
-  when a signal came during that end), and an engine pool stops by itself once
+  of the trainers (`until_trainers_end`). The host then leaves `FINISHED`, also
+  when a signal came while the run ended anyway (during its last round, after
+  its data ended, with the trainers ended), and an engine pool stops by itself once
   the host left `FINISHED` (with `until_trainers_end`, once the trainers ended
   too). To end it earlier, stop the host with SIGTERM and then the engines:
   `pool-stop` for an engine pool, SIGTERM for static agents (they exit 0 and
@@ -597,6 +610,8 @@ engines that come up later are added. A practical order:
   (the agent is not answered 502 and does not send it again into the same
   outage), the trial counts as an infrastructure failure, and its task is
   retried under the usual infrastructure-failure rules. Nothing of it trains.
+  Once the host is stopped by a signal ([section 4](#4-start-order-and-commands)),
+  a waiting call ends this way at once (within the pool's 5 s poll).
 - No queued trial starts while no engine is up. Trials held longer than the
   hold limit (`wait_limit_s`), or held when the sampler stops, end as lost with
   reason `engine_unavailable`, so the island ends in bounded time.

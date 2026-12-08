@@ -404,6 +404,23 @@ def test_a_sigterm_while_the_host_waits_for_its_first_engine_stops_the_host_not_
     assert _run_ended(tmp_path) is not None
 
 
+def test_a_host_started_with_the_reclaim_marker_gets_no_host_stop_handlers(host_run, tmp_path):
+    """With the marker armed (refused at start; here the refusal is stubbed) the reclaim
+    route owns the signals: ``install_marker_signals``, never the host's stop handlers."""
+    import signal
+
+    marker = tmp_path / "reclaim-marker"
+    handlers = []
+    host_run(environ={"YETO_SPOT_RECLAIM_MARKER": str(marker)},
+             waiting=lambda: handlers.append(signal.getsignal(signal.SIGTERM)))
+    (handler,) = handlers
+    assert callable(handler) and not isinstance(getattr(handler, "__self__", None), entry.HostStopSignals)
+    handler(signal.SIGTERM, None)
+    assert marker.exists()  # the marker route's handler: it writes the marker
+    _rounds, _member, _events, _seen = host_run(waiting=lambda: handlers.append(signal.getsignal(signal.SIGTERM)))
+    assert isinstance(getattr(handlers[-1], "__self__", None), entry.HostStopSignals)  # without it: the host's
+
+
 def test_a_pending_handoff_request_does_not_stop_the_wait_for_the_first_engine(host_run, tmp_path):
     from yeto.rl.engine.sampler_resume import request_handoff
 

@@ -231,10 +231,9 @@ def test_a_signal_leaves_stopped_unless_the_run_ended_or_the_data_path_has_a_rea
     assert not entry.HostStopSignals.host_stopped(LeaveReason.STOPPED, {})
 
 
-def test_a_sampler_without_session_host_keeps_its_signal_handling(tmp_path, monkeypatch):
+def test_a_sampler_without_session_host_keeps_its_signal_handling(tmp_path):
     from tests.test_stage1_gaps import _sampler_spec
 
-    monkeypatch.setenv("YETO_SPOT_RECLAIM_MARKER", str(tmp_path / "reclaim-marker"))
     before = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
     during: list[dict] = []
 
@@ -245,3 +244,109 @@ def test_a_sampler_without_session_host_keeps_its_signal_handling(tmp_path, monk
     assert entry.run(_sampler_spec(tmp_path), environ={}, resource_sampler=lambda emit: None,
                      on_event=on_event) == 2
     assert during == [before] and {sig: signal.getsignal(sig) for sig in before} == before
+
+
+# ------------------------------------------------------------------ in process: when the signal comes
+
+def _host_run(tmp_path, monkeypatch, *, num_rollouts, signals_on_call=None, signal_on_event=None,
+              on_event=None, **over):
+    """``run`` of a pool session host in this process (fake engine pool): the signal
+    handler is called as the kernel would, ``signals_on_call[n]`` times in the n-th
+    engine call, once at the tape event ``signal_on_event``; ``on_event`` sees every
+    event too. ``(rounds, member, tape)``."""
+    from tests.test_session_host_engine_pool import _pool_spec
+    from tests.test_stage1_gaps import _sampler_spec
+    from yeto.rl.engine import session_host as sh
+    from yeto.rl.engine.host_loader import build_host_pool
+
+    handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+    spec = _sampler_spec(tmp_path, num_rollouts=num_rollouts, max_backlog_groups=1_000_000, **over)
+    spec["session_host"] = _pool_spec(31000, 32000)["session_host"]
+    monkeypatch.setattr(sh, "check_session_host_static", lambda spec, **kw: sh.parse_session_host(spec))
+    monkeypatch.setattr(sh, "refuse_session_host_start", lambda spec, environ, **kw: sh.parse_session_host(spec))
+    calls = [0]
+
+    def deliver(times=1):
+        for _ in range(times):
+            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+
+    def pool(spec_, host, **kw):
+        engine = entry.build_engine({**spec_, "engine": _sampler_spec(tmp_path)["engine"]})
+        engine.pool_member = True
+
+        def counted(generate):
+            def call(*a, **k):
+                calls[0] += 1
+                deliver((signals_on_call or {}).get(calls[0], 0))
+                return generate(*a, **k)
+
+            return call
+
+        engine.generate, engine.generate_tokens = counted(engine.generate), counted(engine.generate_tokens)
+        built = build_host_pool([("e0", engine)], wait_limit_s=host.wait_limit_s, health_failures=1,
+                                probe_interval_s=None)
+        built.registry = SimpleNamespace(stop=lambda: None)
+        return built
+
+    monkeypatch.setattr(entry, "session_host_pool", pool)
+    def seen(event, **fields):
+        if event == signal_on_event:
+            deliver()
+        if on_event is not None:
+            on_event(event, **fields)
+
+    try:
+        rounds = entry.run(spec, environ={}, incarnation="inc1", resource_sampler=lambda emit: None,
+                           on_event=seen)
+    finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+    member = json.loads((tmp_path / "store" / "sample-buffer" / "members" / "ppu4" / "inc1.json").read_text())
+    tape = [json.loads(line) for line in (tmp_path / "tape" / "events.inc1.jsonl").read_text().splitlines()]
+    return rounds, member, tape
+
+
+@pytest.mark.parametrize("when", [{"signals_on_call": {2: 1}}, {"signal_on_event": "rl_sampler_data_end"}],
+                         ids=["in_the_last_round", "after_the_data_end"])
+def test_a_signal_while_the_run_ends_on_its_own_leaves_finished_and_ends_the_run(tmp_path, monkeypatch, when):
+    """The run reached its ``num_rollouts`` (its data ended) as the signal came: the run
+    ended, not only the host. FINISHED, ``rl_learner_finalized``, the engine pool's run end."""
+    rounds, member, tape = _host_run(tmp_path, monkeypatch, num_rollouts=2, **when)
+    names = [e["event"] for e in tape]
+    assert rounds == 2 and member["leave_reason"] == "FINISHED" and "signal" not in member["detail"]
+    assert "rl_learner_finalized" in names and "rl_sampler_data_end" in names
+    assert _run_ended(tmp_path) is not None
+
+
+def test_a_second_signal_gives_up_the_round_in_flight_and_still_leaves_stopped(tmp_path, monkeypatch):
+    """Two signals in round 2's engine call: the round is cut as a reclaim cuts it (its
+    groups are not written), the host leaves STOPPED at once, the run goes on."""
+    rounds, member, tape = _host_run(tmp_path, monkeypatch, num_rollouts=100, signals_on_call={2: 2})
+    names = [e["event"] for e in tape]
+    assert member["leave_reason"] == "STOPPED" and member["detail"]["signal"] == "SIGTERM"
+    assert member["detail"]["buffer_end"] == GROUPS_PER_ROUND  # round 1 only: round 2 was given up
+    assert member["detail"]["dropped_groups"] == GROUPS_PER_ROUND
+    assert "rl_learner_finalized" not in names and _run_ended(tmp_path) is None
+
+
+def test_one_signal_lets_the_round_in_flight_finish_and_write(tmp_path, monkeypatch):
+    rounds, member, _tape = _host_run(tmp_path, monkeypatch, num_rollouts=100, signals_on_call={2: 1})
+    assert rounds == 2 and member["leave_reason"] == "STOPPED"
+    assert member["detail"]["buffer_end"] == GROUPS_PER_ROUND * 2 and member["detail"]["dropped_groups"] == 0
+
+
+def test_trainers_that_ended_after_the_loops_last_poll_still_make_the_leave_finished(tmp_path, monkeypatch):
+    """The run end asks ``trainers_ended()`` again at the leave, not what the loop's last
+    poll saw: a trainer end written after that poll (here: right after the loop stopped
+    for the signal) makes the leave FINISHED and ends the run."""
+    from yeto.rl.engine.resume import store_for
+    from yeto.rl.engine.sampler_resume import write_trainer_end
+
+    def trainer_ends(event, **fields):
+        if event == "rl_sampler_stopped":
+            write_trainer_end(store_for(str(tmp_path / "store")), "trainer0")
+
+    _rounds, member, tape = _host_run(tmp_path, monkeypatch, num_rollouts=None, until_trainers_end=1,
+                                      signals_on_call={2: 1}, on_event=trainer_ends)
+    assert member["leave_reason"] == "FINISHED"
+    assert "rl_learner_finalized" in [e["event"] for e in tape]

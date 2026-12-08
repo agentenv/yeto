@@ -584,6 +584,30 @@ def test_a_call_that_stops_waiting_without_an_engine_is_no_longer_held():
     assert pool.stats()["held_calls"] == 0 and pool._held == {}
 
 
+def test_a_call_with_no_engine_ends_at_once_when_the_owner_stops_and_a_served_call_is_untouched():
+    """``stop_waiting`` (a session host stopped by a signal): a call that finds no
+    engine up ends as at the wait limit, within one poll, instead of waiting it out."""
+    clock = _Clock()
+    pool, engines = _pool(1, 2, clock=clock, wait_limit_s=900.0, poll_s=5.0)
+    stopping = [False]
+    pool.stop_waiting = lambda: stopping[0]
+    assert pool.generate_tokens_routed(PROMPT, SAMPLING, affinity="t0").route.engine_id == "e1"
+    stopping[0] = True
+    assert _tokens(pool.generate_tokens_routed(PROMPT, SAMPLING, affinity="t1")) in ((1, 1), (2, 2))
+    pool.mark_down("e1", "reclaimed")
+    pool.mark_down("e2", "reclaimed")
+    stopping[0] = False
+    clock.on_sleep = lambda now: stopping.__setitem__(0, now >= 10.0)
+    with pytest.raises(NoHealthyEngine, match="the pool's owner stops"):
+        pool.generate_tokens(PROMPT, SAMPLING, affinity="t2")
+    assert clock.now == 10.0
+    stats = pool.stats()
+    assert (stats["wait_max_s"], stats["held_calls"]) == (10.0, 0)
+    with pytest.raises(NoHealthyEngine, match="the pool's owner stops"):  # stopped: no wait at all
+        pool.generate_tokens(PROMPT, SAMPLING, affinity="t3")
+    assert clock.now == 10.0
+
+
 def test_a_waiting_call_does_not_attach_engines_itself():
     clock = _Clock()
     pool, engines = _pool(1, clock=clock, wait_limit_s=30.0, poll_s=10.0)

@@ -839,6 +839,10 @@ class AgenticRound(EngineRound):
         self._finished: deque[_Group] = deque()  # groups whose trials all ended, not settled
         self._unsettled: list[_Group] = []
         self._rounds: dict[int, _RoundState] = {}
+        # a session host stopped by a signal (engine_sampler_entry.HostStopSignals): no new group starts
+        # and the stream hands back at once (settle_stopped then settles the started groups). Read on
+        # the loop thread: keep it a flag read
+        self.stops_new_groups: Callable[[], bool] = lambda: False
         self._wake = threading.Event()
         self._error: BaseException | None = None
         self._dependency_streak = 0  # trials in a row that could not import their provider's module
@@ -1029,7 +1033,7 @@ class AgenticRound(EngineRound):
         self._no_engine_since = None
         # a detached trial still holds its admission slot and its sandbox until it ends
         while len(self._running) + len(self._detached) < self.in_flight_cap() and self._error is None:
-            fresh = not self._paused and not self.reclaimed()
+            fresh = not self._paused and not self.reclaimed() and not self.stops_new_groups()
             group = next((g for g in self._queue if g.started_at is not None or fresh), None)
             if group is None:
                 return
@@ -1311,7 +1315,7 @@ class AgenticRound(EngineRound):
         return group.weights_mark is None or self.weights_state()[1] != group.weights_mark
 
     def _wants_work(self) -> bool:
-        if self.reclaimed():
+        if self.reclaimed() or self.stops_new_groups():
             return True
         if self._queue or len(self._running) >= self.in_flight_cap():
             return False
@@ -1745,6 +1749,27 @@ class AgenticRound(EngineRound):
         tally = _Tally()
         self._stream(tally, final=False)
         self._emit_round(rollout_id, tally, started=started, busy=busy, drain=drain)
+
+    def settle_stopped(self) -> int:
+        """A session host stopped by a signal (``stops_new_groups``), after its loop
+        stopped: the groups that never started leave the stream unrun (no trial of
+        theirs ran; their dispensed rows go back with the dispenser's close, their round
+        stays partial for the resume point), and the started groups run their trials to
+        the end and settle as after the last round (:meth:`flush`; a reclaim, or the
+        second signal, cuts that short). Returns the groups left unrun."""
+        unrun = self._on_loop(self._drop_unstarted)
+        if unrun:
+            print(f"[agentic-round] stopping: {unrun} group(s) that never started are left unrun", flush=True)
+        self.flush()
+        return unrun
+
+    def _drop_unstarted(self) -> int:
+        """Loop thread: take the groups no trial of which started out of the stream."""
+        unstarted = [g for g in self._queue if g.started_at is None]
+        for group in unstarted:
+            self._queue.remove(group)
+            self._unsettled.remove(group)
+        return len(unstarted)
 
     def flush(self) -> None:
         """After the last round (the sampler loop): settle every group still in the stream."""
