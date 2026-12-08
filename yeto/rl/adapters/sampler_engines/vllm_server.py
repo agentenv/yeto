@@ -820,6 +820,15 @@ class VllmServerEngine(ServerEngine):
                     raise SamplerEngineError(f"{model_dir}: config.json gives no MoE layer count; R3 needs "
                                              "VllmOptions.moe_layers to shape the routed experts")
 
+    def r3_layers(self) -> dict[str, int] | None:
+        """The layer counts the R3 array is shaped with (``moe_layers``,
+        ``dense_layers``), as the start checks set them; None without R3 or before
+        they are known. An engine agent reports them to its session host
+        (``r3_layers`` of ``GET /agent/state``)."""
+        if not self.options.return_routed_experts or self._moe_layers is None:
+            return None
+        return {"moe_layers": int(self._moe_layers), "dense_layers": int(self._dense_layers)}
+
     def npu_chip_count(self) -> int | None:
         """Chips ``npu-smi info`` lists (None: the tool did not answer).
 

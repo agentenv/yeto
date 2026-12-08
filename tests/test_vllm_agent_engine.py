@@ -676,3 +676,112 @@ def test_a_state_answer_older_than_a_load_is_not_cached():
     slow_state.url = agent.url
     engine.agent_state(fresh=True)
     assert engine._state is None  # the stale answer was not cached
+
+
+# ------------------------------------------------------------------ R3 layer counts from the agent
+K31_LAYERS = {"moe_layers": 92, "dense_layers": 1}
+
+
+def test_r3_layer_counts_come_from_the_agent_when_the_host_has_no_config():
+    """The session host holds no weights: base_dir/config.json is not readable here and
+    options.moe_layers is unset; the agent's state gives the counts its engine started with."""
+    engine, vllm, agent = _engine(return_routed_experts=True)
+    agent.state["r3_layers"] = dict(K31_LAYERS)
+    report = engine.start(None, 0)
+    assert (engine._moe_layers, engine._dense_layers) == (92, 1)
+    assert report.detail["r3_layers"] == {**K31_LAYERS, "from_agent": ["dense_layers", "moe_layers"]}
+    assert engine.served_version() == 0 and engine.healthy()
+
+
+def test_this_hosts_r3_counts_come_first_and_the_agent_fills_the_rest(tmp_path):
+    engine, _, agent = _engine(return_routed_experts=True, moe_layers=92)
+    agent.state["r3_layers"] = dict(K31_LAYERS)
+    report = engine.start(None, 0)
+    assert report.detail["r3_layers"] == {**K31_LAYERS, "from_agent": ["dense_layers"]}
+    engine, _, agent = _engine(return_routed_experts=True, moe_layers=92, dense_layers=1)
+    agent.state.pop("r3_layers", None)  # an agent that reports none: the host's own are enough
+    assert engine.start(None, 0).detail["r3_layers"] == {**K31_LAYERS, "from_agent": []}
+
+
+@pytest.mark.parametrize("options, reported", [
+    ({"moe_layers": 60}, K31_LAYERS),
+    ({"moe_layers": 92, "dense_layers": 0}, K31_LAYERS),
+])
+def test_r3_counts_that_differ_between_the_host_and_the_agent_refuse_the_attach(options, reported):
+    engine, vllm, agent = _engine(return_routed_experts=True, **options)
+    agent.state["r3_layers"] = dict(reported)
+    with pytest.raises(SamplerEngineError, match="differ"):
+        engine.start(None, 0)
+    assert engine._process is None and engine.served_version() is None
+    assert vllm.paths() == []  # refused before the vLLM attach
+
+
+def test_r3_without_a_layer_count_anywhere_refuses_the_attach_with_the_fix():
+    engine, vllm, agent = _engine(return_routed_experts=True)  # an agent whose state has no r3_layers
+    with pytest.raises(SamplerEngineError, match="neither this host nor the engine agent") as refused:
+        engine.start(None, 0)
+    message = str(refused.value)
+    assert "Mount the model's config.json on this host" in message and "engine.options.moe_layers" in message
+    assert engine._process is None and vllm.paths() == []
+    engine.check_this_host()  # the sampler's start check leaves the counts to the agent
+    agent.state["r3_layers"] = {"moe_layers": True, "dense_layers": 1}
+    with pytest.raises(SamplerEngineError, match="r3_layers.moe_layers"):
+        engine.start(None, 0)
+
+
+def test_a_rejoin_whose_agent_reports_other_r3_counts_is_refused():
+    engine, vllm, agent = _engine(return_routed_experts=True)
+    agent.state["r3_layers"] = dict(K31_LAYERS)
+    engine.start(None, 0)
+    agent.state = {**agent.state, "incarnation": "i2", "r3_layers": {"moe_layers": 60, "dense_layers": 1}}
+    with pytest.raises(SamplerEngineError, match="now gives the R3 layer counts"):
+        engine.rejoin(None, 0)
+    assert engine._process is None
+    agent.state["r3_layers"] = dict(K31_LAYERS)
+    engine.rejoin(None, 0)
+    assert engine.served_version() == 0 and (engine._moe_layers, engine._dense_layers) == (92, 1)
+
+
+class _R3NodeEngine(FakeEngine):
+    """A node engine started with R3: its start checks read the counts from the node's checkpoint."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.counted = False
+
+    def start(self, release_dir, version):
+        report = super().start(release_dir, version)
+        self.counted = True
+        return report
+
+    def r3_layers(self):
+        return dict(K31_LAYERS) if self.counted else None
+
+
+def test_a_real_agent_reports_the_r3_counts_its_engine_started_with(tmp_path, monkeypatch):
+    monkeypatch.setenv("YETO_RL_RELEASE_SPREAD_S", "0")
+    releases = PolicyReleaseStore(CheckpointStore(tmp_path / "store"), keep=8, clock=lambda: 1.0)
+    node_engine = _R3NodeEngine(expert_matrices=None)
+    agent = ea.EngineAgent(node_engine, releases, engine_id="e0", incarnation="i1", emit=lambda e, **f: None,
+                           checks=PostLoadChecks(expected_expert_matrices=None, fixed_prompts=(),
+                                                 probe_pairs=(("Q", " 7"),)))
+    assert agent.state()["r3_layers"] is None  # booting: the engine has not started
+    assert ea.EngineAgent(FakeEngine(), releases, engine_id="e1", incarnation="i1",
+                          emit=lambda e, **f: None).state()["r3_layers"] is None  # an engine without R3
+    server = entry.make_server(agent, port=0, secret=SECRET)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        threading.Thread(target=agent.boot, daemon=True).start()
+        host, vllm, _ = _engine(agent_url=url, return_routed_experts=True)
+        host._http = _Wire(vllm, _RealAgent(url))
+        deadline = time.monotonic() + 10
+        while not agent.checked and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert agent.state()["r3_layers"] == K31_LAYERS
+        report = host.start(None, 0)
+        assert report.detail["r3_layers"]["from_agent"] == ["dense_layers", "moe_layers"]
+        assert (host._moe_layers, host._dense_layers) == (92, 1) and host.healthy()
+    finally:
+        server.shutdown()
+        server.server_close()

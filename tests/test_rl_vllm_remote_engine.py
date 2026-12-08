@@ -250,6 +250,31 @@ def test_r3_layer_counts_come_from_the_options_when_the_config_is_remote():
     engine, _ = _engine(return_routed_experts=True, moe_layers=60, dense_layers=1)
     engine.start(None, 0)
     assert (engine._moe_layers, engine._dense_layers) == (60, 1)
+    assert engine.r3_layers() == {"moe_layers": 60, "dense_layers": 1}  # what an engine agent reports
+
+
+def test_the_start_check_refuses_r3_without_a_layer_count_on_this_host(tmp_path):
+    """Refused at the sampler's start (before any attach), with the fix in the message."""
+    from yeto.rl.engine.engine_sampler_entry import SamplerSpecError, check_engine_host  # noqa: PLC0415
+
+    engine, http = _engine(return_routed_experts=True)
+    with pytest.raises(SamplerEngineError, match="config.json is not readable on this host") as refused:
+        engine.check_this_host()
+    assert "Mount the model's config.json on this host" in str(refused.value)
+    assert "engine.options.moe_layers" in str(refused.value)
+    with pytest.raises(SamplerSpecError, match="options.moe_layers is not set"):
+        check_engine_host(engine)
+    assert http.paths() == []  # nothing was asked of the server
+    _engine(return_routed_experts=True, moe_layers=60)[0].check_this_host()  # the options give it
+    _engine()[0].check_this_host()  # no R3: nothing to count
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "config.json").write_text(json.dumps({"num_hidden_layers": 4, "first_k_dense_replace": 1,
+                                                  "n_routed_experts": 8}))
+    engine, _ = _engine(return_routed_experts=True, config={"base_dir": str(base)})
+    engine.check_this_host()  # readable here
+    assert engine.r3_layers_here(base) == (3, 1)
+    check_engine_host(object())  # an adapter without the hook
 
 
 # ------------------------------------------------------------------ stop

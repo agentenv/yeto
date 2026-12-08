@@ -44,6 +44,16 @@ the control-call timeout ``options.control_timeout_s``; needs
 Those dev-mode routes have no authentication: the tunnel that brings the vLLM and
 agent ports to the session host must not make them reachable from the sandboxes.
 
+R3 layer counts: the host holds no weights, so ``base_dir/config.json`` is usually
+not readable here. This host's counts (``options.moe_layers`` /
+``options.dense_layers``, else ``base_dir/config.json`` when readable here) come
+first; a count this host does not know is taken from the agent (``r3_layers`` of its
+state, in every attach answer: what the node's engine was started with, from the
+checkpoint on the node). A count both give that differs refuses the attach, and so
+do R3 with a MoE layer count neither gives (the message says how to fix it) and
+counts other than those of the adapter's first attach (a node that serves another
+model). The start report has them (``detail["r3_layers"]``).
+
 A ``start`` that fails anywhere (the agent, ``/health``, the served model or the
 R3 layer counts) leaves the adapter detached, so a later ``rejoin`` checks the
 server again instead of skipping the checks. ``start`` and ``rejoin`` send
@@ -117,7 +127,7 @@ from yeto.rl.engine.sampler_engine import (
 )
 
 from .server import ServerConfig
-from .vllm_remote import VllmRemoteEngine, VllmRemoteOptions
+from .vllm_remote import R3_LAYERS_FIX, VllmRemoteEngine, VllmRemoteOptions
 
 
 def release_error(answer: Any, *, status: int = 0, what: str = "agent") -> Exception:
@@ -232,6 +242,7 @@ class AgentEngine(VllmRemoteEngine):
         # (incarnation, seq, policy_hash, version); None: nothing ordered (module doc)
         self._expected: dict[str, Any] | None = None
         self.last_agent_state: dict[str, Any] | None = None
+        self._r3_taken: tuple[int, int] | None = None  # the R3 counts of the first attach (module doc)
 
     # ------------------------------------------------------------------ control plane
     def agent_call(self, method: str, path: str, body: Any = None, *,
@@ -335,10 +346,14 @@ class AgentEngine(VllmRemoteEngine):
         self._process, self._version, self._expected = None, None, None
         self._forget_state()
         try:
-            self.preflight(Path(self.config.base_dir))  # the R3 layer counts (vllm-remote's rule)
+            self.preflight(Path(self.config.base_dir))  # this host's checks; the R3 counts it may not know
             answer = self._attach_agent(record, int(version), deadline=began + float(self.config.start_timeout_s))
-            ordered = self._ordered(answer.get("state") or {}, record, int(version), what="attach")
+            state = answer.get("state") or {}
+            ordered = self._ordered(state, record, int(version), what="attach")
+            r3 = self._take_r3_layers(state)
             detail: dict[str, Any] = {"agent": self.agent_url, **self.attach_checked()}
+            if r3 is not None:
+                detail["r3_layers"] = r3
             detail.update(self._resume_after_attach())
         except BaseException:
             self._process, self._version, self._expected = None, None, None  # detached: rejoin checks again
@@ -397,6 +412,7 @@ class AgentEngine(VllmRemoteEngine):
                                   "rejoined": "serves it already" if not report else "the agent served it again"}
         previous = self._expected
         try:
+            self._take_r3_layers(data.get("state") or {})  # another agent process may answer now
             if self._process is None or previous is None or previous.get("incarnation") != ordered["incarnation"]:
                 # detached (a failed start: checked again, never skipped), or another agent
                 # process (its vLLM restarted with it)
@@ -409,6 +425,58 @@ class AgentEngine(VllmRemoteEngine):
         self._version = int(version)
         return LoadReport(reload_mode=str(report.get("reload_mode") or RELOAD_IN_PLACE),
                           pause_s=self._clock() - began, detail=detail)
+
+    def r3_layers_unknown(self, model_dir: Path) -> None:
+        """Not known on this host: the agent's attach answer gives them (module doc)."""
+
+    def check_this_host(self) -> None:
+        """Nothing to refuse here: the R3 counts this host does not know come from the agent."""
+
+    def _take_r3_layers(self, state: Mapping[str, Any]) -> dict[str, Any] | None:
+        """The R3 layer counts from this host and the agent's ``state`` (module doc),
+        set on the adapter; None without R3."""
+        if not self.options.return_routed_experts:
+            return None
+        base = Path(self.config.base_dir)
+        here = dict(zip(("moe_layers", "dense_layers"), self.r3_layers_here(base)))
+        reported = state.get("r3_layers")
+        agent: dict[str, int] = {}
+        for key, least in (("moe_layers", 1), ("dense_layers", 0)):
+            value = reported.get(key) if isinstance(reported, Mapping) else None
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int) or value < least:
+                raise SamplerEngineError(f"engine agent at {self.agent_url}: r3_layers.{key} is {value!r}, not an "
+                                         f"integer >= {least}")
+            agent[key] = value
+        clash = {key: {"host": here[key], "agent": value} for key, value in agent.items()
+                 if here[key] is not None and here[key] != value}
+        if clash:
+            raise SamplerEngineError(f"vllm-agent: the R3 layer counts of this host (options.moe_layers / "
+                                     f"options.dense_layers, or {base}/config.json) and of the engine agent at "
+                                     f"{self.agent_url} (the checkpoint its engine started on) differ: {clash}; the "
+                                     "routed experts would be cut to another layout. Make options.moe_layers / "
+                                     "options.dense_layers (or the config.json mounted here) match the model the "
+                                     "engine nodes serve")
+        moe = here["moe_layers"] if here["moe_layers"] is not None else agent.get("moe_layers")
+        if moe is None:
+            raise SamplerEngineError(f"vllm-agent: R3 needs the MoE layer count to shape the routed experts, and "
+                                     f"neither this host nor the engine agent at {self.agent_url} gives it: "
+                                     f"{base}/config.json gives none on this host (not readable here, or no MoE "
+                                     "fields), options.moe_layers is not set, and the agent's state has no "
+                                     "r3_layers (an agent of an older yeto, or "
+                                     f"its engine runs without R3). {R3_LAYERS_FIX}; or run the engine agents from "
+                                     "this yeto with the spec's engine section")
+        dense = here["dense_layers"] if here["dense_layers"] is not None else agent.get("dense_layers", 0)
+        counts = (int(moe), int(dense))
+        if self._r3_taken is not None and counts != self._r3_taken:
+            raise SamplerEngineError(f"vllm-agent: the engine agent at {self.agent_url} now gives the R3 layer counts "
+                                     f"(moe_layers, dense_layers) {counts}, not {self._r3_taken} as at the last "
+                                     "attach: the node serves another model")
+        self._r3_taken = counts
+        self._moe_layers, self._dense_layers = counts
+        return {"moe_layers": int(moe), "dense_layers": int(dense),
+                "from_agent": sorted(key for key in agent if here[key] is None)}
 
     def _resume_after_attach(self) -> dict[str, Any]:
         """``/resume`` once attached (module doc); a failure fails the attach."""

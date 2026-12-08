@@ -24,7 +24,10 @@ What differs from ``vllm-server``:
   embeddings and whose config is not readable here is taken as untied;
 * checks that read this host (the release's ``config.json`` format check, the R3
   layer counts) run when the directory is readable here; otherwise the layer counts
-  come from ``options.moe_layers`` / ``options.dense_layers``. The card checks and the
+  come from ``options.moe_layers`` / ``options.dense_layers``. With R3 and neither,
+  the sampler's start refuses the engine before anything starts
+  (:meth:`VllmRemoteEngine.check_this_host`; ``vllm-agent`` takes them from its
+  engine agent instead). The card checks and the
   in-place reload memory guard read the cards of the engine's node, which this host
   cannot see: the card checks are skipped and the guard runs without a reading
   (it then lets the reload go as before) unless ``card_memory`` is given;
@@ -92,6 +95,8 @@ class VllmRemoteOptions(VllmOptions):
 
 
 UNKNOWN = "unknown"  # VllmRemoteEngine._serving after a reload that failed part way
+R3_LAYERS_FIX = ("Mount the model's config.json on this host under the same path, or set engine.options.moe_layers "
+                 "(and options.dense_layers, the leading dense layers)")
 # the collective RPCs that write weights (a reload that fails after one leaves them unknown)
 WRITE_METHODS = frozenset({"reload_weights", vllm_expert_reload.RELOAD_METHOD, vllm_linear_reload.RELOAD_METHOD,
                            vllm_tied_reload.SYNC_METHOD})
@@ -163,15 +168,42 @@ class VllmRemoteEngine(AttachedServer, VllmServerEngine):
             self.check_format(model_dir)
         if not self.options.return_routed_experts:
             return
-        if visible:
-            if self.options.dense_layers is None:
-                self._dense_layers = dense_layer_count(model_dir)
-            if self.options.moe_layers is None:
-                self._moe_layers = moe_layer_count(model_dir) or self._moe_layers
+        moe, dense = self.r3_layers_here(model_dir)
+        if dense is not None:
+            self._dense_layers = dense
+        if moe is not None:
+            self._moe_layers = moe
         if self._moe_layers is None:
-            raise SamplerEngineError(f"vllm-remote: {model_dir}/config.json is not readable on this host and "
-                                     "options.moe_layers is not set; R3 needs the MoE layer count to shape the "
-                                     "routed experts")
+            self.r3_layers_unknown(model_dir)
+
+    def r3_layers_here(self, model_dir: Path) -> tuple[int | None, int | None]:
+        """``(moe_layers, dense_layers)`` of R3 as this host knows them:
+        ``options.moe_layers`` / ``options.dense_layers`` first, else
+        ``model_dir/config.json`` when it is readable here; None for a count this
+        host does not know."""
+        visible = _visible(Path(model_dir))
+        moe = self.options.moe_layers
+        if moe is None and visible:
+            moe = moe_layer_count(Path(model_dir))
+        dense = self.options.dense_layers
+        if dense is None and visible:
+            dense = dense_layer_count(Path(model_dir))
+        return moe, dense
+
+    def r3_layers_unknown(self, model_dir: Path) -> None:
+        """R3 is on and this host does not know the MoE layer count: refused (module doc)."""
+        raise SamplerEngineError(f"vllm-remote: {model_dir}/config.json is not readable on this host and "
+                                 f"options.moe_layers is not set; R3 needs the MoE layer count to shape the "
+                                 f"routed experts. {R3_LAYERS_FIX}")
+
+    def check_this_host(self) -> None:
+        """The sampler's start check of this host, before anything starts: with R3 the
+        MoE layer count must be known here (``options.moe_layers``, or
+        ``base_dir/config.json`` readable here), else the start is refused now
+        instead of at the server's attach."""
+        base = Path(self.config.base_dir)
+        if self.options.return_routed_experts and self.r3_layers_here(base)[0] is None:
+            self.r3_layers_unknown(base)
 
     def verify_attached(self) -> dict[str, Any]:
         """``GET /v1/models`` lists ``served_model_name`` with a context of at least

@@ -142,6 +142,7 @@ from .data_split import DataSlot
 from .sampler_engine import (
     Completion,
     SamplerEngine,
+    SamplerEngineError,
     SamplingParams,
     returns_routed_experts,
     score_centering_logprob_mode_problems,
@@ -424,6 +425,19 @@ def check_score_centering(spec: Mapping[str, Any], engine: Any, environ: Mapping
             f"engine's default log-probs; got {'; '.join(problems)}. The trainer would train on a "
             f"distribution the tokens were not sampled from. Fix the sampling, or set {ROLLOUT_FIELDS}."
             "top_logprobs_num 0 if the trainer does not train with score_centering")
+
+
+def check_engine_host(engine: Any) -> None:
+    """The adapter's own refusals of this machine (``check_this_host``, when the
+    adapter has one), before anything starts: e.g. ``vllm-remote`` with R3 and no
+    MoE layer count readable here. Raises :class:`SamplerSpecError`."""
+    check = getattr(engine, "check_this_host", None)
+    if not callable(check):
+        return
+    try:
+        check()
+    except SamplerEngineError as error:
+        raise SamplerSpecError(str(error)) from None
 
 
 def score_centering_problems(spec: Mapping[str, Any], environ: Mapping[str, str] | None = None) -> list[str]:
@@ -1684,6 +1698,7 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
     if host is None:
         engine = build_engine(spec)
         check_score_centering(spec, engine, env)  # the environment the engine server inherits, too
+        check_engine_host(engine)
     else:  # the engines' agents check their own environment and cards (engine_agent_entry)
         try:  # a pending handoff request is judged after join_check (the island's stop), never here
             engine = session_host_pool(spec, host, store=member_store, emit=emit, environ=env,
