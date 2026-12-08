@@ -314,6 +314,14 @@ def check_sampler_spec(cfg: dict[str, Any], pc=None) -> dict[str, Any]:
             member = Member(pc.accounts[i % len(pc.accounts)], "<ticket>", f"{pc.shard_base}-{i}",
                             data_slot=f"{i}/{pc.data_slots}" if pc.data_slots else None)
             mine = cli.render_spec(cfg, member, shards)
+            if mine.get("session_host") is not None:
+                # with agentic.setup (stripped below) and this pool: it would start the host on its node
+                from yeto.rl.engine.session_host import check_session_host_static  # noqa: PLC0415
+
+                try:
+                    check_session_host_static(mine, pool_config=cfg)
+                except ValueError as error:
+                    raise ValueError(f"member {i} (shard {member.shard}): {error}") from None
             # the data path's defaults first, as the sampler applies them at start (syncer:
             # no round limit, a member store under work_dir)
             normalized = apply_rollout_quant(normalize_spec(strip(mine)))

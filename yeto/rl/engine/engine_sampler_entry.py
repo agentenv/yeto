@@ -768,11 +768,19 @@ def check_spec_static(spec: Mapping[str, Any]) -> EngineSamplerConfig:
     parameters, the counts), the event tape and the prompt section
     (:func:`check_prompts_static`). The sampler runs it at start (:func:`run`) and
     ``pool --dry-run`` on the spec of every member (``yeto.launch.nc.pool_run.check_sampler_spec``),
-    so a conflict found here never reaches a started machine. Returns the island config."""
+    so a conflict found here never reaches a started machine. A spec with ``session_host``
+    also passes :func:`.session_host.check_session_host_static`. Returns the island config."""
     config = island_config(spec)
     if not spec.get("event_tape"):
         raise SamplerSpecError("spec.event_tape is required")
     check_prompts_static(spec)
+    if spec.get("session_host") is not None:
+        from .session_host import SessionHostError, check_session_host_static  # noqa: PLC0415
+
+        try:
+            check_session_host_static(spec)
+        except SessionHostError as error:
+            raise SamplerSpecError(str(error)) from None
     return config
 
 
@@ -1041,6 +1049,13 @@ def run(spec: Mapping[str, Any], *, environ: Mapping[str, str] | None = None,
         spec = normalize_spec(spec)
     spec = apply_rollout_quant(spec)
     config = check_spec_static(spec)  # what pool --dry-run also checks, on every member's spec
+    if spec.get("session_host") is not None:
+        from .session_host import SessionHostError, refuse_session_host_start  # noqa: PLC0415
+
+        try:  # the refusals only the host decides, then: no host runtime in this yeto
+            refuse_session_host_start(spec, env)
+        except SessionHostError as error:
+            raise SamplerSpecError(str(error)) from None
     _cap, note = backlog_note(spec)
     if note is not None:
         print(f"[engine-sampler] max_backlog_groups {config.max_backlog_groups} ({note})", flush=True)
