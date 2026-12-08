@@ -423,7 +423,9 @@ DEFAULT_INFLIGHT_GIB = 64.0
 # image_smoke reaches this module back through modal_islands; a test keeps the two equal)
 NODE0_BASE_GIB = 8.0
 # the node scratch floor: what an inventory without scratch_min_free_gib gets, at least the
-# preflight's old fixed floor; a cut stage is the node's optimizer state, a release is staged twice
+# preflight's old fixed floor; a cut stage is the node's optimizer state, a release is staged twice,
+# and the writing nodes keep their files of the last published release as their baseline
+# (release_baseline: node_baseline)
 SCRATCH_FLOOR_GIB = 2000.0
 SCRATCH_RELEASE_COPIES = 2
 SCRATCH_SLACK = 1.1
@@ -634,19 +636,54 @@ def host_estimate(args, *, num_trainable: int, moe_layers: int, num_nodes: int,
     return record
 
 
-def scratch_need(host: dict[str, Any], *, num_trainable: int, moe_layers: int) -> dict[str, Any]:
+# what a trainer node's baseline copy of the last published release adds to its scratch (node_baseline)
+BASELINE_SHARE, BASELINE_WHOLE, BASELINE_DELTA_BASE, BASELINE_NONE = "share", "whole", "delta_base", "none"
+
+
+def node_baseline(args, nodes: int) -> str:
+    """Where the trainer keeps its baseline copy of the last published release
+    (``yeto.rl.engine.release_baseline``) and so what it adds to a node's scratch: every
+    node writes its share (:data:`BASELINE_SHARE`: the release over the nodes); one node
+    writes the whole release (``sample_roles.release_writer_reason``) without a delta chain
+    (:data:`BASELINE_WHOLE`) or with one (:data:`BASELINE_DELTA_BASE`: nothing more, node
+    0's baseline is its delta base, one of the two staged releases);
+    ``--rl-release-no-flip-baseline`` without a delta chain keeps none
+    (:data:`BASELINE_NONE`)."""
+    from yeto.rl.engine.sample_roles import release_writer_reason
+
+    delta = int(getattr(args, "rl_release_delta_full_every", 0) or 0) > 0
+    if not delta and getattr(args, "rl_release_no_flip_baseline", False):
+        return BASELINE_NONE
+    if release_writer_reason(args, nodes) is None:
+        return BASELINE_SHARE
+    return BASELINE_DELTA_BASE if delta else BASELINE_WHOLE
+
+
+def _trainer_nodes(host: dict[str, Any]) -> int:
+    return max(1, len(host.get("nodes_gib") or host["optimizer_state_gib_per_node"]))
+
+
+def scratch_need(host: dict[str, Any], *, num_trainable: int, moe_layers: int,
+                 baseline: str = BASELINE_SHARE) -> dict[str, Any]:
     """The node scratch floor of an inventory without ``scratch_min_free_gib``: one cut
-    stage (the node's whole optimizer state, ``host["optimizer_state_gib_per_node"]``) and
-    SCRATCH_RELEASE_COPIES staged releases (:func:`release_bytes`) with SCRATCH_SLACK, at least
-    SCRATCH_FLOOR_GIB."""
+    stage (the node's whole optimizer state, ``host["optimizer_state_gib_per_node"]``),
+    SCRATCH_RELEASE_COPIES staged releases (:func:`release_bytes`) and the baseline copy
+    (``node_copy_gib``, :func:`node_baseline`: a node's share, the whole release, or
+    nothing more), with SCRATCH_SLACK, at least SCRATCH_FLOOR_GIB."""
     release = release_bytes(num_trainable, moe_layers) / 1024 ** 3
     cut = max(host["optimizer_state_gib_per_node"])
-    derived = cut + SCRATCH_RELEASE_COPIES * release * SCRATCH_SLACK
+    copy = {BASELINE_SHARE: release / _trainer_nodes(host), BASELINE_WHOLE: release}.get(baseline, 0.0)
+    derived = cut + (SCRATCH_RELEASE_COPIES * release + copy) * SCRATCH_SLACK
     need = max(SCRATCH_FLOOR_GIB, derived)
+    staged = f"{SCRATCH_RELEASE_COPIES} releases x {release:.0f} GiB"
+    releases = {BASELINE_SHARE: f"({staged} + each node's baseline share {copy:.0f} GiB)",
+                BASELINE_WHOLE: f"({staged} + node 0's baseline {copy:.0f} GiB: one writer)",
+                BASELINE_DELTA_BASE: f"{staged} (one writer: node 0's baseline is its delta base, one of them)",
+                }.get(baseline, staged)
     return {"need_gib": round(need, 1), "release_gib": round(release, 1), "cut_stage_gib": round(cut, 1),
-            "basis": (f"max({SCRATCH_FLOOR_GIB:g}, one cut stage {cut:.0f} GiB + {SCRATCH_RELEASE_COPIES} "
-                      f"releases x {release:.0f} GiB x {SCRATCH_SLACK:g} = {derived:.0f}) GiB "
-                      f"({num_trainable} trainable experts x {moe_layers} MoE layers)")}
+            "node_copy_gib": round(copy, 1),
+            "basis": (f"max({SCRATCH_FLOOR_GIB:g}, one cut stage {cut:.0f} GiB + {releases} x {SCRATCH_SLACK:g} "
+                      f"= {derived:.0f}) GiB ({num_trainable} trainable experts x {moe_layers} MoE layers)")}
 
 
 def _launch_selection(args) -> dict[str, Any] | None:
@@ -678,7 +715,8 @@ def scratch_need_for_launch(args, spec) -> dict[str, Any] | None:
     host = host_estimate_for_launch(args, spec) if summary is not None else None
     if host is None:
         return None
-    return scratch_need(host, num_trainable=summary["num_trainable"], moe_layers=summary["moe_layers"])
+    return scratch_need(host, num_trainable=summary["num_trainable"], moe_layers=summary["moe_layers"],
+                        baseline=node_baseline(args, _trainer_nodes(host)))
 
 
 def _refusal(estimate: dict[str, Any], gpu: str | None) -> str:
@@ -734,7 +772,8 @@ def check_full_form(args, specs) -> dict[str, Any] | None:
         host = host_estimate(args, num_trainable=summary["num_trainable"], moe_layers=summary["moe_layers"],
                              num_nodes=int(getattr(specs[0], "num_nodes", 1) or 1),
                              cards_per_node=int(getattr(specs[0], "gpus_per_node", 1) or 1))
-        scratch = scratch_need(host, num_trainable=summary["num_trainable"], moe_layers=summary["moe_layers"])
+        scratch = scratch_need(host, num_trainable=summary["num_trainable"], moe_layers=summary["moe_layers"],
+                               baseline=node_baseline(args, _trainer_nodes(host)))
         estimate.update(host_need_gib_per_node=host["need_gib_per_node"], host=host,
                         scratch_need_gib=scratch["need_gib"], scratch=scratch)
         host_warnings = host["warnings"]
@@ -756,5 +795,6 @@ def check_full_form(args, specs) -> dict[str, Any] | None:
 
 
 __all__ = ["SYNCED_ANCHOR_PLACEMENT", "SYNCED_ANCHOR_PLACEMENTS", "check_expert_selection", "check_full_form",
-           "host_estimate", "host_estimate_for_launch", "memory_estimate", "release_bytes", "scratch_need",
+           "host_estimate", "host_estimate_for_launch", "memory_estimate", "node_baseline", "release_bytes",
+           "scratch_need",
            "scratch_need_for_launch", "synced_full_parameter_island"]

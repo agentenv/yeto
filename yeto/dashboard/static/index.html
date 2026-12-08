@@ -136,6 +136,7 @@ table.c td.l,table.c th.l{text-align:left}table.c tr.pg td{border-top:1px solid 
 .lts{display:flex;flex-wrap:wrap;gap:3px 0;white-space:normal}.lts .lt{white-space:nowrap}
 .lt.no{border-style:dashed;border-color:var(--line);background:transparent;color:var(--ink2)}.lt.st{border-color:color-mix(in srgb,var(--ink2) 50%,transparent);background:transparent}
 .rlc table.c{width:auto;min-width:min(100%,460px)}
+#aFlipBox{margin-top:16px;padding-top:12px;border-top:1px solid var(--line)}#aFlipBox[hidden]{display:none}
 #aSamplers table.c th,#aTrainer table.c th{white-space:normal;max-width:118px;line-height:1.25}
 .ltk{font-size:11px;color:var(--ink2);margin:0 0 6px;display:flex;flex-wrap:wrap;gap:3px 12px;align-items:center}.ltk .lt{margin:0 4px 0 0}
 #util h3{font-size:12.5px}
@@ -321,7 +322,8 @@ The data is inside the file; no network access is needed.</div>
   <div class="bh ish"><b id="aHead">Async GRPO</b><span id="aMeta"></span></div>
   <div class="trrel">
     <div class="trc"><div class="ph">Trainer rounds <span class="note" id="aTrNote"></span></div><div id="aTrainer"></div></div>
-    <div class="rlc"><div class="ph">Releases <span class="note" id="aRelNote"></span></div><div id="aRelTable"></div></div>
+    <div class="rlc"><div class="ph">Releases <span class="note" id="aRelNote"></span></div><div id="aRelTable"></div>
+      <div id="aFlipBox" hidden><div class="ph">MXFP4 flips <span class="note">share changed since the previous release; FP4 values are the policy change (+0 and −0 equal)</span></div><div class="legend" id="legFlip"></div><div id="aFlip"></div></div></div>
   </div>
   <div class="dsec"><div class="ph">Samplers &amp; pools <span class="note" id="aSpNote">policy age = trainer version − version the round generated with</span></div><div id="aSamplers"></div></div>
   <div class="dg2 dsec">
