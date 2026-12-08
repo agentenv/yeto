@@ -47,7 +47,10 @@ same call again elsewhere:
   of waiting in that call; a call whose affinity key is forgotten (before it was
   sent or while it waits; :meth:`EnginePool.forget`: its trajectory ended) gives up
   with :class:`CallForgotten` instead of waiting (a call without a key waits as before;
-  with an engine up a forgotten key is served and remembered again).
+  with an engine up a forgotten key is served and remembered again). Once
+  ``stop_waiting()`` says so (the pool's owner stops: a session host stopped by a
+  signal), a call that finds no engine up raises :class:`NoHealthyEngine` at once,
+  as at the wait limit, instead of waiting it out (a call on an engine is untouched);
   ``served_version()`` is the version of the release the pool serves (the last
   start / load) even then: an engine is put back only once it
   serves that release, so it is the version of whatever a waiting call returns;
@@ -64,14 +67,18 @@ Each finished call says which engine served it (:class:`Route`: engine id, its
 :meth:`EnginePool.generate_tokens_routed` returns it with the completions and
 :meth:`EnginePool.last_route` keeps the last one per affinity key. Counters
 (:meth:`EnginePool.stats`): affinity hits, migrations, resends, request failures,
-waits and wait seconds, engines taken out / back. With ``on_event(event, **fields)``
+waits and wait seconds, the longest wait of one call (``wait_max_s``), the calls
+waiting for an engine now and the oldest one's wait (``held_calls``,
+``held_max_s``), engines taken out / back. With ``on_event(event, **fields)``
 set, the pool writes its membership: ``rl_engine_pool_down`` (engine id, ``by``,
 reason, the calls in flight it voided and their affinity keys, the first
 :data:`VOIDED_KEYS_SHOWN` of them and the total; a down a call found counts that call
 among them and names its key, None without one, in ``call_affinity``: the call the
 pool sends again on another engine), ``rl_engine_pool_up`` (engine id, how:
-readmitted / marked_up / start / load, the version and release seq it serves; a start
-or an addition writes one for every engine it attached)
+readmitted / marked_up / start / load, the version and release seq it serves, and the
+calls it released: ``held_calls`` waiting for an engine when it came up and
+``held_max_s``, the oldest one's wait, which is how long the outage held calls; a
+start or an addition writes one for every engine it attached)
 and every ``stats_interval_s`` of the probe loop ``rl_engine_pool_stats``
 (:meth:`EnginePool.stats` and the engines' states); each with ``time_unix``.
 Without it (the default) no event is written.
@@ -254,6 +261,15 @@ def _capabilities(engine: Any) -> dict[str, Any]:
             "updates_during_generation": updates_during_generation(engine)}
 
 
+class _HeldCall:
+    """The token of one call while it waits for an engine (:attr:`EnginePool._held`)."""
+
+    __slots__ = ("waiting",)
+
+    def __init__(self) -> None:
+        self.waiting = False
+
+
 class EnginePool:
     """The pool (module doc). ``engines``: ``{engine_id: engine}`` (or pairs), at
     least one. ``sleep(seconds)`` / ``clock()`` drive the waits for an engine (tests
@@ -316,8 +332,14 @@ class EnginePool:
         self.on_event: Callable[..., None] | None = None
         self.stats_interval_s = DEFAULT_STATS_INTERVAL_S
         self._stopping = threading.Event()
+        # stop_waiting(): the owner stops: a call with no engine up ends as at the wait limit (module doc).
+        # Read without the lock on every wait poll: keep it cheap
+        self.stop_waiting: Callable[[], bool] = lambda: False
         self._stats = {"calls": 0, "affinity_hits": 0, "migrations": 0, "resends": 0, "request_failures": 0,
-                       "aborted": 0, "waits": 0, "wait_s": 0.0, "marked_down": 0, "readmitted": 0}
+                       "aborted": 0, "waits": 0, "wait_s": 0.0, "wait_max_s": 0.0, "marked_down": 0,
+                       "readmitted": 0}
+        # the calls waiting for an engine now: their token -> when the wait began (clock())
+        self._held: dict[_HeldCall, float] = {}
         for engine_id, engine in pairs:
             self._check_member(str(engine_id), engine)
             with self._cond:
@@ -371,9 +393,10 @@ class EnginePool:
                 announce = inserted and not self._stopping.is_set()
                 if inserted:
                     self._insert(engine_id, engine)
+                    held = self._held_locked()
             if inserted:
                 if announce:
-                    self._up_event(engine_id, "start", target)
+                    self._up_event(engine_id, "start", target, held)
                 return report
 
     def remove(self, engine_id: str) -> None:
@@ -400,9 +423,9 @@ class EnginePool:
             if came_up:
                 entry.state, entry.down_by, entry.down_reason, entry.failures = UP, None, None, 0
                 self._cond.notify_all()
-            target = self._current
+            target, held = self._current, self._held_locked()
         if came_up:
-            self._up_event(str(engine_id), "marked_up", target)
+            self._up_event(str(engine_id), "marked_up", target, held)
 
     def _down(self, engine_id: str, by: str, reason: str, *, entry: _Entry | None = None,
               call: Any = _NO_CALL) -> None:
@@ -443,11 +466,21 @@ class EnginePool:
         except Exception as error:  # noqa: BLE001 - an event never fails the pool
             print(f"[engine-pool] event {event} not written: {error}"[:300], flush=True)
 
-    def _up_event(self, engine_id: str, how: str, target: tuple[Any, int] | None) -> None:
+    def _up_event(self, engine_id: str, how: str, target: tuple[Any, int] | None,
+                  held: Mapping[str, Any]) -> None:
+        """``held``: :meth:`_held_locked`, read under the lock where the engine came up
+        (the calls it releases take themselves off the list as soon as the lock is free)."""
         release = None if target is None else target[0]
         seq = getattr(getattr(release, "release", release), "seq", None)
         self._event(UP_EVENT, engine_id=engine_id, how=how, version=None if target is None else int(target[1]),
-                    seq=None if seq is None else int(seq))
+                    seq=None if seq is None else int(seq), **held)
+
+    def _held_locked(self) -> dict[str, Any]:
+        """Under the lock: the calls waiting for an engine now and the oldest one's wait."""
+        if not self._held:
+            return {"held_calls": 0, "held_max_s": 0.0}
+        return {"held_calls": len(self._held),
+                "held_max_s": round(max(self._clock() - min(self._held.values()), 0.0), 3)}
 
     def engine_states(self) -> dict[str, dict[str, Any]]:
         with self._cond:
@@ -496,6 +529,8 @@ class EnginePool:
         with self._cond:
             out = dict(self._stats)
             out["wait_s"] = round(out["wait_s"], 3)
+            out["wait_max_s"] = round(out["wait_max_s"], 3)
+            out.update(self._held_locked())
             out["engines_up"] = sum(1 for e in self._entries.values() if e.state == UP)
             out["engines"] = len(self._entries)
             return out
@@ -609,13 +644,14 @@ class EnginePool:
                         stale = False
                         entry.state, entry.down_by, entry.down_reason, entry.failures = UP, None, None, 0
                         self._stats["readmitted"] += 1
+                        held = self._held_locked()
                         self._cond.notify_all()
                 if stale:
                     self._stop_engine(engine_id, entry.engine)
                     return
                 break
             print(f"[engine-pool] {engine_id} back up", flush=True)
-            self._up_event(engine_id, "readmitted", target)
+            self._up_event(engine_id, "readmitted", target, held)
         finally:
             entry.op_lock.release()
             with self._cond:
@@ -867,8 +903,9 @@ class EnginePool:
                         # a start attaches every engine (an engine admitted before it is up already)
                         came_up = op == "start" or entry.state != UP
                         entry.state, entry.down_by, entry.down_reason, entry.failures = UP, None, None, 0
+                        held = self._held_locked()
                 if came_up:
-                    self._up_event(engine_id, op, (release, version))
+                    self._up_event(engine_id, op, (release, version), held)
             else:
                 detail[engine_id] = {"error": f"{type(result).__name__}: {result}"[:300]}
                 self._down(engine_id, BY_LOAD, f"{op} of v{version} failed: {result}", entry=entry)
@@ -1017,6 +1054,15 @@ class EnginePool:
                            "nothing of it is returned")
 
     def _dispatch(self, call: Callable[[Any], Any], affinity: str | None) -> RoutedCompletions:
+        held = _HeldCall()
+        try:
+            return self._route_call(call, affinity, held)
+        finally:
+            if held.waiting:  # it ended while it waited (an abort, a stop, its trajectory ended)
+                with self._cond:
+                    self._held.pop(held, None)
+
+    def _route_call(self, call: Callable[[Any], Any], affinity: str | None, held: _HeldCall) -> RoutedCompletions:
         key = None if affinity is None else str(affinity)
         avoid: set[str] = set()
         attempts = resends = request_failures = 0
@@ -1055,15 +1101,21 @@ class EnginePool:
                     waiting_since = now
                     with self._cond:
                         self._stats["waits"] += 1
-                if waited + (now - waiting_since) >= self.wait_limit_s:
+                        self._held[held], held.waiting = now, True
+                given_up = self.stop_waiting()
+                if given_up or waited + (now - waiting_since) >= self.wait_limit_s:
                     waited += now - waiting_since
                     with self._cond:
                         self._stats["wait_s"] += now - waiting_since
+                        self._stats["wait_max_s"] = max(self._stats["wait_max_s"], waited)
+                        self._held.pop(held, None)
+                        held.waiting = False
                         aborted = self._aborted(abort_epoch)
                     if aborted is not None:
                         raise aborted
+                    why = "the pool's owner stops" if given_up else f"wait_limit_s {self.wait_limit_s:g}"
                     raise NoHealthyEngine(f"engine pool: no engine up after waiting {waited:.0f} s "
-                                          f"(wait_limit_s {self.wait_limit_s:g}); engines: {self.engine_states()}")
+                                          f"({why}); engines: {self.engine_states()}")
                 self._pause(max(min(self.poll_s, self.wait_limit_s - waited - (now - waiting_since)), 0.0))
                 continue
             if waiting_since is not None:
@@ -1072,6 +1124,9 @@ class EnginePool:
                 waiting_since = None
                 with self._cond:
                     self._stats["wait_s"] += step
+                    self._stats["wait_max_s"] = max(self._stats["wait_max_s"], waited)
+                    self._held.pop(held, None)
+                    held.waiting = False
             with self._cond:  # the pool's release: no per-call engine request (an RPC for some adapters)
                 version = None if self._current is None else int(self._current[1])
             try:

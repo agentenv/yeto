@@ -205,6 +205,85 @@ def test_a_pool_host_finds_its_engines_in_the_member_store_and_routes_over_them(
             server.server_close()
 
 
+@pytest.mark.timeout(120)
+def test_a_stopped_host_pool_leaves_the_engines_serving_and_a_new_host_takes_them_over(tmp_path, monkeypatch):
+    """What a host stopped by SIGTERM stops is its own side of the pool: the engines
+    are detached, never signalled or deregistered (no agent call, the agents still
+    serve the release, their records stay). A host started again builds its pool
+    from the same records and routes over the same engines with no new load."""
+    monkeypatch.setenv("YETO_RL_RELEASE_SPREAD_S", "0")
+    monkeypatch.setenv(SECRET_ENV, SECRET)
+    from yeto.rl.adapters.sampler_engines.vllm_agent import AgentEngine
+
+    vbase, abase = _port_blocks(2)
+    member_store = store_for(str(tmp_path / "members"))
+    release_store = CheckpointStore(tmp_path / "releases")
+    host_releases = PolicyReleaseStore(release_store, keep=4)
+    host_releases.release(1, "h1", lambda d: (d / "model.safetensors").write_text("w"))
+    emit = lambda name, **f: None  # noqa: E731
+    servers, agents, nodes, registrations = [], {}, {}, {}
+    pools = []
+    agent_calls: list[tuple[str, str]] = []
+    real_call = AgentEngine.agent_call
+
+    def counted(self, method, path, *a, **k):
+        agent_calls.append((method, path))
+        return real_call(self, method, path, *a, **k)
+
+    monkeypatch.setattr(AgentEngine, "agent_call", counted)
+
+    def host_pool():
+        spec = _pool_spec(vbase, abase)
+        pool = entry.session_host_pool(spec, parse_session_host(spec), store=member_store, emit=emit,
+                                       registry_kw={"poll_s": 0.05, "retry_s": 0.05, "listeners": None},
+                                       heartbeat_s=0.05)
+        pools.append(pool)
+        pool.poll_s, pool.probe_interval_s = 0.05, 0.1
+        PoolReleaseLoader(pool, emit, poll_s=0.05).start(None, 1, release=host_releases.latest())
+        return pool
+
+    try:
+        for k in range(2):
+            engine_id = f"e{k}"
+            servers.append(_serve(_Vllm(vbase + k, engine_id)))
+            nodes[engine_id] = FakeEngine(expert_matrices=None)
+            agents[engine_id] = ea.EngineAgent(
+                nodes[engine_id], PolicyReleaseStore(release_store, keep=4, cache_dir=tmp_path / f"cache{k}"),
+                engine_id=engine_id, incarnation=f"inc{k}", emit=lambda e, **f: None,
+                checks=PostLoadChecks(expected_expert_matrices=None, fixed_prompts=(), probe_pairs=(("Q", " 7"),)))
+            servers.append(_serve(agent_entry.make_server(agents[engine_id], port=abase + k, secret=SECRET)))
+            agents[engine_id].boot()
+            registrations[engine_id] = reg.EngineRegistration(
+                member_store, reg.RegisterSettings(vllm=f"http://127.0.0.1:{vbase + k}",
+                                                   agent=f"http://127.0.0.1:{abase + k}"),
+                engine_id=engine_id, incarnation=f"inc{k}", emit=emit)
+            assert registrations[engine_id].join(beat_thread=False)
+        first = host_pool()
+        _wait(lambda: sorted(first.up_ids()) == ["e0", "e1"])
+        served = {eid: agents[eid].state()["served"] for eid in agents}
+        assert all(s is not None for s in served.values())
+        before = len(agent_calls)
+        first.stop()  # what the SIGTERM'd host stops (its run's finally: engine.stop())
+        assert agent_calls[before:] == []  # no agent was told anything: the engines keep running
+        assert {eid: agents[eid].state()["served"] for eid in agents} == served
+        assert not any(node.stopped for node in nodes.values())
+        records = [record for _key, record in reg.read_records(member_store)]
+        assert sorted((r["engine_id"], r["state"]) for r in records) == [("e0", reg.UP), ("e1", reg.UP)]
+        second = host_pool()  # the host started again
+        _wait(lambda: sorted(second.up_ids()) == ["e0", "e1"])
+        assert second.registry.admitted() == {"e0": "inc0", "e1": "inc1"}
+        assert {eid: agents[eid].state()["served"] for eid in agents} == served  # nothing loaded again
+        routes = {second.generate_tokens_routed([[1, 2, 3]], SamplingParams(max_tokens=4), affinity=f"t{i}")
+                  .route.engine_id for i in range(4)}
+        assert routes <= {"e0", "e1"} and routes
+    finally:
+        for pool in pools:
+            pool.stop()
+        for server in servers:
+            server.shutdown()
+            server.server_close()
+
+
 def test_a_pool_host_waits_for_its_first_engine_and_a_stop_before_one_raises(tmp_path, monkeypatch):
     monkeypatch.setenv(SECRET_ENV, SECRET)
     spec = _pool_spec(31000, 32000)
@@ -297,6 +376,49 @@ def test_a_host_reclaimed_before_its_first_engine_leaves_preempted(host_run, tmp
     assert seen == [True]
     assert rounds == 0 and member["leave_reason"] == "PREEMPTED"
     assert FINALIZED_EVENT not in events  # the next incarnation continues the tape
+
+
+def _run_ended(tmp_path):
+    """The engine pool's own verdict (``engine_role.RunEndWatch``) on the host's run store."""
+    from yeto.launch.nc.engine_role import RunEndWatch
+
+    store = store_for(str(tmp_path / "store"))
+    return RunEndWatch(lambda: store, host_sampler="ppu4", started_at=0.0)()
+
+
+def test_a_sigterm_while_the_host_waits_for_its_first_engine_stops_the_host_not_the_run(host_run, tmp_path):
+    """A session host runs without the reclaim marker: SIGTERM stops the host (the
+    handler is called as the signal would), also before any engine registered. It
+    leaves STOPPED, which an engine pool's run end does not count, and writes no
+    ``rl_learner_finalized``; a plain stop still leaves FINISHED and ends the run."""
+    import signal
+
+    rounds, member, events, seen = host_run(waiting=lambda: signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None))
+    assert seen == [True]
+    assert rounds == 0 and member["leave_reason"] == "STOPPED"
+    assert member["detail"]["signal"] == "SIGTERM" and member["detail"]["engines"] == "none registered"
+    assert FINALIZED_EVENT not in events and "rl_sampler_leave" in events
+    assert _run_ended(tmp_path) is None
+    _rounds, member, events, _seen = host_run(stop=lambda: True)  # the island's stop: the run ends
+    assert member["leave_reason"] == "FINISHED" and FINALIZED_EVENT in events
+    assert _run_ended(tmp_path) is not None
+
+
+def test_a_host_started_with_the_reclaim_marker_gets_no_host_stop_handlers(host_run, tmp_path):
+    """With the marker armed (refused at start; here the refusal is stubbed) the reclaim
+    route owns the signals: ``install_marker_signals``, never the host's stop handlers."""
+    import signal
+
+    marker = tmp_path / "reclaim-marker"
+    handlers = []
+    host_run(environ={"YETO_SPOT_RECLAIM_MARKER": str(marker)},
+             waiting=lambda: handlers.append(signal.getsignal(signal.SIGTERM)))
+    (handler,) = handlers
+    assert callable(handler) and not isinstance(getattr(handler, "__self__", None), entry.HostStopSignals)
+    handler(signal.SIGTERM, None)
+    assert marker.exists()  # the marker route's handler: it writes the marker
+    _rounds, _member, _events, _seen = host_run(waiting=lambda: handlers.append(signal.getsignal(signal.SIGTERM)))
+    assert isinstance(getattr(handlers[-1], "__self__", None), entry.HostStopSignals)  # without it: the host's
 
 
 def test_a_pending_handoff_request_does_not_stop_the_wait_for_the_first_engine(host_run, tmp_path):

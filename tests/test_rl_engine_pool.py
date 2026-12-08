@@ -522,6 +522,92 @@ def test_past_the_wait_limit_the_call_ends_as_an_infra_failure():
     assert stats["waits"] == 1 and stats["wait_s"] == 900.0 and engines["e1"].calls == 0
 
 
+def test_the_up_that_ends_an_outage_says_how_long_it_held_the_calls():
+    """The engine that comes back writes, in its ``rl_engine_pool_up``, the calls it
+    released and the oldest one's wait (the outage, as the calls saw it); the stats
+    keep the longest wait of one call and the calls held now."""
+    clock = _Clock()
+    pool, engines = _pool(1, clock=clock, poll_s=5.0, health_failures=1)
+    events: list[tuple[str, dict]] = []
+    pool.on_event = lambda event, **f: events.append((event, f))
+    seen: list[dict] = []
+
+    def tick(now):  # the background probe, on the test's clock
+        seen.append(pool.stats())
+        engines["e1"].up = now >= 30
+        pool.probe()
+
+    clock.on_sleep = tick
+    engines["e1"].up = False
+    pool.probe()  # e1 down (health)
+    assert pool.stats()["held_calls"] == 0
+    result = pool.generate_tokens_routed(PROMPT, SAMPLING, affinity="t1")
+    assert result.route.waited_s == 30.0
+    (up,) = [f for e, f in events if e == "rl_engine_pool_up"]
+    assert (up["engine_id"], up["how"], up["held_calls"], up["held_max_s"]) == ("e1", "readmitted", 1, 30.0)
+    assert (seen[0]["held_calls"], seen[0]["held_max_s"]) == (1, 5.0)  # the outage, live in the stats
+    stats = pool.stats()
+    assert (stats["waits"], stats["wait_s"], stats["wait_max_s"]) == (1, 30.0, 30.0)
+    assert (stats["held_calls"], stats["held_max_s"]) == (0, 0.0)
+    pool.emit_stats()
+    assert events[-1][0] == "rl_engine_pool_stats" and events[-1][1]["wait_max_s"] == 30.0
+    assert events[-1][1]["held_calls"] == 0
+
+
+def test_an_engine_added_or_marked_up_names_the_calls_it_released_and_an_up_with_none_says_zero():
+    holder = {}
+    clock = _Clock(on_sleep=lambda now: now >= 600 and "e9" not in pool.engine_states()
+                   and pool.add("e9", holder["new"]))
+    pool, engines = _pool(1, clock=clock)
+    events: list[tuple[str, dict]] = []
+    pool.on_event = lambda event, **f: events.append((event, f))
+    holder["new"] = _Engine(9)
+    pool.mark_down("e1", "node reclaimed")
+    assert pool.generate_tokens_routed(PROMPT, SAMPLING, affinity="t1").route.waited_s == 600.0
+    (up,) = [f for e, f in events if e == "rl_engine_pool_up"]
+    assert (up["engine_id"], up["how"], up["held_calls"], up["held_max_s"]) == ("e9", "start", 1, 600.0)
+    pool.mark_up("e1")  # no call waits now
+    assert (events[-1][1]["how"], events[-1][1]["held_calls"], events[-1][1]["held_max_s"]) == ("marked_up", 0, 0.0)
+
+
+def test_a_call_that_stops_waiting_without_an_engine_is_no_longer_held():
+    clock = _Clock()
+    pool, _engines = _pool(1, clock=clock, wait_limit_s=900.0, poll_s=60.0)
+    pool.mark_down("e1", "node reclaimed")
+    with pytest.raises(NoHealthyEngine):
+        pool.generate_tokens(PROMPT, SAMPLING, affinity="t1")
+    stats = pool.stats()
+    assert (stats["wait_max_s"], stats["held_calls"]) == (900.0, 0)
+    clock.on_sleep = lambda now: pool.forget("t2") if now >= 1000.0 else None
+    with pytest.raises(CallForgotten):
+        pool.generate_tokens(PROMPT, SAMPLING, affinity="t2")
+    assert pool.stats()["held_calls"] == 0 and pool._held == {}
+
+
+def test_a_call_with_no_engine_ends_at_once_when_the_owner_stops_and_a_served_call_is_untouched():
+    """``stop_waiting`` (a session host stopped by a signal): a call that finds no
+    engine up ends as at the wait limit, within one poll, instead of waiting it out."""
+    clock = _Clock()
+    pool, engines = _pool(1, 2, clock=clock, wait_limit_s=900.0, poll_s=5.0)
+    stopping = [False]
+    pool.stop_waiting = lambda: stopping[0]
+    assert pool.generate_tokens_routed(PROMPT, SAMPLING, affinity="t0").route.engine_id == "e1"
+    stopping[0] = True
+    assert _tokens(pool.generate_tokens_routed(PROMPT, SAMPLING, affinity="t1")) in ((1, 1), (2, 2))
+    pool.mark_down("e1", "reclaimed")
+    pool.mark_down("e2", "reclaimed")
+    stopping[0] = False
+    clock.on_sleep = lambda now: stopping.__setitem__(0, now >= 10.0)
+    with pytest.raises(NoHealthyEngine, match="the pool's owner stops"):
+        pool.generate_tokens(PROMPT, SAMPLING, affinity="t2")
+    assert clock.now == 10.0
+    stats = pool.stats()
+    assert (stats["wait_max_s"], stats["held_calls"]) == (10.0, 0)
+    with pytest.raises(NoHealthyEngine, match="the pool's owner stops"):  # stopped: no wait at all
+        pool.generate_tokens(PROMPT, SAMPLING, affinity="t3")
+    assert clock.now == 10.0
+
+
 def test_a_waiting_call_does_not_attach_engines_itself():
     clock = _Clock()
     pool, engines = _pool(1, clock=clock, wait_limit_s=30.0, poll_s=10.0)
@@ -1133,7 +1219,7 @@ def test_the_start_writes_one_up_event_per_engine_it_started():
     ups = [f for e, f in events if e == "rl_engine_pool_up"]
     assert [(u["engine_id"], u["how"], u["version"], u["seq"]) for u in ups] == [
         ("e1", "start", 4, 4), ("e2", "start", 4, 4)]
-    assert set(ups[0]) == {"engine_id", "how", "version", "seq", "time_unix"}
+    assert set(ups[0]) == {"engine_id", "how", "version", "seq", "held_calls", "held_max_s", "time_unix"}
     (down,) = [f for e, f in events if e == "rl_engine_pool_down"]
     assert (down["engine_id"], down["by"]) == ("e3", "load")
     # a stopped pool that starts again: one up per engine again (not two)

@@ -115,6 +115,23 @@ round, writes no more groups and leaves as PREEMPTED. The process exits with
 ``RECLAIM_EXIT_CODE`` within ``RECLAIM_DEADLINE_S`` of the marker, also when a
 trial or a boat sandbox call still blocks (``ReclaimDeadline``).
 
+A session host runs without the marker (it refuses one at start), so on a host
+SIGTERM and SIGINT stop the host, not the run (:class:`HostStopSignals`): no new
+round and no new agentic group starts (the groups that never started are left
+unrun), the started groups run their trials to the end and settle, a call that
+finds no engine up ends at once (as at the wait limit) instead of waiting; a second
+signal gives up the trials still running, as a reclaim does. The host leaves
+STOPPED with ``signal`` in the leave detail (no ``rl_learner_finalized``: the next
+host incarnation continues), gives its dispensed rows back, stops its engine
+registry and its side of the pool (the engines keep running and registered), and
+exits 0. An engine pool's run end counts only FINISHED, so the engines stay for the
+host that comes back. A signal during the last round stops the loop before its
+flush and its data end (the queued groups would never start): the round's started
+groups settle, the host leaves STOPPED, and the next incarnation, with no round
+left, writes the data end and leaves FINISHED. A run that ended before the signal
+(the data end written, the island's stop, the trainers' end) leaves FINISHED. Every
+other sampler's signal handling is unchanged.
+
 Nothing here was run on a PPU or NPU node.
 """
 
@@ -277,6 +294,104 @@ def session_host_pool(spec: Mapping[str, Any], host: Any, *, store: Any = None,
     return pool
 
 
+HOST_SIGNAL_DETAIL = "signal"  # the leave detail of a session host stopped by SIGTERM / SIGINT
+
+
+class HostStopSignals:
+    """SIGTERM / SIGINT of a session host: the host stops, the run does not (module
+    doc). A session host refuses the reclaim marker at start, so without this the
+    signal ended the process at once, with no leave and its dispensed rows and
+    sandboxes left to the next incarnation's sweeps. :meth:`install_for` sets the
+    handlers on the main thread of a session host only (None for any other sampler,
+    or with the reclaim marker armed: :func:`.sampler_resume.install_marker_signals`
+    owns the signals then); the run reads the signal through :meth:`stop_with` (the
+    island's stop) and :meth:`reason_with` (the leave: STOPPED, which an engine pool's
+    run end does not count, so the engines stay for the next host incarnation), and
+    :meth:`restore` puts the earlier handlers back. ``run_ended()``: whether the run
+    itself ended (the loop wrote the data end before the signal; the caller's stop,
+    the data path's, the trainers' end); then the leave is FINISHED as without a
+    signal (:meth:`stops_host`). The first signal stops new groups (``stopping``: the
+    island's stop, the loop's ``stopped_before_end``, the agentic round's
+    ``stops_new_groups``, the engine pool's ``stop_waiting``); the second (``abandoning``) gives up the
+    trials still running, as a reclaim does, and the host leaves at once (still
+    STOPPED, exit 0)."""
+
+    SIGNALS = ("SIGTERM", "SIGINT")
+
+    def __init__(self, signal_mod: Any = None) -> None:
+        import signal as _signal  # noqa: PLC0415
+
+        self._signal = signal_mod or _signal
+        self.received: str | None = None
+        self.count = 0  # signals received
+        self.run_ended: Callable[[], bool] = lambda: False
+        self._previous: dict[int, Any] = {}
+
+    @classmethod
+    def install_for(cls, spec: Mapping[str, Any], environ: Mapping[str, str],
+                    signal_mod: Any = None) -> "HostStopSignals | None":
+        from .sampler_resume import RECLAIM_MARKER_ENV  # noqa: PLC0415
+
+        if spec.get("session_host") is None or environ.get(RECLAIM_MARKER_ENV):
+            return None
+        if threading.current_thread() is not threading.main_thread():
+            return None
+        signals = cls(signal_mod)
+        for name in cls.SIGNALS:
+            num = getattr(signals._signal, name, None)
+            if num is not None:
+                signals._previous[num] = signals._signal.signal(num, signals._on_signal)
+        return signals
+
+    def _on_signal(self, signum: int, _frame: Any) -> None:
+        self.count += 1  # flags only: the handler runs between any two bytecodes of the main thread
+        if self.received is None:
+            names = {getattr(self._signal, n, None): n for n in self.SIGNALS}
+            self.received = names.get(signum) or f"signal {signum}"
+
+    def stopping(self) -> bool:
+        """A signal came: no new group starts, a call finds no engine: it ends."""
+        return self.received is not None
+
+    def abandoning(self) -> bool:
+        """A second signal came: the trials still running are given up (the reclaim's cut)."""
+        return self.count >= 2
+
+    def stops_host(self) -> bool:
+        """The loop stopped for the signal: the run did not end on its own meanwhile."""
+        return self.received is not None and not self.run_ended()
+
+    def stop_with(self, stop: Callable[[], bool] | None) -> Callable[[], bool]:
+        return lambda: self.received is not None or (stop is not None and bool(stop()))
+
+    def reason_with(self, stop_reason: Callable[[], Any] | None) -> Callable[[], Any]:
+        """``stop_reason`` (the data path's), else, once a signal came and the run did
+        not end, STOPPED with ``signal``: the host stopped and comes back."""
+        def reason() -> Any:
+            why = None if stop_reason is None else stop_reason()
+            if why is not None or not self.stops_host():
+                return why
+            from yeto.rl.pool_client import LeaveReason  # noqa: PLC0415
+
+            print(f"[engine-sampler] session host: {self.received} received: the host stops, its engines stay "
+                  "(start the host again to continue the run)", flush=True)
+            return LeaveReason.STOPPED, {HOST_SIGNAL_DETAIL: self.received}
+
+        return reason
+
+    @staticmethod
+    def host_stopped(reason: Any, detail: Mapping[str, Any] | None) -> bool:
+        """Whether a leave is a host stopped by a signal (its run goes on: no
+        ``rl_learner_finalized``)."""
+        return getattr(reason, "name", None) == "STOPPED" and HOST_SIGNAL_DETAIL in dict(detail or {})
+
+    def restore(self) -> None:
+        for num, previous in self._previous.items():
+            if previous is not None:
+                self._signal.signal(num, previous)
+        self._previous = {}
+
+
 class HostStopped(RuntimeError):
     """A session host stopped (reclaim, fence, trainers ended, the caller's stop) while
     it waited for the first engine of its engine pool: :func:`run` leaves for that
@@ -327,6 +442,7 @@ def host_stopped_leave(stopped: HostStopped, *, reclaimed: bool, fenced: bool, l
     fence = None if reclaimed else (LeaveReason.FENCED, lease.detail()) if fenced and lease is not None \
         else None if stop_reason is None else stop_reason()
     why = {"rounds": 0, "dropped_groups": 0, "engines": "none registered"}
+    continues = fence is not None and HostStopSignals.host_stopped(*fence)  # the host comes back
     if fence is not None:
         reason, detail = fence
         leave(reason, **{**why, **dict(detail)})
@@ -339,7 +455,7 @@ def host_stopped_leave(stopped: HostStopped, *, reclaimed: bool, fenced: bool, l
             emit("rl_dispense_close", **(close() or {}))
         except Exception as error:  # noqa: BLE001 - the lease returns them anyway
             emit("rl_dispense_close", error=f"{type(error).__name__}: {error}")
-    if not reclaimed:
+    if not reclaimed and not continues:
         from yeto.rl.event_echo import FINALIZED_EVENT  # noqa: PLC0415
 
         emit(FINALIZED_EVENT, rounds=0)
@@ -1574,11 +1690,19 @@ def _run(spec: Mapping[str, Any], env: Any, config: Any, incarnation: str, *,
     status[0] = status_thread(lambda record: emit(**record), ("sampler", "harness"),
                               scope={"sampler_id": config.sampler_id}, spec=spec,
                               env=os.environ if environ is None else environ)
+    host_signals = HostStopSignals.install_for(spec, env)  # None: not a session host (signals unchanged)
+    if host_signals is not None:
+        caller_stop = stop
+        host_signals.run_ended = lambda: data_path.stopping() or (caller_stop is not None and caller_stop())
+        stop = host_signals.stop_with(caller_stop)
+        stop_reason = host_signals.reason_with(stop_reason if stop_reason is not None else data_path.stop_reason)
     try:
         return _run_on(data_path, spec, env, config, incarnation, emit=emit, tape=tape, environ=environ,
                        resource_sampler=resource_sampler, stop=stop, stop_reason=stop_reason,
-                       reclaim_deadline=reclaim_deadline)
+                       reclaim_deadline=reclaim_deadline, host_signals=host_signals)
     finally:
+        if host_signals is not None:
+            host_signals.restore()
         data_path.close()
         if status[0] is not None:
             status[0].stop()
@@ -1588,7 +1712,7 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
             emit: Callable[..., None], tape: Path, environ: Mapping[str, str] | None,
             resource_sampler: Callable[[Callable[..., None]], Any] | None, stop: Callable[[], bool] | None,
             stop_reason: Callable[[], tuple[Any, Mapping[str, Any]] | None] | None,
-            reclaim_deadline: "ReclaimDeadline | None") -> int:
+            reclaim_deadline: "ReclaimDeadline | None", host_signals: HostStopSignals | None = None) -> int:
     from yeto.rl.pool_client import LeaveReason  # noqa: PLC0415
 
     from .incarnation_lease import FENCED_EVENT, LEASE_EVENT  # noqa: PLC0415
@@ -1656,6 +1780,12 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
     reclaimed = lambda: reclaim_requested(env)  # noqa: E731
     until = until_trainers_end(spec)
     trainers_ended = TrainersEndWatch(member_store, until, emit)  # no new round once they ended
+    if host_signals is not None:  # the run's own end wins over a signal: the leave is FINISHED then
+        run_ended = host_signals.run_ended
+        # the loop's own end (its last round, the end of the data) marks the shard's data end;
+        # the trainers' end is asked again, not read from what an earlier poll saw
+        host_signals.run_ended = lambda: (bool(buffer.data_ended) or bool(until and trainers_ended())
+                                          or run_ended())
     # the shard writer's own verdict too: a write refused by the shard's ownership records
     fenced = lambda: (lease is not None and lease.fenced) or bool(getattr(buffer, "fenced", False))  # noqa: E731
     island = None
@@ -1709,6 +1839,8 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
                                       stop_reason=stop_reason, until=until, trainers_ended=trainers_ended,
                                       leave=leave, emit=emit, node=node, prompts=prompts)
         engine.on_event = emit  # the pool's membership events and stats on this tape
+        if host_signals is not None:  # stopping: a call with no engine up ends now, not at wait_limit_s
+            engine.stop_waiting = host_signals.stopping
     if resource_sampler is None:
         from .telemetry import ResourceSampler  # noqa: PLC0415
 
@@ -1768,14 +1900,21 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
             island_releases = AgentResolvingReleases(releases, engine, quorum_s=host.prefetch_quorum_s, emit=emit)
             loader = PoolReleaseLoader(engine, emit, max_consecutive_failures=config.max_consecutive_load_failures,
                                        should_stop=island_stop)
+        island_reclaimed = lambda: reclaimed() or fenced()  # noqa: E731
+        if host_signals is not None:  # a second signal cuts the round as a reclaim would (no marker, no leave)
+            island_reclaimed = lambda: reclaimed() or fenced() or host_signals.abandoning()  # noqa: E731
         island = build_engine_sampler(config, engine=engine, releases=island_releases, buffer=buffer, emit=emit,
                                       prompts=prompts, reward=reward, checks=checks,
                                       should_stop=island_stop,
-                                      reclaimed=lambda: reclaimed() or fenced(), incarnation=incarnation,
+                                      reclaimed=island_reclaimed, incarnation=incarnation,
                                       resume=resume,
                                       data_cursor=getattr(prompts, "cursor", None), make_round=make_round,
                                       **({} if loader is None else {"loader": loader}))
         island.round.write_defer_max_s = limits.get("sampler.write_defer.limit_s")
+        if host_signals is not None:  # a loop that ran its last round writes no data end after a signal
+            island.loop.stopped_before_end = host_signals.stopping
+            if hasattr(island.round, "stops_new_groups"):  # an agentic round
+                island.round.stops_new_groups = host_signals.stopping
         island.loop.max_read_outage_s = limits.get("sampler.store_read_outage.limit_s")
         island.loop.max_damaged_latest_reads = limits.get("sampler.store_read_outage.max_damaged_latest_n")
         latest = releases.latest()
@@ -1846,6 +1985,9 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
         dispense_fence = None
         try:
             rounds = 0 if buffer.data_ended or unclaimed or not_run is not None else island.run(start)
+            settle = getattr(island.round, "settle_stopped", None)
+            if host_signals is not None and callable(settle) and host_signals.stops_host():
+                settle()  # the loop stopped for the signal: the started groups run out and settle
         except BaseException as error:
             dispense_fence = dispense_fence_detail(error)
             if dispense_fence is None:
@@ -1891,7 +2033,7 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
         else:
             leave(LeaveReason.PREEMPTED if preempted else LeaveReason.FINISHED, rounds=rounds,
                   dropped_groups=island.round.dropped_groups, **not_run_detail)
-        if not preempted:
+        if not preempted and not (host is not None and fence is not None and HostStopSignals.host_stopped(*fence)):
             from yeto.rl.event_echo import FINALIZED_EVENT  # noqa: PLC0415
 
             # a launcher island's complete tape ends with this record (yeto.launch.tapes);

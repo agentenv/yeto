@@ -526,11 +526,53 @@ engines that come up later are added. A practical order:
    look at it with `pool-status`, and stop it with `pool-stop` (it also stops
    by itself when the session host finishes).
 
-When the run ends, the session host finishes like any sampler, and an engine
-pool stops by itself once the host left `FINISHED`. To stop earlier, stop the
-session host (SIGTERM), then the engines: `pool-stop` for an engine pool (it
-ends by itself only on the host's `FINISHED`), SIGTERM for static agents (they
-exit 0 and stop their vLLM).
+**Ending the run, and stopping the host.** The two are different:
+
+- **SIGTERM (or SIGINT) to the session host = the host stops, the engines stay,
+  and the host can be started again to continue.** Use it to restart or upgrade
+  the host. The host runs without a reclaim marker, so the signal is not a
+  reclaim. On the first signal:
+  - no new round starts, and no new agentic group starts: the groups of the
+    current round whose trials never started are left unrun (their dispensed
+    rows go back, the round stays partial for the next incarnation);
+  - the groups already started run their remaining trials to the end, settle by
+    the usual rules and are written;
+  - a model call that finds no engine up ends at once, as at `wait_limit_s`
+    (its trajectory ends as an infrastructure failure), instead of waiting for
+    an engine; calls on an engine are untouched;
+  - so the stop lasts as long as the longest started trial still has to run on
+    an engine.
+  - a signal during the last round writes no data end (that would end the run):
+    the round's started groups settle as above and the host leaves `STOPPED`.
+    The next incarnation finds no round left, writes the data end and leaves
+    `FINISHED`. The groups of that round that never started are not run again
+    with round prompts (the round stays partial, as after a reclaim); with the
+    task dispenser their rows go back to the dispenser; this host dispenses
+    them again only while it has rounds left (for example with
+    `until_trainers_end`), otherwise they are left to the other shards.
+
+  A **second signal** cuts that short as a reclaim would: the trials still
+  running are cancelled and their groups are not written (their rows go back),
+  and the host leaves at once. Either way the host leaves `STOPPED` with
+  `signal` in its leave detail, gives its dispensed rows back
+  (`rl_dispense_close`), stops its engine registry and its side of the pool,
+  and exits 0 (no reclaim hold, no exit 75, no `rl_learner_finalized`). Stopping
+  the host's pool only detaches it from the engines: no engine agent is called,
+  every engine keeps serving its release and its registration stays. An engine
+  pool's run end counts only the host's `FINISHED`, so the engines keep running.
+  Start the host again with the same command: the new incarnation joins,
+  continues from the next round and takes over the registered engines without
+  loading again. SIGKILL ends the process at once, as a crash
+  ([section 5.5](#55-the-session-host-fails)).
+- **To end the run**, let it end as any sampler run ends: the island's stop
+  (its `num_rollouts`, the end of its data, a stop of its data path) or the end
+  of the trainers (`until_trainers_end`). The host then leaves `FINISHED`, also
+  when a signal came after the run ended (after its data end was written, with
+  the trainers ended), and an engine pool stops by itself once
+  the host left `FINISHED` (with `until_trainers_end`, once the trainers ended
+  too). To end it earlier, stop the host with SIGTERM and then the engines:
+  `pool-stop` for an engine pool, SIGTERM for static agents (they exit 0 and
+  stop their vLLM).
 
 ## 5. Failure behaviour
 
@@ -576,6 +618,8 @@ exit 0 and stop their vLLM).
   (the agent is not answered 502 and does not send it again into the same
   outage), the trial counts as an infrastructure failure, and its task is
   retried under the usual infrastructure-failure rules. Nothing of it trains.
+  Once the host is stopped by a signal ([section 4](#4-start-order-and-commands)),
+  a waiting call ends this way at once (within the pool's 5 s poll).
 - No queued trial starts while no engine is up. Trials held longer than the
   hold limit (`wait_limit_s`), or held when the sampler stops, end as lost with
   reason `engine_unavailable`, so the island ends in bounded time.
@@ -743,12 +787,20 @@ sampler tapes); the agent events are on each agent's tape.
 | Event | Fields |
 |---|---|
 | `rl_engine_pool_down` | `engine_id`, `by` (`call`, `health`, `load`, `external`, `stopped`), `reason`, `voided_calls` (calls in flight it dropped; a down a call found counts that call too), `voided_affinity` (the first 20 affinity keys), `voided_affinity_total`, `call_affinity` (only on a down a call found: that call's affinity key, or null; the pool sends that call again on another engine), `time_unix` |
-| `rl_engine_pool_up` | `engine_id`, `how` (`readmitted`, `marked_up`, `start`, `load`; the pool's start writes one `start` per engine it started, and an engine added to a started pool one `start`), `version`, `seq`, `time_unix` |
-| `rl_engine_pool_stats` | every 60 s: `calls`, `affinity_hits`, `migrations`, `resends`, `request_failures`, `aborted`, `waits`, `wait_s`, `marked_down`, `readmitted`, `engines_up`, `engines`, `engine_states`, `time_unix` |
+| `rl_engine_pool_up` | `engine_id`, `how` (`readmitted`, `marked_up`, `start`, `load`; the pool's start writes one `start` per engine it started, and an engine added to a started pool one `start`), `version`, `seq`, `held_calls` (calls waiting for an engine when this one came up: the calls it released), `held_max_s` (the oldest of them's wait, in seconds; 0 when none waited), `time_unix` |
+| `rl_engine_pool_stats` | every 60 s, and a last one (`final` true) when the pool stops: `calls`, `affinity_hits`, `migrations`, `resends`, `request_failures`, `aborted`, `waits` (calls that waited for an engine), `wait_s` (their waits in all), `wait_max_s` (the longest wait of one call), `held_calls` and `held_max_s` (calls waiting now and the oldest one's wait so far), `marked_down`, `readmitted`, `engines_up`, `engines`, `engine_states`, `time_unix` |
 | `rl_session_host_prefetch` | one release's prefetch: `seq`, `release_version`, `on_disk` (engines that have it), `late`, `failed`, `waited_s`, `from_store` |
 | `rl_sampler_waiting` | `reason` `engines` (no engine up) or `release_refused` (every engine refused the start release); at the start also `waited_s`, `policy_version`, `engines`, `error` |
 | `rl_sampler_start` | carries the host's `incarnation`: the owner of the sandboxes, leases and writes |
 | `rl_sampler_start_on_latest` | `base_version`, `resolved_on` `engines` |
+
+**Reading an outage from the tape.** When every engine was down, the first
+`rl_engine_pool_up` with `held_calls` above 0 is the recovery: `held_max_s` is
+how long the first call it released waited (the outage as the calls saw it:
+from the first call that found no engine to this event; the calls in flight at
+the `rl_engine_pool_down` start waiting at once), and `held_calls` how many
+calls it held. While the outage lasts, the stats show it growing in
+`held_calls` and `held_max_s`.
 
 **Host: engine registry (engine pools)**
 
@@ -767,7 +819,9 @@ engine pool's run end reads. Its leave detail carries `stale_handoff` (the
 identity of the stale stop request it took over at its join) when there was
 one; the run end ignores that request. A host stopped while it waited for its
 first engine leaves with `rounds` 0 and `engines` `none registered`
-([section 5.2](#52-every-engine-fails)); a reclaim then exits 75.
+([section 5.2](#52-every-engine-fails)); a reclaim then exits 75. A host stopped
+by SIGTERM or SIGINT ([section 4](#4-start-order-and-commands)) leaves `STOPPED`
+with `signal` (`SIGTERM`, `SIGINT`) in its leave detail; the run end ignores it.
 
 **Engine pool (the pool's event file)**
 

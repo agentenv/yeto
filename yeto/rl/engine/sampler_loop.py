@@ -173,6 +173,10 @@ class SamplerLoop:
         self._adopted_reported: int | None = None  # seq of the last rl_sampler_policy_adopted
         self.live_poll_s = self.poll_s if live_poll_s is None else float(live_poll_s)
         self.unchecked_in_flight = False  # this round generated on weights that failed a check
+        # a session host stopped by a signal (engine_sampler_entry.HostStopSignals): a loop that ran
+        # its last round neither flushes nor writes the data end; its owner settles the started
+        # groups, and the next incarnation ends the data
+        self.stopped_before_end: Callable[[], bool] = lambda: False
         # while it waits (no trainer reading: backlog at the cap, or no release yet) the
         # sampler writes rl_sampler_waiting every heartbeat_s: its event tape keeps moving,
         # so the NC pool's stall check (elastic stall_s) never takes a paused sampler for a
@@ -434,6 +438,14 @@ class SamplerLoop:
                 return False
             self.sleep(self.poll_s)
 
+    def _stopped_before_end(self, done: int) -> bool:
+        """``stopped_before_end()`` once the rounds ran out: no data end is written (a
+        stop, as at the top of a round)."""
+        if not self.stopped_before_end():
+            return False
+        self.emit("rl_sampler_stopped", rollout_id=self.num_rollouts, rounds=done)
+        return True
+
     def _throttle(self, started: float, *, last: bool) -> None:
         """Keep ``min_round_s`` between two round starts (not after the last round)."""
         if self.min_round_s is None or last:
@@ -478,11 +490,15 @@ class SamplerLoop:
             done += 1
             self.rounds_done = done
             self._throttle(started, last=rollout_id == (self.num_rollouts or 0) - 1)
+        if self._stopped_before_end(done):
+            return done
         flush = getattr(self.generate, "flush", None)
         if callable(flush):  # groups of a streaming round still in flight
             with self.follower.generating(), self._live_refresh():
                 flush()
             self._read("buffer", self.buffer.refresh)
+        if self._stopped_before_end(done):
+            return done
         if dispense_end:  # the trainer's merger ends the shards no group of this plan can reach
             self.buffer.mark_data_end(dispense=dispense_end)
         else:
