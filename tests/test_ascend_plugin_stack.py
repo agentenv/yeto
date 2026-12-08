@@ -333,9 +333,16 @@ def fake_torch_npu(monkeypatch):
 
     The real call is what the hook-position contrast switches off
     (``plugins/ascend_mamba2_kernels.py:352-356`` and ``:290``), so the test needs a
-    seam with the same name that it can watch."""
+    seam with the same name that it can watch.
+
+    ``yeto.accel`` is imported before the stand-in goes in: the switch imports it, and
+    a first import under the stand-in would keep it as ``accel.torch`` for the rest of
+    the session, so every later ``accel.available_type()`` (the verl cut's RNG state)
+    would fail on the stand-in's ``npu``."""
     import sys
     import types
+
+    from yeto import accel  # noqa: F401  (bound to the real torch)
 
     torch = types.ModuleType("torch")
     torch.npu = types.SimpleNamespace()
