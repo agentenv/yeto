@@ -1389,6 +1389,7 @@ class Run:
         for line in self.breakers.deprecations():
             _log(f"preflight: deprecated: {line}")
         self.log_release_stall()
+        self.log_release_load()
         problem = self.env_file_problem()
         if problem is not None:
             _log(f"preflight: {problem}")
@@ -4453,6 +4454,28 @@ class Run:
         _log(f"preflight: run.release_stall is on: after the first policy release, no new release for "
              f"{limit_phrase(entry.params['limit_s'])} {what}. Set breakers.run.release_stall "
              '{"limit_s": N}, {"action": "stop"} to stop the trainer, or {"enabled": false} to turn it off')
+
+    def log_release_load(self) -> None:
+        """The preflight warning of a run that can end before its first policy release is
+        loaded (:func:`yeto.rl.up_fleet.release_load_warnings`): nothing is logged for a run
+        long enough for it, for a ``kimi_k31`` overlay release, or when the release size or
+        ``--total-steps`` are not known here. Never raises and never refuses the run."""
+        from yeto.rl import up_fleet  # noqa: PLC0415
+
+        plan = self.fleet_plan()
+        step_s = None
+        if plan is not None:
+            from yeto.rl import fleet  # noqa: PLC0415
+
+            step_s = fleet.island_step_s(self.cfg)
+        try:
+            lines = up_fleet.release_load_warnings(plan, [str(a) for a in self.cfg["trainer"]["argv"]],
+                                                   self._fleet_specs(), step_s=step_s)
+        except Exception as error:  # noqa: BLE001 - a view only; the pool dry-run checks the configs
+            _log(f"preflight: the release load estimate was not made ({type(error).__name__}: {error})")
+            return
+        for line in lines:
+            _log(f"preflight: {line}")
 
     def release_stall_check(self, now: float) -> str | None:
         """Alert on a trainer that stopped publishing releases (``run.release_stall``);

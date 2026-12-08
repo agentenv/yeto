@@ -197,6 +197,62 @@ def test_a_rented_pool_keeps_its_prompts_note(tmp_path):
     assert "each sampler start fails unless the file is already on the node" in note
 
 
+# -- a prompts.path on a volume the provider mounts into every sampler ----------------
+# The e2e run of 2026-12-07 read its rows from a Modal volume and every sampler started,
+# but the dry run said each start would fail for a missing prompts_file it did not need.
+
+MOUNTED = {"provider": {"kind": "modal", "model_volume": "vol", "model_mount": "/mnt/m",
+                        "tasks_dir": "/mnt/m/e2e/tasks"}, "spec": "x"}
+MOUNTED_SPEC = {"agentic": {"envs": {}}, "prompts": {"path": "/mnt/m/e2e/prompts.jsonl", "format": "agentic"}}
+
+
+def test_a_prompts_path_on_the_mounted_volume_is_no_failing_start():
+    (line,), problems, notes = cli.prompts_file_report(MOUNTED, MOUNTED_SPEC)
+    assert problems == notes == []  # the pool's own task_dir_report reads those rows off the volume
+    assert line == ("prompts.path: /mnt/m/e2e/prompts.jsonl on volume vol, which the provider mounts read-only at "
+                    "/mnt/m in every sampler: no prompts_file needed (nothing is copied to a node)")
+    assert cli.mounted_prompts_volume(MOUNTED, "/mnt/m/e2e/prompts.jsonl") == ("vol", "/mnt/m")
+    # the provider's own default mount, and a path that only looks like a prefix of it
+    default = {"provider": {"kind": "modal", "model_volume": "vol"}}
+    assert cli.mounted_prompts_volume(default, "/mnt/yeto-models/p.jsonl") == ("vol", "/mnt/yeto-models")
+    assert cli.mounted_prompts_volume(MOUNTED, "/mnt/models/p.jsonl") is None
+
+
+def test_a_volume_pool_whose_rows_are_not_read_offline_says_so_instead_of_failing():
+    plain = {**MOUNTED_SPEC, "agentic": None, "prompts": {"path": "/mnt/m/e2e/prompts.jsonl"}}
+    (line,), problems, (note,) = cli.prompts_file_report(MOUNTED, plain)
+    assert problems == [] and line.startswith("prompts.path: /mnt/m/e2e/prompts.jsonl on volume vol")
+    assert note == ("prompts.path /mnt/m/e2e/prompts.jsonl: that the file is on volume vol is not confirmed here "
+                    "(this pool's prompt rows are not read offline); check it with `modal volume ls`")
+    assert "fails" not in note
+
+
+def test_a_prompts_path_the_provider_mounts_nowhere_keeps_its_note():
+    off = {**MOUNTED_SPEC, "prompts": {**MOUNTED_SPEC["prompts"], "path": "/work/sampler/p.jsonl"}}
+    _lines, problems, (note,) = cli.prompts_file_report(MOUNTED, off)
+    assert problems == [] and "each sampler start fails unless the file is already on the node" in note
+    no_volume = {"provider": {"kind": "modal", "model_mount": "/mnt/m"}, "spec": "x"}
+    _lines, problems, (note,) = cli.prompts_file_report(no_volume, MOUNTED_SPEC)
+    assert problems == [] and "each sampler start fails unless the file is already on the node" in note
+
+
+def test_a_prompts_file_that_is_really_missing_is_still_a_problem(tmp_path):
+    cfg = {**MOUNTED, "prompts_file": str(tmp_path / "gone.jsonl")}
+    _lines, (problem,), _notes = cli.prompts_file_report(cfg, MOUNTED_SPEC)
+    assert problem.startswith(f"prompts_file {tmp_path / 'gone.jsonl'}: No such file")
+
+
+def test_a_prompts_path_missing_from_the_volume_is_still_a_problem():
+    """The volume read, not the mount note, is what finds a missing file."""
+    from yeto.launch.pool import modal_provider as mp
+
+    from test_pool_spec_reject_shard_reclaim import FakeVolume
+
+    empty = FakeVolume({"e2e/tasks": {"a"}}, {})
+    _lines, (problem,), _notes = mp.task_dir_report({"provider": MOUNTED["provider"]}, MOUNTED_SPEC, reader=empty)
+    assert problem == "tasks_dir /mnt/m/e2e/tasks on volume vol: e2e/prompts.jsonl is not on the volume"
+
+
 # -- 5: the prompts_file upload at every start ----------------------------------------
 
 
