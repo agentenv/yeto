@@ -190,6 +190,8 @@ TURN_NEEDS_IN_PLACE = ("weight_switch turn needs an engine that loads a release 
                        "(engine.server.in_place_reload true): a restart would end every running model call "
                        "and hold the gate closed for the whole start")
 LOST_SESSION_COLLISION = "session_collision"  # its recorder session id was already open
+# held while no engine was up (a session host) past engine_hold_s, or the sampler stopped meanwhile
+LOST_NO_ENGINE = "engine_unavailable"
 WEIGHT_SWITCHES = ("auto", "drain", "live", "turn")
 GROUP_EVENT = "rl_agentic_group"
 # after a drain's timeout cancelled its trials: the longest wait for a cancelled trial to
@@ -266,6 +268,7 @@ class LoopThread:
     def __init__(self, *, workers: int) -> None:
         self.loop = asyncio.new_event_loop()
         self.loop.set_default_executor(concurrent.futures.ThreadPoolExecutor(max_workers=max(4, int(workers))))
+        self.executors: list[concurrent.futures.Executor] = []  # more executors of the loop's work, shut at close
         self._thread = threading.Thread(target=self.loop.run_forever, name="agentic-round", daemon=True)
         self._thread.start()
 
@@ -311,6 +314,8 @@ class LoopThread:
         self._thread.join(timeout=10)
         if not self._thread.is_alive():
             self.loop.close()
+        for executor in self.executors:
+            executor.shutdown(wait=False, cancel_futures=True)
 
 
 def session_id(*parts: Any) -> str:
@@ -745,7 +750,8 @@ class AgenticRound(EngineRound):
                  infra_retries: int = DEFAULT_INFRA_RETRIES, infra_streak: Any = None,
                  infra_retry_backoff_s: float = 0.0, drop_zero_variance: bool = False,
                  clock: Callable[[], float] = time.monotonic,
-                 warmup_max_in_flight: int | None = None, turn_switch: Any = None, **kwargs: Any) -> None:
+                 warmup_max_in_flight: int | None = None, turn_switch: Any = None,
+                 engine_waits: bool = False, **kwargs: Any) -> None:
         kwargs.setdefault("reward", lambda item, completion: 0.0)  # the verifier's reward is used
         super().__init__(engine, writer, **kwargs)
         if int(min_samples) < 1 or int(min_samples) > int(self.sampling.n):
@@ -763,6 +769,8 @@ class AgenticRound(EngineRound):
                 raise ValueError(TURN_NEEDS_IN_PLACE)
             turn_switch.emit = self.emit
         self.turn_switch = turn_switch if weight_switch == "turn" else None
+        # a session host's engine pool: with no engine up the calls wait in the pool, a round is no error
+        self.engine_waits = bool(engine_waits)
         self.recorder = recorder
         self.harness = harness
         self.max_in_flight = int(max_in_flight)
@@ -867,6 +875,12 @@ class AgenticRound(EngineRound):
         self._drain_quiet_at: float | None = None  # when the drain's last trial ended
         self._drain_timer: asyncio.TimerHandle | None = None  # loop thread
         self._paused = False  # draining: no new group starts
+        # a session host: False while no engine is up, and then no queued trial starts (the
+        # running ones wait in the pool); None: always. After engine_hold_s without an engine
+        # (None: no limit), or on a stop, the held trials end as lost (LOST_NO_ENGINE)
+        self.engines_up: Callable[[], bool] | None = None
+        self.engine_hold_s: float | None = None
+        self._no_engine_since: float | None = None
         self._cancel_reason = LOST_DRAIN
         self._busy, self._busy_mark = 0.0, clock()  # trial-seconds in flight
         self._drain_total, self._drain_since = 0.0, None
@@ -1021,7 +1035,19 @@ class AgenticRound(EngineRound):
 
     def _fill(self) -> None:
         """Start queued trials up to ``max_in_flight``: the rest of a started group
-        always, a new group unless draining or reclaimed."""
+        always, a new group unless draining or reclaimed; none while no engine is up
+        (``engines_up``: the stream starts them once one is, or ends them as lost after
+        ``engine_hold_s`` without one)."""
+        if self.engines_up is not None and not self.engines_up():
+            now = self.clock()
+            if not self._queue:
+                return
+            if self._no_engine_since is None:
+                self._no_engine_since = now
+            elif self.engine_hold_s is not None and now - self._no_engine_since >= self.engine_hold_s:
+                self._give_up_held()
+            return
+        self._no_engine_since = None
         # a detached trial still holds its admission slot and its sandbox until it ends
         while len(self._running) + len(self._detached) < self.in_flight_cap() and self._error is None:
             fresh = not self._paused and not self.reclaimed()
@@ -1172,6 +1198,30 @@ class AgenticRound(EngineRound):
         self._open_started -= 1
         self._finished.append(group)
         self._mark_quiet()
+
+    def _give_up_held(self) -> int:
+        """No engine for ``engine_hold_s``, or the sampler stopped while none was up: every
+        queued trial ends as lost (:data:`LOST_NO_ENGINE`), as a started one whose call
+        waited out the pool's limit would, and its group settles by the usual rules
+        (loop thread); returns how many trials."""
+        given = 0
+        now = self.clock()
+        for group in list(self._queue):
+            self._queue.remove(group)
+            if group.started_at is None:  # never started: settled like a started group
+                group.started_at, group.busy_at_start, group.drain_at_start = now, self._busy_now(), self._drain_now()
+                group.version = self.engine.served_version()
+                self._open_started += 1
+            slots = [*range(group.started, len(group.sessions)), *group.retry_slots]
+            for j in slots:
+                group.results[j] = _Lost(LOST_NO_ENGINE)
+            group.started = len(group.sessions)
+            group.retry_slots.clear()
+            given += len(slots)
+            self._ended(group, len(slots))
+        self._no_engine_since = None
+        self._wake.set()
+        return given
 
     def _abandon(self) -> int:
         """A drain reached its timeout: cancel the running trials and give up the
@@ -1356,6 +1406,12 @@ class AgenticRound(EngineRound):
                 self.emit(WAIT_EVENT, in_flight=len(self._running), detached_in_flight=len(self._detached),
                           queued_groups=len(self._queue), draining=self._paused,
                           policy_version=self.engine.served_version())
+            if self.engines_up is not None and self._queue:  # trials held while no engine was up
+                stop = getattr(self, "should_stop", None)
+                if callable(stop) and stop() and not self.engines_up():
+                    self._on_loop(self._give_up_held)  # stopping: no engine will take them
+                else:
+                    self._on_loop(self._fill)
             self._wake.wait(self.wait_s)
 
     # The drain's deadlines run as timers on the loop thread, so a slow settle on the
@@ -1690,7 +1746,7 @@ class AgenticRound(EngineRound):
         if self.guard is not None:
             self.guard.check(rollout_id)
         items = unique_prompt_ids(list(self.prompts(rollout_id)))
-        if self.engine.served_version() is None:
+        if self.engine.served_version() is None and not self.engine_waits:
             raise SamplerEngineError("the engine serves no version; it cannot generate")
         prefix = self.incarnation or "s"
         groups = []
@@ -2064,6 +2120,15 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
     * ``compaction`` (optional, default off): the records proxy's context
       compaction (:func:`spec_compaction`; one training sample per segment).
 
+    A session host (the spec's ``session_host``, :mod:`.session_host`): the tokenizer
+    is ``session_host.tokenizer`` (the host has no model weights); the records proxy
+    listens on ``session_host.proxy_listen`` (the docker bridge address the local
+    sandboxes reach) and that address is the public base unless
+    ``YETO_RECORDS_PROXY_PUBLIC_BASE`` names another; the records proxy's engine calls
+    run on an executor of their own (``max_in_flight`` + 4 threads,
+    :class:`~yeto.rl.harness.gateway.records.RecordingBackend`), and a round never
+    stops for an engine pool with no engine up (the calls wait in the pool).
+
     ``min_samples``, ``infra_retries``, the drain and ``infra_streak`` are read
     through the breaker registry (``yeto.rl.engine.sampler_breakers``; the keys
     above are its spec aliases). Harbor's settings (task directories, trials,
@@ -2081,12 +2146,15 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
     from yeto.rl.harness.harbor.agentenv_client import check_in_flight_cap as check_agentenv_cap
     from yeto.rl.harness.harbor.boat_client import check_in_flight_cap
 
+    from .session_host import parse_session_host
+
     section = dict(spec["agentic"])
+    host = parse_session_host(spec)  # None without session_host: every line below as before
     try:
         sampling = dict(spec["sampling"])
         signed = {"max_tokens": int(section["turn_max_tokens"]),
                   "temperature": float(sampling.get("temperature", 1.0)), "top_p": float(sampling.get("top_p", 1.0))}
-        tokenizer = section.get("tokenizer") or spec.get("base_dir")
+        tokenizer = host.tokenizer if host is not None else section.get("tokenizer") or spec.get("base_dir")
         template = ChatTemplate.load(str(section["template"]), tokenizer_path=tokenizer,
                                      trust_remote_code=bool(section.get("trust_remote_code", False)))
         if section.get("template_kwargs"):  # e.g. Kimi-K3.1's {"thinking_effort": "low"}
@@ -2107,6 +2175,10 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
     public_base = str(environ.get(records_env.PROXY_PUBLIC_BASE_ENV, "") or "").strip() or None
     if public_base and not secret_file:
         raise HarnessConfigError("a public records-proxy base needs a path secret (the tunnel is public)")
+    if host is not None:  # the sandboxes on this host reach the proxy on its docker bridge address
+        proxy_cfg = {"host": host.proxy_host, "port": host.proxy_port}
+        bridge = f"[{host.proxy_host}]" if ":" in host.proxy_host else host.proxy_host
+        public_base = public_base or f"http://{bridge}:{host.proxy_port}"
     compaction = spec_compaction(spec, engine)
     if compaction is not None:
         from yeto.rl.compaction import describe, segment_width, summary_length_note
@@ -2125,10 +2197,15 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
         if not reloads_in_place(engine):
             raise HarnessConfigError(f"spec agentic.{TURN_NEEDS_IN_PLACE}")
         turn_switch = TurnSwitch(engine, wait_s=turn_wait_s)
+    engine_executor = None
+    if host is not None:  # its own threads: calls waiting for an engine never take the loop's default ones
+        engine_executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_in_flight + 4,
+                                                                thread_name_prefix="records-engine")
     proxy = RecordsProxy(turn_switch or engine, template, model=model, signed_sampling=signed,
                          sampler_id=str(spec.get("sampler_id", "records-proxy")),
                          compaction=compaction,  # None (no agentic.compaction): as before
-                         r3_response_len=max_response_len)  # R3 rows cut to the training window
+                         r3_response_len=max_response_len,  # R3 rows cut to the training window
+                         **({} if engine_executor is None else {"engine_executor": engine_executor}))
     recorder = ProxyTokenRecorder(proxy, host=str(proxy_cfg.get("host", "127.0.0.1")),
                                   port=int(proxy_cfg.get("port", 0)), public_base=public_base,
                                   path_secret=Path(secret_file).read_text().strip() if secret_file else None,
@@ -2186,6 +2263,8 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
         if warning is not None:
             logger.warning(warning)
     loop = LoopThread(workers=max_in_flight + 8)
+    if engine_executor is not None:
+        loop.executors.append(engine_executor)
 
     def make(engine_: Any, writer: Any, **kwargs: Any) -> AgenticRound:
         return AgenticRound(engine_, writer, recorder=recorder, harness=harness, max_in_flight=max_in_flight,
@@ -2198,6 +2277,7 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
                             abandon_grace_s=abandon_grace_s,
                             infra_retries=infra_retries, infra_streak=InfraStreak.of(limits),
                             infra_retry_backoff_s=float(backoff), warmup_max_in_flight=warmup,
-                            **({"turn_switch": turn_switch} if turn_switch is not None else {}), **kwargs)
+                            **({"turn_switch": turn_switch} if turn_switch is not None else {}),
+                            **({"engine_waits": True} if host is not None else {}), **kwargs)
 
     return make

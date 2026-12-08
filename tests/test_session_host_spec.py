@@ -1,7 +1,8 @@
 """The ``session_host`` spec section (yeto.rl.engine.session_host): its shape, the
 refusals of a host on preemptible or pool-managed machines and of the engine and
-sandbox settings a host cannot run, the start refusal while the host runtime is not
-there, and that a spec without the section (every spec so far) is untouched.
+sandbox settings a host cannot run, the start (engines.static runs, engines.pool is
+refused until engines register with the pool), the host's engine adapters, and that a
+spec without the section (every spec so far) is untouched.
 
 Fakes only: no machine, no socket, no engine."""
 
@@ -209,7 +210,7 @@ def test_an_empty_section_is_refused_not_ignored():
         entry.check_spec_static(_spec({}))
 
 
-# -- the start: runtime refusals, then no host runtime yet --------------------------------
+# -- the start: runtime refusals, then what this host runtime cannot run -------------------
 
 def _present(*paths):
     return lambda p: p in paths
@@ -234,19 +235,48 @@ def test_host_local_paths_are_checked_at_start():
                                                                 "/srv/tokenizers/kimi-k3.1-pro"))
 
 
-def test_a_valid_session_host_spec_is_refused_at_start_until_the_runtime_lands(tmp_path):
+def test_a_static_session_host_passes_the_start_and_a_pool_or_https_engine_is_refused(tmp_path):
     ok = _present("/var/run/docker.sock", "/srv/tokenizers/kimi-k3.1-pro", "/etc/yeto/agent.secret")
-    with pytest.raises(sh.SessionHostError, match="session_host is validated but the host runtime lands in a later"):
-        sh.refuse_session_host_start(_spec(_section()), {}, exists=ok)
+    parsed = sh.refuse_session_host_start(_spec(_section()), {}, exists=ok)
+    assert parsed is not None and [e.id for e in parsed.static] == ["e0", "e1"]
+    with pytest.raises(sh.SessionHostError, match="session_host.engines.pool: engines registered by an engine pool"):
+        sh.refuse_session_host_start(_spec(_section(engines=copy.deepcopy(POOL))), {"AGENT_KEY": "k" * 32},
+                                     exists=ok)
+    https = copy.deepcopy(STATIC)
+    https["static"][1]["vllm"] = "https://127.0.0.1:31001"
+    with pytest.raises(sh.SessionHostError, match="e1: vllm https://127.0.0.1:31001 must be http://"):
+        sh.refuse_session_host_start(_spec(_section(engines=https)), {}, exists=ok)
     (tmp_path / "docker.sock").touch()
     (tmp_path / "tokenizer").mkdir()
     engines = {**copy.deepcopy(STATIC), "agent_secret": {"env": "AGENT_KEY"}}
     spec = _spec(_section(docker_host=f"unix://{tmp_path}/docker.sock", tokenizer=str(tmp_path / "tokenizer"),
                           engines=engines))
-    with pytest.raises(entry.SamplerSpecError, match="validated but the host runtime lands in a later change"):
-        entry.run(spec, environ={"AGENT_KEY": "k" * 32})
     with pytest.raises(entry.SamplerSpecError, match="variable AGENT_KEY is unset"):
         entry.run(spec, environ={})
+
+
+def test_the_engines_of_a_static_host_are_vllm_agent_adapters_of_the_specs_engine_section(monkeypatch):
+    spec = _spec(_section(engines={**copy.deepcopy(STATIC), "agent_secret": {"env": "AGENT_KEY"}}))
+    parsed = sh.parse_session_host(spec)
+    one = sh.agent_engine_spec(spec, parsed, parsed.static[1])
+    engine = one["engine"]
+    assert engine["adapter"] == sh.AGENT_ADAPTER and engine["factory"] == spec["engine"]["factory"]
+    assert (engine["server"]["host"], engine["server"]["port"]) == ("127.0.0.1", 31001)
+    assert engine["options"]["agent_url"] == "http://127.0.0.1:32001"
+    assert engine["options"]["agent_secret_env"] == "AGENT_KEY" and "agent_secret_file" not in engine["options"]
+    assert {k: v for k, v in engine["server"].items() if k not in ("host", "port")} == \
+        {k: v for k, v in spec["engine"]["server"].items() if k not in ("host", "port")}
+    assert spec["engine"]["adapter"] == "vllm-server"  # the spec itself is not changed
+    by_file = sh.agent_engine_spec(_spec(_section()), sh.parse_session_host(_spec(_section())), parsed.static[0])
+    assert by_file["engine"]["options"]["agent_secret_file"] == "/etc/yeto/agent.secret"
+    monkeypatch.setenv("AGENT_KEY", "k" * 32)
+    pool = entry.session_host_pool(spec, parsed)
+    try:
+        assert sorted(pool.members()) == ["e0", "e1"]
+        assert {type(m.engine).__name__ for m in pool.members().values()} == {"AgentEngine"}
+        assert pool.wait_limit_s == parsed.wait_limit_s and pool.health_failures == parsed.health_failures
+    finally:
+        pool.stop()
 
 
 # -- undeclared: nothing changes ------------------------------------------------------------

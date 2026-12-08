@@ -36,10 +36,20 @@ same call again elsewhere:
   that never detached catches up without attaching again), else ``start``. An engine
   taken out by :meth:`mark_down` comes back only through :meth:`mark_up` or
   :meth:`add`;
+* a load with no engine up (:meth:`EnginePool.load`) does not wait for one: the
+  release becomes the target engines are brought back on and the load raises
+  :class:`NoEngineToLoad` (the ``turn`` switch's gate opens again at once). With a
+  ``fallback`` target the pool serves that one again instead, decided under its
+  lock (an engine brought back during the load that attached the release keeps the
+  load standing);
 * no engine up: the call waits for one and raises :class:`NoHealthyEngine` after
   ``wait_limit_s`` (default 900 s: one node replacement, measured at 9-12 minutes)
-  of waiting in that call. ``served_version()`` is the version of the release the
-  pool serves (the last start / load) even then: an engine is put back only once it
+  of waiting in that call; a call whose affinity key is forgotten (before it was
+  sent or while it waits; :meth:`EnginePool.forget`: its trajectory ended) gives up
+  with :class:`CallForgotten` instead of waiting (a call without a key waits as before;
+  with an engine up a forgotten key is served and remembered again).
+  ``served_version()`` is the version of the release the pool serves (the last
+  start / load) even then: an engine is put back only once it
   serves that release, so it is the version of whatever a waiting call returns;
 * one operation at a time per engine: a start, load or readmission holds the
   engine's operation lock, and the health probes skip an engine that holds it;
@@ -54,7 +64,14 @@ Each finished call says which engine served it (:class:`Route`: engine id, its
 :meth:`EnginePool.generate_tokens_routed` returns it with the completions and
 :meth:`EnginePool.last_route` keeps the last one per affinity key. Counters
 (:meth:`EnginePool.stats`): affinity hits, migrations, resends, request failures,
-waits and wait seconds, engines taken out / back. Events are the caller's.
+waits and wait seconds, engines taken out / back. With ``on_event(event, **fields)``
+set, the pool writes its membership: ``rl_engine_pool_down`` (engine id, ``by``,
+reason, the calls in flight it voided and their affinity keys, the first
+:data:`VOIDED_KEYS_SHOWN` of them and the total), ``rl_engine_pool_up`` (engine id,
+how: readmitted / marked_up / start / load, the version and release seq it serves)
+and every ``stats_interval_s`` of the probe loop ``rl_engine_pool_stats``
+(:meth:`EnginePool.stats` and the engines' states); each with ``time_unix``.
+Without it (the default) no event is written.
 
 For the ``turn`` weight switch the pool says whether every engine reloads in place
 (``reloads_in_place``) and fans ``abort_generations()`` out to its engines (None
@@ -82,9 +99,9 @@ from __future__ import annotations
 
 import threading
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from .sampler_engine import (
@@ -110,6 +127,11 @@ DEFAULT_REQUEST_RETRIES = 2
 DEFAULT_AFFINITY_CAPACITY = 100_000
 DEFAULT_ABORT_TIMEOUT_S = 30.0
 STOP_JOIN_S = 60.0
+DEFAULT_STATS_INTERVAL_S = 60.0  # the probe loop's rl_engine_pool_stats cadence (with on_event)
+VOIDED_KEYS_SHOWN = 20  # affinity keys listed in rl_engine_pool_down (the total is always given)
+DOWN_EVENT = "rl_engine_pool_down"
+UP_EVENT = "rl_engine_pool_up"
+STATS_EVENT = "rl_engine_pool_stats"
 DEFAULT_STOP_WAIT_S = 300.0  # stop waits this long in all for the starts / loads in flight
 
 UP = "up"
@@ -123,6 +145,25 @@ AUTO_READMIT = (BY_CALL, BY_HEALTH, BY_LOAD)
 class NoHealthyEngine(SamplerEngineError):
     """No engine of the pool came up within the wait limit (an infra failure of
     the call, not of the request)."""
+
+
+_NO_FALLBACK = object()  # EnginePool.load: no fallback target
+
+
+class NoEngineToLoad(SamplerEngineError):
+    """A load found no engine up (or every engine up failed it and none came back
+    meanwhile): the release is the pool's target all the same, so an engine brought
+    back attaches to it; the load does not wait for one. ``targets``: the engines the
+    load was sent to (none: no engine was up)."""
+
+    def __init__(self, message: str, *, targets: Sequence[str] = ()) -> None:
+        super().__init__(message)
+        self.targets = tuple(targets)
+
+
+class CallForgotten(SamplerEngineError):
+    """The call's affinity key was forgotten (:meth:`EnginePool.forget`: its trajectory
+    ended) while it waited for an engine: it gives up instead of holding its thread."""
 
 
 class CallAborted(SamplerEngineError):
@@ -168,6 +209,7 @@ class _Entry:
     epoch: int = 0  # moves on every take-out: an attempt sent before it is void
     readmitting: bool = False
     workers: int = 0  # attempt threads still running on the engine (abandoned ones included)
+    keys: Counter = field(default_factory=Counter)  # affinity keys of the calls in flight on it
     # held while a start / load / readmission runs on the engine: one at a time, and the
     # health probes leave a busy engine alone (it does not serve a version while it attaches)
     op_lock: threading.Lock = field(default_factory=threading.Lock)
@@ -265,6 +307,10 @@ class EnginePool:
         self._abort_epoch = 0  # moves on every abort_generations
         self._prober: threading.Thread | None = None
         self._readmitters: set[threading.Thread] = set()
+        # on_event(event, **fields): the membership events and the periodic stats (module doc);
+        # None (default): none is written
+        self.on_event: Callable[..., None] | None = None
+        self.stats_interval_s = DEFAULT_STATS_INTERVAL_S
         self._stopping = threading.Event()
         self._stats = {"calls": 0, "affinity_hits": 0, "migrations": 0, "resends": 0, "request_failures": 0,
                        "aborted": 0, "waits": 0, "wait_s": 0.0, "marked_down": 0, "readmitted": 0}
@@ -340,9 +386,13 @@ class EnginePool:
             entry = self._entries.get(str(engine_id))
             if entry is None:
                 raise SamplerEngineError(f"engine pool: no engine {engine_id!r}")
-            if entry.state != UP:
+            came_up = entry.state != UP
+            if came_up:
                 entry.state, entry.down_by, entry.down_reason, entry.failures = UP, None, None, 0
                 self._cond.notify_all()
+            target = self._current
+        if came_up:
+            self._up_event(str(engine_id), "marked_up", target)
 
     def _down(self, engine_id: str, by: str, reason: str, *, entry: _Entry | None = None) -> None:
         with self._cond:
@@ -356,14 +406,70 @@ class EnginePool:
                 self._stats["marked_down"] += 1
             current.state, current.down_by, current.down_reason = DOWN, by, str(reason)[:300]
             current.epoch += 1
+            voided, keys = current.inflight, sorted(current.keys)
             self._cond.notify_all()
         print(f"[engine-pool] {engine_id} down ({by}): {str(reason)[:300]}", flush=True)
+        self._event(DOWN_EVENT, engine_id=engine_id, by=by, reason=str(reason)[:300], voided_calls=voided,
+                    voided_affinity=keys[:VOIDED_KEYS_SHOWN], voided_affinity_total=len(keys))
+
+    def _event(self, event: str, **fields: Any) -> None:
+        """One event to ``on_event`` (none without it); a failing writer is only logged."""
+        sink = self.on_event
+        if sink is None:
+            return
+        try:
+            sink(event, time_unix=round(time.time(), 3), **fields)
+        except Exception as error:  # noqa: BLE001 - an event never fails the pool
+            print(f"[engine-pool] event {event} not written: {error}"[:300], flush=True)
+
+    def _up_event(self, engine_id: str, how: str, target: tuple[Any, int] | None) -> None:
+        release = None if target is None else target[0]
+        seq = getattr(getattr(release, "release", release), "seq", None)
+        self._event(UP_EVENT, engine_id=engine_id, how=how, version=None if target is None else int(target[1]),
+                    seq=None if seq is None else int(seq))
 
     def engine_states(self) -> dict[str, dict[str, Any]]:
         with self._cond:
             return {eid: {"state": e.state, "down_by": e.down_by, "down_reason": e.down_reason,
                           "inflight": e.inflight, "failures": e.failures}
                     for eid, e in sorted(self._entries.items(), key=lambda kv: kv[1].order)}
+
+    def up_ids(self) -> list[str]:
+        """The engines up now, in pool order."""
+        with self._cond:
+            return [eid for eid, e in sorted(self._entries.items(), key=lambda kv: kv[1].order) if e.state == UP]
+
+    def member(self, engine_id: str) -> Any:
+        """The engine admitted under ``engine_id`` (None: no such engine)."""
+        with self._cond:
+            entry = self._entries.get(str(engine_id))
+            return None if entry is None else entry.engine
+
+    def members(self) -> dict[str, Any]:
+        """``{engine_id: engine}`` of every admitted engine (up or not), in pool order."""
+        with self._cond:
+            return {eid: e.engine for eid, e in sorted(self._entries.items(), key=lambda kv: kv[1].order)}
+
+    def target(self) -> tuple[Any, int] | None:
+        """The release the pool serves, as the last start / load got it, and its
+        version (None before the first start)."""
+        with self._cond:
+            return self._current
+
+    def retarget(self, target: tuple[Any, int] | None) -> None:
+        """Serve ``target`` (a :meth:`target` read before a load) again after a load
+        that no engine served: engines brought back attach to it, and
+        ``served_version()`` is its version. The engines up keep what they serve: call
+        it only when none serves the load's release."""
+        with self._cond:
+            self._current, self._generation = target, self._generation + 1
+            self._cond.notify_all()
+
+    def take_out(self, engine_id: str, reason: str) -> None:
+        """Take an engine out of the routing as a failed load: the health probes
+        attach it again (on the release the pool serves then), unlike
+        :meth:`mark_down`."""
+        self._down(str(engine_id), BY_LOAD, reason)
 
     def stats(self) -> dict[str, Any]:
         with self._cond:
@@ -488,6 +594,7 @@ class EnginePool:
                     return
                 break
             print(f"[engine-pool] {engine_id} back up", flush=True)
+            self._up_event(engine_id, "readmitted", target)
         finally:
             entry.op_lock.release()
             with self._cond:
@@ -496,11 +603,21 @@ class EnginePool:
 
     def _probe_loop(self) -> None:
         assert self.probe_interval_s is not None
+        last_stats = time.monotonic()
         while not self._stopping.wait(self.probe_interval_s):
             try:
                 self.probe(background=True)
             except Exception as error:  # noqa: BLE001 - the probes go on
                 print(f"[engine-pool] health probe failed: {error}"[:400], flush=True)
+            if self.on_event is not None and time.monotonic() - last_stats >= self.stats_interval_s:
+                last_stats = time.monotonic()
+                self.emit_stats()
+
+    def emit_stats(self, **fields: Any) -> None:
+        """One ``rl_engine_pool_stats`` event: :meth:`stats` and the engines' states
+        (the probe loop writes one every ``stats_interval_s``; none without ``on_event``)."""
+        self._event(STATS_EVENT, **self.stats(), engine_states={eid: s["state"] for eid, s in
+                                                                self.engine_states().items()}, **fields)
 
     # ------------------------------------------------------------------ the port
     @property
@@ -651,34 +768,52 @@ class EnginePool:
             self._prober.start()
         return report
 
-    def load(self, release: Any, version: int) -> LoadReport:
+    def load(self, release: Any, version: int, *, fallback: Any = _NO_FALLBACK) -> LoadReport:
         """Load the release on every engine up; an engine that fails is taken out
-        (it comes back on the current release through the probes). An engine being
-        brought back meanwhile attaches to this release before it is put back: with
-        no engine up but one coming back, the load waits for it (up to
-        ``wait_limit_s``). Raises when no engine serves the release."""
+        (it comes back on the current release through the probes). The release is the
+        pool's target from here on: an engine being brought back meanwhile attaches to
+        it before it is put back. With no engine up, or every engine up failing the
+        load and none back meanwhile, raises :class:`NoEngineToLoad` at once (the
+        target stays: engines brought back later attach to it, and a call waits for
+        one in :meth:`generate_tokens` within ``wait_limit_s``). The load never waits
+        for an engine itself: the ``turn`` switch holds every call while it runs.
+
+        ``fallback`` (a :meth:`target` read before the load): when no engine serves the
+        release, the pool serves ``fallback`` again instead, decided under the pool's
+        lock together with whether an engine brought back meanwhile attached to the
+        release (then the load stands). The move voids every readmission in flight
+        (it attaches ``fallback`` before it is put back), so no engine is put back on
+        the release while the pool stamps ``fallback``'s version. The report's
+        ``detail["targets"]`` (and :class:`NoEngineToLoad`'s ``targets``) are the engines
+        the load was sent to."""
         with self._cond:
-            self._current, self._generation = (release, int(version)), self._generation + 1
-            generation = self._generation
             targets = [(eid, e) for eid, e in sorted(self._entries.items(), key=lambda kv: kv[1].order)
                        if e.state == UP]
+            if targets or fallback is _NO_FALLBACK:
+                self._current, self._generation = (release, int(version)), self._generation + 1
+            # else nothing to load it on: the pool stays on the fallback it serves (no move)
+            generation = self._generation
+        if not targets:
+            back = "it" if fallback is _NO_FALLBACK else "the fallback"
+            raise NoEngineToLoad(f"engine pool: no engine up for the load of v{int(version)}; engines brought "
+                                 f"back attach to {back}: {self.engine_states()}")
+        began = self._clock()
+        sent = [eid for eid, _ in targets]
         try:
-            return self._fan_out("load", release, int(version), targets)
+            report = self._fan_out("load", release, int(version), targets)
+            return replace(report, detail={**(report.detail or {}), "targets": sent})
         except SamplerEngineError as error:
-            began = self._clock()
-            while True:
-                with self._cond:
-                    up = [eid for eid, e in self._entries.items() if e.state == UP]
-                    coming = any(e.readmitting for e in self._entries.values())
-                    newer = self._generation != generation
-                if up and not newer:
-                    return LoadReport(reload_mode=RELOAD_IN_PLACE, pause_s=self._clock() - began,
-                                      detail={"engines": {eid: {"attached_on_return": True} for eid in up},
-                                              "loaded_up": str(error)[:300]})
-                waited = self._clock() - began
-                if not coming or newer or waited >= self.wait_limit_s:
-                    raise
-                self._pause(max(min(self.poll_s, self.wait_limit_s - waited), 0.0))
+            with self._cond:  # an engine brought back meanwhile attached to this release
+                up = [eid for eid, e in self._entries.items() if e.state == UP]
+                newer = self._generation != generation
+                if not up and not newer and fallback is not _NO_FALLBACK:
+                    self._current, self._generation = fallback, self._generation + 1
+                    self._cond.notify_all()
+            if up and not newer:
+                return LoadReport(reload_mode=RELOAD_IN_PLACE, pause_s=self._clock() - began,
+                                  detail={"engines": {eid: {"attached_on_return": True} for eid in up},
+                                          "loaded_up": str(error)[:300], "targets": sent})
+            raise NoEngineToLoad(str(error), targets=sent) from error
 
     def _fan_out(self, op: str, release: Any, version: int, targets: list[tuple[str, _Entry]]) -> LoadReport:
         began = self._clock()
@@ -702,12 +837,16 @@ class EnginePool:
             if isinstance(result, LoadReport):
                 reports.append(result)
                 detail[engine_id] = {"reload_mode": result.reload_mode, "pause_s": round(result.pause_s, 3)}
+                came_up = False
                 with self._cond:  # it serves the release: up, unless the lifecycle manager took it out
                     if self._entries.get(engine_id) is entry and entry.down_by != BY_EXTERNAL \
                             and (op == "start" or self._generation == generation) and not self._stopping.is_set():
                         if entry.state != UP:
+                            came_up = True
                             self._cond.notify_all()
                         entry.state, entry.down_by, entry.down_reason, entry.failures = UP, None, None, 0
+                if came_up:
+                    self._up_event(engine_id, op, (release, version))
             else:
                 detail[engine_id] = {"error": f"{type(result).__name__}: {result}"[:300]}
                 self._down(engine_id, BY_LOAD, f"{op} of v{version} failed: {result}", entry=entry)
@@ -786,6 +925,8 @@ class EnginePool:
         ``stop_wait_s`` in all; an engine still in one then is stopped anyway and
         logged: its server may be left paused) and stop every engine (an attached one
         detaches)."""
+        if self.on_event is not None and not self._stopping.is_set():
+            self.emit_stats(final=True)
         self._stopping.set()
         with self._cond:
             self._cond.notify_all()
@@ -873,6 +1014,8 @@ class EnginePool:
                 if engine_id is not None:
                     entry = self._entries[engine_id]
                     entry.inflight += 1
+                    if key is not None:
+                        entry.keys[key] += 1
                     epoch = entry.epoch
                     if key is not None and self._forgotten.get(key) == forgotten:
                         self._affinity[key] = engine_id
@@ -880,6 +1023,11 @@ class EnginePool:
                         while len(self._affinity) > self._affinity_capacity:
                             self._affinity.popitem(last=False)
             if engine_id is None:
+                with self._cond:  # forgotten before or while it waits (a key is forgotten for good)
+                    gone = key is not None and key in self._forgotten
+                if gone:  # its trajectory ended while it waited: no engine, no thread held for it
+                    raise CallForgotten(f"engine pool: the call's trajectory ended (affinity {key!r} forgotten) "
+                                        "while it waited for an engine")
                 now = self._clock()
                 if waiting_since is None:
                     waiting_since = now
@@ -904,7 +1052,14 @@ class EnginePool:
                     self._stats["wait_s"] += step
             with self._cond:  # the pool's release: no per-call engine request (an RPC for some adapters)
                 version = None if self._current is None else int(self._current[1])
-            attempt = self._run(entry, epoch, abort_epoch, call)
+            try:
+                attempt = self._run(entry, epoch, abort_epoch, call)
+            finally:
+                if key is not None:
+                    with self._cond:
+                        entry.keys[key] -= 1
+                        if entry.keys[key] <= 0:
+                            del entry.keys[key]
             attempts += 1
             with self._cond:
                 aborted = self._aborted(abort_epoch)

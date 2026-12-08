@@ -55,6 +55,7 @@ manifest once in the run store, so the fleet compile names the run store there
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import os
@@ -505,7 +506,11 @@ def gate_from_spec(spec: Mapping[str, Any], objects: Any, *, environ: Mapping[st
                    limits: Any = None) -> SandboxGate | None:
     """The gate of a sampler spec with ``agentic.envs`` (None without it). The
     sampler's host: ``YETO_SANDBOX_HOST`` (a host name), else the host whose
-    ``docker_host`` equals ``HARBOR_ENV_KWARGS.docker_host`` or ``DOCKER_HOST``."""
+    ``docker_host`` equals ``HARBOR_ENV_KWARGS.docker_host`` or ``DOCKER_HOST``.
+    A session host (``session_host``) is its own sandbox host: the entry of
+    ``session_host.host`` (``YETO_SANDBOX_HOST`` still wins), whose containers it
+    counts and sweeps through its own daemon (``session_host.docker_host``, a local
+    socket) instead of the entry's remote ``docker_host``."""
     import json  # noqa: PLC0415
 
     agentic = spec.get("agentic") or {}
@@ -533,9 +538,20 @@ def gate_from_spec(spec: Mapping[str, Any], objects: Any, *, environ: Mapping[st
         return SandboxGate(objects, cfg, host=None, group_size=n, provider=provider, limits=limits,
                            gateway=gateway, environ=env)
     host = None
-    if env.get(HOST_ENV):
+    local_docker = None  # a session host: its own daemon's socket (the entry's docker_host is how others reach it)
+    if spec.get("session_host") is not None:
+        from yeto.rl.engine.session_host import parse_session_host, resolve_host  # noqa: PLC0415
+
+        parsed = parse_session_host(spec)
+        local_docker = parsed.docker_host
+        if not env.get(HOST_ENV):
+            entry = resolve_host(spec, parsed)  # None: "setup" on a sampler spec (the launcher resolved it)
+            if entry is not None:
+                host = next((h for h in cfg.hosts if h.name == entry.name), None) or cfg.host_of_docker(
+                    entry.docker_host)
+    if host is None and env.get(HOST_ENV):
         host = cfg.host(str(env[HOST_ENV]))
-    else:
+    elif host is None:
         try:
             kwargs = json.loads(env.get("HARBOR_ENV_KWARGS") or "{}")
         except ValueError:
@@ -547,7 +563,8 @@ def gate_from_spec(spec: Mapping[str, Any], objects: Any, *, environ: Mapping[st
     owner = owner_from_env(env)
     docker = None
     if host is not None and (host.max_sandboxes is not None or owner is not None):
-        docker = (docker_factory or (lambda h: DockerHost(h.docker_host)))(host)
+        reach = host if local_docker is None else dataclasses.replace(host, docker_host=local_docker)
+        docker = (docker_factory or (lambda h: DockerHost(h.docker_host)))(reach)
     return SandboxGate(objects, cfg, host=host, group_size=n, provider=provider, docker=docker,
                        limits=limits, owner=owner)
 

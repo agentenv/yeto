@@ -33,7 +33,8 @@ The sampling fields stay signed by the gateway (a request may not change them).
 Errors fail closed: an invalid trajectory answers 409, an unsupported or
 malformed request 400, a body over :data:`MAX_REQUEST_BYTES` 413, a draining
 member 503, a failed engine call 502 (nothing is recorded for it, so the agent
-may retry the same request).
+may retry the same request), except an engine pool that found no engine within
+its wait limit: that ends the trajectory (409, :class:`~.records.EngineOutage`).
 
 Sidecar calls: every model route reads the request headers alike
 (:func:`~.core.sidecar_class`); a call marked as a sidecar
@@ -183,9 +184,9 @@ class RecordsProxy:
                  signed_sampling: dict[str, Any], sampler_id: str = "records-proxy",
                  compaction: CompactionConfig | None = None, max_chains: int | None = None,
                  harness_board: Any = None, member: str | None = None,
-                 r3_response_len: int | None = None) -> None:
+                 r3_response_len: int | None = None, engine_executor: Any = None) -> None:
         self.backend = RecordingBackend(engine, template, sampler_id=sampler_id, compaction=compaction,
-                                        r3_response_len=r3_response_len)
+                                        r3_response_len=r3_response_len, executor=engine_executor)
         self.gateway = Gateway(GatewayConfig(
             model=model, signed_sampling=dict(signed_sampling), max_chains=max_chains,
             keeps_history_reasoning=template.spec.keeps_history_reasoning,

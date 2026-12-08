@@ -587,6 +587,7 @@ def build_engine_sampler(config: EngineSamplerConfig, *, engine: SamplerEngine,
                          data_cursor: Callable[[int], Mapping[str, int]] | None = None,
                          reclaimed: Callable[[], bool] | None = None,
                          make_round: Callable[..., EngineRound] | None = None,
+                         loader: Any = None,
                          ) -> EngineSamplerIsland:
     """Check the sampling against the engine, start it on the base weights,
     run the post-load checks, and return the wired island (module doc).
@@ -598,7 +599,14 @@ def build_engine_sampler(config: EngineSamplerConfig, *, engine: SamplerEngine,
     sets the follower's ``live_update`` (its ``loads_in_round``: ``live`` or
     ``turn``), holds loads while its trials run (``holds_weights``), reads pending
     releases (``release_pending``) and, in ``turn`` mode, has the follower load
-    through its switch (``follower.switch``)."""
+    through its switch (``follower.switch``).
+
+    ``loader``: the follower's load hook instead of a :class:`~.sampler_checks.PortReleaseLoader`
+    over ``engine`` (a session host: :class:`~.host_loader.PoolReleaseLoader`, with
+    ``releases`` an :class:`~.host_loader.AgentResolvingReleases`). Its ``start`` gets the
+    release the engines start on (``started_on_release``) and waits for them itself; its
+    ``base_fingerprint`` is the follower's; with ``unchecked_never_serves`` no round
+    ever counts as run on unchecked weights."""
     sampling = config.sampling.check()
     check_sampling_fits(sampling, engine, max_prompt_tokens=config.max_prompt_tokens)
     provenance = Provenance.of(engine.identity, sampler_id=config.sampler_id, sampling=sampling,
@@ -609,24 +617,40 @@ def build_engine_sampler(config: EngineSamplerConfig, *, engine: SamplerEngine,
          max_prompt_tokens=int(config.max_prompt_tokens), provenance=provenance.to_record(),
          loop_guard=None if config.loop_guard is None else vars(config.loop_guard).copy(),
          island=config.island, store=config.store,
-         **({} if config.local_store is None else {"local_store": config.local_store}))
-    loader = PortReleaseLoader(engine, checks or PostLoadChecks(), emit,
-                               max_consecutive_failures=config.max_consecutive_load_failures,
-                               expected_selection_sha256=config.expert_selection_sha256,
-                               expected_trainable_sha256=config.expert_trainable_sha256)
-    try:
-        loader.start(config.base_dir, int(config.base_version))
-    except ReleaseNotLoaded as error:  # no served version to fall back to
-        raise SamplerLoadFatal(f"the engine failed its start checks: {error}") from error
+         **({} if config.local_store is None else {"local_store": config.local_store}),
+         # a session host: its incarnation owns the sandboxes, leases and writes (the engines are not it)
+         **({} if loader is None else {"incarnation": incarnation}))
+    injected = loader is not None
+    start_version = int(config.base_version)
+    if loader is None:
+        loader = PortReleaseLoader(engine, checks or PostLoadChecks(), emit,
+                                   max_consecutive_failures=config.max_consecutive_load_failures,
+                                   expected_selection_sha256=config.expert_selection_sha256,
+                                   expected_trainable_sha256=config.expert_trainable_sha256)
+        try:
+            loader.start(config.base_dir, int(config.base_version))
+        except ReleaseNotLoaded as error:  # no served version to fall back to
+            raise SamplerLoadFatal(f"the engine failed its start checks: {error}") from error
+        base_fingerprint = checkpoint_fingerprint(
+            config.base_dir or getattr(getattr(engine, "config", None), "base_dir", None))
+        start_release = started_on_release(releases, start_version)
+    else:  # a session host: the engines start on the newest release when they were started on it
+        # (and on a newer one when every engine refused it: the loader reads ``latest`` again)
+        start_release = started_on_release(releases, start_version)
+        loader.start(config.base_dir, start_version, release=start_release,
+                     latest=None if start_release is None else releases.latest)
+        started = getattr(loader, "started_on", None)
+        if started is not None:
+            start_release, start_version = started[0], int(started[1])
+        base_fingerprint = getattr(loader, "base_fingerprint", None)
     # background download: a 207 GB Kimi-K3.1 release took longer to fetch than a
     # trainer step, and the engines idled through it
-    follower = PolicyFollower(releases, loader, version=int(config.base_version),
+    follower = PolicyFollower(releases, loader, version=start_version,
                               live_update=updates_during_generation(engine), background_download=True,
                               max_defer_s=config.reload_max_defer_s,
                               # a synced trainer's v0 of this very checkpoint is adopted, not loaded
-                              base_fingerprint=checkpoint_fingerprint(
-                                  config.base_dir or getattr(getattr(engine, "config", None), "base_dir", None)))
-    follower.release = started_on_release(releases, int(config.base_version))
+                              base_fingerprint=base_fingerprint)
+    follower.release = start_release
     engine_round = (make_round or EngineRound)(engine, GroupWriter(buffer, config.sampler_id), prompts=prompts,
                                reward=reward, sampling=sampling, provenance=provenance, emit=emit,
                                loop_guard=config.loop_guard, incarnation=incarnation,
@@ -646,7 +670,14 @@ def build_engine_sampler(config: EngineSamplerConfig, *, engine: SamplerEngine,
         engine_round.weights_state = loader.weights_state
     extra = {} if sleep is None else {"sleep": sleep}
     loop: SamplerLoop
-    engine_round.unchecked_in_flight = lambda: loop.unchecked_in_flight
+    if injected and getattr(loader, "unchecked_never_serves", False):
+        engine_round.unchecked_in_flight = lambda: False  # a failed engine leaves the pool at once
+    else:
+        engine_round.unchecked_in_flight = lambda: loop.unchecked_in_flight
+    if injected and hasattr(engine_round, "engines_up"):  # no queued trial starts while no engine is up
+        engine_round.engines_up = lambda: bool(loader.ready)
+        # held that long without an engine, the queued trials end as lost (a call's own wait limit)
+        engine_round.engine_hold_s = getattr(engine, "wait_limit_s", None)
     engine_round.should_stop = should_stop  # a group waiting for the store is given up on a stop
     loop = SamplerLoop(follower=follower, buffer=buffer, generate=engine_round,
                        num_rollouts=int(config.num_rollouts),
@@ -654,6 +685,8 @@ def build_engine_sampler(config: EngineSamplerConfig, *, engine: SamplerEngine,
                        poll_s=config.poll_s, should_stop=should_stop,
                        min_round_s=config.min_round_s, loaded_fields=loader.loaded_fields,
                        ready=lambda: loader.ready, live_poll_s=config.live_poll_s, **extra)
+    if injected and callable(getattr(loader, "not_ready_reason", None)):
+        loop.not_ready_reason = loader.not_ready_reason  # rl_sampler_waiting reason: engines
     if getattr(engine_round, "warmup_max_in_flight", None) is not None:  # agentic warm-up cap
         engine_round.trainer_trained = loop.trainer_trained
     return EngineSamplerIsland(loop=loop, loader=loader, follower=follower, round=engine_round,

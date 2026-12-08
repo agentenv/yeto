@@ -227,6 +227,30 @@ def build_engine(spec: Mapping[str, Any]) -> SamplerEngine:
     return built
 
 
+def session_host_pool(spec: Mapping[str, Any], host: Any) -> Any:
+    """The engine of a session host: a :class:`~.host_loader.HostEnginePool` of one
+    ``vllm-agent`` adapter per ``session_host.engines.static`` entry
+    (:func:`~.session_host.agent_engine_spec`, built by the spec's engine factory),
+    with the section's wait limit and health failures."""
+    from .host_loader import build_host_pool  # noqa: PLC0415
+    from .session_host import agent_engine_spec  # noqa: PLC0415
+
+    engines = [(entry.id, build_engine(agent_engine_spec(spec, host, entry))) for entry in host.static]
+    return build_host_pool(engines, wait_limit_s=host.wait_limit_s, health_failures=host.health_failures)
+
+
+def host_start_on_latest(releases: Any, config: Any, emit: Callable[..., None]) -> Any:
+    """``start_on_latest`` on a session host: ``config`` with the newest release's
+    version as its base version (the follower then serves that release,
+    ``started_on_release``). The engines' agents fetch it; this host never resolves
+    a release (no directory: ``base_dir`` None)."""
+    latest = releases.latest()
+    if latest is not None:
+        config = dataclasses.replace(config, base_version=int(latest.version))
+    emit("rl_sampler_start_on_latest", base_version=config.base_version, base_dir=None, resolved_on="engines")
+    return config
+
+
 def check_rollout_fields(spec: Mapping[str, Any], engine: Any, *,
                          environ: Mapping[str, str] | None = None) -> dict[str, Any]:
     """The built engine must return every field ``spec["rollout_fields"]`` asks
@@ -1052,7 +1076,7 @@ def run(spec: Mapping[str, Any], *, environ: Mapping[str, str] | None = None,
     if spec.get("session_host") is not None:
         from .session_host import SessionHostError, refuse_session_host_start  # noqa: PLC0415
 
-        try:  # the refusals only the host decides, then: no host runtime in this yeto
+        try:  # the refusals only the host decides, then what this host runtime cannot run
             refuse_session_host_start(spec, env)
         except SessionHostError as error:
             raise SamplerSpecError(str(error)) from None
@@ -1436,7 +1460,12 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
         stop_reason = data_path.stop_reason
     caller_stop = stop
     stop = lambda: data_path.stopping() or (caller_stop is not None and caller_stop())  # noqa: E731
-    if spec.get("start_on_latest"):
+    from .session_host import parse_session_host  # noqa: PLC0415
+
+    host = parse_session_host(spec)  # a session host (session_host_pool); None: the engine runs in this process
+    if spec.get("start_on_latest") and host is not None:
+        config = host_start_on_latest(releases, config, emit)
+    elif spec.get("start_on_latest"):
         # a restarted sampler starts its engine on the newest release (no first round
         # on the base weights; the follower then never reloads it)
         from .role_switch import sampler_spec_on_release  # noqa: PLC0415
@@ -1518,8 +1547,12 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
             node.left(reason.name, rounds=detail.get("rounds"), policy_version=version)
             node_exit[1] = reason.name
 
-    engine = build_engine(spec)
-    check_score_centering(spec, engine, env)  # the environment the engine server inherits, too
+    if host is None:
+        engine = build_engine(spec)
+        check_score_centering(spec, engine, env)  # the environment the engine server inherits, too
+    else:  # the engines' agents check their own environment and cards (engine_agent_entry)
+        engine = session_host_pool(spec, host)
+        engine.on_event = emit  # the pool's membership events and stats on this tape
     if resource_sampler is None:
         from .telemetry import ResourceSampler  # noqa: PLC0415
 
@@ -1527,6 +1560,8 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
 
         def resource_sampler(sink: Callable[..., None]) -> Any:
             emit_ = lambda event, **fields: sink(event, **fields)  # noqa: E731
+            if host is not None:  # no cards here: the agents watch the engines' memory
+                return ResourceSampler(emit_).start()
             watch = VramWatch(emit_, high_frac=limits.get("sampler.vram_guard.high_frac_ratio"),
                               realert_s=limits.get("sampler.vram_guard.realert_s"))
             interval_s = limits.get("sampler.vram_guard.interval_s")
@@ -1568,14 +1603,22 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
                 reclaim_deadline.add_cleanup("boat_sandboxes", close_pools_now)
         store, local_store = store_identity(spec, data_path)
         config = dataclasses.replace(config, store=store, local_store=local_store)
-        island = build_engine_sampler(config, engine=engine, releases=releases, buffer=buffer, emit=emit,
+        island_stop = lambda: (reclaimed() or fenced() or handed_off() or trainers_ended()  # noqa: E731
+                               or (stop is not None and stop()))
+        island_releases, loader = releases, None
+        if host is not None:  # the engines' agents fetch and load the releases (host_loader)
+            from .host_loader import AgentResolvingReleases, PoolReleaseLoader  # noqa: PLC0415
+
+            island_releases = AgentResolvingReleases(releases, engine, quorum_s=host.prefetch_quorum_s, emit=emit)
+            loader = PoolReleaseLoader(engine, emit, max_consecutive_failures=config.max_consecutive_load_failures,
+                                       should_stop=island_stop)
+        island = build_engine_sampler(config, engine=engine, releases=island_releases, buffer=buffer, emit=emit,
                                       prompts=prompts, reward=reward, checks=checks,
-                                      should_stop=lambda: (reclaimed() or fenced() or handed_off()
-                                                           or trainers_ended()
-                                                           or (stop is not None and stop())),
+                                      should_stop=island_stop,
                                       reclaimed=lambda: reclaimed() or fenced(), incarnation=incarnation,
                                       resume=resume,
-                                      data_cursor=getattr(prompts, "cursor", None), make_round=make_round)
+                                      data_cursor=getattr(prompts, "cursor", None), make_round=make_round,
+                                      **({} if loader is None else {"loader": loader}))
         island.round.write_defer_max_s = limits.get("sampler.write_defer.limit_s")
         island.loop.max_read_outage_s = limits.get("sampler.store_read_outage.limit_s")
         island.loop.max_damaged_latest_reads = limits.get("sampler.store_read_outage.max_damaged_latest_n")

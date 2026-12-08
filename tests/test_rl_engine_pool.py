@@ -6,11 +6,20 @@ run on an injected clock / sleep (no real sleep)."""
 from __future__ import annotations
 
 import threading
+import time
 
 import pytest
 
 from yeto.rl.adapters.sampler_engines.fake import FakeEngine, fake_identity
-from yeto.rl.engine.engine_pool import CallAborted, EnginePool, NoHealthyEngine, PoolStopped, Route
+from yeto.rl.engine.engine_pool import (
+    CallAborted,
+    CallForgotten,
+    EnginePool,
+    NoEngineToLoad,
+    NoHealthyEngine,
+    PoolStopped,
+    Route,
+)
 from yeto.rl.engine.sampler_engine import EngineUnavailable, SamplerEngineError, SamplingParams
 
 SAMPLING = SamplingParams(max_tokens=4)
@@ -237,7 +246,11 @@ def test_an_engine_added_while_a_load_runs_attaches_on_the_new_release():
     assert pool.served_version() == 6
 
 
-def test_a_load_with_no_engine_up_waits_for_the_one_coming_back():
+def test_a_load_with_no_engine_up_does_not_wait_and_the_engine_coming_back_attaches_to_it():
+    """No engine up: the load raises NoEngineToLoad at once (it never waits for the
+    readmission, so a turn switch's gate opens again), the release stays the target,
+    the readmission in flight attaches to it before the engine is put back, and its
+    first answer is at the new version."""
     pool, engines = _pool(1, start=False, wait_limit_s=60.0, poll_s=0.01)
     pool._sleep = None  # wait on the pool's condition (the readmission runs on a thread)
     pool.start(None, 5)
@@ -252,13 +265,113 @@ def test_a_load_with_no_engine_up_waits_for_the_one_coming_back():
     engines["e1"].on_start = slow
     prober, _ = _in_thread(pool.probe)
     assert attaching.wait(10)
-    loader, out = _in_thread(lambda: pool.load("/remote/releases/v6", 6))
+    began = time.monotonic()
+    with pytest.raises(NoEngineToLoad, match="no engine up for the load of v6"):
+        pool.load("/remote/releases/v6", 6)
+    assert time.monotonic() - began < 1.0 and pool.served_version() == 6
+    assert pool.target() == ("/remote/releases/v6", 6)
     engines["e1"].on_start = None
     gate.set()
-    loader.join(10)
     prober.join(10)
-    assert "error" not in out, out
-    assert engines["e1"].starts[-1] == ("/remote/releases/v6", 6) and pool.served_version() == 6
+    assert engines["e1"].starts[-1] == ("/remote/releases/v6", 6) and pool.up_ids() == ["e1"]
+    assert pool.generate_tokens_routed(PROMPT, SAMPLING).route.version == 6
+
+
+def test_a_load_every_engine_up_fails_raises_no_engine_to_load_at_once():
+    pool, engines = _pool(1, 2, wait_limit_s=900.0)
+    for engine in engines.values():
+        engine.on_start = None
+    calls = []
+    for name, engine in engines.items():
+        def fail(release, version, name=name):
+            calls.append(name)
+            raise EngineUnavailable(f"{name}: no answer", status=0)
+        engine.load = fail
+    with pytest.raises(NoEngineToLoad, match="no engine served the load of v6"):
+        pool.load("/remote/releases/v6", 6)
+    assert sorted(calls) == ["e1", "e2"] and pool.up_ids() == [] and pool.target()[1] == 6
+    assert {s["down_by"] for s in pool.engine_states().values()} == {"load"}
+
+
+def test_the_public_membership_and_target_interface():
+    pool, engines = _pool(1, 2)
+    assert pool.up_ids() == ["e1", "e2"] and pool.member("e2") is engines["e2"] and pool.member("x") is None
+    assert pool.members() == {"e1": engines["e1"], "e2": engines["e2"]}
+    assert pool.target() == (None, 5)
+    pool.take_out("e1", "its files are not on the node's disk")
+    assert pool.up_ids() == ["e2"] and pool.engine_states()["e1"]["down_by"] == "load"
+    pool.probe()  # a take-out comes back through the probes, unlike mark_down
+    assert pool.up_ids() == ["e1", "e2"] and engines["e1"].starts[-1] == (None, 5)
+    pool.retarget(("/remote/releases/v4", 4))
+    assert pool.served_version() == 4 and pool.target() == ("/remote/releases/v4", 4)
+
+
+def test_a_load_with_a_fallback_that_no_engine_serves_leaves_the_pool_on_the_fallback():
+    pool, engines = _pool(1, 2, wait_limit_s=900.0)
+    for name, engine in engines.items():
+        def fail(release, version, name=name):
+            raise EngineUnavailable(f"{name}: no answer", status=0)
+        engine.load = fail
+    with pytest.raises(NoEngineToLoad):
+        pool.load("/remote/releases/v6", 6, fallback=(None, 5))
+    assert pool.target() == (None, 5) and pool.served_version() == 5 and pool.up_ids() == []
+    pool.probe()  # the engines come back on the fallback, never on v6
+    assert pool.up_ids() == ["e1", "e2"] and {e.starts[-1] for e in engines.values()} == {(None, 5)}
+    pool.mark_down("e1", "x")
+    pool.mark_down("e2", "x")
+    with pytest.raises(NoEngineToLoad, match="attach to the fallback"):
+        pool.load("/remote/releases/v7", 7, fallback=(None, 5))
+    assert pool.target() == (None, 5)
+
+
+def test_a_load_with_a_fallback_stands_when_an_engine_attached_it_meanwhile():
+    """Every engine up failed the load, but one brought back during it attached the
+    release: the load stands and the fallback is not used."""
+    pool, engines = _pool(1, 2, wait_limit_s=900.0)
+    pool.mark_down("e2", "x")
+    pool._entries["e2"].down_by = "health"
+
+    def fail(release, version):
+        pool.probe()  # e2 is readmitted while e1's load runs: it attaches the load's release
+        raise EngineUnavailable("e1: no answer", status=0)
+
+    engines["e1"].load = fail
+    report = pool.load("/remote/releases/v6", 6, fallback=(None, 5))
+    assert report.detail["engines"] == {"e2": {"attached_on_return": True}}
+    assert pool.target() == ("/remote/releases/v6", 6) and engines["e2"].starts[-1] == ("/remote/releases/v6", 6)
+
+
+def test_a_call_whose_affinity_was_forgotten_before_it_was_sent_gives_up_at_once_with_no_engine_up():
+    clock = _Clock()
+    pool, engines = _pool(1, clock=clock, wait_limit_s=900.0, poll_s=1.0)
+    pool.mark_down("e1", "replaced")
+    pool.forget("traj-a/rec0")
+    with pytest.raises(CallForgotten):
+        pool.generate_tokens_routed(PROMPT, SAMPLING, affinity="traj-a/rec0")
+    assert clock.now == 0.0
+    # a sidecar call (no affinity) still waits for an engine as before
+    with pytest.raises(NoHealthyEngine):
+        pool.generate_tokens_routed(PROMPT, SAMPLING)
+    assert clock.now >= 900.0
+
+
+def test_a_fallback_load_with_no_engine_up_does_not_move_the_generation():
+    pool, engines = _pool(1, wait_limit_s=900.0)
+    pool.mark_down("e1", "x")
+    before = pool._generation
+    with pytest.raises(NoEngineToLoad) as error:
+        pool.load("/remote/releases/v6", 6, fallback=(None, 5))
+    assert pool._generation == before and pool.target() == (None, 5) and error.value.targets == ()
+
+
+def test_a_call_waiting_for_an_engine_gives_up_when_its_affinity_is_forgotten():
+    clock = _Clock()
+    pool, engines = _pool(1, clock=clock, wait_limit_s=900.0, poll_s=1.0)
+    pool.mark_down("e1", "replaced")
+    clock.on_sleep = lambda now: pool.forget("traj-a/rec0") if now >= 3.0 else None
+    with pytest.raises(CallForgotten, match="traj-a/rec0"):
+        pool.generate_tokens_routed(PROMPT, SAMPLING, affinity="traj-a/rec0")
+    assert clock.now < 10.0 and engines["e1"].calls == 0
 
 
 # ------------------------------------------------------------------ failed calls
@@ -872,3 +985,61 @@ def test_the_pool_is_a_token_sampler_engine_by_its_own_attributes():
         missing = [name for name in sorted(typing._get_protocol_attrs(protocol))
                    if inspect.getattr_static(pool, name, None) is None]
         assert missing == [] and isinstance(pool, protocol)
+
+
+# ------------------------------------------------------------------ membership events and stats
+def test_membership_events_name_the_voided_calls_and_what_a_returning_engine_serves():
+    pool, engines = _pool(1, 2)
+    events: list[tuple[str, dict]] = []
+    pool.on_event = lambda event, **f: events.append((event, f))
+    engines["e1"].gate = threading.Event()
+    calls = [_in_thread(lambda k=k: pool.generate_tokens(PROMPT, SAMPLING, affinity=k)) for k in ("t1", "t2")]
+    assert engines["e1"].entered.wait(10)
+    deadline = time.monotonic() + 10
+    while pool.engine_states()["e1"]["inflight"] < 1 and time.monotonic() < deadline:
+        time.sleep(0.005)
+    pool.take_out("e1", "the node restarts its server")
+    for thread, _ in calls:
+        thread.join(10)
+    engines["e1"].gate.set()
+    (down,) = [f for e, f in events if e == "rl_engine_pool_down"]
+    assert down["engine_id"] == "e1" and down["by"] == "load" and down["reason"] == "the node restarts its server"
+    assert down["voided_calls"] >= 1 and down["voided_affinity_total"] == len(down["voided_affinity"]) >= 1
+    assert set(down["voided_affinity"]) <= {"t1", "t2"} and down["time_unix"] > 1e9
+    release = _Release()
+    release.seq = 7
+    pool.load(release, 7)
+    pool.probe()  # e1 comes back attached to r7
+    (up,) = [f for e, f in events if e == "rl_engine_pool_up"]
+    assert (up["engine_id"], up["how"], up["version"], up["seq"]) == ("e1", "readmitted", 7, 7)
+    pool.mark_down("e2", "reclaimed")
+    pool.mark_up("e2")
+    assert [(e, f["engine_id"], f.get("how", f.get("by"))) for e, f in events[-2:]] == [
+        ("rl_engine_pool_down", "e2", "external"), ("rl_engine_pool_up", "e2", "marked_up")]
+
+
+def test_the_probe_loop_writes_the_pool_stats_and_stop_a_last_one():
+    engines = {"e1": _Engine(1)}
+    pool = EnginePool(engines, probe_interval_s=0.01)
+    events: list[tuple[str, dict]] = []
+    pool.on_event = lambda event, **f: events.append((event, f))
+    pool.stats_interval_s = 0.02
+    pool.start(None, 5)
+    pool.generate_tokens(PROMPT, SAMPLING, affinity="t1")
+    deadline = time.monotonic() + 10
+    while not [e for e, _ in events if e == "rl_engine_pool_stats"] and time.monotonic() < deadline:
+        time.sleep(0.01)
+    pool.stop()
+    stats = [f for e, f in events if e == "rl_engine_pool_stats"]
+    assert len(stats) >= 2 and stats[-1].get("final") is True
+    for key in ("migrations", "resends", "marked_down", "readmitted", "waits", "wait_s", "engines_up", "calls"):
+        assert key in stats[0]
+    assert stats[0]["engine_states"] == {"e1": "up"} and stats[0]["calls"] == 1
+
+
+def test_without_on_event_the_pool_writes_nothing():
+    pool, engines = _pool(1, 2)
+    assert pool.on_event is None
+    pool.take_out("e1", "x")
+    pool.probe()
+    pool.stop()  # nothing to write to, nothing raised
