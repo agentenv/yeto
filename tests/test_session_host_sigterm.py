@@ -1,11 +1,15 @@
-"""A session host stops on SIGTERM / SIGINT (``HostStopSignals``): it runs without
-the reclaim marker, so before this the signal ended the process at once, with no
-leave and its dispensed rows and sandboxes left to the next incarnation's sweeps.
+"""A session host stops on SIGTERM / SIGINT (``HostStopSignals``): the host stops,
+the run does not. It runs without the reclaim marker, so before this the signal
+ended the process at once, with no leave and its dispensed rows and sandboxes left
+to the next incarnation's sweeps.
 
 * A real host process (fake engine pool, fake registry, a dispenser that counts its
   rows) gets SIGTERM while a round is in flight: the round settles and is written,
-  no new round starts, the host leaves FINISHED with ``signal``, gives its rows
-  back, stops its registry and pool, writes ``rl_learner_finalized`` and exits 0.
+  no new round starts, the host leaves STOPPED with ``signal``, gives its rows back,
+  stops its registry and its side of the pool and exits 0, with no
+  ``rl_learner_finalized``. An engine pool's run end (``engine_role.RunEndWatch``)
+  does not take that leave for the end of the run; a host started again (a new
+  incarnation) joins, continues from the next round and stops the same way.
 * The handlers are set on a session host only, never with the reclaim marker armed
   (that route owns the signals) and never off the main thread; they are put back
   when the run ends. A sampler without ``session_host`` keeps its signal handling.
@@ -31,10 +35,11 @@ REPO = Path(__file__).resolve().parents[1]
 GROUPS_PER_ROUND = 2
 
 
-def _host_child(tmp: str) -> None:
-    """The host process of :func:`test_a_session_host_settles_the_round_in_flight_and_leaves_on_sigterm`:
+def _host_child(tmp: str, phase: str) -> None:
+    """One host process of :func:`test_a_session_host_stops_on_sigterm_and_a_new_incarnation_continues`:
     ``entry.main`` over a pool session host spec, with a fake engine pool. The second
-    engine call (round 2) writes ``in-flight`` and waits for ``go`` (the parent signals in between)."""
+    engine call of the process (its second round) writes ``in-flight-<phase>`` and
+    waits for ``go-<phase>`` (the parent signals in between)."""
     from tests.test_session_host_engine_pool import _pool_spec
     from tests.test_stage1_gaps import _sampler_spec
     from yeto.rl.engine import session_host as sh
@@ -55,9 +60,9 @@ def _host_child(tmp: str) -> None:
             def call(*a, **k):
                 calls[0] += 1
                 if calls[0] == 2:
-                    (root / "in-flight").write_text("1")
+                    (root / f"in-flight-{phase}").write_text("1")
                     deadline = time.monotonic() + 30
-                    while not (root / "go").exists() and time.monotonic() < deadline:
+                    while not (root / f"go-{phase}").exists() and time.monotonic() < deadline:
                         time.sleep(0.01)
                 return generate(*a, **k)
 
@@ -66,7 +71,7 @@ def _host_child(tmp: str) -> None:
         engine.generate, engine.generate_tokens = held(engine.generate), held(engine.generate_tokens)
         built = build_host_pool([("e0", engine)], wait_limit_s=host.wait_limit_s, health_failures=1,
                                 probe_interval_s=None)
-        built.registry = SimpleNamespace(stop=lambda: (root / "registry-stopped").write_text("1"))
+        built.registry = SimpleNamespace(stop=lambda: (root / f"registry-stopped-{phase}").write_text("1"))
         return built
 
     entry.session_host_pool = pool
@@ -83,7 +88,7 @@ def _host_child(tmp: str) -> None:
             return self.__dict__["_inner"](*a, **k)
 
         def close(self):
-            with open(root / "closed", "a") as out:
+            with open(root / f"closed-{phase}", "a") as out:
                 out.write("1\n")
             return {"returned": 2}
 
@@ -105,40 +110,67 @@ def _wait_for(path: Path, proc: subprocess.Popen, timeout: float = 60.0) -> None
         time.sleep(0.02)
 
 
-def test_a_session_host_settles_the_round_in_flight_and_leaves_on_sigterm(tmp_path):
+def _sigterm_host(tmp_path: Path, phase: str) -> tuple[dict, list[dict], str]:
+    """Run one host process, SIGTERM it while its second round is in flight:
+    ``(its member record, its tape, its output)``."""
     env = {k: v for k, v in os.environ.items() if k != "YETO_SPOT_RECLAIM_MARKER"}  # a host runs without it
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(REPO), env.get("PYTHONPATH")]))
+    members = tmp_path / "store" / "sample-buffer" / "members" / "ppu4"
+    before = set(members.glob("*.json")) if members.is_dir() else set()
     proc = subprocess.Popen(
         [sys.executable, "-c", "import sys; from tests.test_session_host_sigterm import _host_child; "
-                               "_host_child(sys.argv[1])", str(tmp_path)],
+                               "_host_child(sys.argv[1], sys.argv[2])", str(tmp_path), phase],
         cwd=REPO, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     try:
-        _wait_for(tmp_path / "in-flight", proc)  # the second round is in flight, held in its engine call
+        _wait_for(tmp_path / f"in-flight-{phase}", proc)  # its second round, held in its engine call
         proc.send_signal(signal.SIGTERM)
         time.sleep(0.5)  # the handler runs on the host's main thread before the held call returns
-        (tmp_path / "go").write_text("1")
+        (tmp_path / f"go-{phase}").write_text("1")
         out, _ = proc.communicate(timeout=60)
     finally:
         if proc.poll() is None:
             proc.kill()
     assert proc.returncode == 0, out[-3000:]
-    [member_file] = (tmp_path / "store" / "sample-buffer" / "members" / "ppu4").glob("*.json")
+    [member_file] = set(members.glob("*.json")) - before
     member = json.loads(member_file.read_text())
-    tape = [json.loads(line) for p in (tmp_path / "tape").glob("events.*.jsonl")
-            for line in p.read_text().splitlines()]
+    tape_file = tmp_path / "tape" / f"events.{member['incarnation']}.jsonl"
+    return member, [json.loads(line) for line in tape_file.read_text().splitlines()], out
+
+
+def _run_ended(tmp_path: Path) -> str | None:
+    """The engine pool's own verdict (``engine_role.RunEndWatch``) on the run store."""
+    from yeto.launch.nc.engine_role import RunEndWatch
+    from yeto.rl.engine.resume import store_for
+
+    store = store_for(str(tmp_path / "store"))
+    return RunEndWatch(lambda: store, host_sampler="ppu4", started_at=0.0)()
+
+
+def test_a_session_host_stops_on_sigterm_and_a_new_incarnation_continues(tmp_path):
+    member, tape, out = _sigterm_host(tmp_path, "1")
     names = [e["event"] for e in tape]
     rounds = names.count("rl_sampler_engine_round")
-    assert member["leave_reason"] == "FINISHED" and member["detail"]["signal"] == "SIGTERM"
+    assert member["leave_reason"] == "STOPPED" and member["detail"]["signal"] == "SIGTERM"
     # the round in flight at the signal settled and was written; none started after it
     assert member["rounds"] == rounds == 2
     assert member["detail"]["buffer_end"] == GROUPS_PER_ROUND * rounds
-    assert names.count("rl_sampler_stopped") == 1
-    assert (tmp_path / "closed").read_text() == "1\n"  # the dispensed rows went back once
+    assert names.count("rl_sampler_stopped") == 1 and "rl_sampler_leave" in names
+    assert (tmp_path / "closed-1").read_text() == "1\n"  # the dispensed rows went back once
     assert [e["returned"] for e in tape if e["event"] == "rl_dispense_close"] == [2]
-    assert (tmp_path / "registry-stopped").exists()  # the registry, then the pool, stopped
+    assert (tmp_path / "registry-stopped-1").exists()  # the registry, then the host's pool, stopped
     assert any(e["event"] == "rl_engine_pool_stats" and e.get("final") for e in tape)
-    assert names.index("rl_sampler_leave") < names.index("rl_learner_finalized")
-    assert "leaving FINISHED: {'signal': 'SIGTERM'}" in out
+    assert "rl_learner_finalized" not in names  # the run goes on: the next host incarnation continues
+    assert "leaving STOPPED: {'signal': 'SIGTERM'}" in out and "reclaim" not in out
+    assert _run_ended(tmp_path) is None  # the engine pool keeps its engines for the host that comes back
+
+    again, tape2, _out = _sigterm_host(tmp_path, "2")  # the host started again: a new incarnation
+    assert again["incarnation"] != member["incarnation"]
+    assert again["resume"]["next_rollout_id"] == 2 and member["incarnation"] in again["resume"]["incarnations"]
+    names2 = [e["event"] for e in tape2]
+    assert "rl_sampler_join" in names2
+    assert [e["rollout_id"] for e in tape2 if e["event"] == "rl_sampler_engine_round"] == [2, 3]
+    assert again["leave_reason"] == "STOPPED" and again["detail"]["buffer_end"] == GROUPS_PER_ROUND * 4
+    assert _run_ended(tmp_path) is None
 
 
 # ------------------------------------------------------------------ the handlers
@@ -182,16 +214,21 @@ def test_off_the_main_thread_no_handler_is_set():
     assert out == [None] and signals.handlers == {15: "term-before", 2: "int-before"}
 
 
-def test_a_signal_leaves_finished_unless_the_data_path_has_a_reason_of_its_own():
+def test_a_signal_leaves_stopped_unless_the_run_ended_or_the_data_path_has_a_reason_of_its_own():
     from yeto.rl.pool_client import LeaveReason
 
     signals = _Signals()
     host = entry.HostStopSignals.install_for(HOST_SPEC, {}, signals)
     signals.handlers[15](15, None)
-    assert host.reason_with(None)() == (LeaveReason.FINISHED, {"signal": "SIGTERM"})
-    assert host.reason_with(lambda: None)() == (LeaveReason.FINISHED, {"signal": "SIGTERM"})
+    assert host.reason_with(None)() == (LeaveReason.STOPPED, {"signal": "SIGTERM"})
+    assert host.reason_with(lambda: None)() == (LeaveReason.STOPPED, {"signal": "SIGTERM"})
+    assert entry.HostStopSignals.host_stopped(*host.reason_with(None)())
     own = (LeaveReason.FENCED, {"fenced": "other run"})
     assert host.reason_with(lambda: own)() == own
+    host.run_ended = lambda: True  # the island's stop or the trainers' end came too: the run ended
+    assert host.reason_with(None)() is None  # FINISHED, as without a signal
+    assert not entry.HostStopSignals.host_stopped(LeaveReason.FINISHED, {"signal": "SIGTERM"})
+    assert not entry.HostStopSignals.host_stopped(LeaveReason.STOPPED, {})
 
 
 def test_a_sampler_without_session_host_keeps_its_signal_handling(tmp_path, monkeypatch):
