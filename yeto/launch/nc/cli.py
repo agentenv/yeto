@@ -127,7 +127,11 @@ def preflight(account: int) -> dict[str, Any]:
     checks: dict[str, Any] = {}
     for tool in ("nc-manage", "nc-query", "ssh"):
         checks[f"tool:{tool}"] = bool(shutil.which(tool))
-    checks["nc_tool_dir"] = Path(tunnel.tool_dir(), "tool", "core.mjs").exists()
+    try:
+        checks["nc_tool_dir"] = Path(tunnel.tool_dir(), "tool", "core.mjs").exists()
+    except tunnel.TunnelError as error:  # unset: a failed check, not a traceback
+        checks["nc_tool_dir"] = False
+        checks["nc_tool_dir_reason"] = str(error)
     st = client(account).status()
     own = NcClient.own_ticket(st)
     checks["account_free"] = own is None

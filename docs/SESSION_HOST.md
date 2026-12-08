@@ -726,8 +726,8 @@ sampler tapes); the agent events are on each agent's tape.
 
 | Event | Fields |
 |---|---|
-| `rl_engine_pool_down` | `engine_id`, `by` (`call`, `health`, `load`, `external`, `stopped`), `reason`, `voided_calls` (calls in flight it dropped), `voided_affinity` (the first 20 affinity keys), `voided_affinity_total`, `time_unix` |
-| `rl_engine_pool_up` | `engine_id`, `how` (`readmitted`, `marked_up`, `start`, `load`), `version`, `seq`, `time_unix` |
+| `rl_engine_pool_down` | `engine_id`, `by` (`call`, `health`, `load`, `external`, `stopped`), `reason`, `voided_calls` (calls in flight it dropped; a down a call found counts that call too), `voided_affinity` (the first 20 affinity keys), `voided_affinity_total`, `call_affinity` (only on a down a call found: that call's affinity key, or null; the pool sends that call again on another engine), `time_unix` |
+| `rl_engine_pool_up` | `engine_id`, `how` (`readmitted`, `marked_up`, `start`, `load`; the pool's start writes one `start` per engine it started, and an engine added to a started pool one `start`), `version`, `seq`, `time_unix` |
 | `rl_engine_pool_stats` | every 60 s: `calls`, `affinity_hits`, `migrations`, `resends`, `request_failures`, `aborted`, `waits`, `wait_s`, `marked_down`, `readmitted`, `engines_up`, `engines`, `engine_states`, `time_unix` |
 | `rl_session_host_prefetch` | one release's prefetch: `seq`, `release_version`, `on_disk` (engines that have it), `late`, `failed`, `waited_s`, `from_store` |
 | `rl_sampler_waiting` | `reason` `engines` (no engine up) or `release_refused` (every engine refused the start release); at the start also `waited_s`, `policy_version`, `engines`, `error` |
