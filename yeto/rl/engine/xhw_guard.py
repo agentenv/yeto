@@ -7,7 +7,21 @@ whose numerics drift biases the update. Miles reports the mismatch only per step
 (``train_rollout_logprob_abs_diff``, ``train_rollout_kl``, ``sc_is_clipped``); this module
 
 * names each group's **source** (``sampler_id`` + engine + engine version + card, from
-  the buffer entry's provenance) -- :func:`source_key`;
+  the buffer entry's provenance) -- :func:`source_key`; a group whose turns an engine
+  pool routed (provenance ``engines``, ``agentic_round`` module doc) has one source per
+  engine (``<sampler_id>@<engine id>``, :func:`engine_source_key`) and its tokens are
+  split over them by the tokens each engine generated (:func:`split_tokens`): the
+  attribution below then solves per engine. Every per-group action goes by the group's
+  main engine, the one that generated most of it (:func:`group_source`): a quarantine
+  passes a several-engine group over only when its main engine is quarantined, a
+  downweight scales only the groups whose main engine it is, and the rollout-side stats
+  and group counts are its. The readers report the groups by group source
+  (``buffer_source_groups``) and the guard's ``would_empty_batch`` counts them the same
+  way. Two limits follow. A pool spreads the trials of a group (separate sessions) over
+  its engines about evenly, so every group has about the same engine shares: the share
+  matrix is then nearly collinear and a drifting engine is held as ``collinear`` (warn
+  only), not acted on, until the mix varies enough to separate the engines. And an engine
+  that is the main engine of no group is never acted on in effect, whatever its estimate;
 * attributes the step values to the sources by their token share: a step from one
   source is exact; a mixed window is solved by least squares over the trailing steps
   (:class:`SourceAttribution`);
@@ -50,6 +64,9 @@ import os
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, Sequence
+
+# a several-engine group's buffer entry provenance (engine_provenance module doc)
+from .engine_provenance import ENGINE_MIGRATIONS, ENGINES  # noqa: F401
 
 ENV = "YETO_RL_XHW_GUARD"
 SCHEMA = "yeto-xhw-guard-v1"
@@ -109,6 +126,67 @@ def source_key(provenance: Mapping[str, Any] | None, shard: str | None = None) -
         sampler = shard or UNKNOWN
     parts = (sampler, p.get("engine"), p.get("engine_version"), p.get("card_model"))
     return SEP.join(str(x) if x not in (None, "") else UNKNOWN for x in parts)
+
+
+def _engine_tokens(provenance: Mapping[str, Any] | None) -> dict[str, int]:
+    """{engine id: generated tokens > 0} of a several-engine group (empty otherwise)."""
+    engines = (provenance or {}).get(ENGINES) if isinstance(provenance, Mapping) else None
+    if not isinstance(engines, Mapping):
+        return {}
+    out = {}
+    for engine_id, entry in engines.items():
+        try:
+            tokens = int((entry or {}).get("tokens", 0))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if tokens > 0:
+            out[str(engine_id)] = tokens
+    return out
+
+
+def engine_source_key(provenance: Mapping[str, Any] | None, engine_id: str, shard: str | None = None) -> str:
+    """The source of one engine of a several-engine group: :func:`source_key` with the
+    engine's own engine / engine version / card and ``<sampler_id>@<engine id>``."""
+    p = dict(provenance or {})
+    entry = (p.get(ENGINES) or {}).get(engine_id) or {}
+    p.update({k: entry[k] for k in ("engine", "engine_version", "card_model") if entry.get(k)})
+    sampler, rest = source_key(p, shard).split(SEP, 1)
+    return f"{sampler}@{str(engine_id).replace(SEP, '_')}{SEP}{rest}"
+
+
+def split_tokens(provenance: Mapping[str, Any] | None, tokens: int, shard: str | None = None) -> dict[str, int]:
+    """A group's ``tokens`` by source: all to :func:`source_key`, or for a several-engine
+    group split over its engines by the tokens each generated (whole tokens, largest
+    remainder; they add up to ``tokens``)."""
+    engines = _engine_tokens(provenance)
+    if not engines:
+        return {source_key(provenance, shard): int(tokens)}
+    total = sum(engines.values())
+    exact = {engine_id: int(tokens) * n / total for engine_id, n in sorted(engines.items())}
+    whole = {engine_id: math.floor(x) for engine_id, x in exact.items()}
+    rest = int(tokens) - sum(whole.values())
+    for engine_id in sorted(exact, key=lambda e: (whole[e] - exact[e], e))[:max(rest, 0)]:
+        whole[engine_id] += 1
+    return {engine_source_key(provenance, engine_id, shard): n for engine_id, n in whole.items()}
+
+
+def group_sources(provenance: Mapping[str, Any] | None, shard: str | None = None) -> list[str]:
+    """Every source of a group: its engines' (:func:`engine_source_key`), or its one
+    :func:`source_key`."""
+    engines = _engine_tokens(provenance)
+    if not engines:
+        return [source_key(provenance, shard)]
+    return [engine_source_key(provenance, engine_id, shard) for engine_id in sorted(engines)]
+
+
+def group_source(provenance: Mapping[str, Any] | None, shard: str | None = None) -> str:
+    """The one source a group's per-group bookkeeping goes to: :func:`source_key`, or
+    the engine that generated most of a several-engine group (ties: the lowest id)."""
+    engines = _engine_tokens(provenance)
+    if not engines:
+        return source_key(provenance, shard)
+    top = min(engines, key=lambda engine_id: (-engines[engine_id], engine_id))
+    return engine_source_key(provenance, top, shard)
 
 
 def source_fields(key: str) -> dict[str, str]:
@@ -367,10 +445,18 @@ class XhwGuard:
 
     # ---------------------------------------------------------------- per round
     def observe(self, rollout_id: int, source_tokens: Mapping[str, float],
-                train_metrics: Mapping[str, Any]) -> dict[str, Any]:
+                train_metrics: Mapping[str, Any], *,
+                source_groups: Mapping[str, int] | None = None) -> dict[str, Any]:
         """Record one trained step; returns the ``rl_xhw_mismatch`` event fields:
         per-source estimates, level (ok/warn/act), the action now in force, and
-        ``actions`` {source: {"action", "until_round"/"weight"}} for the reader."""
+        ``actions`` {source: {"action", "until_round"/"weight"}} for the reader.
+
+        ``source_groups``: the round's trained groups by group source
+        (:func:`group_source`, the reader's ``source_groups``), the rule the readers
+        quarantine by. A quarantine of ``s`` is held (``would_empty_batch``) when no
+        group of the round has a group source other than ``s`` that is not
+        quarantined already; without it, when no other source had tokens. For
+        single-source groups both say the same."""
         total = float(sum(v for v in source_tokens.values() if v > 0))
         shares = {s: float(v) / total for s, v in source_tokens.items() if v > 0} if total else {}
         step = {name: step_value(train_metrics, metric) for name, metric in METRICS.items()}
@@ -381,8 +467,15 @@ class XhwGuard:
         sources: dict[str, Any] = {}
         stop: list[str] = []
         # sources that can still feed the trainer: only those that fed this round (a
-        # source that dropped out but is still in the window rows is not live)
-        live = set(shares)
+        # source that dropped out but is still in the window rows is not live). With the
+        # groups by group source, the sources groups belong to: a several-engine group is
+        # passed over only when its main engine is quarantined, so its minor engines feed
+        # nothing of their own
+        if source_groups is None:
+            live = set(shares)
+        else:
+            live = {k for k, n in source_groups.items()
+                    if int(n) > 0 and (k not in source_tokens or float(source_tokens[k]) > 0)}
         for s in sorted(set(shares) | set(self._state)):
             st = self._state.setdefault(s, {"level": "ok", "action": None, "until_round": None, "trips": 0})
             if st["action"] == "quarantine" and st["until_round"] is not None and rollout_id >= st["until_round"]:

@@ -110,7 +110,7 @@ from yeto.rl.engine.buffer_payload import (
 )
 
 from yeto.rl.engine.incarnation_lease import STALE_REASON
-from yeto.rl.engine.xhw_guard import source_key
+from yeto.rl.engine.xhw_guard import group_source, split_tokens
 
 from .fully_async_translate import VerlTranslationError, VersionMap
 
@@ -385,8 +385,11 @@ class BufferFeed:
 
         ``xhw`` (``YETO_RL_XHW_GUARD`` set; default off, nothing changes): the
         feed counts each round's trained response tokens per source
-        (``xhw_guard.source_key``) for the driver's guard (:meth:`xhw_round`) and
-        drops the groups of a source the guard quarantined (:meth:`set_xhw_actions`)
+        (``xhw_guard.source_key``; a group several engines generated is split over
+        its engines, ``xhw_guard.split_tokens``) for the driver's guard
+        (:meth:`xhw_round`) and drops the groups of a source the guard quarantined
+        (:meth:`set_xhw_actions`; a several-engine group by its main engine,
+        ``xhw_guard.group_source``; ``buffer_source_groups`` counts the groups by it)
         as ``xhw_quarantine`` until ``round_of()`` reaches its ``until_round``.
 
         The trainer breakers are the core reader's (``yeto.rl.engine.batch_reader``), with
@@ -657,9 +660,14 @@ class BufferFeed:
         self._dropped(DAMAGED_PAYLOAD_REASON, position, reason)
         return None
 
-    def _source(self, entry: Any, position: int) -> str:
+    def _shard(self, position: int) -> str | None:
         shard_at = getattr(self.buffer, "shard_at", None)
-        return source_key(entry.provenance, shard_at(int(position)) if callable(shard_at) else None)
+        return shard_at(int(position)) if callable(shard_at) else None
+
+    def _source(self, entry: Any, position: int) -> str:
+        """The group's source: its one source, or the main engine of a group several
+        engines generated (xhw_guard.group_source: quarantine goes by it)."""
+        return group_source(entry.provenance, self._shard(position))
 
     def _quarantined(self, source: str) -> bool:
         action = self.xhw_actions.get(source) or {}
@@ -814,10 +822,15 @@ class BufferFeed:
             raise BufferFeedError("round closed with a pulled group not kept or dropped")
         if self.xhw:  # the kept groups (rechecked) of this round, per source
             tokens: dict[str, int] = {}
+            groups: dict[str, int] = {}  # by group source: what the guard's would_empty_batch counts
             for position, entry, record in self._kept_pending:
                 source = self._source(entry, position)
-                tokens[source] = tokens.get(source, 0) + int(record.get("response_tokens") or 0)
-            self._xhw_last = {"buffer_source_tokens": tokens,
+                groups[source] = groups.get(source, 0) + 1
+                # split over the engines of a group several engines generated (xhw_guard.split_tokens)
+                for key, part in split_tokens(entry.provenance, int(record.get("response_tokens") or 0),
+                                              self._shard(position)).items():
+                    tokens[key] = tokens.get(key, 0) + part
+            self._xhw_last = {"buffer_source_tokens": tokens, "buffer_source_groups": groups,
                               "buffer_xhw_quarantined": self._xhw_quarantined,
                               "buffer_xhw_downweighted": 0}
             self._xhw_quarantined = 0

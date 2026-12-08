@@ -85,6 +85,7 @@ from yeto.rl.agentic.finish import finish_sample
 from yeto.rl.agentic.loop_local import LoopLocal
 from yeto.rl.agentic.suspend import SuspendLedger, after_suspension
 from yeto.rl.agentic.types import TokenTurn
+from yeto.rl.engine.engine_provenance import PER_TURN_KEYS, sample_provenance
 from yeto.rl.engine.sampler_engine import FINISH_LENGTH
 from yeto.rl.harness.harbor import HarborHarness, HarborSettings, build_trial_config
 from yeto.rl.harness.harbor.agentenv_client import check_in_flight_cap as check_agentenv_cap
@@ -269,16 +270,20 @@ def _after_suspension(trajectory: AgentTrajectory, ledger: SuspendLedger) -> Age
     return updated
 
 
-def turn_provenance(turns: Sequence[TokenTurn]) -> Mapping[str, str] | None:
+def turn_provenance(turns: Sequence[TokenTurn]) -> Mapping[str, Any] | None:
     """The sampler source of the sample: the one every call shares, else None.
 
     Per-source metrics (``offpolicy_source``) group by it; a sample whose calls
-    came from different sources is counted under ``unknown``.
+    came from different sources is counted under ``unknown``. Behind an engine pool
+    the turns also name the engine that served them (``engine_provenance.PER_TURN_KEYS``):
+    those keys are left out of the comparison and the engines are summed into the
+    record instead (``engine_provenance.sample_provenance``).
     """
-    records = {tuple(sorted(t.provenance.items())) for t in turns if t.provenance}
+    records = {tuple(sorted((k, v) for k, v in t.provenance.items() if k not in PER_TURN_KEYS))
+               for t in turns if t.provenance}
     if len(records) != 1 or any(not t.provenance for t in turns):
         return None
-    return dict(next(iter(records)))
+    return sample_provenance(dict(next(iter(records))), turns)
 
 
 async def _close_after_error(recorder: TokenRecorder, session: str) -> None:

@@ -269,7 +269,8 @@ def test_a_call_whose_engine_lost_its_connection_is_sent_again_elsewhere_as_a_wh
     result = pool.generate_tokens_routed(PROMPT, SAMPLING, affinity="t1")
     assert _tokens(result) == (2, 2) and result.route.engine_id == "e2" and result.route.attempts == 2
     assert pool.resends == 1 and pool.engine_states()["e1"]["down_by"] == "call"
-    assert result.route.migrated and pool.migrations == 1
+    # t1 was never served before: the failed attempt on e1 served nothing, no migration
+    assert not result.route.migrated and pool.migrations == 0
 
 
 def test_5xx_on_an_unhealthy_engine_counts_towards_taking_it_out():
@@ -441,7 +442,8 @@ def test_counters_under_concurrent_calls():
     assert not errors and len(routes) == 40 and all(r.engine_id == "e2" for r in routes)
     stats = pool.stats()
     assert stats["calls"] == 40 and engines["e2"].calls == 40
-    assert stats["resends"] == engines["e1"].calls == stats["migrations"] == sum(r.attempts - 1 for r in routes)
+    assert stats["resends"] == engines["e1"].calls == sum(r.attempts - 1 for r in routes)
+    assert stats["migrations"] == 0  # first calls of their trajectories: nothing served them before
     assert stats["affinity_hits"] == 0 and stats["request_failures"] == 0
     assert all(s["inflight"] == 0 for s in pool.engine_states().values())
 

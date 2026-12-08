@@ -558,6 +558,10 @@ def handle_from_metadata(
             {str(k): int(v) for k, v in payload["buffer_source_tokens"].items()}
             if isinstance(payload.get("buffer_source_tokens"), dict) else None
         ),
+        buffer_source_groups=(
+            {str(k): int(v) for k, v in payload["buffer_source_groups"].items()}
+            if isinstance(payload.get("buffer_source_groups"), dict) else None
+        ),
         buffer_source_stats=(
             {str(k): {str(n): float(x) for n, x in v.items()}
              for k, v in payload["buffer_source_stats"].items()}

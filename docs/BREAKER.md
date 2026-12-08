@@ -110,3 +110,13 @@ YETO_RL_XHW_GUARD=warn_abs_diff=0.10,act_abs_diff=0.15,warn_kl=0.03,act_kl=0.06,
 Every key is optional; `0`, `off` or unset turns the guard off. The defaults
 sit above the measured MI355X vLLM band. For an all-NVIDIA fleet, tighten them
 to `warn_abs_diff=0.04,act_abs_diff=0.052`.
+
+Several engines behind one sampler (an engine pool): each engine is a source of
+its own (`<sampler_id>@<engine id>`), and a group's tokens are split over the
+engines that generated its turns. Every per-group action goes by the group's main
+engine (the one that generated most of it): a quarantine skips a group only when
+its main engine is quarantined, a downweight scales only the groups whose main
+engine it is, and a quarantine that would leave no group to train is held. A pool
+spreads the trials of a group over its engines about evenly, so the engines'
+shares hardly vary from round to round: the guard then reports a drifting engine
+as `held` with reason `collinear` (warn only) instead of acting on it.

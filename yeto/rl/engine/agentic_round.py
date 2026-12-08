@@ -128,6 +128,20 @@ step's tool output (``agentic.compaction_task_truncated`` /
 ``agentic.compaction_last_step_truncated``, likewise; ``metadata.compaction``
 then carries ``task_truncated`` / ``last_step_truncated``).
 
+Engine provenance (several engines behind an engine pool): the
+records proxy names the engine of each turn (its provenance ``engine_id``, and
+``migrated`` when the session moved to that engine for the call). A sample's
+``metadata.provenance`` (and its group's buffer entry ``provenance``) is then
+summed from its turns: the island's record plus ``engines`` {engine id:
+{``turns``, ``tokens`` (the generated tokens of its turns), and the engine's
+``device_family``, ``card_model``, ``engine``, ``engine_version``,
+``precision``}} and ``engine_migrations`` (turns that moved a session). The
+trainer side's per-source guard splits the group's tokens over these engines
+(:func:`~.xhw_guard.split_tokens`; the helpers are in :mod:`.engine_provenance`). R3 is unchanged: the rows of the last turn,
+whose prefill covers the whole stream (a turn on a new engine prefills it
+again there). With one engine no turn names an engine: the provenance is the
+island's record as before, with no more keys.
+
 The trials run on one event loop thread kept for the island's life (the
 recorder's HTTP server lives on that loop); the engine calls run in its
 executor, sized to the in-flight limit. Groups are written on the calling
@@ -159,6 +173,7 @@ from .sampler_engine import FINISH_LENGTH, FINISH_STOP, SamplerEngineError, upda
 from .timeline import (COMPACTION_KEY, TITO_CHAIN_BREAK_REASONS, CompactionTally, compaction_config,
                        compaction_log_line, drained_fields, live_segments, segment_bucket)
 from .turn_switch import DEFAULT_TURN_S_PER_TOKEN, TurnSwitch, reloads_in_place
+from .engine_provenance import TURN_ENGINE_ID, TURN_MIGRATED, group_provenance, sample_provenance  # noqa: F401
 
 logger = logging.getLogger(__name__)
 AGENT_TASK_KEY = "agent_task"
@@ -330,7 +345,7 @@ def agentic_sample(item: PromptItem, finished: Any, *, version: int, provenance:
                      "trajectory_id": trajectory.task.trajectory_id,
                      "weight_version": engine_weight_version(int(version)),
                      "finish_reason": FINISH_LENGTH if truncated else (last or FINISH_STOP),
-                     "prompt_tokens_known": True, "provenance": dict(provenance),
+                     "prompt_tokens_known": True, "provenance": sample_provenance(provenance, finished.turns),
                      "agent_turns": len(finished.turns),
                      "agent": {k: meta[k] for k in ("yeto_agent_outcome", "outcome_reason", "eval_report",
                                                     "agent_metrics", "trial_dir")},
@@ -1526,7 +1541,8 @@ class AgenticRound(EngineRound):
                 tally.lengths.append(sum(int(sum(sample["loss_mask"])) for sample in trial))
                 samples.extend(trial)
             try:
-                self._write_group(rid, group.item, samples, record=record, last=state.open == 0,
+                self._write_group(rid, group.item, samples, record=group_provenance(record, samples),
+                                  last=state.open == 0,
                                   cursor=state.cursor)
             except ShardFenced:  # the shard changed owner since the check: the write was refused
                 reason = "fenced"

@@ -188,12 +188,30 @@ class TurnSwitch:
                         stop_token_ids: Sequence[int] = (), **routing: Any) -> list[list[Any]]:
         """The engine's ``generate_tokens`` behind the gate (module doc). Other
         keywords (an engine pool's ``affinity``) go to the engine unchanged."""
+        out, version = self._gated(prompts, lambda: self.engine.generate_tokens(
+            prompts, sampling, stop_token_ids=stop_token_ids, **routing))
+        return self._stamp(out, version)
+
+    def generate_tokens_routed(self, prompts: Sequence[Sequence[int]], sampling: Any, *,
+                               stop_token_ids: Sequence[int] = (), **routing: Any) -> Any:
+        """An engine pool's ``generate_tokens_routed`` behind the gate: its
+        completions stamped as :meth:`generate_tokens` stamps them, with the route
+        of the call that returned them (a call aborted at a switch and sent again
+        has the route of the last send). Only for an engine that routes calls
+        (``sampler_engine.routes_calls``)."""
+        routed, version = self._gated(prompts, lambda: self.engine.generate_tokens_routed(
+            prompts, sampling, stop_token_ids=stop_token_ids, **routing))
+        return dataclasses.replace(routed, completions=self._stamp(routed.completions, version))
+
+    def _gated(self, prompts: Sequence[Sequence[int]], send: Callable[[], Any]) -> tuple[Any, int | None]:
+        """``send()`` behind the gate until it returns from one weight version: what
+        it returned and the version served when that send entered."""
         tokens = sum(len(p) for p in prompts)
         released = False
         while True:
             call = self._enter(tokens, released)
             try:
-                out = self.engine.generate_tokens(prompts, sampling, stop_token_ids=stop_token_ids, **routing)
+                out = send()
             except BaseException:
                 if self._leave(call, ok=False):
                     released = True
@@ -202,7 +220,7 @@ class TurnSwitch:
             if self._leave(call, ok=True):
                 released = True
                 continue  # an output that may span the load: discarded, sent again
-            return self._stamp(out, call.version)
+            return out, call.version
 
     def _enter(self, tokens: int, released: bool) -> _Call:
         with self._cond:

@@ -1866,7 +1866,8 @@ class IslandDriver:
         if self.xhw_guard is None or tokens is None:
             return
         try:
-            event = self.xhw_guard.observe(rollout_id, tokens, train_metrics)
+            event = self.xhw_guard.observe(rollout_id, tokens, train_metrics,
+                                           source_groups=getattr(batch, "buffer_source_groups", None))
         except XhwGuardStop as exc:
             self.emit("rl_xhw_mismatch", rollout_id=rollout_id, stop=str(exc))
             raise StrictRlInvariantError("xhw_guard_stop", str(exc)) from exc

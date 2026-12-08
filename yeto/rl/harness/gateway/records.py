@@ -10,7 +10,13 @@ signed sampling. This backend replaces the session server behind it:
   ids of the new messages after the tokens the engine generated, so the
   recorded ids are the ids the engine saw and sampled;
 * per token: id, loss mask (1 = sampled by the policy), log-probability, and
-  per turn the policy version and the source (:class:`Provenance`). The turn's
+  per turn the policy version and the source (:class:`Provenance`; behind an
+  engine pool also the engine that served the call, :func:`turn_provenance`, the
+  session's calls kept on one engine by its affinity key). The affinity key is
+  per records session, not per trajectory: a trajectory whose chain broke or that
+  forked a new session on a retry may continue on another engine (a cold prefix
+  cache there; the new session's first turn is not marked ``migrated``), and a
+  sidecar call carries no key (the pool sends it to the least busy engine). The turn's
   version is the one served across the call (a reload inside it fails the turn
   closed); a live-update engine's completion version; behind a turn switch
   (:mod:`yeto.rl.engine.turn_switch`, where a call may wait at the closed gate
@@ -76,8 +82,10 @@ from yeto.rl.engine.sampler_engine import (
     SamplingParams,
     TokenSamplerEngine,
     completion_version,
+    routes_calls,
     updates_during_generation,
 )
+from yeto.rl.engine.engine_provenance import TURN_ENGINE_ID, TURN_MIGRATED
 from yeto.rl.engine.turn_switch import turn_switched
 from yeto.rl.harness.chat_templates import ChatTemplate, TemplateError, first_difference
 
@@ -253,6 +261,21 @@ def _same(a: Any, b: Any) -> bool:
     return kind in _SCALARS and a == b
 
 
+def turn_provenance(engine: Any, route: Any, *, sampler_id: str, sampling: SamplingParams) -> dict[str, str]:
+    """The source record of one turn: ``Provenance.to_record()`` of the engine; for a
+    call an engine pool routed (``route``: its ``engine_pool.Route``), of the engine
+    that served it, plus its ``engine_id`` and ``migrated`` ``"true"`` when the
+    session moved to that engine for this call. A single engine's turn has no more
+    keys than before."""
+    if route is None:
+        return Provenance.of(engine.identity, sampler_id=sampler_id, sampling=sampling).to_record()
+    record = Provenance.of(route.identity, sampler_id=sampler_id, sampling=sampling).to_record()
+    record[TURN_ENGINE_ID] = str(route.engine_id)
+    if route.migrated:
+        record[TURN_MIGRATED] = "true"
+    return record
+
+
 def _first_difference(a: list[int], b: Sequence[int]) -> int | None:
     """:func:`first_difference`, the aligned case (every turn without drift) at C speed."""
     return None if a == b else first_difference(a, b)
@@ -269,6 +292,8 @@ class _Session:
     # the first user message of the session's first segment, kept by every rebuilt context
     # (keep_task_message); a private copy taken at the first compaction
     task_message: Message | None = None
+    # the key an engine that routes calls keeps the session's calls on one engine by
+    affinity: str | None = None
 
 
 def _common_prefix(a: str, b: str) -> str:
@@ -314,7 +339,8 @@ class RecordingBackend:
 
     async def create_session(self, trajectory_id: str) -> str:
         session_id = f"rec{next(self._ids)}"
-        self.sessions[session_id] = _Session(trajectory_id, [Segment(0, head=[], base=0)])
+        self.sessions[session_id] = _Session(trajectory_id, [Segment(0, head=[], base=0)],
+                                             affinity=f"{trajectory_id}/{session_id}")
         self.counters.setdefault(trajectory_id, Counter())
         return session_id
 
@@ -374,7 +400,10 @@ class RecordingBackend:
     def forget(self, trajectory_id: str) -> None:
         """Drop everything recorded for the trajectory (after its records were read)."""
         for session_id in [sid for sid, s in self.sessions.items() if s.trajectory_id == trajectory_id]:
-            self.sessions.pop(session_id).forgotten = True
+            session = self.sessions.pop(session_id)
+            session.forgotten = True
+            if routes_calls(self.engine) and session.affinity is not None:
+                self.engine.forget(session.affinity)  # the pool's affinity and last route of the session
         self.tools.pop(trajectory_id, None)
         self.counters.pop(trajectory_id, None)
 
@@ -650,8 +679,15 @@ class RecordingBackend:
             raise ContextFull(message)
         params = params.replace(max_tokens=min(params.max_tokens, room))
         version = self.engine.served_version()
-        (group,) = await asyncio.to_thread(self.engine.generate_tokens, [prompt], params,
-                                           stop_token_ids=self.template.stop_token_ids)
+        route = None
+        if routes_calls(self.engine):  # several engines: the session's calls stay on one (prefix cache)
+            routed = await asyncio.to_thread(self.engine.generate_tokens_routed, [prompt], params,
+                                             stop_token_ids=self.template.stop_token_ids,
+                                             affinity=session.affinity)
+            (group,), route = routed.completions, routed.route
+        else:
+            (group,) = await asyncio.to_thread(self.engine.generate_tokens, [prompt], params,
+                                               stop_token_ids=self.template.stop_token_ids)
         completion = group[0]
         if updates_during_generation(self.engine):  # a live reload may fall inside the call
             version = completion_version(completion, version, live=True)  # its first token's version
@@ -681,7 +717,7 @@ class RecordingBackend:
         last = completion.token_ids[-1] if completion.token_ids else None
         segment.last_stop = None if last is None else self.template.stop_text(last)
         segment.last_finish = completion.finish_reason
-        provenance = Provenance.of(self.engine.identity, sampler_id=self.sampler_id, sampling=params)
+        provenance = turn_provenance(self.engine, route, sampler_id=self.sampler_id, sampling=params)
         if segment.turns:
             segment.turns[-1].routed_experts = None  # superseded by this turn's rows
             segment.turns[-1].routed_experts_cut = False
@@ -690,7 +726,7 @@ class RecordingBackend:
             routed_experts=completion.routed_experts,
             turn=session.turns, kind=kind, prompt_added=pending.tail, completion=tuple(completion.token_ids),
             logprobs=tuple(completion.logprobs), finish_reason=completion.finish_reason,
-            policy_version=version, provenance=provenance.to_record(), render_diff=pending.render_diff))
+            policy_version=version, provenance=provenance, render_diff=pending.render_diff))
         self._cut_routed_experts(session, segment, segment.turns[-1])
         session.turns += 1
         return completion

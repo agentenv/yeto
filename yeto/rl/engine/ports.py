@@ -120,6 +120,9 @@ class RolloutBatchHandle:
     # statistics per source, and the groups a quarantine passed over / a downweight
     # scaled; None = not reported (no buffer reader).
     buffer_source_tokens: dict[str, int] | None = None
+    # the trained groups by group source (xhw_guard.group_source: a several-engine group by its
+    # main engine), what a quarantine passes over; None = not reported
+    buffer_source_groups: dict[str, int] | None = None
     buffer_source_stats: dict[str, dict[str, float]] | None = None
     buffer_xhw_quarantined: int | None = None
     buffer_xhw_downweighted: int | None = None
