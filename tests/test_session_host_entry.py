@@ -1,4 +1,4 @@
-"""The session host end to end (D7 supplement, D10, D11): an engine sampler whose
+"""The session host end to end: an engine sampler whose
 engine is a pool of ``vllm-agent`` engines, its loader and release store over the
 engines' agents, and the records proxy over the pool.
 

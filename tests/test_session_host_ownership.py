@@ -1,4 +1,4 @@
-"""Ownership stays with the session host (D7): the host process, not an engine, is
+"""Ownership stays with the session host: the host process, not an engine, is
 the sampler whose identity the sandbox labels, the dispenser's lease and the buffer
 carry, so an engine that restarts or is replaced changes none of them.
 
