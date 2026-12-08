@@ -1,0 +1,281 @@
+"""``vllm-remote``: a vLLM server that runs elsewhere, attached by URL. The adapter
+generates, checks health and reloads in place over HTTP, never spawns, signals or
+kills a process, and leaves ``vllm-server`` (spec parsing and behaviour) as it was."""
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from yeto.rl.adapters.sampler_engines import ENGINE_ADAPTERS, engine_class, from_spec
+from yeto.rl.adapters.sampler_engines.server import AttachedServer, ServerConfig
+from yeto.rl.adapters.sampler_engines.vllm_remote import VllmRemoteEngine, VllmRemoteOptions
+from yeto.rl.adapters.sampler_engines.vllm_server import VllmOptions, VllmServerEngine
+from yeto.rl.engine.engine_pool import EnginePool
+from yeto.rl.engine.sampler_engine import EngineUnavailable, SamplerEngineError, SamplingParams
+
+URL = "http://192.0.2.7:8000"
+REMOTE_BASE = "/remote/models/base"  # paths on the engine's node: not on this host
+REMOTE_RELEASE = "/remote/releases/v1"
+
+
+class _Http:
+    """Routes ``(method, path) -> body | (status, body) | callable(body)``; unknown -> 404."""
+
+    def __init__(self, routes, url=URL):
+        self.routes, self.calls, self.url = dict(routes), [], url
+
+    def __call__(self, method, url, body, timeout):
+        assert url.startswith(self.url), url
+        path = url[len(self.url):]
+        self.calls.append((method, path, body))
+        handler = self.routes.get((method, path))
+        if handler is None:
+            return 404, {"error": "not found"}
+        if callable(handler):
+            handler = handler(body)
+        if isinstance(handler, tuple):
+            return handler
+        return 200, handler
+
+    def paths(self, method=None):
+        return [p for m, p, _ in self.calls if method is None or m == method]
+
+
+class _Clock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def _completions(body):
+    choices = []
+    for i in range(len(body["prompt"]) * body["n"]):
+        choices.append({"index": i, "text": "ok", "finish_reason": "stop",
+                        "logprobs": {"tokens": ["token_id:7", "token_id:8"], "token_logprobs": [-0.5, -0.25]}})
+    return {"choices": choices}
+
+
+MODELS = {"data": [{"id": "yeto-policy", "root": REMOTE_BASE, "max_model_len": 32768}]}
+
+
+def _routes(extra):
+    return {("GET", "/health"): {}, ("GET", "/version"): {"version": "0.33.0"}, ("GET", "/v1/models"): MODELS,
+            ("POST", "/v1/completions"): _completions, ("POST", "/pause?mode=wait"): {"status": "paused"},
+            ("POST", "/collective_rpc"): {"results": [None] * 8}, ("POST", "/resume"): {"status": "resumed"},
+            **extra}
+
+
+def _server(**kw):
+    values = dict(base_dir=REMOTE_BASE, card_model="MI355X", device_family="rocm", engine_version="k31-test",
+                  precision="bf16", quant_scheme="bf16", topology="tp8", max_model_len=32768,
+                  host="192.0.2.7", port=8000, in_place_reload=True, start_timeout_s=60.0)
+    values.update(kw)
+    return values
+
+
+def _engine(routes=None, *, clock=None, config=None, **options):
+    config = config or {}
+    http = _Http(_routes(routes or {}), url=f"http://{config.get('host', '192.0.2.7')}:{config.get('port', 8000)}")
+    clock = clock or _Clock()
+    options.setdefault("platform", "rocm")
+    options.setdefault("tp", 8)
+    engine = VllmRemoteEngine(ServerConfig(**_server(**config)), VllmRemoteOptions(**options),
+                              http=http, clock=clock, sleep=clock.sleep)
+    return engine, http
+
+
+# ------------------------------------------------------------------ attach + generate
+def test_start_attaches_without_spawning_and_generate_tokens_goes_over_http():
+    engine, http = _engine(pin_version="0.33.0")
+    report = engine.start(None, 3)
+    assert http.paths() == ["/health", "/version", "/v1/models"]
+    assert report.detail["attached"] == URL and report.detail["server_info"]["vllm_pin_match"] is True
+    assert report.detail["attached_model"] == {"url": URL, "model": "yeto-policy", "root": REMOTE_BASE,
+                                               "max_model_len": 32768}
+    assert engine.served_version() == 3 and engine.healthy()
+    (group,) = engine.generate_tokens([[1, 2, 3]], SamplingParams(max_tokens=2), stop_token_ids=[9])
+    assert group[0].token_ids == (7, 8) and group[0].logprobs == (-0.5, -0.25)
+    assert group[0].prompt_token_ids == (1, 2, 3)
+    body = [b for m, p, b in http.calls if p == "/v1/completions"][-1]
+    assert body["prompt"] == [[1, 2, 3]] and body["stop_token_ids"] == [9] and body["model"] == "yeto-policy"
+
+
+def test_the_adapter_takes_no_spawn_and_needs_in_place_reload():
+    with pytest.raises(SamplerEngineError, match="takes no spawn"):
+        VllmRemoteEngine(ServerConfig(**_server()), VllmRemoteOptions(platform="rocm"), spawn=lambda a, e: None)
+    with pytest.raises(SamplerEngineError, match="in_place_reload"):
+        VllmRemoteEngine(ServerConfig(**_server(in_place_reload=False)), VllmRemoteOptions(platform="rocm"))
+
+
+def test_start_refuses_a_server_that_serves_another_model_or_a_shorter_context():
+    engine, _ = _engine({("GET", "/v1/models"): {"data": [{"id": "other"}]}})
+    with pytest.raises(SamplerEngineError, match="not 'yeto-policy'"):
+        engine.start(None, 0)
+    assert engine.served_version() is None
+    short, _ = _engine({("GET", "/v1/models"): {"data": [{"id": "yeto-policy", "max_model_len": 4096}]}})
+    with pytest.raises(SamplerEngineError, match="below server.max_model_len"):
+        short.start(None, 0)
+
+
+def test_start_on_a_release_reloads_it_in_place_on_the_remote_path():
+    engine, http = _engine()
+    report = engine.start(REMOTE_RELEASE, 4)
+    assert report.reload_mode == "in_place" and engine.served_version() == 4
+    rpc = [b for m, p, b in http.calls if p == "/collective_rpc"]
+    assert rpc == [{"method": "reload_weights", "kwargs": {"weights_path": REMOTE_RELEASE}}]
+
+
+# ------------------------------------------------------------------ health
+def test_a_server_that_never_gets_healthy_is_reported_not_killed():
+    clock = _Clock()
+    engine, http = _engine({("GET", "/health"): (0, {"error": "ConnectError"})}, clock=clock)
+    with pytest.raises(EngineUnavailable, match="not ready after 60 s") as caught:
+        engine.start(None, 0)
+    assert caught.value.status == 0 and clock.now >= 60.0
+    assert set(http.paths()) == {"/health"} and engine.served_version() is None and not engine.healthy()
+
+
+def test_health_checks_and_engine_failures_are_engine_unavailable():
+    state = {"health": (200, {}), "completions": None}
+    engine, _ = _engine({("GET", "/health"): lambda b: state["health"],
+                         ("POST", "/v1/completions"): lambda b: state["completions"] or _completions(b)})
+    engine.start(None, 0)
+    assert engine.healthy()
+    state["health"] = (503, {"error": "paused"})
+    assert not engine.healthy()
+    with pytest.raises(EngineUnavailable) as caught:
+        engine.check_health()
+    assert caught.value.status == 503
+    for status, kind in ((0, EngineUnavailable), (502, EngineUnavailable), (400, SamplerEngineError)):
+        state["completions"] = (status, {"error": "x"})
+        with pytest.raises(SamplerEngineError) as caught:
+            engine.generate_tokens([[1]], SamplingParams(max_tokens=2))
+        assert type(caught.value) is kind
+        if kind is EngineUnavailable:
+            assert caught.value.status == status
+
+
+# ------------------------------------------------------------------ reload
+def test_load_reloads_in_place_and_the_release_path_is_the_remote_one():
+    engine, http = _engine()
+    engine.start(None, 0)
+    http.calls.clear()
+    report = engine.load(REMOTE_RELEASE, 1)
+    assert report.reload_mode == "in_place" and engine.served_version() == 1
+    assert http.paths("POST") == ["/pause?mode=wait", "/collective_rpc", "/resume"]
+    assert http.calls[1][2]["kwargs"] == {"weights_path": REMOTE_RELEASE}
+
+
+def test_a_failed_reload_resumes_and_keeps_the_served_version():
+    engine, http = _engine({("POST", "/collective_rpc"): (500, {"error": "boom"})})
+    engine.start(None, 0)
+    with pytest.raises(EngineUnavailable, match="collective_rpc"):
+        engine.load(REMOTE_RELEASE, 1)
+    assert http.paths("POST")[-1] == "/resume" and engine.served_version() == 0
+
+
+def test_a_server_that_cannot_resume_is_detached_not_killed_and_attaches_again():
+    state = {"resume": (500, {"error": "stuck"})}
+    engine, http = _engine({("POST", "/resume"): lambda b: state["resume"]})
+    engine.start(None, 0)
+    with pytest.raises(SamplerEngineError, match="/resume failed 3 times"):
+        engine.load(REMOTE_RELEASE, 1)
+    assert engine.served_version() is None and engine.detached and not engine.healthy()
+    with pytest.raises(EngineUnavailable, match="not attached"):
+        engine.generate_tokens([[1]], SamplingParams(max_tokens=2))
+    state["resume"] = (200, {})
+    engine.start(REMOTE_RELEASE, 1)  # the lifecycle manager restarted it: attach and reload again
+    assert engine.served_version() == 1 and engine.detached is None
+
+
+def test_a_reload_that_needs_a_restart_fails_instead(tmp_path):
+    release = tmp_path / "r1"  # readable here, but not an overlay: the expert reload would restart
+    release.mkdir()
+    (release / "config.json").write_text(json.dumps({"architectures": ["X"]}))
+    engine, _ = _engine(expert_reload=True)
+    engine.start(None, 0)
+    with pytest.raises(SamplerEngineError, match="lifecycle manager"):
+        engine.load(release, 1)
+    assert engine.served_version() == 0 and engine._served_dir is not None
+
+
+def test_reload_variants_that_read_the_release_here_refuse_a_remote_only_path():
+    engine, http = _engine(expert_reload=True)
+    engine.start(None, 0)
+    with pytest.raises(SamplerEngineError, match="not readable on this host"):
+        engine.load(REMOTE_RELEASE, 1)
+    assert "/pause?mode=wait" not in http.paths()
+
+
+def test_r3_layer_counts_come_from_the_options_when_the_config_is_remote():
+    with pytest.raises(SamplerEngineError, match="moe_layers"):
+        _engine(return_routed_experts=True)[0].start(None, 0)
+    engine, _ = _engine(return_routed_experts=True, moe_layers=60, dense_layers=1)
+    engine.start(None, 0)
+    assert (engine._moe_layers, engine._dense_layers) == (60, 1)
+
+
+# ------------------------------------------------------------------ stop
+def test_stop_detaches_without_any_signal_or_request():
+    engine, http = _engine()
+    engine.start(None, 0)
+    sent = len(http.calls)
+    engine.stop()
+    assert len(http.calls) == sent and engine.served_version() is None
+    assert engine.last_exit["normal"] is True and "left running" in engine.last_exit["note"]
+    with pytest.raises(EngineUnavailable, match="not attached"):
+        engine.generate_tokens([[1]], SamplingParams(max_tokens=2))
+    engine.stop()  # idempotent
+
+
+# ------------------------------------------------------------------ behind the pool
+def test_two_attached_engines_behind_the_pool_resend_a_call_whose_engine_went_away():
+    state = {"a": None}
+    a, http_a = _engine({("POST", "/v1/completions"): lambda b: state["a"] or _completions(b)})
+    b, http_b = _engine(config={"host": "192.0.2.8"})
+    pool = EnginePool({"a": a, "b": b}, clock=_Clock(), sleep=_Clock().sleep)
+    pool.start(None, 2)
+    assert pool.generate_tokens_routed([[1, 2]], SamplingParams(max_tokens=2), affinity="t1").route.engine_id == "a"
+    state["a"] = (0, {"error": "ConnectError: connection refused"})
+    routed = pool.generate_tokens_routed([[1, 2]], SamplingParams(max_tokens=2), affinity="t1")
+    assert routed.route.engine_id == "b" and routed.route.migrated and routed.completions[0][0].token_ids == (7, 8)
+    assert routed.route.identity.card_model == "MI355X" and routed.route.version == 2
+    assert pool.engine_states()["a"]["down_by"] == "call" and http_b.paths("POST") == ["/v1/completions"]
+    pool.stop()
+    assert a.served_version() is None and b.served_version() is None
+
+
+# ------------------------------------------------------------------ spec + the old adapter
+def test_spec_builds_the_remote_adapter_with_the_vllm_rollout_fields():
+    engine = from_spec.build({"adapter": "vllm-remote", "platform": "rocm", "server": _server(),
+                              "options": {"tp": 8, "moe_layers": 60, "dense_layers": 1},
+                              "rollout_fields": {"routed_experts": True, "top_logprobs_num": 4}})
+    assert type(engine) is VllmRemoteEngine and isinstance(engine, AttachedServer)
+    assert isinstance(engine.options, VllmRemoteOptions)
+    assert engine.returns_routed_experts and engine.top_logprobs_num == 4 and engine.config.url == URL
+    with pytest.raises(ValueError, match="vllm-remote returns routed experts"):
+        from_spec.build({"adapter": "vllm-remote", "platform": "npu", "server": _server(),
+                         "rollout_fields": {"routed_experts": True}})
+
+
+def test_vllm_server_spec_parsing_and_lifecycle_are_unchanged(tmp_path):
+    assert ENGINE_ADAPTERS["vllm-server"] == "yeto.rl.adapters.sampler_engines.vllm_server:VllmServerEngine"
+    assert engine_class("vllm-server") is VllmServerEngine
+    assert not issubclass(VllmServerEngine, AttachedServer)
+    assert from_spec.options_type(VllmServerEngine) is VllmOptions
+    with pytest.raises(ValueError, match="vllm-server returns routed experts"):
+        from_spec.build({"adapter": "vllm-server", "platform": "npu", "server": _server(base_dir=str(tmp_path)),
+                         "rollout_fields": {"routed_experts": True}})
+    with pytest.raises(ValueError, match="platform = 'ppu': vllm-server runs on cuda / rocm / npu only"):
+        from_spec.build({"adapter": "vllm-server", "platform": "ppu", "server": _server(base_dir=str(tmp_path))})
+    engine = from_spec.build({"adapter": "vllm-server", "platform": "cuda",
+                              "server": _server(base_dir=str(tmp_path), in_place_reload=False)})
+    assert type(engine.options) is VllmOptions and engine.served_version() is None
+    with pytest.raises(SamplerEngineError, match="is not running"):  # the spawning adapter's own rule
+        engine.generate_tokens([[1]], SamplingParams(max_tokens=2))

@@ -4,6 +4,8 @@
 * ``sglang-server`` (:mod:`.sglang_server`): an SGLang HTTP server, PPU stage 1;
 * ``vllm-server`` (:mod:`.vllm_server`): a vLLM OpenAI-compatible server
   (vllm-ascend on 910B, stage 2; upstream vLLM main on CUDA / ROCm for Kimi-K3.1);
+* ``vllm-remote`` (:mod:`.vllm_remote`): a vLLM server that runs elsewhere; the
+  adapter attaches to its URL and never starts or stops it;
 * ``fake`` (:mod:`.fake`): deterministic in-memory engine for CPU tests.
 
 Vendor facts (patches, environment variables, launch flags, weight-name maps)
@@ -20,6 +22,7 @@ from typing import Any
 ENGINE_ADAPTERS = {
     "sglang-server": "yeto.rl.adapters.sampler_engines.sglang_server:SGLangServerEngine",
     "vllm-server": "yeto.rl.adapters.sampler_engines.vllm_server:VllmServerEngine",
+    "vllm-remote": "yeto.rl.adapters.sampler_engines.vllm_remote:VllmRemoteEngine",
     "fake": "yeto.rl.adapters.sampler_engines.fake:FakeEngine",
 }
 
