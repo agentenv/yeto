@@ -299,6 +299,18 @@ def test_a_host_reclaimed_before_its_first_engine_leaves_preempted(host_run, tmp
     assert FINALIZED_EVENT not in events  # the next incarnation continues the tape
 
 
+def test_a_sigterm_while_the_host_waits_for_its_first_engine_leaves_finished(host_run):
+    """A session host runs without the reclaim marker: SIGTERM is its stop, also
+    before any engine registered (the handler is called as the signal would)."""
+    import signal
+
+    rounds, member, events, seen = host_run(waiting=lambda: signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None))
+    assert seen == [True]
+    assert rounds == 0 and member["leave_reason"] == "FINISHED"
+    assert member["detail"]["signal"] == "SIGTERM" and member["detail"]["engines"] == "none registered"
+    assert FINALIZED_EVENT in events
+
+
 def test_a_pending_handoff_request_does_not_stop_the_wait_for_the_first_engine(host_run, tmp_path):
     from yeto.rl.engine.sampler_resume import request_handoff
 

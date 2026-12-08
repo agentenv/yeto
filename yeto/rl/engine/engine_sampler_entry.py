@@ -115,6 +115,13 @@ round, writes no more groups and leaves as PREEMPTED. The process exits with
 ``RECLAIM_EXIT_CODE`` within ``RECLAIM_DEADLINE_S`` of the marker, also when a
 trial or a boat sandbox call still blocks (``ReclaimDeadline``).
 
+A session host runs without the marker (it refuses one at start), so on a host
+SIGTERM and SIGINT are a stop (:class:`HostStopSignals`): no new round or trial
+starts, the trials in flight settle as on any stop, the host leaves FINISHED with
+``signal`` in the leave detail (a stop reason of the data path's own wins), gives
+its dispensed rows back, stops its engine registry and pool, and exits 0. Every
+other sampler's signal handling is unchanged.
+
 Nothing here was run on a PPU or NPU node.
 """
 
@@ -275,6 +282,70 @@ def session_host_pool(spec: Mapping[str, Any], host: Any, *, store: Any = None,
     pool.registry = registry  # stopped first by pool.stop()
     registry.start()
     return pool
+
+
+class HostStopSignals:
+    """SIGTERM / SIGINT of a session host: a stop, not a reclaim (module doc). A
+    session host refuses the reclaim marker at start, so without this the signal
+    ended the process at once, with no leave and its dispensed rows and sandboxes
+    left to the next incarnation's sweeps. :meth:`install_for` sets the handlers on
+    the main thread of a session host only (None for any other sampler, or with
+    the reclaim marker armed: :func:`.sampler_resume.install_marker_signals` owns the
+    signals then); the run reads the signal through :meth:`stop_with` (the island's
+    stop) and :meth:`reason_with` (the leave), and :meth:`restore` puts the earlier
+    handlers back. A second signal changes nothing: the stop is under way."""
+
+    SIGNALS = ("SIGTERM", "SIGINT")
+
+    def __init__(self, signal_mod: Any = None) -> None:
+        import signal as _signal  # noqa: PLC0415
+
+        self._signal = signal_mod or _signal
+        self.received: str | None = None
+        self._previous: dict[int, Any] = {}
+
+    @classmethod
+    def install_for(cls, spec: Mapping[str, Any], environ: Mapping[str, str],
+                    signal_mod: Any = None) -> "HostStopSignals | None":
+        from .sampler_resume import RECLAIM_MARKER_ENV  # noqa: PLC0415
+
+        if spec.get("session_host") is None or environ.get(RECLAIM_MARKER_ENV):
+            return None
+        if threading.current_thread() is not threading.main_thread():
+            return None
+        signals = cls(signal_mod)
+        for name in cls.SIGNALS:
+            num = getattr(signals._signal, name, None)
+            if num is not None:
+                signals._previous[num] = signals._signal.signal(num, signals._on_signal)
+        return signals
+
+    def _on_signal(self, signum: int, _frame: Any) -> None:
+        if self.received is None:
+            names = {getattr(self._signal, n, None): n for n in self.SIGNALS}
+            self.received = names.get(signum) or f"signal {signum}"
+
+    def stop_with(self, stop: Callable[[], bool] | None) -> Callable[[], bool]:
+        return lambda: self.received is not None or (stop is not None and bool(stop()))
+
+    def reason_with(self, stop_reason: Callable[[], Any] | None) -> Callable[[], Any]:
+        """``stop_reason`` (the data path's), else FINISHED with ``signal`` once a signal came."""
+        def reason() -> Any:
+            why = None if stop_reason is None else stop_reason()
+            if why is not None or self.received is None:
+                return why
+            from yeto.rl.pool_client import LeaveReason  # noqa: PLC0415
+
+            print(f"[engine-sampler] session host: {self.received} received: stopped", flush=True)
+            return LeaveReason.FINISHED, {"signal": self.received}
+
+        return reason
+
+    def restore(self) -> None:
+        for num, previous in self._previous.items():
+            if previous is not None:
+                self._signal.signal(num, previous)
+        self._previous = {}
 
 
 class HostStopped(RuntimeError):
@@ -1574,11 +1645,17 @@ def _run(spec: Mapping[str, Any], env: Any, config: Any, incarnation: str, *,
     status[0] = status_thread(lambda record: emit(**record), ("sampler", "harness"),
                               scope={"sampler_id": config.sampler_id}, spec=spec,
                               env=os.environ if environ is None else environ)
+    host_signals = HostStopSignals.install_for(spec, env)  # None: not a session host (signals unchanged)
+    if host_signals is not None:
+        stop = host_signals.stop_with(stop)
+        stop_reason = host_signals.reason_with(stop_reason if stop_reason is not None else data_path.stop_reason)
     try:
         return _run_on(data_path, spec, env, config, incarnation, emit=emit, tape=tape, environ=environ,
                        resource_sampler=resource_sampler, stop=stop, stop_reason=stop_reason,
                        reclaim_deadline=reclaim_deadline)
     finally:
+        if host_signals is not None:
+            host_signals.restore()
         data_path.close()
         if status[0] is not None:
             status[0].stop()

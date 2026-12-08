@@ -527,10 +527,18 @@ engines that come up later are added. A practical order:
    by itself when the session host finishes).
 
 When the run ends, the session host finishes like any sampler, and an engine
-pool stops by itself once the host left `FINISHED`. To stop earlier, stop the
-session host (SIGTERM), then the engines: `pool-stop` for an engine pool (it
-ends by itself only on the host's `FINISHED`), SIGTERM for static agents (they
-exit 0 and stop their vLLM).
+pool stops by itself once the host left `FINISHED`. To stop earlier, send the
+session host SIGTERM (or SIGINT). It runs without a reclaim marker, so the
+signal is a stop, not a reclaim: no new round or trial starts, the trials in
+flight settle as on any stop (the trajectories finish and their groups are
+written; trials held while no engine is up end as lost), the host leaves
+`FINISHED` with `signal` in its leave detail, gives its dispensed rows back
+(`rl_dispense_close`), stops its engine registry and pool, and exits 0. A
+second signal changes nothing; SIGKILL ends the process at once, as a crash
+([section 5.5](#55-the-session-host-fails)). An engine pool then stops by
+itself on the host's `FINISHED` (with `until_trainers_end`, once the trainers
+ended too); otherwise stop it with `pool-stop`. Stop static agents with SIGTERM
+(they exit 0 and stop their vLLM).
 
 ## 5. Failure behaviour
 
@@ -743,12 +751,20 @@ sampler tapes); the agent events are on each agent's tape.
 | Event | Fields |
 |---|---|
 | `rl_engine_pool_down` | `engine_id`, `by` (`call`, `health`, `load`, `external`, `stopped`), `reason`, `voided_calls` (calls in flight it dropped; a down a call found counts that call too), `voided_affinity` (the first 20 affinity keys), `voided_affinity_total`, `call_affinity` (only on a down a call found: that call's affinity key, or null; the pool sends that call again on another engine), `time_unix` |
-| `rl_engine_pool_up` | `engine_id`, `how` (`readmitted`, `marked_up`, `start`, `load`; the pool's start writes one `start` per engine it started, and an engine added to a started pool one `start`), `version`, `seq`, `time_unix` |
-| `rl_engine_pool_stats` | every 60 s: `calls`, `affinity_hits`, `migrations`, `resends`, `request_failures`, `aborted`, `waits`, `wait_s`, `marked_down`, `readmitted`, `engines_up`, `engines`, `engine_states`, `time_unix` |
+| `rl_engine_pool_up` | `engine_id`, `how` (`readmitted`, `marked_up`, `start`, `load`; the pool's start writes one `start` per engine it started, and an engine added to a started pool one `start`), `version`, `seq`, `held_calls` (calls waiting for an engine when this one came up: the calls it released), `held_max_s` (the oldest of them's wait, in seconds; 0 when none waited), `time_unix` |
+| `rl_engine_pool_stats` | every 60 s, and a last one (`final` true) when the pool stops: `calls`, `affinity_hits`, `migrations`, `resends`, `request_failures`, `aborted`, `waits` (calls that waited for an engine), `wait_s` (their waits in all), `wait_max_s` (the longest wait of one call), `held_calls` and `held_max_s` (calls waiting now and the oldest one's wait so far), `marked_down`, `readmitted`, `engines_up`, `engines`, `engine_states`, `time_unix` |
 | `rl_session_host_prefetch` | one release's prefetch: `seq`, `release_version`, `on_disk` (engines that have it), `late`, `failed`, `waited_s`, `from_store` |
 | `rl_sampler_waiting` | `reason` `engines` (no engine up) or `release_refused` (every engine refused the start release); at the start also `waited_s`, `policy_version`, `engines`, `error` |
 | `rl_sampler_start` | carries the host's `incarnation`: the owner of the sandboxes, leases and writes |
 | `rl_sampler_start_on_latest` | `base_version`, `resolved_on` `engines` |
+
+**Reading an outage from the tape.** When every engine was down, the first
+`rl_engine_pool_up` with `held_calls` above 0 is the recovery: `held_max_s` is
+how long the first call it released waited (the outage as the calls saw it:
+from the first call that found no engine to this event; the calls in flight at
+the `rl_engine_pool_down` start waiting at once), and `held_calls` how many
+calls it held. While the outage lasts, the stats show it growing in
+`held_calls` and `held_max_s`.
 
 **Host: engine registry (engine pools)**
 
@@ -767,7 +783,9 @@ engine pool's run end reads. Its leave detail carries `stale_handoff` (the
 identity of the stale stop request it took over at its join) when there was
 one; the run end ignores that request. A host stopped while it waited for its
 first engine leaves with `rounds` 0 and `engines` `none registered`
-([section 5.2](#52-every-engine-fails)); a reclaim then exits 75.
+([section 5.2](#52-every-engine-fails)); a reclaim then exits 75. A host stopped
+by SIGTERM or SIGINT ([section 4](#4-start-order-and-commands)) leaves `FINISHED`
+with `signal` (`SIGTERM`, `SIGINT`) in its leave detail.
 
 **Engine pool (the pool's event file)**
 
