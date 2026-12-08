@@ -9,8 +9,9 @@ same call again elsewhere:
 * affinity: ``generate_tokens(..., affinity=<trajectory id>)`` stays on the engine
   that served the trajectory last (its prefix cache holds the trajectory); without
   an affinity, or when that engine is out, the call goes to the engine with the
-  fewest calls in flight, and a trajectory that changes engine counts as a
-  migration;
+  fewest calls in flight, and a call served by another engine than the one that
+  last served its trajectory counts as a migration (an attempt that failed or was
+  aborted served nothing: a trajectory never served before does not migrate);
 * a failed call: when a call gets no answer, a timeout or an HTTP 5xx
   (:class:`~.sampler_engine.EngineUnavailable`), the pool checks the engine's health
   at once. A healthy engine means the request failed, not the engine: nothing is
@@ -256,6 +257,8 @@ class EnginePool:
         self._affinity: OrderedDict[str, str] = OrderedDict()
         self._affinity_capacity = max(1, int(affinity_capacity))
         self._last_route: OrderedDict[str, Route] = OrderedDict()
+        # key -> forget() count (bounded like the affinities): a call compares it at its end
+        self._forgotten: OrderedDict[str, int] = OrderedDict()
         # the release the pool serves, as start / load got it (opaque: a path or a release object)
         self._current: tuple[Any, int] | None = None
         self._generation = 0  # moves on every start / load: a start begun before it is stale
@@ -753,10 +756,16 @@ class EnginePool:
             return self._last_route.get(str(affinity))
 
     def forget(self, affinity: str) -> None:
-        """Drop a finished trajectory's affinity and last route."""
+        """Drop a finished trajectory's affinity and last route. A call with the key
+        still in flight does not write them back when it ends."""
+        key = str(affinity)
         with self._cond:
-            self._affinity.pop(str(affinity), None)
-            self._last_route.pop(str(affinity), None)
+            self._affinity.pop(key, None)
+            self._last_route.pop(key, None)
+            self._forgotten[key] = self._forgotten.get(key, 0) + 1
+            self._forgotten.move_to_end(key)
+            while len(self._forgotten) > self._affinity_capacity:
+                self._forgotten.popitem(last=False)
 
     def _common(self, name: str) -> Any:
         with self._cond:
@@ -848,12 +857,13 @@ class EnginePool:
         key = None if affinity is None else str(affinity)
         avoid: set[str] = set()
         attempts = resends = request_failures = 0
-        migrated = False
         waited = 0.0  # seconds this call waited for an engine, over all its waits
         waiting_since: float | None = None
         with self._cond:
             self._stats["calls"] += 1
             abort_epoch = self._abort_epoch
+            # a forget() of the key while the call runs: its routing is not written back
+            forgotten = None if key is None else self._forgotten.get(key)
         while True:
             with self._cond:
                 aborted = self._aborted(abort_epoch)
@@ -864,13 +874,7 @@ class EnginePool:
                     entry = self._entries[engine_id]
                     entry.inflight += 1
                     epoch = entry.epoch
-                    if key is not None:
-                        previous = self._affinity.get(key)
-                        if previous == engine_id:
-                            self._stats["affinity_hits"] += 1
-                        elif previous is not None:
-                            self._stats["migrations"] += 1
-                            migrated = True
+                    if key is not None and self._forgotten.get(key) == forgotten:
                         self._affinity[key] = engine_id
                         self._affinity.move_to_end(key)
                         while len(self._affinity) > self._affinity_capacity:
@@ -907,10 +911,16 @@ class EnginePool:
             if aborted is not None:
                 raise aborted from attempt.error
             if attempt.done and attempt.error is None:
-                route = Route(engine_id=engine_id, identity=entry.engine.identity, version=version,
-                              attempts=attempts, migrated=migrated, waited_s=round(waited, 3))
-                if key is not None:
-                    with self._cond:
+                with self._cond:
+                    # a migration: another engine than the one that last served the key (a
+                    # pick that failed or was aborted served nothing and does not count)
+                    last = None if key is None else self._last_route.get(key)
+                    migrated = last is not None and last.engine_id != engine_id
+                    if last is not None:
+                        self._stats["migrations" if migrated else "affinity_hits"] += 1
+                    route = Route(engine_id=engine_id, identity=entry.engine.identity, version=version,
+                                  attempts=attempts, migrated=migrated, waited_s=round(waited, 3))
+                    if key is not None and self._forgotten.get(key) == forgotten:
                         self._last_route[key] = route
                         self._last_route.move_to_end(key)
                         while len(self._last_route) > self._affinity_capacity:

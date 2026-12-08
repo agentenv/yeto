@@ -65,6 +65,7 @@ def test_feed_counts_tokens_per_source_and_drops_a_quarantined_source(tmp_path):
     feed, vmap, records = _feed(tmp_path, xhw=True, round_of=lambda: rid["r"])
     _round(feed, vmap, 2)
     assert feed.xhw_round() == {"buffer_source_tokens": {source_key(MI): 6, source_key(B3): 6},
+                                "buffer_source_groups": {source_key(MI): 1, source_key(B3): 1},
                                 "buffer_xhw_quarantined": 0, "buffer_xhw_downweighted": 0}
     feed.set_xhw_actions({source_key(MI): {"action": "quarantine", "until_round": 5}})
     rid["r"] = 1
@@ -74,7 +75,7 @@ def test_feed_counts_tokens_per_source_and_drops_a_quarantined_source(tmp_path):
     assert [r.get("dropped") for r in records if not r["kept"]] == ["xhw_quarantine"]
 
 
-def test_feed_splits_a_several_engine_group_over_its_engines_and_drops_it_with_either(tmp_path):
+def test_feed_splits_a_several_engine_group_over_its_engines_and_drops_it_by_its_main_engine(tmp_path):
     from yeto.rl.engine.xhw_guard import engine_source_key
 
     pool = {**MI, "engines": {"e1": {"turns": 2, "tokens": 2, "engine": "vllm", "engine_version": "0.11",
@@ -83,7 +84,7 @@ def test_feed_splits_a_several_engine_group_over_its_engines_and_drops_it_with_e
                                      "card_model": "MI355X"}}, "engine_migrations": 1}
     buffer = FileSampleBuffer(CheckpointStore(tmp_path), batch_size=1)
     writer = GroupWriter(buffer, "s")
-    for key, prov in (("a", pool), ("b", B3), ("c", pool), ("d", B3)):
+    for key, prov in (("a", pool), ("b", B3), ("c", pool), ("d", B3), ("e", pool), ("f", B3)):
         writer.write([_sample(0), _sample(1)], group_key=key, provenance=prov)
     vmap = VersionMap()
     vmap.record(0, 0)
@@ -94,10 +95,14 @@ def test_feed_splits_a_several_engine_group_over_its_engines_and_drops_it_with_e
     k1, k2 = engine_source_key(pool, "e1"), engine_source_key(pool, "e2")
     _round(feed, vmap, 2)
     assert feed.xhw_round()["buffer_source_tokens"] == {k1: 4, k2: 2, source_key(B3): 6}
-    feed.set_xhw_actions({k2: {"action": "quarantine", "until_round": 5}})  # its minor engine
+    assert feed.xhw_round()["buffer_source_groups"] == {k1: 1, source_key(B3): 1}  # by its main engine
+    feed.set_xhw_actions({k2: {"action": "quarantine", "until_round": 5}})  # its minor engine: trained
     rid["r"] = 1
-    _round(feed, vmap, 1)  # c is passed over, d trained
-    assert feed.xhw_round()["buffer_source_tokens"] == {source_key(B3): 6}
+    _round(feed, vmap, 1)
+    assert feed.xhw_round()["buffer_source_tokens"] == {k1: 4, k2: 2} and feed.xhw_round()["buffer_xhw_quarantined"] == 0
+    feed.set_xhw_actions({k1: {"action": "quarantine", "until_round": 5}})  # its main engine: passed over
+    _round(feed, vmap, 1)  # d (B3) trained, e passed over
+    _round(feed, vmap, 1)  # f (B3) trained
     assert [r.get("dropped") for r in records if not r["kept"]] == ["xhw_quarantine"]
 
 

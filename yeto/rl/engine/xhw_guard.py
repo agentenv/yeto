@@ -11,9 +11,17 @@ whose numerics drift biases the update. Miles reports the mismatch only per step
   pool routed (provenance ``engines``, ``agentic_round`` module doc) has one source per
   engine (``<sampler_id>@<engine id>``, :func:`engine_source_key`) and its tokens are
   split over them by the tokens each engine generated (:func:`split_tokens`): the
-  attribution below then solves per engine. Such a group is passed over while any of its
-  engines is quarantined; its other per-group bookkeeping (downweight, rollout-side
-  stats, group counts) goes to the engine that generated most of it (:func:`group_source`);
+  attribution below then solves per engine. Every per-group action goes by the group's
+  main engine, the one that generated most of it (:func:`group_source`): a quarantine
+  passes a several-engine group over only when its main engine is quarantined, a
+  downweight scales only the groups whose main engine it is, and the rollout-side stats
+  and group counts are its. The readers report the groups by group source
+  (``buffer_source_groups``) and the guard's ``would_empty_batch`` counts them the same
+  way. Two limits follow. A pool spreads the trials of a group (separate sessions) over
+  its engines about evenly, so every group has about the same engine shares: the share
+  matrix is then nearly collinear and a drifting engine is held as ``collinear`` (warn
+  only), not acted on, until the mix varies enough to separate the engines. And an engine
+  that is the main engine of no group is never acted on in effect, whatever its estimate;
 * attributes the step values to the sources by their token share: a step from one
   source is exact; a mixed window is solved by least squares over the trailing steps
   (:class:`SourceAttribution`);
@@ -57,6 +65,9 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, Sequence
 
+# a several-engine group's buffer entry provenance (engine_provenance module doc)
+from .engine_provenance import ENGINE_MIGRATIONS, ENGINES  # noqa: F401
+
 ENV = "YETO_RL_XHW_GUARD"
 SCHEMA = "yeto-xhw-guard-v1"
 UNKNOWN = "unknown"
@@ -64,11 +75,6 @@ UNKNOWN = "unknown"
 METRICS = {"abs_diff": "train_rollout_logprob_abs_diff", "kl": "train_rollout_kl", "clip": "sc_is_clipped"}
 ACTIONS = ("warn", "quarantine", "downweight", "stop")
 SEP = "|"
-# Buffer entry provenance of a group several engines generated (agentic_round module doc):
-# {engine id: {"turns", "tokens", "device_family", "card_model", "engine", ...}}, and the
-# turns that moved a session to another engine.
-ENGINES = "engines"
-ENGINE_MIGRATIONS = "engine_migrations"
 # residual degrees of freedom a mixed (non-exact) estimate needs before it may act
 MIN_DOF = 2
 # floor of a mixed solve's per-step residual noise, as a fraction of the warn limit
@@ -439,10 +445,18 @@ class XhwGuard:
 
     # ---------------------------------------------------------------- per round
     def observe(self, rollout_id: int, source_tokens: Mapping[str, float],
-                train_metrics: Mapping[str, Any]) -> dict[str, Any]:
+                train_metrics: Mapping[str, Any], *,
+                source_groups: Mapping[str, int] | None = None) -> dict[str, Any]:
         """Record one trained step; returns the ``rl_xhw_mismatch`` event fields:
         per-source estimates, level (ok/warn/act), the action now in force, and
-        ``actions`` {source: {"action", "until_round"/"weight"}} for the reader."""
+        ``actions`` {source: {"action", "until_round"/"weight"}} for the reader.
+
+        ``source_groups``: the round's trained groups by group source
+        (:func:`group_source`, the reader's ``source_groups``), the rule the readers
+        quarantine by. A quarantine of ``s`` is held (``would_empty_batch``) when no
+        group of the round has a group source other than ``s`` that is not
+        quarantined already; without it, when no other source had tokens. For
+        single-source groups both say the same."""
         total = float(sum(v for v in source_tokens.values() if v > 0))
         shares = {s: float(v) / total for s, v in source_tokens.items() if v > 0} if total else {}
         step = {name: step_value(train_metrics, metric) for name, metric in METRICS.items()}
@@ -453,8 +467,15 @@ class XhwGuard:
         sources: dict[str, Any] = {}
         stop: list[str] = []
         # sources that can still feed the trainer: only those that fed this round (a
-        # source that dropped out but is still in the window rows is not live)
-        live = set(shares)
+        # source that dropped out but is still in the window rows is not live). With the
+        # groups by group source, the sources groups belong to: a several-engine group is
+        # passed over only when its main engine is quarantined, so its minor engines feed
+        # nothing of their own
+        if source_groups is None:
+            live = set(shares)
+        else:
+            live = {k for k, n in source_groups.items()
+                    if int(n) > 0 and (k not in source_tokens or float(source_tokens[k]) > 0)}
         for s in sorted(set(shares) | set(self._state)):
             st = self._state.setdefault(s, {"level": "ok", "action": None, "until_round": None, "trips": 0})
             if st["action"] == "quarantine" and st["until_round"] is not None and rollout_id >= st["until_round"]:

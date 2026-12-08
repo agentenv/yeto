@@ -12,7 +12,11 @@ signed sampling. This backend replaces the session server behind it:
 * per token: id, loss mask (1 = sampled by the policy), log-probability, and
   per turn the policy version and the source (:class:`Provenance`; behind an
   engine pool also the engine that served the call, :func:`turn_provenance`, the
-  session's calls kept on one engine by its affinity key). The turn's
+  session's calls kept on one engine by its affinity key). The affinity key is
+  per records session, not per trajectory: a trajectory whose chain broke or that
+  forked a new session on a retry may continue on another engine (a cold prefix
+  cache there; the new session's first turn is not marked ``migrated``), and a
+  sidecar call carries no key (the pool sends it to the least busy engine). The turn's
   version is the one served across the call (a reload inside it fails the turn
   closed); a live-update engine's completion version; behind a turn switch
   (:mod:`yeto.rl.engine.turn_switch`, where a call may wait at the closed gate
@@ -81,6 +85,7 @@ from yeto.rl.engine.sampler_engine import (
     routes_calls,
     updates_during_generation,
 )
+from yeto.rl.engine.engine_provenance import TURN_ENGINE_ID, TURN_MIGRATED
 from yeto.rl.engine.turn_switch import turn_switched
 from yeto.rl.harness.chat_templates import ChatTemplate, TemplateError, first_difference
 
@@ -94,10 +99,6 @@ KIND_SUMMARY = "summary"
 OMITTED_FROM_SUMMARY = "[output left out: too long for the summary request]"
 # counter, and the parse_error after ``context_full: ``, of a summary request that did not fit
 COMPACTION_NO_ROOM = "compaction_no_room"
-# keys of a turn's provenance record behind an engine pool (turn_provenance): the engine
-# that served the call, and "true" when the session moved to it for this call
-TURN_ENGINE_ID = "engine_id"
-TURN_MIGRATED = "migrated"
 
 
 class RecordsMismatch(GatewayError):

@@ -588,6 +588,22 @@ def test_verl_loop_requires_an_agent_task_row(verl_loop):
 # --- verl refuses Miles agentic flags --------------------------------
 
 
+def test_verl_turn_provenance_sums_the_engines_of_a_pool_and_keeps_one_source_unchanged(verl_loop):
+    loop_mod, _ = verl_loop
+    base = {"sampler_id": "records-proxy", "device_family": "cpu", "card_model": "none", "engine": "fake",
+            "engine_version": "1", "precision": "bf16"}
+    one = [replace(_turn([1], [2, 3]), provenance=dict(base)), replace(_turn([1, 2, 3], [4]), provenance=dict(base))]
+    assert loop_mod.turn_provenance(one) == base  # one engine: the shared record, as before
+    pooled = [replace(_turn([1], [2, 3]), provenance={**base, "engine_id": "e1"}),
+              replace(_turn([1, 2, 3], [4]), provenance={**base, "engine_id": "e2", "migrated": "true"})]
+    hardware = {k: base[k] for k in ("device_family", "card_model", "engine", "engine_version", "precision")}
+    assert loop_mod.turn_provenance(pooled) == {
+        **base, "engines": {"e1": {"turns": 1, "tokens": 2, **hardware}, "e2": {"turns": 1, "tokens": 1, **hardware}},
+        "engine_migrations": 1}
+    other = [pooled[0], replace(pooled[1], provenance={**pooled[1].provenance, "engine": "sglang"})]
+    assert loop_mod.turn_provenance(other) is None  # two sources: unknown, as before
+
+
 def test_verl_rules_refuse_agentic_flags():
     from yeto.rl.adapters.verl import run_config_rules as rules
 

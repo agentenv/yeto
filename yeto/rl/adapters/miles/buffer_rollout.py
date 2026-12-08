@@ -970,7 +970,8 @@ def xhw_round(groups: Sequence[tuple[int, list[dict[str, Any]]]], report: TakeRe
               enabled: bool = True) -> tuple[list[tuple[int, list[dict[str, Any]]]], dict[str, Any]]:
     """The per-source side of one take (yeto.rl.engine.xhw_guard): the groups with the
     ``downweight`` actions applied, and the round metadata the driver's guard reads
-    (``buffer_source_tokens``, ``buffer_source_stats``, ``buffer_xhw_quarantined``).
+    (``buffer_source_tokens``, ``buffer_source_groups``, ``buffer_source_stats``,
+    ``buffer_xhw_quarantined``).
     Downweighting scales the centered rewards, which is the advantage scale only
     without GRPO std normalization; with it the action is refused. ``enabled`` False
     (``YETO_RL_XHW_GUARD`` unset): the groups unchanged and no metadata."""
@@ -996,6 +997,7 @@ def xhw_round(groups: Sequence[tuple[int, list[dict[str, Any]]]], report: TakeRe
         by_source.setdefault(source or "unknown", []).extend(group)
         out.append((position, group))
     meta = {"buffer_source_tokens": {k: int(v) for k, v in getattr(report, "source_tokens", {}).items()},
+            "buffer_source_groups": {k: int(v) for k, v in report.source_groups.items()},
             "buffer_source_stats": {k: {**rollout_stats(v), "groups": report.source_groups.get(k, 0)}
                                     for k, v in sorted(by_source.items())},
             "buffer_xhw_quarantined": int(report.quarantined_groups),

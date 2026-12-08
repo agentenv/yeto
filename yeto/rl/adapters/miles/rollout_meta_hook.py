@@ -101,10 +101,12 @@ ROUND_METADATA_KEYS = frozenset({"nonzero_advantages", "buffer_stale_groups", "b
                                  "buffer_damaged_payload_groups", "buffer_duplicate_task_groups",
                                  "buffer_duplicate_task_unverified_groups", *BUFFER_FILL_KEYS,
                                  *BUFFER_COMPACTED_KEYS})
-# buffer_source_tokens {source: tokens}, buffer_source_stats {source: {stat: value}}: the
-# per-source composition and rollout-side statistics of the round (xhw guard)
+# buffer_source_tokens {source: tokens}, buffer_source_groups {group source: groups},
+# buffer_source_stats {source: {stat: value}}: the per-source composition and rollout-side
+# statistics of the round (xhw guard)
 # buffer_stale_by_segments {segment bucket: stale trials} (with compaction only)
-ROUND_METADATA_DICT_KEYS = frozenset({"buffer_source_tokens", "buffer_source_stats", "buffer_stale_by_segments",
+ROUND_METADATA_DICT_KEYS = frozenset({"buffer_source_tokens", "buffer_source_groups", "buffer_source_stats",
+                                      "buffer_stale_by_segments",
                                       "buffer_read_shards"})
 # buffer_stale_positions: the task-dispenser positions of those groups,
 # as row runs (data_split.row_runs); only groups whose sampler had a dispenser

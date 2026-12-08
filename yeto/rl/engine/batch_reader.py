@@ -66,7 +66,7 @@ from yeto.rl.engine.merged_release import (
 )
 from yeto.rl.engine.policy_age import age_floor
 from yeto.rl.engine.trainer_lifecycle import Selected
-from yeto.rl.engine.xhw_guard import ENGINES, group_source, group_sources, split_tokens
+from yeto.rl.engine.xhw_guard import ENGINES, group_source, split_tokens
 
 BUFFER_ROOT_ENV = "YETO_SAMPLE_BUFFER_ROOT"  # checkpoint store path holding sample-buffer/
 SAMPLER_ID_ENV = "YETO_SAMPLE_BUFFER_SAMPLER_ID"  # prefix of the sample ids a sampler writes
@@ -1140,12 +1140,6 @@ class BatchReader:
         until = action.get("until_round")
         return action.get("action") == "quarantine" and (until is None or rollout_id < int(until))
 
-    def _group_quarantined(self, item: Any, rollout_id: int) -> bool:
-        """Any source of the group is quarantined (xhw_guard.group_sources: one, or one
-        per engine of a group several engines generated)."""
-        sources = group_sources(item.entry.provenance, self._shard_at(item.position))
-        return any(self._quarantined(source, rollout_id) for source in sources)
-
     def _note_engines(self, item: Any) -> None:
         """A chosen group several engines generated: split its tokens at the report."""
         provenance = item.entry.provenance
@@ -1614,7 +1608,7 @@ class BatchReader:
                     fenced += 1  # a fenced incarnation's late write: never trained, never read
                     continue
                 source = group_source(item.entry.provenance, self._shard_at(item.position))
-                if self._group_quarantined(item, rollout_id):
+                if self._quarantined(source, rollout_id):  # by the group's main engine (xhw_guard)
                     quarantined += 1
                     continue
                 duplicate = self._duplicate(item.entry, item.position, unknown=_DEFER)
@@ -1851,7 +1845,7 @@ class BatchReader:
                 skipped["fenced"] += 1
                 continue
             source = group_source(item.entry.provenance, self._shard_at(item.position))
-            if self._group_quarantined(item, rollout_id):
+            if self._quarantined(source, rollout_id):  # by the group's main engine (xhw_guard)
                 skipped["quarantined"] += 1
                 continue
             duplicate = self._duplicate(item.entry, item.position, unknown=_DEFER)

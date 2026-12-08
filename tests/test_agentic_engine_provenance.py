@@ -30,7 +30,7 @@ from yeto.rl.engine.engine_pool import EnginePool
 from yeto.rl.engine.engine_sampler import PromptItem
 from yeto.rl.engine.resume import CheckpointStore
 from yeto.rl.engine.sample_buffer import FileSampleBuffer
-from yeto.rl.engine.sampler_engine import Provenance, SamplingParams, routes_calls
+from yeto.rl.engine.sampler_engine import Provenance, SamplerEngineError, SamplingParams, routes_calls
 from yeto.rl.engine.trainer_lifecycle import SampleIndexEntry
 from yeto.rl.engine.turn_switch import TurnSwitch
 from yeto.rl.harness.gateway import records as records_mod
@@ -253,19 +253,22 @@ def _buffer(tmp_path, provenances):
     return buf
 
 
-def test_the_batch_reader_splits_a_several_engine_group_and_quarantines_it_with_either_engine(tmp_path):
+def test_the_batch_reader_splits_a_several_engine_group_and_quarantines_it_by_its_main_engine(tmp_path):
     record = _island(FakeEngine())
     one, both = dict(record), _engines(3, 1, record)
     k, k1, k2 = xg.source_key(one), xg.engine_source_key(both, "e1"), xg.engine_source_key(both, "e2")
-    reader = br.BatchReader(_buffer(tmp_path, [one, both, both, one]), max_policy_age=4, prefetch=False,
-                            read_workers=1)
+    entries = [one, both, both, both, one]
+    reader = br.BatchReader(_buffer(tmp_path, entries), max_policy_age=4, prefetch=False, read_workers=1)
     out, rep = reader.take(0, 2, current_version=0)
     assert [p for p, _ in out] == [0, 1]
     assert rep.source_tokens == {k: 10, k1: 8, k2: 3}  # the 11 tokens of group 1 split 3:1
     assert rep.position_sources == {0: k, 1: k1} and rep.source_groups == {k: 1, k1: 1}
-    reader.set_xhw_actions({k2: {"action": "quarantine", "until_round": 5}})  # the engine with fewer tokens
+    reader.set_xhw_actions({k2: {"action": "quarantine", "until_round": 5}})  # not its main engine: trained
     out, rep = reader.take(1, 1, current_version=0)
-    assert [p for p, _ in out] == [3] and rep.quarantined_groups == 1 and rep.source_tokens == {k: 13}
+    assert [p for p, _ in out] == [2] and rep.quarantined_groups == 0
+    reader.set_xhw_actions({k1: {"action": "quarantine", "until_round": 5}})  # its main engine: passed over
+    out, rep = reader.take(2, 1, current_version=0)
+    assert [p for p, _ in out] == [4] and rep.quarantined_groups == 1
 
 
 # ---------------------------------------------------------------------- 4.4: abort while waiting for an engine
@@ -382,3 +385,182 @@ def test_the_round_writes_the_engines_of_its_trials_into_the_group_entry_and_sam
     engines = {"e1": {"turns": 1, "tokens": 2, **hardware}, "e2": {"turns": 1, "tokens": 2, **hardware}}
     assert sample["metadata"]["provenance"] == {**record.to_record(), "engines": engines, "engine_migrations": 1}
     assert entry.provenance == {**record.to_record(), "engines": engines, "engine_migrations": 1}
+
+
+# ---------------------------------------------------------------------- review fixes
+def _cross_engine_buffer(tmp_path, mixes):
+    record = _island(FakeEngine())
+    return _buffer(tmp_path, [_engines(n1, n2, record) for n1, n2 in mixes]), record
+
+
+@pytest.mark.parametrize("mixes", [[(5, 4), (4, 5), (5, 5), (4, 5)], [(9, 1), (8, 2), (9, 1), (7, 3)]],
+                         ids=["balanced", "skewed"])
+def test_quarantining_one_engine_does_not_empty_a_batch_of_cross_engine_groups(tmp_path, mixes):
+    """Every group spans both engines (a pool spreads a group's sessions): a group is
+    passed over only when its main engine is quarantined, never because any engine is."""
+    buffer, record = _cross_engine_buffer(tmp_path, mixes)
+    prov = _engines(1, 1, record)
+    k1, k2 = xg.engine_source_key(prov, "e1"), xg.engine_source_key(prov, "e2")
+    owners = [xg.group_source(_engines(n1, n2, record)) for n1, n2 in mixes]
+    reader = br.BatchReader(buffer, max_policy_age=4, prefetch=False, read_workers=1)
+    # quarantine the engine that is the main engine of the fewest groups
+    target = k2 if owners.count(k2) <= owners.count(k1) else k1
+    reader.set_xhw_actions({target: {"action": "quarantine", "until_round": 9}})
+    out, rep = reader.take(0, len(mixes) - owners.count(target), current_version=0)
+    assert [p for p, _ in out] == [i for i, o in enumerate(owners) if o != target]
+    assert rep.quarantined_groups == owners[:out[-1][0] + 1].count(target)  # those passed over on the way
+    assert set(rep.position_sources.values()) <= {k1, k2} - {target}
+
+
+def _drift_rounds(guard, record, mixes, truth):
+    event = None
+    for rollout_id, (n1, n2) in enumerate(mixes):
+        prov = _engines(n1, n2, record)
+        shares = xg.split_tokens(prov, 1000)
+        value = sum(truth[k.split("|")[0].split("@")[1]] * t / 1000 for k, t in shares.items())
+        event = guard.observe(rollout_id, shares, {"train_rollout_logprob_abs_diff": value,
+                                                   "train_rollout_kl": 0.001, "sc_is_clipped": 0.0},
+                              source_groups={xg.group_source(prov): 4})
+    return event, xg.engine_source_key(prov, "e1"), xg.engine_source_key(prov, "e2")
+
+
+def test_the_guard_holds_a_quarantine_of_the_engine_every_group_belongs_to():
+    """e1 is the main engine of every group: quarantining it would pass every group
+    over (the readers' rule), so the guard holds it as would_empty_batch; e2 owns no
+    group, so its quarantine passes nothing over and is applied."""
+    record = _island(FakeEngine())
+    mixes = [(950, 50), (800, 200), (650, 350), (550, 450)]  # e1 the main engine throughout
+    event, k1, k2 = _drift_rounds(xg.XhwGuard(window=4, min_rounds=2), record, mixes, {"e1": 0.30, "e2": 0.02})
+    assert event["sources"][k1]["level"] == "warn" and event["actions"] == {}
+    assert {"metric": None, "reason": "would_empty_batch"} in event["sources"][k1]["held"]
+    event, k1, k2 = _drift_rounds(xg.XhwGuard(window=4, min_rounds=2), record, mixes, {"e1": 0.02, "e2": 0.60})
+    assert set(event["actions"]) == {k2}
+
+
+def test_balanced_pool_shares_are_held_as_collinear_not_acted_on():
+    """A pool spreads every group about evenly over its engines: the share matrix is
+    nearly collinear and the drifting engine is held (warn), not quarantined."""
+    record = _island(FakeEngine())
+    mixes = [(500, 500), (510, 490), (490, 510), (505, 495), (495, 505)]
+    event, k1, k2 = _drift_rounds(xg.XhwGuard(window=5, min_rounds=2), record, mixes, {"e1": 0.02, "e2": 0.60})
+    assert event["actions"] == {} and event["sources"][k2]["level"] == "warn"
+    assert {h["reason"] for h in event["sources"][k2]["held"]} == {"collinear"}
+
+
+def test_the_miles_round_metadata_reports_the_groups_by_group_source(tmp_path):
+    buffer, record = _cross_engine_buffer(tmp_path, [(3, 1), (1, 3)])
+    reader = br.BatchReader(buffer, max_policy_age=4, prefetch=False, read_workers=1)
+    groups, rep = reader.take(0, 2, current_version=0)
+    _, meta = br.xhw_round(groups, rep, {}, std_normalized=False)
+    prov = _engines(1, 1, record)
+    assert meta["buffer_source_groups"] == {xg.engine_source_key(prov, "e1"): 1, xg.engine_source_key(prov, "e2"): 1}
+
+
+def test_the_driver_hands_the_groups_by_group_source_to_the_guard():
+    from yeto.rl.engine.driver import IslandDriver
+
+    seen = []
+
+    class Guard:
+        action = "quarantine"
+
+        def observe(self, rollout_id, tokens, metrics, **kw):
+            seen.append(kw)
+            return {"actions": {}, "sources": {}}
+
+    d = NS(xhw_guard=Guard(), xhw_actions_sink=None, emit=lambda *a, **k: None)
+    batch = NS(buffer_source_tokens={"a": 1}, buffer_source_groups={"a": 1}, buffer_source_stats=None,
+               buffer_xhw_quarantined=0, buffer_xhw_downweighted=0)
+    IslandDriver._guard_sources(d, 0, batch, {})
+    assert seen == [{"source_groups": {"a": 1}}]
+
+
+class BlockingMember(PoolMember):
+    """Its next ``block`` calls wait until ``release`` is set or an abort ends them."""
+
+    def __init__(self, **kw: Any) -> None:
+        super().__init__(**kw)
+        self.block = 0
+        self.release = threading.Event()
+        self.entered = threading.Event()
+        self._aborted = threading.Event()
+
+    def generate_tokens(self, prompts, sampling, *, stop_token_ids=()):
+        if self.block > 0:
+            self.block -= 1
+            self.entered.set()
+            while not self.release.is_set():
+                if self._aborted.is_set():
+                    self._aborted.clear()
+                    raise SamplerEngineError("vllm finish_reason 'abort'")
+                time.sleep(0.002)
+        return super().generate_tokens(prompts, sampling, stop_token_ids=stop_token_ids)
+
+    def abort_generations(self) -> None:
+        self.aborts += 1
+        self._aborted.set()
+
+
+def test_a_migrating_turn_aborted_at_a_switch_and_sent_again_is_still_a_migration(qwen):
+    model = ScriptedModel(qwen, SCRIPT)
+    engines = {"e1": BlockingMember(token_reply=model), "e2": BlockingMember(token_reply=model)}
+    pool = EnginePool(engines, probe_interval_s=None)
+    pool.start(None, 3)
+    switch = TurnSwitch(pool, wait_s=0.0)
+    proxy = RecordsProxy(switch, qwen, model="policy", signed_sampling=SIGNED)
+    engines["e2"].block = 1  # the migrating call blocks on e2 until the switch aborts it
+
+    def between(turn):
+        if turn == 1:
+            pool.mark_down("e1", "node reclaimed")
+
+    runner = threading.Thread(target=_run_turns, args=(proxy, "t", 2), kwargs={"between": between}, daemon=True)
+    runner.start()
+    assert engines["e2"].entered.wait(10)
+    switch.switch(lambda: pool.load("/remote/releases/v4", 4), seq=1)
+    runner.join(10)
+    assert not runner.is_alive() and switch.resent_total == 1
+    turns = _turns(proxy.records("t"))
+    assert [t["provenance"]["engine_id"] for t in turns] == ["e1", "e2"]
+    assert [t["provenance"].get("migrated") for t in turns] == [None, "true"]
+    (sample,) = agentic_samples(ITEM, _finished(turns_from_records(proxy.records("t"))), version=3,
+                                provenance=_island(pool), group_index=0, index=0)
+    assert sample["metadata"]["provenance"]["engine_migrations"] == 1 and pool.migrations == 1
+
+
+def test_a_call_that_failed_on_the_new_engine_does_not_hide_the_next_calls_migration():
+    engines = {"e1": PoolMember(token_reply=lambda p, i: [1]), "e2": PoolMember(token_reply=lambda p, i: [2])}
+    pool = EnginePool(engines, probe_interval_s=None)
+    pool.start(None, 3)
+    sampling = SamplingParams(max_tokens=2)
+    assert pool.generate_tokens_routed([[1]], sampling, affinity="s").route.engine_id == "e1"
+    pool.mark_down("e1", "node reclaimed")
+    inner = engines["e2"].generate_tokens
+    engines["e2"].generate_tokens = lambda *a, **k: (_ for _ in ()).throw(SamplerEngineError("HTTP 400"))
+    with pytest.raises(SamplerEngineError, match="HTTP 400"):  # a refused request: raised, nothing served
+        pool.generate_tokens_routed([[1]], sampling, affinity="s")
+    engines["e2"].generate_tokens = inner
+    route = pool.generate_tokens_routed([[1]], sampling, affinity="s").route
+    assert route.engine_id == "e2" and route.migrated and pool.migrations == 1
+    again = pool.generate_tokens_routed([[1]], sampling, affinity="s").route
+    assert not again.migrated and pool.stats()["affinity_hits"] == 1
+
+
+def test_a_call_in_flight_when_its_key_is_forgotten_does_not_write_it_back():
+    engines = {"e1": BlockingMember(token_reply=lambda p, i: [1]), "e2": BlockingMember(token_reply=lambda p, i: [2])}
+    pool = EnginePool(engines, probe_interval_s=None)
+    pool.start(None, 3)
+    engines["e1"].block = 1
+    out: dict = {}
+    caller = threading.Thread(target=lambda: out.update(r=pool.generate_tokens_routed(
+        [[1]], SamplingParams(max_tokens=2), affinity="s")), daemon=True)
+    caller.start()
+    assert engines["e1"].entered.wait(10)
+    pool.forget("s")
+    engines["e1"].release.set()
+    caller.join(10)
+    assert out["r"].route.engine_id == "e1"
+    assert pool.last_route("s") is None and "s" not in pool._affinity
+    # the key used again later is remembered as usual
+    assert pool.generate_tokens_routed([[1]], SamplingParams(max_tokens=2), affinity="s").route.engine_id == "e1"
+    assert pool.last_route("s").engine_id == "e1"
