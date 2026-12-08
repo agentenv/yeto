@@ -252,6 +252,17 @@ def _subprocess_defaults_bound_first(_local_output_in_tmp):
 
 
 @_pytest.fixture(autouse=True)
+def _nc_tools_unpinned():
+    """yeto.launch.nc.client.configure_tools pins the National Compute tools for the process
+    (an NC provider built from a pool config does), read with the environment of that moment: a
+    test's NC_QUERY=true stayed the query tool of every later NcClient (store-sim's nc_ownership
+    check then saw "true status" calls). Every test starts unpinned."""
+    from yeto.launch.nc import client
+
+    client._TOOLS = None
+
+
+@_pytest.fixture(autouse=True)
 def _reap_syncer_groups():
     """Kill every process group a test started with process_groups.group_popen,
     also when the test failed or timed out before its own cleanup ran."""
