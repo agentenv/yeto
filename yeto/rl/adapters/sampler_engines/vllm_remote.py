@@ -31,11 +31,21 @@ What differs from ``vllm-server``:
 * ``start`` checks ``GET /v1/models``: ``served_model_name`` must be listed and the
   model's ``max_model_len``, when reported, must be at least ``server.max_model_len``;
 * ``server.in_place_reload`` must be on: an attached server follows releases by
-  in-place reloads only, and a reload path that would restart fails instead.
+  in-place reloads only, and a reload path that would restart fails instead;
+* a restart of the server behind the adapter's back is caught by the health check
+  (:meth:`~.server.AttachedServer.check_health`) from ``GET /metrics``: the
+  ``process_start_time_seconds`` of the Prometheus process collector when the
+  server exports it (vLLM's multiprocess metrics mode may not), else the sum of
+  ``vllm:prompt_tokens_total``, a counter that only grows while one server process
+  lives (a restarted server starts it again from 0). Between the restart and the
+  next health check the server answers with its start weights;
+* the adapter is a pool member (``pool_member``): an
+  :class:`~yeto.rl.engine.engine_pool.EnginePool` can route around it.
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -54,12 +64,40 @@ class VllmRemoteOptions(VllmOptions):
     dense_layers: int | None = None
 
 
+START_TIME_METRIC = "process_start_time_seconds"
+COUNTER_METRIC = "vllm:prompt_tokens_total"
+_SAMPLE = re.compile(r"^([A-Za-z_:][A-Za-z0-9_:]*)(\{[^}]*\})?\s+([-+0-9.eEinfNa]+)")
+
+
+def metrics_identity(text: str) -> dict[str, float | None] | None:
+    """``{"start_time", "counter"}`` from Prometheus text (module doc); None when
+    neither metric is there."""
+    start, counter = None, None
+    for line in text.splitlines():
+        match = _SAMPLE.match(line)
+        if match is None:
+            continue
+        name, value = match.group(1), match.group(3)
+        try:
+            number = float(value)
+        except ValueError:
+            continue
+        if name == START_TIME_METRIC and start is None:
+            start = number
+        elif name == COUNTER_METRIC:
+            counter = (counter or 0.0) + number
+    if start is None and counter is None:
+        return None
+    return {"start_time": start, "counter": counter}
+
+
 def _visible(model_dir: Path) -> bool:
     return (Path(model_dir) / "config.json").is_file()
 
 
 class VllmRemoteEngine(AttachedServer, VllmServerEngine):
     ENGINE = "vllm"
+    pool_member = True  # EnginePool may route around it (module doc)
 
     def __init__(self, config: ServerConfig, options: VllmRemoteOptions | None = None, **kw: Any) -> None:
         options = options or VllmRemoteOptions()
@@ -113,6 +151,20 @@ class VllmRemoteEngine(AttachedServer, VllmServerEngine):
                               "max_model_len": served_len}
         return {"attached_model": dict(self.attached_info)}
 
+    def server_identity(self) -> dict[str, float | None] | None:
+        """From ``GET /metrics`` (module doc); None when the server does not answer it."""
+        status, text = self._http_text(f"{self.config.url}/metrics", self.HEALTH_TIMEOUT_S)
+        if status != 200:
+            return None
+        return metrics_identity(text)
+
+    def after_attach(self) -> dict[str, Any]:
+        """The served word-embedding layout (the tied extension) of the base the server
+        started on, read before a release is reloaded onto it."""
+        self._served_dir = Path(self.config.base_dir)
+        self._log_tie(self._served_dir)
+        return {}
+
     def start(self, release_dir: Path | None, version: int):
         if self._loading:  # a reload path asked for a restart: refused before any state changes
             return AttachedServer.start(self, release_dir, version)
@@ -120,7 +172,6 @@ class VllmRemoteEngine(AttachedServer, VllmServerEngine):
         self._served_dir = None  # an attached server serves base_dir until reloaded
         report = AttachedServer.start(self, release_dir, version)
         self._served_dir = Path(release_dir) if release_dir is not None else Path(self.config.base_dir)
-        self._log_tie(self._served_dir)
         return report
 
     # ------------------------------------------------------------------ reload

@@ -4,12 +4,13 @@ kills a process, and leaves ``vllm-server`` (spec parsing and behaviour) as it w
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
 from yeto.rl.adapters.sampler_engines import ENGINE_ADAPTERS, engine_class, from_spec
 from yeto.rl.adapters.sampler_engines.server import AttachedServer, ServerConfig
-from yeto.rl.adapters.sampler_engines.vllm_remote import VllmRemoteEngine, VllmRemoteOptions
+from yeto.rl.adapters.sampler_engines.vllm_remote import VllmRemoteEngine, VllmRemoteOptions, metrics_identity
 from yeto.rl.adapters.sampler_engines.vllm_server import VllmOptions, VllmServerEngine
 from yeto.rl.engine.engine_pool import EnginePool
 from yeto.rl.engine.sampler_engine import EngineUnavailable, SamplerEngineError, SamplingParams
@@ -79,14 +80,37 @@ def _server(**kw):
     return values
 
 
-def _engine(routes=None, *, clock=None, config=None, **options):
+class _Metrics:
+    """``GET /metrics`` as text: ``text`` (None: 404)."""
+
+    def __init__(self, text=None):
+        self.text, self.calls = text, 0
+
+    def __call__(self, url, timeout):
+        assert url.endswith("/metrics"), url
+        self.calls += 1
+        return (404, "not found") if self.text is None else (200, self.text)
+
+
+def _metrics(start=None, prompt_tokens=None):
+    lines = ["# HELP process_start_time_seconds Start time of the process since unix epoch in seconds."]
+    if start is not None:
+        lines.append(f"process_start_time_seconds {start}")
+    if prompt_tokens is not None:
+        lines += ["# TYPE vllm:prompt_tokens_total counter",
+                  f'vllm:prompt_tokens_total{{engine="0",model_name="yeto-policy"}} {prompt_tokens}',
+                  'vllm:prompt_tokens_total{engine="1",model_name="yeto-policy"} 0.0']
+    return "\n".join(lines) + "\n"
+
+
+def _engine(routes=None, *, clock=None, config=None, metrics=None, **options):
     config = config or {}
     http = _Http(_routes(routes or {}), url=f"http://{config.get('host', '192.0.2.7')}:{config.get('port', 8000)}")
     clock = clock or _Clock()
     options.setdefault("platform", "rocm")
     options.setdefault("tp", 8)
     engine = VllmRemoteEngine(ServerConfig(**_server(**config)), VllmRemoteOptions(**options),
-                              http=http, clock=clock, sleep=clock.sleep)
+                              http=http, http_text=metrics or _Metrics(), clock=clock, sleep=clock.sleep)
     return engine, http
 
 
@@ -236,19 +260,96 @@ def test_stop_detaches_without_any_signal_or_request():
 
 # ------------------------------------------------------------------ behind the pool
 def test_two_attached_engines_behind_the_pool_resend_a_call_whose_engine_went_away():
-    state = {"a": None}
-    a, http_a = _engine({("POST", "/v1/completions"): lambda b: state["a"] or _completions(b)})
+    state = {"a": None, "health": (200, {})}
+    a, http_a = _engine({("POST", "/v1/completions"): lambda b: state["a"] or _completions(b),
+                         ("GET", "/health"): lambda b: state["health"]})
     b, http_b = _engine(config={"host": "192.0.2.8"})
-    pool = EnginePool({"a": a, "b": b}, clock=_Clock(), sleep=_Clock().sleep)
+    pool = EnginePool({"a": a, "b": b}, clock=_Clock(), sleep=_Clock().sleep, probe_interval_s=None)
     pool.start(None, 2)
     assert pool.generate_tokens_routed([[1, 2]], SamplingParams(max_tokens=2), affinity="t1").route.engine_id == "a"
-    state["a"] = (0, {"error": "ConnectError: connection refused"})
+    state["a"] = state["health"] = (0, {"error": "ConnectError: connection refused"})
     routed = pool.generate_tokens_routed([[1, 2]], SamplingParams(max_tokens=2), affinity="t1")
     assert routed.route.engine_id == "b" and routed.route.migrated and routed.completions[0][0].token_ids == (7, 8)
     assert routed.route.identity.card_model == "MI355X" and routed.route.version == 2
     assert pool.engine_states()["a"]["down_by"] == "call" and http_b.paths("POST") == ["/v1/completions"]
     pool.stop()
     assert a.served_version() is None and b.served_version() is None
+
+
+def test_a_spawning_adapter_is_not_a_pool_member(tmp_path):
+    spawning = from_spec.build({"adapter": "vllm-server", "platform": "cuda",
+                                "server": _server(base_dir=str(tmp_path), in_place_reload=False)})
+    with pytest.raises(SamplerEngineError, match="does not declare pool_member"):
+        EnginePool({"a": spawning})
+    assert VllmRemoteEngine.pool_member is True and getattr(VllmServerEngine, "pool_member", False) is False
+
+
+# ------------------------------------------------------------------ restart behind the adapter's back
+def test_metrics_identity_reads_the_start_time_and_sums_the_counter():
+    assert metrics_identity(_metrics(start=1700000000.5, prompt_tokens=1234.0)) == {
+        "start_time": 1700000000.5, "counter": 1234.0}
+    assert metrics_identity(_metrics(prompt_tokens=9.0)) == {"start_time": None, "counter": 9.0}
+    assert metrics_identity("# nothing here\nother_metric 1\n") is None
+
+
+@pytest.mark.parametrize("before,after", [
+    (_metrics(start=100.0, prompt_tokens=5000.0), _metrics(start=200.0, prompt_tokens=0.0)),
+    (_metrics(prompt_tokens=5000.0), _metrics(prompt_tokens=12.0)),  # multiprocess metrics: no start time
+])
+def test_a_server_restarted_behind_the_adapter_is_caught_by_the_health_check(before, after):
+    metrics = _Metrics(before)
+    engine, _ = _engine(metrics=metrics)
+    report = engine.start(REMOTE_RELEASE, 4)
+    assert report.detail["restart_detection"] in (["counter", "start_time"], ["counter"])
+    assert engine.healthy() and engine.served_version() == 4
+    metrics.text = after  # the lifecycle manager (or an OOM restart) brought up a fresh server on its base
+    assert not engine.healthy()
+    assert engine.served_version() is None and "restarted" in engine.detached["reason"]
+    with pytest.raises(EngineUnavailable, match="not attached"):
+        engine.generate_tokens([[1]], SamplingParams(max_tokens=2))
+    engine.check_health()  # detached: /health alone, so the pool can attach it again
+    engine.start(REMOTE_RELEASE, 4)
+    assert engine.served_version() == 4 and engine.healthy()
+
+
+def test_without_metrics_restart_detection_is_reported_unavailable():
+    engine, _ = _engine()
+    assert engine.start(None, 0).detail["restart_detection"] == "unavailable"
+    assert engine.healthy()
+
+
+def test_the_pool_takes_a_restarted_server_down_and_attaches_it_again_on_the_release():
+    metrics = _Metrics(_metrics(prompt_tokens=100.0))
+    a, http_a = _engine(metrics=metrics)
+    b, _ = _engine(config={"host": "192.0.2.8"})
+    pool = EnginePool({"a": a, "b": b}, probe_interval_s=None)
+    pool.start(None, 0)
+    pool.load(REMOTE_RELEASE, 1)
+    metrics.text = _metrics(prompt_tokens=3.0)
+    assert pool.probe()["a"] == "down" and pool.engine_states()["a"]["down_by"] == "health"
+    http_a.calls.clear()
+    assert pool.probe()["a"] == "up" and a.served_version() == 1
+    assert [b for m, p, b in http_a.calls if p == "/collective_rpc"] == [
+        {"method": "reload_weights", "kwargs": {"weights_path": REMOTE_RELEASE}}]
+
+
+# ------------------------------------------------------------------ tied word embeddings
+def test_a_tied_model_starts_on_a_release_with_the_tied_reload(tmp_path):
+    from test_rl_vllm_tied_reload import _Server, _weights, _write  # noqa: PLC0415 - needs torch
+
+    import torch  # noqa: PLC0415
+
+    cold = _write(tmp_path / "cold", head="equal", seed=0)  # a Qwen3-style tied checkpoint
+    release = _write(tmp_path / "r1", head="absent", seed=1)
+    server = _Server(cold, shared=True)
+    engine, http = _engine({("POST", "/collective_rpc"): lambda body: server.rpc(body, Path)},
+                           config={"base_dir": str(cold), "precision": "bf16"}, tp=1)
+    report = engine.start(release, 1)
+    assert report.reload_mode == "in_place" and engine.served_version() == 1
+    assert report.detail["tied_layout"] == "shared" and report.detail["tied_check"]["lm_head_rows_equal_release"]
+    assert torch.equal(server.head, _weights(1)) and engine._served_dir == release
+    rpc = [b["method"] for m, p, b in http.calls if p == "/collective_rpc"]
+    assert rpc[0] == "yeto_tied_state" and "reload_weights" in rpc
 
 
 # ------------------------------------------------------------------ spec + the old adapter
