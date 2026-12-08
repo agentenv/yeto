@@ -211,6 +211,9 @@ def test_doctor_passes_and_deletes_everything():
     assert report["count"] == 4 and report["created"] == 4 and report["deleted"] == 4
     assert client.live == {} and sorted(client.deleted) == ["sb0", "sb1", "sb2", "sb3"]
     assert report["spread"] == {"n1": 2, "n2": 2} and "warning" not in report
+    # an even spread the counts fully account for: read once, trusted, nothing to qualify
+    assert report["spread_trusted"] is True and report["spread_total"] == 4 and report["spread_reads"] == 1
+    assert "spread_note" not in report and "advisory" not in doc.brief(report)
     owner = report["owner"]
     assert owner["shard"] == "doctor-gw1" and all(m == {"yeto_run": "r1", "yeto_shard": "doctor-gw1",
                                                         "yeto_inc": owner["inc"]} for m in client.metadata)
@@ -221,6 +224,65 @@ def test_doctor_warns_when_every_microvm_landed_on_one_node():
     report = doc.run_doctor(_gw(), image=IMAGE, run="r1", client_factory=lambda gw: _FakeClient(),
                             nodes_reader=_reader((_nodes(0, 0), None), (_nodes(4, 0), None)))
     assert report["ok"] is True and "one node only" in report["warning"]
+    assert report["spread_trusted"] is True and report["spread"] == {"n1": 4, "n2": 0}
+
+
+def test_doctor_waits_for_the_node_counts_to_catch_up_before_reading_them_as_one_node():
+    """A node reports its sandbox count to the gateway every few seconds, so the first read
+    after the creates can miss some: the doctor reads again until they add up, and the real
+    one-node pile-up is still reported."""
+    sleeps: list[float] = []
+    report = doc.run_doctor(_gw(), image=IMAGE, run="r1", client_factory=lambda gw: _FakeClient(), sleep=sleeps.append,
+                            nodes_reader=_reader((_nodes(0, 0), None), (_nodes(1, 0), None), (_nodes(4, 0), None)))
+    assert report["ok"] is True and "one node only" in report["warning"]
+    assert report["spread"] == {"n1": 4, "n2": 0} and report["spread_trusted"] is True
+    assert report["spread_reads"] == 2 and sleeps == [doc.SPREAD_SETTLE_SLEEP_S]
+
+
+def test_doctor_does_not_claim_one_node_while_other_load_moves_the_counts():
+    """Measured 12-07 on two nodes: a concurrent e2e run was creating and deleting sandboxes,
+    so the increment covered 2 of the doctor's 4 microVMs and the report claimed w2:2 / w3:0.
+    The increment no longer accounts for the creates, so it is advisory and raises no warning."""
+    sleeps: list[float] = []
+    report = doc.run_doctor(_gw(), image=IMAGE, run="r1", client_factory=lambda gw: _FakeClient(), sleep=sleeps.append,
+                            nodes_reader=_reader((_nodes(0, 2), None), (_nodes(2, 2), None)))
+    assert report["ok"] is True and report["status"] == "passed" and report["created"] == 4
+    assert "warning" not in report  # the false "sandboxes on one node only" is gone
+    assert report["spread"] == {"n1": 2, "n2": 0} and report["spread_total"] == 2
+    assert report["spread_trusted"] is False and "advisory" in report["spread_note"]
+    assert report["spread_reads"] == doc.SPREAD_SETTLE_READS  # gave up after the cap, held no longer
+    assert sleeps == [doc.SPREAD_SETTLE_SLEEP_S] * (doc.SPREAD_SETTLE_READS - 1)
+    lines = doc.brief(report)
+    assert "WARNING" not in lines and "added per node: n1 +2, n2 +0 (advisory)" in lines and "note: " in lines
+
+
+def test_doctor_spread_is_advisory_when_a_node_lost_sandboxes_even_if_the_total_adds_up():
+    """Other load deleting microVMs can leave the sum right and the attribution wrong: a node
+    whose count went down was not touched by this check, so nothing is read out of the numbers."""
+    report = doc.run_doctor(_gw(), image=IMAGE, run="r1", client_factory=lambda gw: _FakeClient(),
+                            sleep=lambda _s: None,
+                            nodes_reader=_reader((_nodes(0, 2), None), (_nodes(6, 0), None)))
+    assert report["ok"] is True and report["spread"] == {"n1": 6, "n2": -2} and report["spread_total"] == 4
+    assert report["spread_trusted"] is False and "warning" not in report and report["spread_note"]
+    assert "n2 -2 (advisory)" in doc.brief(report)
+
+
+def test_doctor_spread_is_advisory_when_the_node_set_changed_between_the_reads():
+    report = doc.run_doctor(_gw(), image=IMAGE, run="r1", client_factory=lambda gw: _FakeClient(),
+                            sleep=lambda _s: None,
+                            nodes_reader=_reader((_nodes(0, 0), None), (_nodes(2, 0, 2), None)))
+    assert report["ok"] is True and report["spread_total"] == 4  # the sum alone would look right
+    assert report["spread_trusted"] is False and "warning" not in report and report["spread_note"]
+
+
+def test_doctor_spread_is_unknown_when_no_read_answered_while_they_were_held():
+    client = _FakeClient()
+    reads = [(_nodes(0, 0), None), (None, "GET /nodes answered HTTP 503")]
+    report = doc.run_doctor(_gw(), image=IMAGE, run="r1", client_factory=lambda gw: client,
+                            sleep=lambda _s: None, nodes_reader=_reader(*reads))
+    assert report["ok"] is True and report["created"] == 4 and client.live == {}
+    assert report["spread"] is None and report["spread_total"] is None and report["spread_trusted"] is None
+    assert "warning" not in report and "spread_note" not in report
 
 
 def test_doctor_fails_on_missing_image_with_the_configuration_and_cleans_up():
@@ -332,7 +394,10 @@ def test_preflight_runs_the_doctor_and_returns_a_failure(tmp_path):
                            client_factory=lambda gw: client)
     assert failed is not None and failed["status"] == "failed" and failed["image_task"] == "t1"
     assert client.live == {} and any("FAILED" in line for line in lines)
-    ok = doc.preflight(_cfg(), _gw(), objects, say=say, nodes_reader=_reader((_nodes(0, 0), None)),
+    # preflight's own node count, then the doctor's own before / held reads (the counts add up,
+    # so it reads them once and waits for nothing)
+    ok = doc.preflight(_cfg(), _gw(), objects, say=say,
+                       nodes_reader=_reader((_nodes(0, 0), None), (_nodes(0, 0), None), (_nodes(2, 2), None)),
                        client_factory=lambda gw: _FakeClient())
     assert ok is None
 
