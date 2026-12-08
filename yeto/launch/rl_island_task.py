@@ -540,6 +540,9 @@ def make_miles_island_task(
         )
     if getattr(args, "rl_init_from_release", None) or init_release_if_released(args):
         flags += f" --rl-init-from-release-dir {RL_INIT_RELEASE_DIR}"
+    hash_check = getattr(args, "rl_init_from_release_hash_check", None)
+    if hash_check not in (None, "refuse"):  # the default is the island's own (the argv stays the same)
+        flags += f" --rl-init-from-release-hash-check {shlex.quote(str(hash_check))}"
     if getattr(_rl_backend_module(args, "launch_flags"), "NEEDS_MILES_SOURCE", True):
         from yeto.rl.engine import backends
 

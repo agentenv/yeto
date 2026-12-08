@@ -521,3 +521,54 @@ def test_round_cuts_on_a_lossless_release_whose_hash_differs_stops_the_trainer(t
         assert event["hash_compared"] is refused
         assert event["not_compared_reason"] == (None if refused else NOT_COMPARED_CUT)
 
+
+# ------------------------------------------------------------------ 4. --rl-init-from-release-hash-check
+def test_the_hash_check_refuses_by_default_and_warn_trains_on(tmp_path, capsys):
+    trainer = _digest_block()
+    for hash_check in (None, "refuse"):
+        fields, error = check_loaded_release(_record(), "loaded", version=6, trainer_digest=trainer,
+                                             hash_check=hash_check)
+        assert isinstance(error, InitFromReleaseError)
+        assert "hash_check" not in fields and "mismatch_allowed" not in fields  # the 8.3 event, unchanged
+    fields, error = check_loaded_release(_record(), "loaded", version=6, trainer_digest=trainer, hash_check="warn")
+    assert error is None
+    assert (fields["hash_compared"], fields["hash_match"], fields["not_compared_reason"]) == (True, False, None)
+    assert (fields["policy_hash"], fields["loaded_policy_hash"]) == ("recorded", "loaded")
+    assert (fields["hash_check"], fields["mismatch_allowed"]) == ("warn", True)
+    fields, error = check_loaded_release(_record(), "recorded", version=6, trainer_digest=trainer, hash_check="warn")
+    assert error is None and fields["hash_match"] is True and fields["mismatch_allowed"] is False
+    fields, error = check_loaded_release(_record(**{POLICY_DIGEST_KEY: _digest_block(export="mxfp4")}), "loaded",
+                                         version=6, trainer_digest=trainer, hash_check="warn")
+    assert error is None and fields["not_compared_reason"] == NOT_COMPARED_LOSSY and not fields["mismatch_allowed"]
+    with pytest.raises(ValueError, match="hash-check"):
+        check_loaded_release(_record(), "loaded", version=6, trainer_digest=trainer, hash_check="ignore")
+
+    # through the trainer's first publication: published, the event marked, one warning line
+    store = PolicyReleaseStore(CheckpointStore(tmp_path / "store"))
+    store.release(4, "h4", lambda d: (d / "model.safetensors").write_bytes(b"w"),
+                  manifest={POLICY_DIGEST_KEY: _digest_block()})
+    record = prepare(store, "latest", _snapshot(tmp_path), tmp_path / "init")
+    events, published = [], []
+    driver = SimpleNamespace(_max_policy_age=lambda: 2, emit=lambda name, **kw: events.append((name, kw)),
+                             sync=SimpleNamespace(round_cuts=None))
+    synced = _resume_single_trainer(driver, store, init_release=record, trainer_digest=_digest_block(),
+                                    hash_check="warn")
+    inner = SimpleNamespace(publish=lambda state, **kw: published.append(state))
+    publisher = ReleasingPublisher(inner, store, lambda version, directory: None, lambda: None,
+                                   driver.emit, **synced)
+    publisher.publish(SimpleNamespace(policy_version=4, policy_tensor_hash=lambda: "other"))
+    assert len(published) == 1
+    [event] = [kw for name, kw in events if name == "rl_trainer_init_from_release"]
+    assert (event["policy_hash"], event["loaded_policy_hash"], event["hash_match"]) == ("h4", "other", False)
+    assert (event["hash_check"], event["mismatch_allowed"]) == ("warn", True)
+    warnings = [line for line in capsys.readouterr().out.splitlines() if "WARNING" in line]
+    assert len(warnings) == 1
+    for part in ("r1-v4", "seq 1", "other", "h4", "--rl-init-from-release-hash-check warn"):
+        assert part in warnings[0]
+
+
+def test_the_hash_check_flag_defaults_to_refuse():
+    parser = island_entry.build_parser()
+    [action] = [a for a in parser._actions if a.dest == "rl_init_from_release_hash_check"]
+    assert (action.default, list(action.choices)) == ("refuse", ["refuse", "warn"])
+    assert "lossless" in action.help

@@ -52,9 +52,10 @@ The reference model (``--ref-load``) is the release as well.
 The loaded weights are checked at the trainer's first publication, before it trains
 (:func:`check_loaded_release`, event ``rl_trainer_init_from_release``): their policy
 hash must equal the release's when both were hashed the same way and the release
-loads back bit-exactly (a bf16 export); otherwise the trainer refuses to start. A
-lossy release (Kimi-K3.1's MXFP4 experts) or one of an earlier yeto is not compared:
-the event carries both hashes and the reason.
+loads back bit-exactly (a bf16 export); otherwise the trainer refuses to start
+(``--rl-init-from-release-hash-check warn``: it warns and trains on). A lossy release
+(Kimi-K3.1's MXFP4 experts) or one of an earlier yeto is not compared: the event
+carries both hashes and the reason.
 """
 
 from __future__ import annotations
@@ -506,11 +507,16 @@ NOT_COMPARED_UNDECLARED = "release_declares_no_hash_scheme"  # an earlier yeto's
 NOT_COMPARED_LEGACY_TRAINER = "trainer_hashes_with_the_legacy_identity"  # full_parameter_identity
 NOT_COMPARED_LOSSY = "lossy_export"  # MXFP4 experts (Kimi-K3.1), FP8, a raw converter: not bit-exact
 NOT_COMPARED_LAYOUT = "parallel_layout_changed"  # each rank hashes its shard
+# --rl-init-from-release-hash-check: what a compared hash that differs does
+HASH_CHECK_REFUSE = "refuse"  # the default: the trainer does not train from the loaded weights
+HASH_CHECK_WARN = "warn"  # reported (mismatch_allowed) and trained on
+HASH_CHECKS = (HASH_CHECK_REFUSE, HASH_CHECK_WARN)
 
 
 def check_loaded_release(record: Mapping[str, Any], loaded_hash: str, *, version: int,
                          trainer_digest: Mapping[str, Any] | None, verified: bool = True,
-                         cut_restored: bool = False) -> tuple[dict[str, Any], InitFromReleaseError | None]:
+                         cut_restored: bool = False, hash_check: str | None = None,
+                         ) -> tuple[dict[str, Any], InitFromReleaseError | None]:
     """The weights a trainer loaded from release ``record`` (:func:`prepare`) against the
     policy hash the release records, at its first publication (``loaded_hash``, policy
     ``version``), before it trains.
@@ -525,7 +531,15 @@ def check_loaded_release(record: Mapping[str, Any], loaded_hash: str, *, version
     publication of another version), the publication was not hashed (``verified``), the
     release declares no hash scheme (an earlier yeto, LoRA), this trainer hashes with the
     legacy identity (``trainer_digest`` None), the export is lossy (MXFP4, FP8 or another
-    format that does not load back bit-exactly), or the parallel layout changed."""
+    format that does not load back bit-exactly), or the parallel layout changed.
+
+    ``hash_check`` (``--rl-init-from-release-hash-check``, None: :data:`HASH_CHECK_REFUSE`):
+    with :data:`HASH_CHECK_WARN` no error is returned and the fields also carry
+    ``hash_check`` and ``mismatch_allowed`` (True: the hashes differ and the switch let
+    the trainer go on)."""
+    hash_check = hash_check or HASH_CHECK_REFUSE
+    if hash_check not in HASH_CHECKS:
+        raise ValueError(f"--rl-init-from-release-hash-check {hash_check!r}: expected one of {HASH_CHECKS}")
     declared = record.get(POLICY_DIGEST_KEY) or None
     export = None if declared is None else declared.get("export")
     reason = None
@@ -549,6 +563,9 @@ def check_loaded_release(record: Mapping[str, Any], loaded_hash: str, *, version
               "policy_hash": recorded, "loaded_policy_hash": str(loaded_hash),
               "hash_compared": reason is None, "hash_match": match, "not_compared_reason": reason,
               "release_export": export}
+    if hash_check == HASH_CHECK_WARN:
+        fields.update(hash_check=hash_check, mismatch_allowed=match is False)
+        return fields, None
     if match is False:
         return fields, InitFromReleaseError(
             f"release {record['path']} (seq {seq}, v{record['version']}, loaded from "
