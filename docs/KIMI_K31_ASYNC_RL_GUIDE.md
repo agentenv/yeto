@@ -595,7 +595,8 @@ as `<nc-node-id>` are filled per node by the pool. Key fields:
 | `sampling.temperature`, `top_p`, `top_k` | Must be `1`, `1` and `-1` with score centering; do not change them. Score centering uses the sampler's log-probs as the sampling distribution, and the log-probs the engines return do not reflect these settings (vLLM: before temperature, top-p and top-k; SGLang: before top-p and top-k), so any other value trains on the wrong distribution without any visible error. Penalties must stay at their defaults, and neither vLLM `--logprobs-mode` nor `SGLANG_RETURN_ORIGINAL_LOGPROB` may be set. The sampler, `yeto run up` and the trainer refuse other values. |
 | `max_backlog_groups` | Groups a sampler may write into its shard past the trainer's read position recorded in the newest policy release it has loaded (0 before the first release) before it pauses. Not the trainer's live position: the cap moves only when a release lands. Default `"auto"`: `yeto run up` derives it from the run config. A number overrides it. See "How the backlog cap counts" below. |
 | `reload_max_defer_s` | Longest time, in seconds, a downloaded policy release may wait for running agentic trials before the sampler loads it anyway (default 600; `null` waits indefinitely). A forced load is reported as `rl_sampler_policy_loaded` with `forced: true` and `deferred_s`; trials that span the switch are excluded from training (lost as `served_by_other_version`, or aborted when the switch falls inside a model call) and counted in `rl_agentic_group`. |
-| `agentic.weight_switch` | How an agentic sampler switches weights: `drain` (default on engines without live updates) stops starting new trials, waits for the running ones, then loads the release; `live` loads into the running engine. With `agentic.compaction` prefer `live`: a drain cuts the long compacted trials (section 3.6). |
+| `agentic.weight_switch` | How an agentic sampler switches weights: `drain` (default on engines without live updates) stops starting new trials, waits for the running ones, then loads the release; `live` loads into the running engine; `turn` loads into the running engine between two model calls of every trial (needs `engine.server.in_place_reload: true`; see "Turn weight switch" in section 3.5). With `agentic.compaction` prefer `live`: a drain cuts the long compacted trials (section 3.6). |
+| `agentic.turn_wait_s` | `turn` only: the longest a model call that runs when a switch starts is waited for before it is aborted and sent again on the new weights. Absent: `turn_max_tokens` x 0.05 s (410 s at 8192); `null`: never aborted. A number >= 0. |
 | `agentic.drain_timeout_s` | Longest a `drain` switch waits on running trials before it cancels them (lost as `drain_timeout`). The effective limit is min(`agentic.drain_timeout_s`, `reload_max_defer_s`): with `reload_max_defer_s` 600 and `drain_timeout_s` 3600, a drain ends after 600 s. A larger `drain_timeout_s` (or none) is reported as a warning by `pool --dry-run` and at sampler start (not for a spec that resolves to `live`). **Behaviour change:** a drain-mode spec without `drain_timeout_s` used to wait for its trials to end by themselves; it is now cut at `reload_max_defer_s` (default 600 s) and the trials still running are cancelled and lost. Set `reload_max_defer_s: null` (and no `drain_timeout_s`) to keep the old wait. Must be a number >= 0 or `null`. Keep it at or below `reload_max_defer_s`: while a drain waits the engine starts no new trial, and one trial running into an hour-long agent timeout otherwise idles the node for that hour. |
 | `agentic.abandon_grace_s` | After a drain's timeout cancels its trials, the longest wait (default 120 s) for a trial that does not honour the cancel, for example one blocked in a long sandbox tool call. It is then counted lost (`drain_timeout`), detached, the drain ends and the release loads; its late result is dropped and its recorder session is closed (no further model output); its sandbox is left to the trial's own teardown. A detached trial keeps its sandbox and its concurrency slot until it ends by itself (at most its agent timeout): until then that many fewer new trials start; `agentic.detached_in_flight` in `rl_sampler_engine_round` and `detached_in_flight` in `rl_agentic_drain` count them. A number >= 0 (`null` is refused). |
 | Release pickup in drain mode | The sampler downloads a new release in the background as soon as `LATEST` changes and keeps starting trials meanwhile; the drain starts once the release is on disk. The drain is for the release that is on disk, and it always ends in a load of that release: a newer release published during the drain is downloaded, drained for and loaded afterwards (releases published faster than a drain do not starve the sampler; it stays behind by at most the releases of one drain). The cut and the detach are timers, so writing groups does not delay them: the last trial ends at most min(`agentic.drain_timeout_s`, `reload_max_defer_s`) + `abandon_grace_s` (only if a trial ignores the cancel) after the drain began (`trials_ended_s` of `rl_agentic_drain`). The groups that ended are written before the drain ends and the release loads, so a sampler that dies in the load loses nothing it finished; `waited_s` is `trials_ended_s` plus the time to write what was still unwritten. From `LATEST` to loaded takes about download + `waited_s` + load. A call that waits (every slot busy or held by detached trials) writes `rl_agentic_waiting` every 60 s. A failed download is reported as `rl_sampler_release_not_loaded` (`download_failed`) and retried; a release of another weight scheme is not downloaded. |
@@ -768,6 +769,51 @@ are timers that group writes no longer delay (in that run the writes ran
 about 160 s behind and the cut was issued at about 404 s instead of 300 s);
 and a release published during a drain no longer cancels that drain's load. **Each release costs a sampler about 9-12
 minutes of useful time**, and concurrency falls off during the drain.
+
+**Turn weight switch** (`agentic.weight_switch: turn`; *covered by CPU tests,
+not measured on hardware yet*). The engine loads each release between two
+model calls of every trial instead of waiting for the trials:
+
+1. Once the release is on local disk, the sampler closes a gate in front of the
+   engine. A model call that arrives now (a policy turn or a sidecar call) waits
+   in the sampler; the agent only sees a slower reply, never an error.
+2. The calls already running end by themselves. One still running
+   `agentic.turn_wait_s` after the close is aborted (vLLM: `POST
+   /pause?mode=abort`, then `/resume`); nothing of it is recorded, and it is
+   sent again, unchanged, once the gate opens.
+3. The release loads in place (the same `/pause?mode=wait`, `/collective_rpc`,
+   `/resume` path as a drain-mode load), then the gate opens.
+
+Every model call is served by one version; a trial's turns may be served by
+several. Such a trial stays in its group and trains, with its versions counted
+as in `live` (`weight_version` is the oldest turn's, `final_weight_version` the
+newest; `--rl-max-policy-age` judges a group by its oldest token, and TIS
+corrects per token). No trial is lost for a release. The cost: the aborted
+calls are generated again, and every running trial prefills its whole context
+once on the new weights (the load clears the prefix cache).
+
+Each switch writes `rl_agentic_turn_switch`: `closed_at`, `opened_at`,
+`pause_s` (= `opened_at` - `closed_at`, the engine's total pause),
+`in_flight_at_close`, `wait_s` (waiting for the running calls),
+`wait_limit_s`, `aborted_calls`, `resent_calls`, `resent_prompt_tokens`,
+`load_s`, `blocked_calls` (calls held at the gate) and `loaded`. Once every
+call the gate released has returned, `rl_agentic_turn_first_calls` gives their
+`first_call_s_p50` / `first_call_s_max` (prefill on the cleared cache plus
+decode) and `prompt_tokens_max`.
+
+| | `drain` | `live` | `turn` |
+|---|---|---|---|
+| Engines | any | an engine with live updates (SGLang `live_update`) | in-place reload (`engine.server.in_place_reload`) |
+| While the release waits | no new trial starts; running trials go on | nothing waits | no new model call starts; tool calls go on |
+| Longest pause | slowest trial, cut at min(`drain_timeout_s`, `reload_max_defer_s`) | the engine's own pause | slowest running call, cut at `turn_wait_s`, plus the load |
+| Trials lost to the switch | trials cut at the drain timeout | none | none |
+| Versions in one trial | one | several (one call may span two) | several (never within one call) |
+
+To try it, set `"weight_switch": "turn"` (and optionally `turn_wait_s`) in
+the sampler spec's `agentic` section; `pool --dry-run` refuses `turn` on an
+engine without `in_place_reload`. The K3.1 example keeps `drain` until `turn`
+is measured on MI355X. SGLang without an abort call waits for its running
+calls (`turn_wait_s` has no effect there).
 
 **Release cadence.** If the release interval is under about an hour, that
 loss is above 15%. A sampler loads at most one release per drain, so with
@@ -1128,7 +1174,7 @@ DCP 8 without R3 (the AMD recipe) decodes at 43 tok/s per stream.
 | `--rl-max-tokens-per-gpu` | 131072 | `--seq-len / CP` at CP2: one micro batch is one full-length row (section 3.6). |
 | `agentic.compaction` | `{"context_budget": 245760, "t_comp": 10240, "keep_recent_steps": 2, "max_compactions": 3}` | On (the fixed configuration; the values validated on this node). `context_budget` is at most 259298 here (`turn_max_tokens` 8192, default summary turn); 245760 leaves the summary turn 13538 tokens of headroom. Section 3.6 covers the drain cut, the trial wall clock and the buffer group size. |
 | `task_defaults.agent_timeout_s` / `wall_clock_s` | 7200 / 7800 s | With 3600 / 4200 s most trials of a C=16 run were cut by the 1 h timeout (2026-11-17). At 42 tok/s a 2 h trial can still generate about 100k tokens with two thirds of its time in tools. |
-| `agentic.weight_switch` | `drain` | vLLM ROCm has no live update. |
+| `agentic.weight_switch` | `drain` | vLLM ROCm has no live update; `turn` is not measured on MI355X yet (section 3.5). |
 | `agentic.drain_timeout_s` / `reload_max_defer_s` | 2400 / 2400 s | See below. The cut is the smaller of the two, so they move together. 2400 s is the floor the launch suggests with context compaction on (an uncompacted trial p90 of about 980 s plus 3 compactions); measure the compacted trials' wall time and adjust. |
 | `agentic.abandon_grace_s` | 120 s | Default. |
 | `in_place_reload` + `options.expert_reload` | true + true | 11.2 s engine write for 128 experts instead of a cold restart. |

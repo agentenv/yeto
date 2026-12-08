@@ -441,8 +441,7 @@ def _drains(spec: Mapping[str, Any]) -> bool:
     """Whether an agentic sampler switches weights by a drain (the drain cut applies)."""
     from yeto.rl.engine import agentic_round as ar  # noqa: PLC0415
 
-    switch = str((spec.get("agentic") or {}).get("weight_switch", "auto"))
-    return not (switch == "live" or (switch == "auto" and ar.spec_live_engine(spec)))
+    return ar.spec_drains(spec)
 
 
 def _env_file(cfg: Mapping[str, Any]) -> dict[str, str]:
