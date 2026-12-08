@@ -252,6 +252,24 @@ def test_failures_that_are_not_about_the_release_are_not_counted():
     assert pool.served_version() == 1 and [e.agent_loads for e in engines.values()] == [[1, 1], [1, 1]]
 
 
+def test_engines_that_all_go_during_a_load_reach_no_engine_at_once_and_keep_the_served_release():
+    """The pool no longer waits for an engine coming back: every engine up dropping
+    the load (no answer) is no_engine, not counted, and the pool is back on the
+    release it served, so the engines brought back attach to that one."""
+    pool, engines = _pool("e0", "e1")
+    loader, _ = _loader(pool)
+    for engine in engines.values():
+        engine.load_errors[1] = EngineUnavailable("connection reset", status=0)
+    with pytest.raises(ReleaseNotLoaded) as error:
+        loader(_release(1))
+    assert error.value.reason == NO_ENGINE and loader.failures == 0 and pool.hold.condemned is None
+    assert pool.served_version() == 0 and pool.target() == (None, 0) and pool.up_ids() == []
+    for engine in engines.values():
+        engine.load_errors.clear()
+    pool.probe()
+    assert pool.up_ids() == ["e0", "e1"] and {e.attaches[-1] for e in engines.values()} == {None}
+
+
 # ------------------------------------------------------------------ start: the host before its engines
 def test_the_start_waits_for_the_first_engine_with_a_heartbeat_and_no_limit():
     engines_up = {"after": 30}

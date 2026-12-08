@@ -6,11 +6,12 @@ run on an injected clock / sleep (no real sleep)."""
 from __future__ import annotations
 
 import threading
+import time
 
 import pytest
 
 from yeto.rl.adapters.sampler_engines.fake import FakeEngine, fake_identity
-from yeto.rl.engine.engine_pool import CallAborted, EnginePool, NoHealthyEngine, PoolStopped, Route
+from yeto.rl.engine.engine_pool import CallAborted, EnginePool, NoEngineToLoad, NoHealthyEngine, PoolStopped, Route
 from yeto.rl.engine.sampler_engine import EngineUnavailable, SamplerEngineError, SamplingParams
 
 SAMPLING = SamplingParams(max_tokens=4)
@@ -237,7 +238,11 @@ def test_an_engine_added_while_a_load_runs_attaches_on_the_new_release():
     assert pool.served_version() == 6
 
 
-def test_a_load_with_no_engine_up_waits_for_the_one_coming_back():
+def test_a_load_with_no_engine_up_does_not_wait_and_the_engine_coming_back_attaches_to_it():
+    """No engine up: the load raises NoEngineToLoad at once (it never waits for the
+    readmission, so a turn switch's gate opens again), the release stays the target,
+    the readmission in flight attaches to it before the engine is put back, and its
+    first answer is at the new version."""
     pool, engines = _pool(1, start=False, wait_limit_s=60.0, poll_s=0.01)
     pool._sleep = None  # wait on the pool's condition (the readmission runs on a thread)
     pool.start(None, 5)
@@ -252,13 +257,45 @@ def test_a_load_with_no_engine_up_waits_for_the_one_coming_back():
     engines["e1"].on_start = slow
     prober, _ = _in_thread(pool.probe)
     assert attaching.wait(10)
-    loader, out = _in_thread(lambda: pool.load("/remote/releases/v6", 6))
+    began = time.monotonic()
+    with pytest.raises(NoEngineToLoad, match="no engine up for the load of v6"):
+        pool.load("/remote/releases/v6", 6)
+    assert time.monotonic() - began < 1.0 and pool.served_version() == 6
+    assert pool.target() == ("/remote/releases/v6", 6)
     engines["e1"].on_start = None
     gate.set()
-    loader.join(10)
     prober.join(10)
-    assert "error" not in out, out
-    assert engines["e1"].starts[-1] == ("/remote/releases/v6", 6) and pool.served_version() == 6
+    assert engines["e1"].starts[-1] == ("/remote/releases/v6", 6) and pool.up_ids() == ["e1"]
+    assert pool.generate_tokens_routed(PROMPT, SAMPLING).route.version == 6
+
+
+def test_a_load_every_engine_up_fails_raises_no_engine_to_load_at_once():
+    pool, engines = _pool(1, 2, wait_limit_s=900.0)
+    for engine in engines.values():
+        engine.on_start = None
+    calls = []
+    for name, engine in engines.items():
+        def fail(release, version, name=name):
+            calls.append(name)
+            raise EngineUnavailable(f"{name}: no answer", status=0)
+        engine.load = fail
+    with pytest.raises(NoEngineToLoad, match="no engine served the load of v6"):
+        pool.load("/remote/releases/v6", 6)
+    assert sorted(calls) == ["e1", "e2"] and pool.up_ids() == [] and pool.target()[1] == 6
+    assert {s["down_by"] for s in pool.engine_states().values()} == {"load"}
+
+
+def test_the_public_membership_and_target_interface():
+    pool, engines = _pool(1, 2)
+    assert pool.up_ids() == ["e1", "e2"] and pool.member("e2") is engines["e2"] and pool.member("x") is None
+    assert pool.members() == {"e1": engines["e1"], "e2": engines["e2"]}
+    assert pool.target() == (None, 5)
+    pool.take_out("e1", "its files are not on the node's disk")
+    assert pool.up_ids() == ["e2"] and pool.engine_states()["e1"]["down_by"] == "load"
+    pool.probe()  # a take-out comes back through the probes, unlike mark_down
+    assert pool.up_ids() == ["e1", "e2"] and engines["e1"].starts[-1] == (None, 5)
+    pool.retarget(("/remote/releases/v4", 4))
+    assert pool.served_version() == 4 and pool.target() == ("/remote/releases/v4", 4)
 
 
 # ------------------------------------------------------------------ failed calls

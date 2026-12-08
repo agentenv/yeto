@@ -72,7 +72,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from .engine_agent import DELTA, DIGEST, INCOMPLETE
-from .engine_pool import BY_LOAD, EnginePool
+from .engine_pool import EnginePool
 from .policy_release import (
     PolicyRelease,
     PolicyReleaseError,
@@ -288,9 +288,8 @@ class HostEngine:
 
 
 class HostEnginePool(EnginePool):
-    """The engine pool of a session host: :class:`~.engine_pool.EnginePool` plus the
-    few operations the host's loader and resolver need. Its members are
-    :class:`HostEngine` wrappers sharing one :class:`ReleaseHold`."""
+    """The engine pool of a session host: an :class:`~.engine_pool.EnginePool` whose
+    members are :class:`HostEngine` wrappers sharing one :class:`ReleaseHold`."""
 
     def __init__(self, engines: Mapping[str, Any] | Iterable[tuple[str, Any]], **kw: Any) -> None:
         self.hold = ReleaseHold()
@@ -305,36 +304,6 @@ class HostEnginePool(EnginePool):
         if not isinstance(engine, HostEngine):
             engine = HostEngine(engine, str(engine_id), self.hold)
         return super().add(engine_id, engine, start=start)
-
-    def up_ids(self) -> list[str]:
-        """The engines up now, in pool order."""
-        return [eid for eid, state in self.engine_states().items() if state["state"] == "up"]
-
-    def member(self, engine_id: str) -> HostEngine | None:
-        with self._cond:
-            entry = self._entries.get(str(engine_id))
-            return None if entry is None else entry.engine
-
-    def members(self) -> dict[str, HostEngine]:
-        with self._cond:
-            return {eid: e.engine for eid, e in sorted(self._entries.items(), key=lambda kv: kv[1].order)}
-
-    def target(self) -> tuple[Any, int] | None:
-        """The release the pool serves, as start / load got it, and its version."""
-        with self._cond:
-            return self._current
-
-    def retarget(self, target: tuple[Any, int] | None) -> None:
-        """Serve ``target`` again after a load that no engine served: the engines the
-        load took out come back on it, and ``served_version()`` is its version."""
-        with self._cond:
-            self._current, self._generation = target, self._generation + 1
-            self._cond.notify_all()
-
-    def take_out(self, engine_id: str, reason: str) -> None:
-        """Take an engine out until the probes attach it again (on the release the
-        pool serves then)."""
-        self._down(str(engine_id), BY_LOAD, reason)
 
 
 def build_host_pool(engines: Mapping[str, Any] | Iterable[tuple[str, Any]], **kw: Any) -> HostEnginePool:
@@ -445,6 +414,12 @@ class PoolReleaseLoader:
                 if answered and all(release_verdict(o) for o in answered):
                     self.pool.hold.condemn(key)
                     self._count(release, dispatched=True, engines=engines)
+                if all(o is None or isinstance(o, EngineUnavailable) for o in outcomes.values()):
+                    # every engine went (no answer) before it loaded: none is up now
+                    raise ReleaseNotLoaded(f"r{release.seq}-v{version}: no engine answered the load ({error}); "
+                                           "the engines come back on the release the pool serves and the load "
+                                           "is tried again", reason=NO_ENGINE,
+                                           fields={"release_version": version}) from error
                 raise ReleaseNotLoaded(f"r{release.seq}-v{version}: no engine loaded it ({error}); the engines "
                                        "keep the release the pool serves", reason=ENGINES_FAILED,
                                        fields={"release_version": version,

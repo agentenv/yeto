@@ -239,14 +239,15 @@ class _Member(FakeEngine):
         self.faults: list[Exception] = []
         self.threads: list[str] = []
         self.calls = 0
-        self.inflight = 0
-        self.aborted = False
+        self.running: set = set()
+        self.aborted: set = set()
         self._lock = threading.Lock()
 
     def generate_tokens(self, prompts, sampling, *, stop_token_ids=()):
+        token = object()
         with self._lock:
             self.calls += 1
-            self.inflight += 1
+            self.running.add(token)
             self.threads.append(threading.current_thread().name)
         try:
             self.entered.set()
@@ -255,7 +256,7 @@ class _Member(FakeEngine):
                 assert gate.wait(10)
                 self.gate = None
             with self._lock:
-                aborted, self.aborted = self.aborted, False
+                aborted = token in self.aborted
                 fault = self.faults.pop(0) if self.faults else None
             if aborted:
                 raise SamplerEngineError("vllm finish_reason 'abort'")
@@ -264,12 +265,12 @@ class _Member(FakeEngine):
             return super().generate_tokens(prompts, sampling, stop_token_ids=stop_token_ids)
         finally:
             with self._lock:
-                self.inflight -= 1
+                self.running.discard(token)
+                self.aborted.discard(token)
 
     def abort_generations(self):
-        with self._lock:
-            if self.inflight:
-                self.aborted = True
+        with self._lock:  # only the calls running now, as vLLM's abort
+            self.aborted |= self.running
         if self.gate is not None:
             self.gate.set()
 
@@ -369,6 +370,38 @@ def test_a_call_the_turn_switch_aborts_is_sent_again_and_never_reaches_the_proxy
     assert callers and all(name.startswith("records-engine") for name in callers)
     pool.stop()
     executor.shutdown(wait=False)
+
+
+def test_a_turn_switch_load_with_no_engine_up_opens_the_gate_at_once(qwen):
+    """turn mode, every engine out: the load raises NoEngineToLoad at once instead of
+    waiting for an engine with the gate closed; the call after it waits in the pool,
+    the engine brought back attaches to the new release and the turn is recorded at
+    the new version."""
+    from yeto.rl.engine.engine_pool import NoEngineToLoad
+
+    pool, member = _member_pool(qwen, wait_limit_s=60.0, poll_s=0.01)
+    pool._sleep = None  # wait on the pool's condition: a readmission wakes it
+    switch = TurnSwitch(pool, wait_s=30.0)
+    proxy = RecordsProxy(switch, qwen, model="policy", signed_sampling=SIGNED)
+    pool.take_out("e0", "the node restarts its server")
+    began = time.monotonic()
+    with pytest.raises(NoEngineToLoad):
+        switch.switch(lambda: pool.load(None, 6))
+    assert time.monotonic() - began < 2.0 and not switch._closed
+    assert pool.served_version() == 6 and member.served_version() == 5  # nothing serves v6 yet
+    out: dict = {}
+    turn = threading.Thread(target=lambda: out.update(asyncio.run(
+        proxy.handle("responses", responses_body([user_item("go")]), trajectory_id="t"))), daemon=True)
+    turn.start()
+    _wait(lambda: pool.stats()["waits"] >= 1)
+    assert member.calls == 0
+    pool.probe()  # the engine is back: attached to v6 before it is put back
+    turn.join(10)
+    assert out["status"] == "completed" and member.served_version() == 6
+    records = proxy.records("t")
+    versions = [t["policy_version"] for s in records["sessions"] for seg in s["samples"] for t in seg["turns"]]
+    assert versions == [6]
+    pool.stop()
 
 
 class _TolerantAgent(Agent):

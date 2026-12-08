@@ -36,6 +36,9 @@ same call again elsewhere:
   that never detached catches up without attaching again), else ``start``. An engine
   taken out by :meth:`mark_down` comes back only through :meth:`mark_up` or
   :meth:`add`;
+* a load with no engine up (:meth:`EnginePool.load`) does not wait for one: the
+  release becomes the target engines are brought back on and the load raises
+  :class:`NoEngineToLoad` (the ``turn`` switch's gate opens again at once);
 * no engine up: the call waits for one and raises :class:`NoHealthyEngine` after
   ``wait_limit_s`` (default 900 s: one node replacement, measured at 9-12 minutes)
   of waiting in that call. ``served_version()`` is the version of the release the
@@ -123,6 +126,12 @@ AUTO_READMIT = (BY_CALL, BY_HEALTH, BY_LOAD)
 class NoHealthyEngine(SamplerEngineError):
     """No engine of the pool came up within the wait limit (an infra failure of
     the call, not of the request)."""
+
+
+class NoEngineToLoad(SamplerEngineError):
+    """A load found no engine up (or every engine up failed it and none came back
+    meanwhile): the release is the pool's target all the same, so an engine brought
+    back attaches to it; the load does not wait for one."""
 
 
 class CallAborted(SamplerEngineError):
@@ -364,6 +373,43 @@ class EnginePool:
             return {eid: {"state": e.state, "down_by": e.down_by, "down_reason": e.down_reason,
                           "inflight": e.inflight, "failures": e.failures}
                     for eid, e in sorted(self._entries.items(), key=lambda kv: kv[1].order)}
+
+    def up_ids(self) -> list[str]:
+        """The engines up now, in pool order."""
+        with self._cond:
+            return [eid for eid, e in sorted(self._entries.items(), key=lambda kv: kv[1].order) if e.state == UP]
+
+    def member(self, engine_id: str) -> Any:
+        """The engine admitted under ``engine_id`` (None: no such engine)."""
+        with self._cond:
+            entry = self._entries.get(str(engine_id))
+            return None if entry is None else entry.engine
+
+    def members(self) -> dict[str, Any]:
+        """``{engine_id: engine}`` of every admitted engine (up or not), in pool order."""
+        with self._cond:
+            return {eid: e.engine for eid, e in sorted(self._entries.items(), key=lambda kv: kv[1].order)}
+
+    def target(self) -> tuple[Any, int] | None:
+        """The release the pool serves, as the last start / load got it, and its
+        version (None before the first start)."""
+        with self._cond:
+            return self._current
+
+    def retarget(self, target: tuple[Any, int] | None) -> None:
+        """Serve ``target`` (a :meth:`target` read before a load) again after a load
+        that no engine served: engines brought back attach to it, and
+        ``served_version()`` is its version. The engines up keep what they serve: call
+        it only when none serves the load's release."""
+        with self._cond:
+            self._current, self._generation = target, self._generation + 1
+            self._cond.notify_all()
+
+    def take_out(self, engine_id: str, reason: str) -> None:
+        """Take an engine out of the routing as a failed load: the health probes
+        attach it again (on the release the pool serves then), unlike
+        :meth:`mark_down`."""
+        self._down(str(engine_id), BY_LOAD, reason)
 
     def stats(self) -> dict[str, Any]:
         with self._cond:
@@ -653,32 +699,33 @@ class EnginePool:
 
     def load(self, release: Any, version: int) -> LoadReport:
         """Load the release on every engine up; an engine that fails is taken out
-        (it comes back on the current release through the probes). An engine being
-        brought back meanwhile attaches to this release before it is put back: with
-        no engine up but one coming back, the load waits for it (up to
-        ``wait_limit_s``). Raises when no engine serves the release."""
+        (it comes back on the current release through the probes). The release is the
+        pool's target from here on: an engine being brought back meanwhile attaches to
+        it before it is put back. With no engine up, or every engine up failing the
+        load and none back meanwhile, raises :class:`NoEngineToLoad` at once (the
+        target stays: engines brought back later attach to it, and a call waits for
+        one in :meth:`generate_tokens` within ``wait_limit_s``). The load never waits
+        for an engine itself: the ``turn`` switch holds every call while it runs."""
         with self._cond:
             self._current, self._generation = (release, int(version)), self._generation + 1
             generation = self._generation
             targets = [(eid, e) for eid, e in sorted(self._entries.items(), key=lambda kv: kv[1].order)
                        if e.state == UP]
+        if not targets:
+            raise NoEngineToLoad(f"engine pool: no engine up for the load of v{int(version)}; engines brought "
+                                 f"back attach to it: {self.engine_states()}")
+        began = self._clock()
         try:
             return self._fan_out("load", release, int(version), targets)
         except SamplerEngineError as error:
-            began = self._clock()
-            while True:
-                with self._cond:
-                    up = [eid for eid, e in self._entries.items() if e.state == UP]
-                    coming = any(e.readmitting for e in self._entries.values())
-                    newer = self._generation != generation
-                if up and not newer:
-                    return LoadReport(reload_mode=RELOAD_IN_PLACE, pause_s=self._clock() - began,
-                                      detail={"engines": {eid: {"attached_on_return": True} for eid in up},
-                                              "loaded_up": str(error)[:300]})
-                waited = self._clock() - began
-                if not coming or newer or waited >= self.wait_limit_s:
-                    raise
-                self._pause(max(min(self.poll_s, self.wait_limit_s - waited), 0.0))
+            with self._cond:  # an engine brought back meanwhile attached to this release
+                up = [eid for eid, e in self._entries.items() if e.state == UP]
+                newer = self._generation != generation
+            if up and not newer:
+                return LoadReport(reload_mode=RELOAD_IN_PLACE, pause_s=self._clock() - began,
+                                  detail={"engines": {eid: {"attached_on_return": True} for eid in up},
+                                          "loaded_up": str(error)[:300]})
+            raise NoEngineToLoad(str(error)) from error
 
     def _fan_out(self, op: str, release: Any, version: int, targets: list[tuple[str, _Entry]]) -> LoadReport:
         began = self._clock()
