@@ -454,6 +454,7 @@ def test_k31_trainer_argv_carries_the_recipe_and_the_score_centering_fragment(tm
     assert _value(argv, "--moe-router-bias-update-rate") == "0" and argv.count("--moe-router-bias-update-rate") == 1
     assert _value(argv, "--partial-experts-selection") == "/run/expert_selection.json"
     assert "--use-rollout-routing-replay" in argv and "--no-enable-sample-ownership-checker" in argv
+    assert _value(argv, "--adam-eps") == "1e-08" and argv.count("--adam-eps") == 1
     # the layer count follows the checkpoint (4-layer smoke model), one of each flag
     assert _value(argv, "--num-layers") == "4" and argv.count("--num-layers") == 1
     assert _value(argv, "--moe-layer-freq") == "[0]+[1]*3" and argv.count("--moe-layer-freq") == 1
@@ -467,6 +468,9 @@ def test_k31_trainer_argv_carries_the_recipe_and_the_score_centering_fragment(tm
         _k31_argv(_k31_config("/run/s.json", cp=2, seq_len=8190), sc.score_centering_spec())
     with pytest.raises(mc.MilesConfigError, match="VPP"):
         _k31_argv(cfg, sc.score_centering_spec(), extra_argv=("--num-layers-per-virtual-pipeline-stage", "1"))
+    # extra argv sets its own AdamW eps: the trainer argv carries that value only
+    own_eps = _k31_argv(cfg, sc.score_centering_spec(), extra_argv=("--adam-eps", "1e-06"))
+    assert own_eps.count("--adam-eps") == 1 and _value(own_eps, "--adam-eps") == "1e-06"
     with pytest.raises(mc.MilesConfigError, match="EP 3"):
         _k31_argv(_k31_config("/run/s.json", ep=3), sc.score_centering_spec())
     with pytest.raises(k31_recipe.KimiK31RecipeError, match="trainable experts"):
@@ -496,7 +500,7 @@ def test_default_grpo_argv_is_unchanged_by_the_k31_wiring():
     before this wiring: no K3.1 flag leaks in (the golden test pins the bytes)."""
     argv = _argv(make_config(), AlgorithmSpec())
     for flag in ("--partial-experts-selection", "--loss-type", "--rollout-top-logprobs-num", "--score-centering-is",
-                 "--use-rollout-routing-replay", "--moe-router-bias-update-rate"):
+                 "--use-rollout-routing-replay", "--moe-router-bias-update-rate", "--adam-eps"):
         assert flag not in argv, flag
     assert _value(argv, "--megatron-to-hf-mode") == "bridge"
 

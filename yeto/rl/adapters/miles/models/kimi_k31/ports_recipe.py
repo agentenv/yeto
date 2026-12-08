@@ -143,9 +143,17 @@ def model_argv(*, num_layers: int = NUM_LAYERS, first_k_dense_replace: int = FIR
 
 MODEL_ARGV: tuple[str, ...] = tuple(model_argv())  # Kimi-K3.1-Pro (93 layers)
 
-# Recipe flags beyond the model: raw bridge, routing replay of the rollout's
-# original ids (indexer replay stays off: ~196 KB of top-k per token).
+# AdamW eps of the trainer: the value it inherited before it was set here, the
+# ``--adam-eps`` default of the image's Megatron-LM (megatron/training/arguments.py;
+# Miles does not override it). Explicit so a Miles or Megatron-LM pin bump cannot
+# change it silently; the resume fingerprint records it. Extra argv may set its own.
+ADAM_EPS_FLAG = "--adam-eps"
+ADAM_EPS = "1e-08"
+
+# Recipe flags beyond the model: the AdamW eps, raw bridge, routing replay of the
+# rollout's original ids (indexer replay stays off: ~196 KB of top-k per token).
 RECIPE_ARGV: tuple[str, ...] = (
+    ADAM_EPS_FLAG, ADAM_EPS,
     "--megatron-to-hf-mode", MEGATRON_TO_HF_MODE,
     "--use-rollout-routing-replay",
     "--no-enable-sample-ownership-checker",
@@ -181,6 +189,15 @@ def refuse_virtual_pipeline(extra_argv: Sequence[str]) -> None:
         flag = token.split("=", 1)[0]
         if flag in VPP_FLAGS:
             raise KimiK31RecipeError(f"{flag}: the Kimi-K3.1 partial-experts recipe does not support VPP")
+
+
+def _recipe_flags(extra_argv: Sequence[str]) -> tuple[str, ...]:
+    """:data:`RECIPE_ARGV`, without ``--adam-eps`` when the extra argv sets its own
+    (the trainer argv then carries that value only)."""
+    if ADAM_EPS_FLAG not in {token.split("=", 1)[0] for token in extra_argv}:
+        return RECIPE_ARGV
+    at = RECIPE_ARGV.index(ADAM_EPS_FLAG)
+    return RECIPE_ARGV[:at] + RECIPE_ARGV[at + 2:]
 
 
 def recipe_argv(
@@ -226,13 +243,14 @@ def recipe_argv(
         *(model_argv(num_layers=num_layers, first_k_dense_replace=first_k_dense_replace,
                      hf_model_type=hf_model_type, num_experts=num_experts)
           if include_model_argv else ()),
-        *RECIPE_ARGV,
+        *_recipe_flags(extra_argv),
         *(() if lora else (SELECTION_FLAG, path)),
         *((ROUTED_EXPERT_QAT_FLAG, routed_expert_qat) if routed_expert_qat else ()),
     ]
 
 
-__all__ = ["MODEL_ARGV", "MODEL_NAME", "MODEL_NAME_K3", "SPEC_K3", "spec_for", "model_name_for", "RECIPE_ARGV", "ROUTED_EXPERT_QAT_FLAG", "SELECTION_FLAG", "VPP_FLAGS", "KimiK31RecipeError",
+__all__ = ["ADAM_EPS", "ADAM_EPS_FLAG",
+           "MODEL_ARGV", "MODEL_NAME", "MODEL_NAME_K3", "SPEC_K3", "spec_for", "model_name_for", "RECIPE_ARGV", "ROUTED_EXPERT_QAT_FLAG", "SELECTION_FLAG", "VPP_FLAGS", "KimiK31RecipeError",
            "apply_recipe", "check_expert_parallel", "check_zigzag_context_parallel", "model_argv",
            "moe_layer_freq", "recipe_argv", "refuse_virtual_pipeline", "trainable_summary"]
 
