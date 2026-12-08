@@ -22,8 +22,9 @@ check) and of ``vllm-server`` (``cuda`` / ``rocm``: upstream vLLM main with R3, 
 fp32 head and the ROCm preset; ``npu``: vllm-ascend; no ``ppu``). Without a
 ``platform`` a ``vllm-server`` keeps the legacy line (vllm-ascend / the verl image),
 which returns neither R3 nor an fp32 head. ``vllm-remote`` (a vLLM server that runs
-elsewhere, attached by URL) takes the same rollout fields and platform rules as
-``vllm-server``.
+elsewhere, attached by URL) and ``vllm-agent`` (the same, with an engine agent on
+the server's node that fetches and loads the releases) take the same rollout fields
+and platform rules as ``vllm-server``.
 """
 
 from __future__ import annotations
@@ -45,7 +46,7 @@ DEFAULT_TOP_LOGPROBS_NUM = 128  # K of score_centering (--rollout-top-logprobs-n
 FAKE_ROUTED_EXPERTS = (896, 2, 8)  # the fake engine's R3 shape when the spec only says "true"
 VLLM_PLATFORMS = ("cuda", "rocm", "npu")  # vllm_server.PLATFORMS (no import: adapters load lazily)
 VLLM_UPSTREAM_PLATFORMS = ("cuda", "rocm")  # vllm_server.UPSTREAM_PLATFORMS
-VLLM_ADAPTERS = ("vllm-server", "vllm-remote")  # the vLLM adapters (same options and rules)
+VLLM_ADAPTERS = ("vllm-server", "vllm-remote", "vllm-agent")  # the vLLM adapters (same options and rules)
 
 
 def rollout_fields(section: Mapping[str, Any] | None) -> dict[str, Any]:
