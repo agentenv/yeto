@@ -1,8 +1,9 @@
 """After the trial: the recorded calls -> one trainable token stream.
 
-Both callers of :func:`~yeto.rl.agentic.run_agent_task` that record tokens
-through a :class:`~yeto.rl.agentic.TokenRecorder` (verl's ``HarborAgentLoop``
-and the engine sampler's ``AgenticRound``) end a sample the same way:
+The callers of :func:`~yeto.rl.agentic.run_agent_task` that record tokens
+through a :class:`~yeto.rl.agentic.TokenRecorder` (verl's ``HarborAgentLoop``,
+the engine sampler's ``AgenticRound`` and Miles' ``records_generate``) end a
+sample the same way:
 
 1. close the recorder session (a recorder that cannot account for its tokens
    makes the sample ABORTED);
@@ -22,7 +23,7 @@ the round's ``rl_agentic_trial_lost`` event.
 Call accounting: a recorder with ``take_call_accounting`` (the records proxy's)
 gives the gateway's counts of the closed session (chain breaks by reason,
 sidecar calls and tokens per class); :attr:`FinishedSample.calls` carries them,
-an ABORTED sample's too, for the round event.
+an ABORTED sample's too, for the round event (``timeline.CallTally``).
 
 CompactionRL (``segmented=True``, the engine sampler's agentic round, with a
 recorder that has ``close_segments``): a trial the records proxy compacted is

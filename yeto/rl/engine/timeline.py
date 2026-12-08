@@ -918,3 +918,62 @@ def compaction_log_line(stats: Mapping[str, Any]) -> str:
             f"summary_ok={pct('summary_ok_frac')} summary_truncated={pct('summary_truncated_frac')} "
             f"truncated_after_compaction={stats.get('truncated_compacted_trials')} "
             f"({pct('truncated_compacted_frac')}) summary_tokens={pct('summary_token_frac')}")
+
+
+# -- gateway call accounting of an agentic round event (``agentic``) ------------
+# The records proxy's sidecar classes (gateway core.SIDECAR_CLASSES; not imported: the gateway is optional).
+SIDECAR_CLASSES = ("compaction", "auxiliary", "subagent", "sidecar")
+# field -> the keys it always has (0 when none)
+CALL_ACCOUNTING = {"chain_breaks": TITO_CHAIN_BREAK_REASONS, "sidecar_calls": SIDECAR_CLASSES,
+                   "sidecar_prompt_tokens": SIDECAR_CLASSES, "sidecar_completion_tokens": SIDECAR_CLASSES}
+# Per-sample metadata of a Miles ``records_generate`` trial: its :meth:`CallTally.fields`
+# (one trial), summed into the round's ``rl_round_trained.agentic`` by the rollout metadata hook.
+CALL_ACCOUNTING_KEY = "gateway_calls"
+
+
+class CallTally:
+    """The gateway call accounting of the trials one round event covers.
+
+    ``add_calls``: one trial's gateway counts (``FinishedSample.calls``: chain breaks
+    by reason, sidecar calls and their tokens per class), kept or ABORTED.
+    ``add_rebases``: the joined streams of one kept trial (its compaction segments, or
+    its one stream). ``fields``: the event's fields -- :data:`CALL_ACCOUNTING`, every
+    known key (0 when none), ``rebase_trials`` (trials whose joined stream a rebase
+    restarted) and ``rebase_dropped_trainable_tokens`` (the policy tokens those rebases
+    turned into context: sampled, never trained). ``add_fields``: another tally's
+    ``fields`` (the per-sample records of Miles ``records_generate``)."""
+
+    def __init__(self) -> None:
+        self.calls: dict[str, Counter[str]] = {name: Counter() for name in CALL_ACCOUNTING}
+        self.rebase_trials = 0
+        self.rebase_dropped = 0  # mask-1 tokens the rebases turned into context
+
+    def add_calls(self, calls: Any) -> None:
+        """Sum one trial's ``FinishedSample.calls`` (None or not a mapping: nothing)."""
+        if not isinstance(calls, Mapping):
+            return
+        for name, counts in calls.items():
+            if name in self.calls and isinstance(counts, Mapping):
+                self.calls[name].update({str(k): int(v) for k, v in counts.items()})
+
+    def add_rebases(self, streams: Iterable[Any]) -> int:
+        """Count the rebases of one kept trial's joined streams; 1 when one restarted, else 0."""
+        streams = [s for s in streams if s is not None]
+        rebased = int(any(int(getattr(s, "rebased_turns", 0) or 0) > 0 for s in streams))
+        self.rebase_trials += rebased
+        self.rebase_dropped += sum(int(getattr(s, "rebase_dropped_tokens", 0) or 0) for s in streams)
+        return rebased
+
+    def add_fields(self, fields: Any) -> None:
+        """Sum another tally's :meth:`fields` (not a mapping: nothing)."""
+        if not isinstance(fields, Mapping):
+            return
+        self.add_calls(fields)
+        self.rebase_trials += _int_field(fields.get("rebase_trials")) or 0
+        self.rebase_dropped += _int_field(fields.get("rebase_dropped_trainable_tokens")) or 0
+
+    def fields(self) -> dict[str, Any]:
+        """The round event's call accounting (class doc)."""
+        return {**{name: {key: self.calls[name][key] for key in sorted({*known, *self.calls[name]})}
+                   for name, known in CALL_ACCOUNTING.items()},
+                "rebase_trials": self.rebase_trials, "rebase_dropped_trainable_tokens": self.rebase_dropped}

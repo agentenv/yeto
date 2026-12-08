@@ -618,6 +618,7 @@ def handle_from_metadata(
         ),
         over_sampling=over_sampling_fields(payload.get("over_sampling")),
         compaction=dict(payload["compaction"]) if isinstance(payload.get("compaction"), dict) else None,
+        agentic=dict(payload["agentic"]) if isinstance(payload.get("agentic"), dict) else None,
         buffer_stale_by_segments=(
             {str(k): int(v) for k, v in payload["buffer_stale_by_segments"].items()}
             if isinstance(payload.get("buffer_stale_by_segments"), dict) else None
