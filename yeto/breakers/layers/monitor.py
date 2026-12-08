@@ -14,7 +14,7 @@ Every entry here is an alert: the only action is ``warn``.
 from __future__ import annotations
 
 from yeto.breakers.spec import Breaker, Param
-from yeto.rl.breaker import LIMITS, LOGPROB_LIMITS, NAN_SKIP_MIN_ROUNDS
+from yeto.rl.breaker import FLIPS_FLOOR, LIMITS, LOGPROB_LIMITS, NAN_SKIP_MIN_ROUNDS
 
 _DASH = "yeto.dashboard.alerts"
 _HEALTH = "yeto.rl.breaker"
@@ -187,7 +187,16 @@ HEALTH: tuple[Breaker, ...] = (
     _health("is_clipped", "sc_is_clipped, mean over the window"),
     _health("is_weight", "sc_importance_weight, mean over the window"),
     _health("stale", "stale groups / (stale + trained)"),
-    _health("flips", "changed / total weights of the last release (--flips)"),
+    _health("flips", "decoded MXFP4 values changed / compared by the last judged release (rl_policy_released "
+                     "fp4_value_changed_frac, or --flips)"),
+    # warn only: stored Kimi-K3.1 releases at lr <= 1e-5 changed exactly 0 values, the smallest
+    # unfrozen change measured was 9.4e-4 (offline, 2026-12-08); the floor sits between them
+    _alert("health_flips_floor", (
+        Param("min_ratio", float, FLIPS_FLOOR[0], unit="ratio", lo=0),
+        Param("releases_n", int, FLIPS_FLOOR[1], unit="n", lo=1,
+              doc="judged releases in a row (a release with nothing compared is skipped)")),
+        "ratio", "each of the last releases_n judged releases changed fewer decoded MXFP4 values than this: "
+                 "the grid holds the released experts (warns, never trips)", owner=_HEALTH, direction="min"),
     _health("aborted", "agentic trials lost / trials"),
     _health("zero_call", "agentic trials retried before any model call / trials"),
     _alert("health_nan_skip", (

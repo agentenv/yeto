@@ -209,6 +209,9 @@
     "upload_s": 127.6
    },
    "kimi_k31_full": {
+    "advisories": [
+     "--inner-lr 1e-06 with --rl-routed-expert-qat mxfp4: at lr <= 1e-05 the released MXFP4 experts are expected not to change for hundreds of steps: the fp32 master's updates stay below half a quantization step, so the samplers and the QAT forward keep the same values. Measured on stored Kimi-K3.1 releases: 0 of 4.0e9 values changed at lr 1e-6 and 1e-5; one step at lr 2.5e-5 changed 9.4e-4 of them, one at 3e-4 0.5-0.7 %. Watch fp4_value_changed_frac of rl_policy_released (the dashboard's MXFP4 flips chart) and the monitor.health_flips_floor alert (yeto breaker check: flips_floor). The run starts as configured"
+    ],
     "cost_guard": {
      "load_grace_minutes": 90.0,
      "warnings": []
@@ -990,6 +993,9 @@
     "upload_s": 127.6
    },
    "kimi_k31_full": {
+    "advisories": [
+     "--inner-lr 1e-06 with --rl-routed-expert-qat mxfp4: at lr <= 1e-05 the released MXFP4 experts are expected not to change for hundreds of steps: the fp32 master's updates stay below half a quantization step, so the samplers and the QAT forward keep the same values. Measured on stored Kimi-K3.1 releases: 0 of 4.0e9 values changed at lr 1e-6 and 1e-5; one step at lr 2.5e-5 changed 9.4e-4 of them, one at 3e-4 0.5-0.7 %. Watch fp4_value_changed_frac of rl_policy_released (the dashboard's MXFP4 flips chart) and the monitor.health_flips_floor alert (yeto breaker check: flips_floor). The run starts as configured"
+    ],
     "cost_guard": {
      "load_grace_minutes": 90.0,
      "warnings": []
@@ -2051,6 +2057,9 @@
     "upload_s": 765.3
    },
    "kimi_k31_full": {
+    "advisories": [
+     "--inner-lr 1e-06 with --rl-routed-expert-qat mxfp4: at lr <= 1e-05 the released MXFP4 experts are expected not to change for hundreds of steps: the fp32 master's updates stay below half a quantization step, so the samplers and the QAT forward keep the same values. Measured on stored Kimi-K3.1 releases: 0 of 4.0e9 values changed at lr 1e-6 and 1e-5; one step at lr 2.5e-5 changed 9.4e-4 of them, one at 3e-4 0.5-0.7 %. Watch fp4_value_changed_frac of rl_policy_released (the dashboard's MXFP4 flips chart) and the monitor.health_flips_floor alert (yeto breaker check: flips_floor). The run starts as configured"
+    ],
     "cost_guard": {
      "load_grace_minutes": 90.0,
      "warnings": []
