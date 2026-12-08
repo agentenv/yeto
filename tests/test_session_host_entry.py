@@ -470,46 +470,62 @@ class _TolerantAgent(Agent):
         return TrialVerdict(rewards={"reward": 1.0})
 
 
+@pytest.mark.timeout(60)
 def test_a_trial_whose_engine_wait_ran_out_ends_aborted_and_is_not_run_again(tmp_path, qwen):
-    """The pool waited its limit: the trial is ABORTED on the invalidated trajectory
-    (token_alignment: engine_unavailable), never run again in the island although
-    infra retries are allowed, and the group is dropped below min_samples. Both trials
-    start before the engine goes (a queued trial would not start with no engine up)."""
+    """One trial at a time; the engine goes during the first one and never comes back.
+    The first trial's call waited the pool's limit: ABORTED on the invalidated trajectory
+    (token_alignment: engine_unavailable), never run again although infra retries are
+    allowed. The second trial is held while no engine is up, and after the same limit
+    without one it ends as lost (engine_unavailable) instead of being held for ever: the
+    group is dropped below min_samples and the island ends."""
     member = _Member(ScriptedModel(qwen, copy.deepcopy(SCRIPT)))
     pool = build_host_pool({"e0": member}, wait_limit_s=0.0, probe_interval_s=None)
-    store = CheckpointStore(tmp_path)
-    switch = TurnSwitch(pool, wait_s=30.0)
-    proxy = RecordsProxy(switch, qwen, model="policy", signed_sampling=SIGNED, sampler_id="host-0")
-    recorder = ProxyTokenRecorder(proxy)
     agent = _TolerantAgent([1.0, 1.0])
     agent.statuses = []
     # the engine goes while the round's trials run (no engine up: no new round starts)
     agent.before_request = lambda: pool.mark_down("e0", "replaced")
     events: list[tuple[str, dict]] = []
-    config = EngineSamplerConfig(sampler_id="host-0", num_rollouts=1, max_backlog_groups=100,
-                                 sampling=SamplingParams(max_tokens=256, n=2), max_prompt_tokens=1024, base_version=5)
-
-    def make(engine_, writer, **kw):
-        return AgenticRound(engine_, writer, recorder=recorder, harness=agent, max_in_flight=2,
-                            max_response_len=4096, max_prompt_len=4096, min_samples=2,
-                            task_defaults={"provider": "boat", "model_name": "policy"}, infra_retries=2,
-                            weight_switch="turn", turn_switch=switch, engine_waits=True, **kw)
-
-    island = build_engine_sampler(
-        config, engine=pool, releases=PolicyReleaseStore(store), buffer=FileSampleBuffer(store, batch_size=1),
-        emit=lambda name, **f: events.append((name, f)),
-        prompts=lambda rid: [PromptItem("row0", "TB2.1 task t0", metadata={"row": 0, "agent_task": dict(TASK)})],
-        reward=lambda item, c: 0.0, checks=PostLoadChecks(expected_expert_matrices=None, require_fixed_answers=False),
-        sleep=lambda s: None, make_round=make, loader=PoolReleaseLoader(pool, lambda name, **f: None))
+    island = _gated_island(tmp_path, qwen, pool, agent, events, max_in_flight=1)
     try:
         island.run()
     finally:
         island.round.close()
         pool.stop()
-    assert agent.calls == 2 and agent.statuses == [409, 409] and member.calls == 0
+    assert agent.calls == 1 and agent.statuses == [409] and member.calls == 0
     (group,) = [f for n, f in events if n == "rl_agentic_group"]
     assert group["written"] is False and group["dropped_reason"] == "below_min_samples"
-    assert sum(group["lost"].values()) == 2 and set(group["lost"]) == {"token_alignment"}
+    assert group["lost"] == {"token_alignment": 1, "engine_unavailable": 1}
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("ends_by", ["hold_limit", "stop"])
+def test_an_island_whose_engines_never_come_back_ends_in_bounded_time(tmp_path, qwen, ends_by):
+    """Every engine gone for good while a trial is queued: the island ends within the
+    hold limit (the pool's wait limit), or, without one, as soon as the sampler is asked
+    to stop (trainers ended, handed off), never held for ever."""
+    member = _Member(ScriptedModel(qwen, copy.deepcopy(SCRIPT)))
+    pool = build_host_pool({"e0": member}, wait_limit_s=0.0, probe_interval_s=None)
+    agent = _TolerantAgent([1.0, 1.0])
+    agent.statuses = []
+    agent.before_request = lambda: pool.mark_down("e0", "replaced")
+    events: list[tuple[str, dict]] = []
+    island = _gated_island(tmp_path, qwen, pool, agent, events, max_in_flight=1)
+    stopping = threading.Event()
+    if ends_by == "hold_limit":
+        island.round.engine_hold_s = 1.0
+    else:
+        island.round.engine_hold_s = None  # no limit: only the stop ends the hold
+        island.round.should_stop = stopping.is_set
+        threading.Timer(1.0, stopping.set).start()
+    began = time.monotonic()
+    try:
+        island.run()
+    finally:
+        island.round.close()
+        pool.stop()
+    assert time.monotonic() - began < 15.0 and agent.calls == 1
+    (group,) = [f for n, f in events if n == "rl_agentic_group"]
+    assert group["lost"].get("engine_unavailable") == 1
 
 
 def _gated_island(tmp_path, qwen, pool, agent, events, *, max_in_flight, min_samples=2, wait_s=0.05):
@@ -560,6 +576,7 @@ def test_no_queued_trial_starts_while_no_engine_is_up(tmp_path, qwen):
     agent.before_request = before_request
     events: list[tuple[str, dict]] = []
     island = _gated_island(tmp_path, qwen, pool, agent, events, max_in_flight=1, min_samples=1)
+    island.round.engine_hold_s = 30.0  # the pool's wait limit (0 here, for the first call) is not the hold's
     try:
         island.run()
     finally:

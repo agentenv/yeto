@@ -190,6 +190,8 @@ TURN_NEEDS_IN_PLACE = ("weight_switch turn needs an engine that loads a release 
                        "(engine.server.in_place_reload true): a restart would end every running model call "
                        "and hold the gate closed for the whole start")
 LOST_SESSION_COLLISION = "session_collision"  # its recorder session id was already open
+# held while no engine was up (a session host) past engine_hold_s, or the sampler stopped meanwhile
+LOST_NO_ENGINE = "engine_unavailable"
 WEIGHT_SWITCHES = ("auto", "drain", "live", "turn")
 GROUP_EVENT = "rl_agentic_group"
 # after a drain's timeout cancelled its trials: the longest wait for a cancelled trial to
@@ -874,8 +876,11 @@ class AgenticRound(EngineRound):
         self._drain_timer: asyncio.TimerHandle | None = None  # loop thread
         self._paused = False  # draining: no new group starts
         # a session host: False while no engine is up, and then no queued trial starts (the
-        # running ones wait in the pool); None: always
+        # running ones wait in the pool); None: always. After engine_hold_s without an engine
+        # (None: no limit), or on a stop, the held trials end as lost (LOST_NO_ENGINE)
         self.engines_up: Callable[[], bool] | None = None
+        self.engine_hold_s: float | None = None
+        self._no_engine_since: float | None = None
         self._cancel_reason = LOST_DRAIN
         self._busy, self._busy_mark = 0.0, clock()  # trial-seconds in flight
         self._drain_total, self._drain_since = 0.0, None
@@ -1031,9 +1036,18 @@ class AgenticRound(EngineRound):
     def _fill(self) -> None:
         """Start queued trials up to ``max_in_flight``: the rest of a started group
         always, a new group unless draining or reclaimed; none while no engine is up
-        (``engines_up``: the stream starts them once one is)."""
+        (``engines_up``: the stream starts them once one is, or ends them as lost after
+        ``engine_hold_s`` without one)."""
         if self.engines_up is not None and not self.engines_up():
+            now = self.clock()
+            if not self._queue:
+                return
+            if self._no_engine_since is None:
+                self._no_engine_since = now
+            elif self.engine_hold_s is not None and now - self._no_engine_since >= self.engine_hold_s:
+                self._give_up_held()
             return
+        self._no_engine_since = None
         # a detached trial still holds its admission slot and its sandbox until it ends
         while len(self._running) + len(self._detached) < self.in_flight_cap() and self._error is None:
             fresh = not self._paused and not self.reclaimed()
@@ -1184,6 +1198,30 @@ class AgenticRound(EngineRound):
         self._open_started -= 1
         self._finished.append(group)
         self._mark_quiet()
+
+    def _give_up_held(self) -> int:
+        """No engine for ``engine_hold_s``, or the sampler stopped while none was up: every
+        queued trial ends as lost (:data:`LOST_NO_ENGINE`), as a started one whose call
+        waited out the pool's limit would, and its group settles by the usual rules
+        (loop thread); returns how many trials."""
+        given = 0
+        now = self.clock()
+        for group in list(self._queue):
+            self._queue.remove(group)
+            if group.started_at is None:  # never started: settled like a started group
+                group.started_at, group.busy_at_start, group.drain_at_start = now, self._busy_now(), self._drain_now()
+                group.version = self.engine.served_version()
+                self._open_started += 1
+            slots = [*range(group.started, len(group.sessions)), *group.retry_slots]
+            for j in slots:
+                group.results[j] = _Lost(LOST_NO_ENGINE)
+            group.started = len(group.sessions)
+            group.retry_slots.clear()
+            given += len(slots)
+            self._ended(group, len(slots))
+        self._no_engine_since = None
+        self._wake.set()
+        return given
 
     def _abandon(self) -> int:
         """A drain reached its timeout: cancel the running trials and give up the
@@ -1369,7 +1407,11 @@ class AgenticRound(EngineRound):
                           queued_groups=len(self._queue), draining=self._paused,
                           policy_version=self.engine.served_version())
             if self.engines_up is not None and self._queue:  # trials held while no engine was up
-                self._on_loop(self._fill)
+                stop = getattr(self, "should_stop", None)
+                if callable(stop) and stop() and not self.engines_up():
+                    self._on_loop(self._give_up_held)  # stopping: no engine will take them
+                else:
+                    self._on_loop(self._fill)
             self._wake.wait(self.wait_s)
 
     # The drain's deadlines run as timers on the loop thread, so a slow settle on the

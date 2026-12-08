@@ -672,10 +672,12 @@ def build_engine_sampler(config: EngineSamplerConfig, *, engine: SamplerEngine,
     loop: SamplerLoop
     if injected and getattr(loader, "unchecked_never_serves", False):
         engine_round.unchecked_in_flight = lambda: False  # a failed engine leaves the pool at once
-    if injected and hasattr(engine_round, "engines_up"):  # no queued trial starts while no engine is up
-        engine_round.engines_up = lambda: bool(loader.ready)
     else:
         engine_round.unchecked_in_flight = lambda: loop.unchecked_in_flight
+    if injected and hasattr(engine_round, "engines_up"):  # no queued trial starts while no engine is up
+        engine_round.engines_up = lambda: bool(loader.ready)
+        # held that long without an engine, the queued trials end as lost (a call's own wait limit)
+        engine_round.engine_hold_s = getattr(engine, "wait_limit_s", None)
     engine_round.should_stop = should_stop  # a group waiting for the store is given up on a stop
     loop = SamplerLoop(follower=follower, buffer=buffer, generate=engine_round,
                        num_rollouts=int(config.num_rollouts),
