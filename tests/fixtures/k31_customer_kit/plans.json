@@ -309,7 +309,7 @@
      ],
      "rough": false,
      "scratch": {
-      "basis": "max(2000, one cut stage 732 GiB + (2 releases x 192 GiB + node baseline 32 GiB) x 1.1 = 1191) GiB (128 trainable experts x 92 MoE layers)",
+      "basis": "max(2000, one cut stage 732 GiB + (2 releases x 192 GiB + each node's baseline share 32 GiB) x 1.1 = 1191) GiB (128 trainable experts x 92 MoE layers)",
       "cut_stage_gib": 732.4,
       "need_gib": 2000.0,
       "node_copy_gib": 32.1,
@@ -1090,7 +1090,7 @@
      ],
      "rough": false,
      "scratch": {
-      "basis": "max(2000, one cut stage 732 GiB + (2 releases x 192 GiB + node baseline 32 GiB) x 1.1 = 1191) GiB (128 trainable experts x 92 MoE layers)",
+      "basis": "max(2000, one cut stage 732 GiB + (2 releases x 192 GiB + each node's baseline share 32 GiB) x 1.1 = 1191) GiB (128 trainable experts x 92 MoE layers)",
       "cut_stage_gib": 732.4,
       "need_gib": 2000.0,
       "node_copy_gib": 32.1,
@@ -2151,10 +2151,10 @@
      ],
      "rough": false,
      "scratch": {
-      "basis": "max(2000, one cut stage 732 GiB + (2 releases x 192 GiB + node baseline 32 GiB) x 1.1 = 1191) GiB (128 trainable experts x 92 MoE layers)",
+      "basis": "max(2000, one cut stage 732 GiB + 2 releases x 192 GiB (one writer: node 0's baseline is its delta base, one of them) x 1.1 = 1156) GiB (128 trainable experts x 92 MoE layers)",
       "cut_stage_gib": 732.4,
       "need_gib": 2000.0,
-      "node_copy_gib": 32.1,
+      "node_copy_gib": 0.0,
       "release_gib": 192.4
      },
      "scratch_need_gib": 2000.0,

@@ -829,7 +829,10 @@ function flipPct(v){if(!fin(v))return "n/a";if(v===0)return "0";var p=v*100;retu
 function aFlipChart(ctx){
   var box=$("aFlip"),leg=$("legFlip"),rows=(ctx.rel||[]).filter(function(r){return r.flips&&fin(r.policy_version)}).slice()
     .sort(function(a,b){return a.policy_version-b.policy_version});
+  if(rows.every(function(r){return r.flips.status==="off"}))rows=[]; // --rl-release-no-flip-baseline: nothing to draw
   $("aFlipBox").hidden=!rows.length;box.innerHTML="";leg.innerHTML="";if(!rows.length)return;
+  var WHY={late:"the measurement was still running when the upload ended (late)",error:"the measurement failed",off:"the measurement is off",
+    no_baseline:"no previous release on the nodes: the first release, or a node lost its baseline"};
   var F=function(r,k){var v=r.flips[k];return fin(v)?v:null},pos=[];
   // [key, color, dash, width]: the values line drawn last, on top
   var SER=[["code","var(--ink2)","4 3",1.5],["up","var(--P)",null,1.5],["down","var(--R)",null,1.5],["value","var(--T)",null,2.25]];
@@ -859,7 +862,7 @@ function aFlipChart(ctx){
     if(rn.length>1){var a={d:"M"+rn.map(function(p){return sx(p[0])+","+sy(p[1])}).join("L"),fill:"none",stroke:se[1],"stroke-width":se[3],"stroke-linejoin":"round"};if(se[2])a["stroke-dasharray"]=se[2];el("path",a,s)}
     rn.forEach(function(p){if(rn.length===1||(dots&&se[0]==="value"))el("circle",{cx:sx(p[0]),cy:sy(p[1]),r:se[0]==="value"?3.25:2.5,fill:se[1],stroke:"var(--panel)","stroke-width":1.25},s)})})});
   rows.forEach(function(r){var x=sx(r.policy_version),fl=r.flips,w=Math.max(6,Math.min(gap,40));
-    var tip=SER.every(function(se){return F(r,se[0])==null})?"v"+r.policy_version+": not measured (no previous release on the nodes: the first release, or a node lost its baseline)":
+    var tip=SER.every(function(se){return F(r,se[0])==null})?"v"+r.policy_version+": not measured ("+(WHY[fl.status]||WHY.no_baseline)+")":
       "v"+r.policy_version+": FP4 values "+flipPct(fl.value)+" (per tensor p50 "+flipPct(fl.value_p50)+", p99 "+flipPct(fl.value_p99)+") · FP4 codes "+flipPct(fl.code)+
       " · E8M0 scales up "+flipPct(fl.up)+", down "+flipPct(fl.down)+(fin(fl.compared)&&fin(fl.tensors)?" · "+fl.compared+" of "+fl.tensors+" FP4 tensors compared":"")+
       (fin(fl.baseline_seq)?" · against release r"+fl.baseline_seq:"");

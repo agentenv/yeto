@@ -291,27 +291,50 @@ def test_scratch_floor_follows_the_release_size():
     assert scratch["need_gib"] > 2000 and "one cut stage" in scratch["basis"] and "2 releases" in scratch["basis"]
 
 
-def test_scratch_counts_the_node_baseline_copy_unless_switched_off():
+def test_scratch_counts_the_node_baseline_copy_where_it_lives(monkeypatch):
+    """By node each node keeps its share of the last published release; one writer
+    without a delta chain keeps the whole release on node 0; one writer with a delta
+    chain keeps its delta base, one of the two staged releases already counted."""
     import re
 
+    monkeypatch.delenv("YETO_RL_RELEASE_EXPORT", raising=False)
     host = k31_checks.host_estimate(_formal(modal_env=[]), num_trainable=128, moe_layers=92, num_nodes=6,
                                     cards_per_node=8)
-    on = k31_checks.scratch_need(host, num_trainable=128, moe_layers=92)
-    off = k31_checks.scratch_need(host, num_trainable=128, moe_layers=92, node_copy=False)
+    modes = (k31_checks.BASELINE_SHARE, k31_checks.BASELINE_WHOLE, k31_checks.BASELINE_DELTA_BASE,
+             k31_checks.BASELINE_NONE)
+    share, whole, delta, none = (k31_checks.scratch_need(host, num_trainable=128, moe_layers=92, baseline=m)
+                                 for m in modes)
 
     def derived(scratch):
         return float(re.search(r"= (\d+)\) GiB", scratch["basis"]).group(1))
 
-    # one node's share of a release (the release over 6 nodes, about 35 GiB with the slack) on top
-    assert on["node_copy_gib"] == pytest.approx(on["release_gib"] / 6, abs=0.1) and off["node_copy_gib"] == 0.0
-    assert derived(on) - derived(off) == pytest.approx(on["release_gib"] / 6 * 1.1, abs=1.0)
-    assert 30 < derived(on) - derived(off) < 40 and "node baseline" in on["basis"]
-    assert on["need_gib"] == off["need_gib"] == 2000.0  # still under the old fixed floor
-    assert k31_checks.node_baseline_copy(SimpleNamespace())
-    assert not k31_checks.node_baseline_copy(SimpleNamespace(rl_release_no_flip_baseline=True))
-    # a delta chain's base is that copy: the switch does not drop it
-    assert k31_checks.node_baseline_copy(SimpleNamespace(rl_release_no_flip_baseline=True,
-                                                         rl_release_delta_full_every=8))
+    release = share["release_gib"]
+    assert share["node_copy_gib"] == pytest.approx(release / 6, abs=0.1)
+    assert whole["node_copy_gib"] == pytest.approx(release, abs=0.1)
+    assert delta["node_copy_gib"] == none["node_copy_gib"] == 0.0
+    assert derived(share) - derived(none) == pytest.approx(release / 6 * 1.1, abs=1.0)
+    assert derived(whole) - derived(none) == pytest.approx(release * 1.1, abs=1.0)
+    assert derived(delta) == derived(none)
+    assert "(2 releases x 192 GiB + each node's baseline share 32 GiB) x 1.1" in share["basis"]
+    assert "(2 releases x 192 GiB + node 0's baseline 192 GiB: one writer) x 1.1" in whole["basis"]
+    assert "2 releases x 192 GiB (one writer: node 0's baseline is its delta base, one of them) x 1.1" in delta["basis"]
+    assert "baseline" not in none["basis"]
+    assert {s["need_gib"] for s in (share, whole, delta, none)} == {2000.0}  # still under the old fixed floor
+
+    def mode(nodes=6, **kw):
+        args = SimpleNamespace(**{"rl_checkpoint_store": "s3://<bucket>/run", "island_env": [], "modal_env": [],
+                                  **kw})
+        return k31_checks.node_baseline(args, nodes)
+
+    assert mode() == k31_checks.BASELINE_SHARE
+    assert mode(nodes=1) == k31_checks.BASELINE_WHOLE
+    assert mode(island_env=["YETO_RL_RELEASE_EXPORT=miles"]) == k31_checks.BASELINE_WHOLE
+    assert k31_checks.node_baseline(SimpleNamespace(rl_checkpoint_store="/shared/run"), 6) == k31_checks.BASELINE_WHOLE
+    assert mode(rl_release_delta_full_every=8) == k31_checks.BASELINE_DELTA_BASE
+    # --rl-release-no-flip-baseline: no copy, unless a delta chain needs it as its base
+    assert mode(rl_release_no_flip_baseline=True) == k31_checks.BASELINE_NONE
+    assert mode(nodes=1, rl_release_no_flip_baseline=True) == k31_checks.BASELINE_NONE
+    assert mode(rl_release_no_flip_baseline=True, rl_release_delta_full_every=8) == k31_checks.BASELINE_DELTA_BASE
 
 
 def test_the_selection_tool_lists_the_legal_trainable_counts(tmp_path, capsys):

@@ -187,13 +187,17 @@ def test_the_node_scratch_check_takes_the_plan_floor_unless_the_inventory_sets_o
     args = SimpleNamespace(rl_model_recipe="kimi_k31", tuning="full", rl_expert_selection=str(sel),
                            model="moonshotai/Kimi-K3.1-Pro", tensor_parallel=8, pipeline_parallel=4,
                            expert_parallel=16, context_parallel=2, rl_optimizer_offload_fraction=1.0,
-                           island_env=[], modal_env=[])
+                           island_env=[], modal_env=[], rl_checkpoint_store="s3://<bucket>/run")
     (island,) = parse_gpu_spec("ssh:16x8xb300")
     floor = launch_scratch_floor(args, island)
     # each node also keeps its share of the last published release (770 / 16 GiB, release_baseline)
-    assert floor is not None and floor[0] == 2833.2 and "one cut stage" in floor[1] and "node baseline" in floor[1]
+    assert floor is not None and floor[0] == 2833.2 and "one cut stage" in floor[1]
+    assert "each node's baseline share 48 GiB" in floor[1]
     off = launch_scratch_floor(SimpleNamespace(**vars(args), rl_release_no_flip_baseline=True), island)
-    assert off[0] == 2780.3 and "node baseline" not in off[1]
+    assert off[0] == 2780.3 and "baseline" not in off[1]
+    # a store without an object API: node 0 writes the whole release and keeps all of it
+    one = launch_scratch_floor(SimpleNamespace(**{**vars(args), "rl_checkpoint_store": "/shared/run"}), island)
+    assert one[0] == 3627.1 and "node 0's baseline 770 GiB: one writer" in one[1]
     assert launch_scratch_floor(SimpleNamespace(rl_model_recipe=None), island) is None
     base = dict(name="b300-0", host="ops@b300-0", device_family="cuda", cpu_arch="x86_64", card="B300",
                 cards_per_node=8, hbm_gib=288.0, host_memory_gib=2048.0, fabric="ib", interface="bond0",

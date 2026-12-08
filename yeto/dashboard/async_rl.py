@@ -1178,6 +1178,8 @@ def flip_row(r: dict) -> dict | None:
     out["compared"] = _int(counts.get("fp4_tensors_compared"))
     out["tensors"] = _int(counts.get("fp4_tensors"))
     out["baseline_seq"] = _int(counts.get("baseline_seq"))
+    # why the fractions are missing: no_baseline, late, error or off (release_flips.MEASURE_FIELD)
+    out["status"] = r.get("fp4_measure") if isinstance(r.get("fp4_measure"), str) else None
     return out
 
 

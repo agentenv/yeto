@@ -162,10 +162,10 @@ class SampleBufferConfig:
     version / skip a release while the previous upload is in flight
     (``--rl-release-every``, ``--rl-release-skip-busy``; ``sampler_island``
     ``ReleasingPublisher``);
-    ``release_flip_baseline``: trainer with staged releases, each writing node keeps
-    its files of the last published MXFP4 release to count the next one's flips
-    (``release_baseline``; off with ``--rl-release-no-flip-baseline``; a delta chain
-    keeps them whatever this says);
+    ``release_flip_baseline``: trainer with staged releases, measure each MXFP4
+    release's flips against each writing node's files of the last published release,
+    kept for that (``release_baseline``; off with ``--rl-release-no-flip-baseline``; a
+    delta chain keeps the files as its base all the same);
     ``release_keep``: trainer or convertible node, the releases its store keeps
     (``policy_release.release_keep`` of ``--rl-max-policy-age`` and
     ``--rl-release-every``);
@@ -1577,6 +1577,24 @@ def _launch_env(args: Any) -> dict[str, str]:
     return island_env_view(args)
 
 
+def release_writer_reason(args: Any, nodes: int) -> str | None:
+    """Why a trainer of ``nodes`` nodes writes and uploads its staged releases from node 0
+    alone; None when every node writes and uploads its share (release_nodes: several
+    nodes, an object store, no delta chain, ``YETO_RL_RELEASE_EXPORT`` not ``miles``)."""
+    from yeto.launch.storage import is_object_store_uri
+
+    store = str(getattr(args, "rl_checkpoint_store", None) or "")
+    if int(nodes) < 2:
+        return "one trainer node"
+    if _launch_env(args).get("YETO_RL_RELEASE_EXPORT", "") == "miles":
+        return "YETO_RL_RELEASE_EXPORT=miles"
+    if int(getattr(args, "rl_release_delta_full_every", 0) or 0) > 0:
+        return "delta releases (--rl-release-delta-full-every) are written and uploaded by node 0"
+    if not (is_object_store_uri(store) or store.startswith("oss://")):
+        return "the store has no object API: node 0 uploads"
+    return None
+
+
 def k31_release_lag(args: Any, k31_full: Mapping[str, Any] | None, specs: Any) -> dict[str, Any] | None:
     """The release lag estimate of a Kimi-K3.1 ``--tuning full`` buffer trainer
     (``--rl-sample-role trainer --rl-single-island-no-sync``; :func:`release_lag`; the
@@ -1592,7 +1610,6 @@ def k31_release_lag(args: Any, k31_full: Mapping[str, Any] | None, specs: Any) -
             or sample_role(args) != TRAINER or not getattr(args, "rl_single_island_no_sync", False)
             or not k31_full or not k31_full.get("expert_selection")):
         return None  # synced trainers count a sample's age in merged versions, not in steps
-    from yeto.launch.storage import is_object_store_uri
     from yeto.launch.topology import rl_trainer_shape
     from yeto.launch_preflight import PreflightError, memory_config
 
@@ -1604,16 +1621,7 @@ def k31_release_lag(args: Any, k31_full: Mapping[str, Any] | None, specs: Any) -
     specs = list(specs or ())
     nodes = int(rl_trainer_shape(args, specs[0])[0]) if specs else 1
     delta = int(getattr(args, "rl_release_delta_full_every", 0) or 0) > 0
-    store = str(getattr(args, "rl_checkpoint_store", None) or "")
-    reason = None
-    if nodes < 2:
-        reason = "one trainer node"
-    elif _launch_env(args).get("YETO_RL_RELEASE_EXPORT", "") == "miles":
-        reason = "YETO_RL_RELEASE_EXPORT=miles"
-    elif delta:
-        reason = "delta releases (--rl-release-delta-full-every) are written and uploaded by node 0"
-    elif not (is_object_store_uri(store) or store.startswith("oss://")):
-        reason = "the store has no object API: node 0 uploads"
+    reason = release_writer_reason(args, nodes)
     upload_nodes = nodes if reason is None else 1
     given = {"upload_mbps": getattr(args, "rl_release_upload_mbps", None),
              "download_mbps": getattr(args, "rl_release_download_mbps", None),

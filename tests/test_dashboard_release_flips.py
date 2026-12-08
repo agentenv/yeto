@@ -4,7 +4,8 @@ The fold keeps a release's flip fractions with its row (None: a release without 
 the async panel draws them per version under the releases table: the FP4 values line
 (the policy change) with its per-tensor p50-p99 band, the codes and E8M0 scale lines
 beside it, a 0 row under the log axis, and a version without a measurement as a break
-with a dashed column. A run whose releases carry no flip field shows no chart."""
+with a dashed column whose hover text says why (``fp4_measure``). A run whose releases
+carry no flip field, or whose measurement is off, shows no chart."""
 
 from __future__ import annotations
 
@@ -23,14 +24,15 @@ from yeto.dashboard.reducer import Reducer
 T0 = 1_790_000_000.0
 SMOKE = Path(__file__).parent / "js" / "dashboard_smoke.js"
 FIELDS = ("fp4_value_changed_frac", "fp4_code_changed_frac", "e8m0_scale_up_frac", "e8m0_scale_down_frac")
-# version -> (value, code, up, down); None: not measured (v1: no previous release, v4: a node lost its baseline)
+# version -> (value, code, up, down); None: not measured (v1: no previous release, v4: late)
 FLIPS = {1: None, 2: (0.004, 0.03, 0.02, 0.001), 3: (0.006, 0.05, 0.03, 0.002), 4: None,
          5: (0.0, 0.0, 0.0, 0.0), 6: (0.0, 0.0, 0.0, 0.0)}
+STATUS = {1: "no_baseline", 4: "late"}
 
 
-def _fields(version: int) -> dict:
-    measured = FLIPS[version]
-    out = {}
+def _fields(version: int, status: str | None = None) -> dict:
+    measured = None if status == "off" else FLIPS[version]
+    out = {"fp4_measure": status or STATUS.get(version, "measured")}
     for i, field in enumerate(FIELDS):
         v = None if measured is None else measured[i]
         out.update({field: v, f"{field}_p50": None if v is None else v * 0.9,
@@ -40,12 +42,12 @@ def _fields(version: int) -> dict:
     return out
 
 
-def _reducer(flips: bool) -> Reducer:
+def _reducer(flips: bool, status: str | None = None) -> Reducer:
     recs = trainer_records(0) + trainer_records(1) + sampler_records("nc-a1") + fleet_records()
     if flips:
         for rec in recs:
             if rec["event"] == "rl_policy_released":
-                rec.update(_fields(rec["policy_version"]))
+                rec.update(_fields(rec["policy_version"], status))
     r = Reducer(run="flips")
     for rec in sorted(recs, key=lambda x: x.get("time_unix", 0)):
         r.feed(rec)
@@ -67,8 +69,10 @@ def test_flip_row_keeps_the_fractions_and_none_for_unmeasured():
     row = flip_row({"policy_version": 2, **_fields(2)})
     assert (row["value"], row["code"], row["up"], row["down"]) == (0.004, 0.03, 0.02, 0.001)
     assert row["value_p99"] == pytest.approx(0.0064) and row["baseline_seq"] == 1 and row["compared"] == 128
+    assert row["status"] == "measured"
     first = flip_row({"policy_version": 1, **_fields(1)})
     assert first["value"] is None and first["value_p50"] is None and first["compared"] == 0
+    assert first["status"] == "no_baseline" and flip_row({"policy_version": 4, **_fields(4)})["status"] == "late"
 
 
 def test_release_rows_carry_the_flips():
@@ -97,10 +101,16 @@ def test_the_panel_draws_the_flips_with_breaks(tmp_path):
     assert any(m["text"] == "0" for m in marks)  # the 0 row under the log axis
     tips = [m["tip"] for m in marks if m["tip"]]
     assert len(tips) == len(FLIPS)  # one hover column a version
-    assert any(t.startswith("v4: not measured") for t in tips)
+    assert any(t.startswith("v4: not measured (the measurement was still running when the upload ended") for t in tips)
+    assert any(t.startswith("v1: not measured (no previous release on the nodes") for t in tips)
     assert any(t.startswith("v3: FP4 values 0.60%") and "against release r2" in t for t in tips)
 
 
 def test_a_run_without_flip_fields_shows_no_chart(tmp_path):
     flip = _smoke(_reducer(False), tmp_path)
+    assert flip["hidden"] is True and flip["legend"] == "" and flip["marks"] is None
+
+
+def test_a_run_with_the_measurement_off_shows_no_chart(tmp_path):
+    flip = _smoke(_reducer(True, status="off"), tmp_path)
     assert flip["hidden"] is True and flip["legend"] == "" and flip["marks"] is None

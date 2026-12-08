@@ -599,7 +599,7 @@ preflight: WARNING: one buffer group can reach 41.6 GiB (8 trials x 4 segments x
       ],
       "rough": false,
       "scratch": {
-        "basis": "max(2000, one cut stage 732 GiB + (2 releases x 192 GiB + node baseline 32 GiB) x 1.1 = 1191) GiB (128 trainable experts x 92 MoE layers)",
+        "basis": "max(2000, one cut stage 732 GiB + (2 releases x 192 GiB + each node's baseline share 32 GiB) x 1.1 = 1191) GiB (128 trainable experts x 92 MoE layers)",
         "cut_stage_gib": 732.4,
         "need_gib": 2000.0,
         "node_copy_gib": 32.1,

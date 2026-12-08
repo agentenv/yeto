@@ -7,11 +7,16 @@ baseline that holds the store's LATEST stays. Then the head side: a single write
 staged releases (``sampler_island.ReleasingPublisher``) and a two-node trainer
 (``wire_policy_releases`` with the per-node upload faked), each with a release whose
 upload fails: the next published release counts its MXFP4 flips against the last
-published one, and ``rl_policy_released`` carries them (missing for the first)."""
+published one, and ``rl_policy_released`` carries them (missing for the first). The
+measurement runs beside the upload and nothing waits for it: late or failed, the release
+goes out as usual, its fractions are missing with the reason, and the copies stay. Two
+nodes promoting the same copy of a shared staging directory at once both succeed."""
 
 from __future__ import annotations
 
 import json
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -30,7 +35,16 @@ from yeto.rl.engine.object_store import DirectoryObjectStore
 from yeto.rl.engine.policy_release import BackgroundReleaser, DeltaChain, PolicyReleaseStore
 from yeto.rl.engine.resume import STORE_IMPL_ENV, CheckpointStore, register_store_impl
 
+from tests.test_release_flips import reference
+
 S7, S8 = rb.BaselineStamp(7, "r7-v7"), rb.BaselineStamp(8, "r8-v8")
+
+
+@pytest.fixture(autouse=True)
+def _read_every_measurement(monkeypatch):
+    """The tests read each measurement's counts: the end of an upload waits for it here
+    (in a run it never does: still running, it is late)."""
+    monkeypatch.setattr(rf, "LATE_AFTER_S", 30.0)
 
 
 def _pending(root: Path, name: str, payload: bytes = b"w") -> Path:
@@ -97,11 +111,70 @@ def test_a_copy_uploaded_into_another_release_is_not_promoted(tmp_path):
     rb.mark_pending(_pending(root, "v7-b"), rb.BaselineStamp.from_key("policy-releases/r7-v7"))
     with pytest.raises(rb.BaselineError, match="uploaded into r7-v7, not r8-v8"):
         rb.promote(root / "v7-b", S8)
-    assert rb.current(root) is None  # no baseline rather than a wrong one
+    assert rb.current(root)[1] == rb.BaselineStamp(6, "r6-v6")  # untouched ...
+    assert rb.check_current(root, S8) is None  # ... and never compared against
     rb.promote(_pending(root, "v8-c"), S8)
     assert rb.promote(root / "v8-c", S8) == root / rb.CURRENT  # promoted already (a shared directory)
     with pytest.raises(rb.BaselineError, match="no pending copy"):
         rb.promote(root / "v9-d", rb.BaselineStamp(9, "r9-v9"))
+
+
+@pytest.mark.parametrize("order", ["one_after_the_other", "both_aside_first"])
+def test_two_nodes_promote_a_shared_copy_at_once(tmp_path, monkeypatch, order):
+    """Two nodes of a shared staging directory settle the same pending copy: both found
+    it before either renamed it, then they rename it at the same time."""
+    root = tmp_path / "staging"
+    rb.promote(_pending(root, "v7-a", b"seven"), S7)
+    rb.mark_pending(_pending(root, "v8-b", b"eight"), S8)
+    found, aside, first_done = threading.Barrier(2, timeout=10), threading.Barrier(2, timeout=10), threading.Event()
+    real_retire = rb._retire  # noqa: SLF001
+
+    def retire(directory, keep=None):
+        found.wait()  # both saw the pending copy and stamped it
+        if threading.current_thread().name == "second" and order == "one_after_the_other":
+            assert first_done.wait(10)  # the first one renamed the copy into place
+        real_retire(directory, keep)
+        if order == "both_aside_first":
+            aside.wait()
+            if threading.current_thread().name == "second":
+                assert first_done.wait(10)
+
+    monkeypatch.setattr(rb, "_retire", retire)
+    results = {}
+
+    def node(name):
+        try:
+            results[name] = rb.promote(root / "v8-b", S8)
+        except Exception as error:  # noqa: BLE001 - the test reads it
+            results[name] = error
+        finally:
+            if name == "first":
+                first_done.set()
+
+    threads = [threading.Thread(target=node, args=(name,), name=name) for name in ("first", "second")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(20)
+    assert results == {"first": root / rb.CURRENT, "second": root / rb.CURRENT}
+    directory, stamp = rb.current(root)
+    assert stamp == S8 and (directory / "model-00001.safetensors").read_bytes() == b"eight"
+    assert sorted(p.name for p in root.iterdir()) == [rb.CURRENT]
+    rb.discard(root / "v8-b")  # gone already: nothing to do
+    assert rb.settle(root / "v8-b", None, keep=False) == rb.DISCARDED
+
+
+def test_a_failed_rename_into_another_release_still_raises(tmp_path, monkeypatch):
+    root = tmp_path / "staging"
+    rb.promote(_pending(root, "v7-a"), S7)
+    _pending(root, "v8-b")
+
+    def refuse(src, dst):
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr(rb.os, "replace", refuse)
+    with pytest.raises(rb.BaselineError, match="not promoted: PermissionError"):
+        rb.promote(root / "v8-b", S8)
 
 
 def test_stamps_from_keys_and_json():
@@ -112,13 +185,14 @@ def test_stamps_from_keys_and_json():
 
 
 def test_the_head_drops_baselines_it_never_keeps(tmp_path):
+    mxfp4 = rf.census_tensors({"x.w1.weight_packed": torch.zeros(1, dtype=torch.uint8)})
     heads = rb.ReleaseBaselines(tmp_path, measure=False)
     heads.stamp = S7
-    assert heads.expected() is None and not heads.keeps({"tensors": {rf.FP4: 1, rf.E8M0: 1}})
+    assert heads.expected() is None and not heads.keeps(mxfp4)
     assert rb.ReleaseBaselines(tmp_path, measure=False, delta=True).keeps(None)
     on = rb.ReleaseBaselines(tmp_path)
     on.stamp = S7
-    assert on.expected() == {"seq": 7, "path": "r7-v7"} and not on.keeps(None)
+    assert on.expected() == {"seq": 7, "path": "r7-v7"} and not on.keeps(None) and on.keeps(mxfp4)
 
 
 # ---------------------------------------------------------------- MXFP4 releases
@@ -145,9 +219,10 @@ def _flips(version_a: int, version_b: int) -> dict[str, int]:
     out = {"fp4_values_changed": 0, "fp4_codes_changed": 0, "e8m0_scales_up": 0}
     for file in (1, 2):
         (pn, sn), (po, so) = _expert(file, version_b).values(), _expert(file, version_a).values()
-        out["fp4_values_changed"] += rf.value_changes(pn, sn, po, so)[0]
-        out["fp4_codes_changed"] += rf.code_changes(pn, po)[0]
-        out["e8m0_scales_up"] += rf.scale_changes(sn, so)[0]
+        counts = reference(pn.numpy(), po.numpy(), sn.numpy(), so.numpy())
+        out["fp4_values_changed"] += counts["values_changed"]
+        out["fp4_codes_changed"] += counts["codes_changed"]
+        out["e8m0_scales_up"] += counts["up"]
     return out
 
 
@@ -269,6 +344,81 @@ def test_the_switch_keeps_no_copy_and_measures_nothing(tmp_path):
     publisher.drain_releases()
     assert list((tmp_path / "staging").iterdir()) == []
     assert all(_released(events)[2][field] is None for field in rf.FLIP_FIELDS)
+    assert _released(events)[2][rf.MEASURE_FIELD] == rf.OFF
+
+
+def test_the_switch_with_a_delta_chain_keeps_the_copy_and_measures_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(release_delta, "MIN_DELTA_BYTES", 64)
+    monkeypatch.setattr(rf, "start_measure", lambda *a, **k: pytest.fail("measured with the switch on"))
+    events, store = [], PolicyReleaseStore(CheckpointStore(tmp_path / "store"))
+    publisher = si.ReleasingPublisher(SimpleNamespace(publish=lambda state: None), store,
+                                      lambda version, directory: _write_release(directory, version),
+                                      read_position=lambda: 0, emit=lambda e, **f: events.append((e, f)),
+                                      staging=tmp_path / "staging", releaser=BackgroundReleaser(),
+                                      delta=DeltaChain(full_every=4),
+                                      baselines=rb.ReleaseBaselines(tmp_path / "staging", delta=True, measure=False))
+    for version in (1, 2):
+        publisher.publish(_State(version))
+    publisher.drain_releases()
+    released = _released(events)
+    assert released[2]["delta_base_seq"] == 1 and rb.current(tmp_path / "staging")[1].seq == released[2]["seq"]
+    assert all(released[2][field] is None for field in rf.FLIP_FIELDS) and released[2][rf.MEASURE_FIELD] == rf.OFF
+
+
+def _single_writer(tmp_path, events, store):
+    return si.ReleasingPublisher(SimpleNamespace(publish=lambda state: None), store,
+                                 lambda version, directory: _write_release(directory, version),
+                                 read_position=lambda: 0, emit=lambda e, **f: events.append((e, f)),
+                                 staging=tmp_path / "staging", releaser=BackgroundReleaser())
+
+
+def test_a_late_measurement_never_holds_the_release_back(tmp_path, monkeypatch):
+    events, store = [], PolicyReleaseStore(CheckpointStore(tmp_path / "store"))
+    publisher = _single_writer(tmp_path, events, store)
+    publisher.publish(_State(1))
+    publisher.drain_releases()
+    monkeypatch.setattr(rf, "LATE_AFTER_S", 0.0)  # as in a run
+    hold, real = threading.Event(), rf.measure_files
+    monkeypatch.setattr(rf, "measure_files", lambda *a, **k: (hold.wait(60), real(*a, **k))[1])
+    started = time.monotonic()
+    publisher.publish(_State(2))
+    publisher.drain_releases()
+    assert time.monotonic() - started < 30  # the release did not wait for the measurement
+    hold.set()
+    two = _released(events)[2]
+    assert two[rf.MEASURE_FIELD] == rf.LATE and all(two[field] is None for field in rf.FLIP_FIELDS)
+    assert two["mxfp4_flips"]["fp4_tensors"] == 2 and two["mxfp4_flips"]["baseline_seq"] is None
+    assert store.latest().version == 2 and rb.current(tmp_path / "staging")[1].seq == two["seq"]  # kept
+    monkeypatch.setattr(rf, "measure_files", real)
+    monkeypatch.setattr(rf, "LATE_AFTER_S", 30.0)
+    publisher.publish(_State(3))
+    publisher.drain_releases()
+    three = _released(events)[3]
+    assert three[rf.MEASURE_FIELD] == rf.MEASURED and _counts(three) == _flips(2, 3)
+
+
+def test_a_failed_measurement_keeps_the_copy(tmp_path, monkeypatch):
+    events, store = [], PolicyReleaseStore(CheckpointStore(tmp_path / "store"))
+    publisher = _single_writer(tmp_path, events, store)
+    publisher.publish(_State(1))
+    publisher.drain_releases()
+    real = rf.measure_files
+
+    def broken(*args, **kwargs):
+        raise OSError("baseline unreadable")
+
+    monkeypatch.setattr(rf, "measure_files", broken)
+    publisher.publish(_State(2))
+    publisher.drain_releases()
+    two = _released(events)[2]
+    assert two[rf.MEASURE_FIELD] == rf.ERROR and all(two[field] is None for field in rf.FLIP_FIELDS)
+    assert rb.current(tmp_path / "staging")[1].seq == two["seq"]  # the copy stayed: the next release compares
+    monkeypatch.setattr(rf, "measure_files", real)
+    publisher.publish(_State(3))
+    publisher.drain_releases()
+    three = _released(events)[3]
+    assert three[rf.MEASURE_FIELD] == rf.MEASURED and three["mxfp4_flips"]["baseline_seq"] == two["seq"]
+    assert _counts(three) == _flips(2, 3)
 
 
 def test_the_switch_reaches_the_trainer_config_and_command():
@@ -308,8 +458,9 @@ register_store_impl(IMPL, _object_store)
 
 class _TwoNodes:
     """The release plugin on 2 nodes: node 0 writes file 1 into the driver's staging
-    directory, node 1 file 2 into the same path on its own disk; each counts its flips
-    against its own baseline as ``write_hf_shards_by_node`` does."""
+    directory, node 1 file 2 into the same path on its own disk; each checks its baseline
+    and takes the census of what it wrote as ``write_hf_shards_by_node`` does, and
+    measures its flips beside its own upload (``upload_node_share``)."""
 
     def __init__(self, tmp_path, fail_version=None):
         self.remote = tmp_path / "node1-disk"
@@ -327,29 +478,28 @@ class _TwoNodes:
             directory = self.node_dir(node, path)
             if node == "n1":
                 rn._prepare(directory)  # noqa: SLF001 - what the writer does first on its node
-            found = rb.check_current(directory.parent, kwargs.get("baseline"))
-            compare = rn._BaselineCompare(None if found is None else found[0])  # noqa: SLF001
+            rb.check_current(directory.parent, kwargs.get("baseline"))
             tensors = _expert(file, version)
             save_file(tensors, str(directory / rn.shard_name(file)))
-            compare.add(rn.shard_name(file), tensors)
             if node == "n0":
                 (directory / rn.INDEX_FILE).write_text(json.dumps({"weight_map": {
                     **{t: rn.shard_name(1) for t in _expert(1, version)},
                     **{t: rn.shard_name(2) for t in _expert(2, version)}}}))
             reports.append({"rank": rank, "host": f"h{rank}", "writer": True, "node": node,
-                            "files": rn.local_files(directory), "flips": compare.close()})
+                            "files": rn.local_files(directory), "census": rf.census_tensors(tensors)})
         return reports
 
-    def ray_upload(self, shares, staged, prefix, store_path, remove=True):
+    def ray_upload(self, shares, staged, prefix, store_path, remove=True, measure=None):
         objects = _object_store(store_path).objects
         out = []
         for share in shares:
             if share.node == "n1" and f"-v{self.fail_version}" in prefix:
-                rn.upload_node_share(self.node_dir(share.node, staged), {}, prefix, objects, remove=remove)
+                rn.upload_node_share(self.node_dir(share.node, staged), {}, prefix, objects, remove=remove,
+                                     measure=measure)
                 out.append(ConnectionError("store unreachable"))
                 continue
             out.append(rn.upload_node_share(self.node_dir(share.node, staged), share.files, prefix, objects,
-                                            remove=remove))
+                                            remove=remove, measure=measure))
         return out
 
     def ray_settle(self, shares, staged, stamp, keep):
@@ -403,3 +553,39 @@ def test_two_nodes_v8_fails_and_v9_counts_against_v7(tmp_path, monkeypatch):
         assert rb.current(root)[1] == rb.BaselineStamp.of(latest)
     assert (nodes.remote / rb.CURRENT / rn.shard_name(2)).is_file()  # node 1 holds its own file only
     assert not (nodes.remote / rb.CURRENT / rn.shard_name(1)).exists()
+
+
+class _Late:
+    def collect(self):
+        return rf.LATE, None, None
+
+
+@pytest.mark.parametrize("trouble", [rf.LATE, rf.ERROR])
+def test_two_nodes_a_late_or_failed_measurement_on_one_node(tmp_path, monkeypatch, trouble):
+    nodes, events = _TwoNodes(tmp_path), []
+    wired = _wire(tmp_path, nodes, events, monkeypatch)
+    wired.publish(_State(1))
+    wired.drain_releases()
+    real = rf.start_measure
+
+    def troubled(new, old, names=None):
+        if nodes.remote in Path(new).parents:  # node 1
+            if trouble == rf.ERROR:
+                raise OSError("baseline unreadable")
+            return _Late()  # still running when its upload ended
+        return real(new, old, names)
+
+    monkeypatch.setattr(rf, "start_measure", troubled)
+    wired.publish(_State(2))
+    wired.drain_releases()
+    two = _released(events)[2]
+    assert two[rf.MEASURE_FIELD] == trouble and all(two[field] is None for field in rf.FLIP_FIELDS)
+    assert two["mxfp4_flips"]["nodes"] == 2 and two["mxfp4_flips"]["baseline_seq"] is None
+    for root in (tmp_path / "staging", nodes.remote):  # both copies stayed
+        assert rb.current(root)[1].seq == two["seq"]
+    monkeypatch.setattr(rf, "start_measure", real)
+    wired.publish(_State(3))
+    wired.drain_releases()
+    three = _released(events)[3]
+    assert three[rf.MEASURE_FIELD] == rf.MEASURED and three["mxfp4_flips"]["nodes_compared"] == 2
+    assert _counts(three) == _flips(2, 3) and three["mxfp4_flips"]["baseline_seq"] == two["seq"]
