@@ -8,8 +8,10 @@ It is :class:`~.vllm_remote.VllmRemoteEngine` split in two planes:
   ``vllm-remote``): ``generate_tokens`` / ``generate`` / ``score`` and
   ``abort_generations`` (``POST /pause?mode=abort`` then ``/resume``, the ``turn``
   weight switch);
-* control plane, to the agent at ``options.agent_url`` with the shared secret
-  (``options.agent_secret_file``) in its header: ``start`` (``POST /agent/attach``,
+* control plane, to the agent at ``options.agent_url`` through the same HTTP call
+  (:meth:`~.server.AttachedServer.send`) with the shared secret
+  (``options.agent_secret_file``) in its header (only agent requests carry it; the
+  vLLM server gets none): ``start`` (``POST /agent/attach``,
   again while the release downloads), ``load`` (``POST /agent/load``),
   ``served_version`` (the agent's ``served.version`` while it reports ``checked``;
   read at most every ``agent_state_ttl_s``; while this adapter's own load runs, the
@@ -21,10 +23,13 @@ An :class:`~yeto.rl.engine.engine_pool.EnginePool` takes an engine whose
 ``served_version()`` is None out at its next probe, so an agent that reports
 ``checked`` false is out of the routing; the probe of an engine that is out uses
 ``check_health`` (answers, not fatal), so it is attached again (the agent restarts
-an unchecked engine on the release) once it answers. The server-restart detection
-of ``vllm-remote`` (``AttachedServer.server_identity``) is left off: the agent
-restarts vLLM itself on the release it was ordered to serve and reports what it
-serves, which is what the pool reads.
+an unchecked engine on the release) once it answers. ``start`` attaches with
+:meth:`~.server.AttachedServer.attach_checked` once the agent serves the release.
+The server-restart detection and the reload planning of ``vllm-remote``
+(``server_identity``, ``after_attach``) are left off: the agent restarts vLLM
+itself on the release it was ordered to serve and reports what it serves, which is
+what the pool reads. ``abort_generations`` uses the control-call timeout
+(``options.control_timeout_s``, as ``vllm-remote``).
 
 ``start`` / ``load`` take the release (a :class:`~yeto.rl.engine.policy_release.PolicyRelease`,
 its record, or a handle with a ``release`` attribute), not a directory: the engine
@@ -51,7 +56,7 @@ state, attach-while-downloading and ready answers; a load waits up to
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -76,25 +81,8 @@ from yeto.rl.engine.policy_release import (
 from yeto.rl.engine.release_delta import ReleaseDeltaError
 from yeto.rl.engine.sampler_engine import RELOAD_IN_PLACE, EngineUnavailable, LoadReport, SamplerEngineError
 
-from .server import ServerConfig, _AttachedHandle
+from .server import ServerConfig
 from .vllm_remote import VllmRemoteEngine, VllmRemoteOptions
-
-# (method, url, body, timeout_s, headers) -> (status, body); status 0 when nothing answered
-AgentHttp = Callable[[str, str, Any, float, Mapping[str, str]], tuple[int, Any]]
-
-
-def httpx_agent_call(method: str, url: str, body: Any, timeout_s: float,
-                     headers: Mapping[str, str]) -> tuple[int, Any]:
-    import httpx  # noqa: PLC0415 - optional on hosts that only run tests
-
-    try:
-        response = httpx.request(method, url, json=body, timeout=timeout_s, headers=dict(headers), trust_env=False)
-    except httpx.HTTPError as exc:
-        return 0, {"error": f"{type(exc).__name__}: {exc}"}
-    try:
-        return response.status_code, response.json() if response.content else None
-    except ValueError:
-        return response.status_code, {"error": response.text[:300]}
 
 
 def release_error(answer: Any, *, status: int = 0, what: str = "agent") -> Exception:
@@ -145,14 +133,14 @@ class VllmAgentOptions(VllmRemoteOptions):
 
 
 class AgentEngine(VllmRemoteEngine):
-    """The adapter (module doc). ``agent_http``: the control-plane HTTP call (tests
-    inject one; default httpx); ``secret``: the shared secret instead of reading
+    """The adapter (module doc). ``http`` carries both planes (the agent requests
+    with the secret header); ``secret``: the shared secret instead of reading
     ``options.agent_secret_file``."""
 
     ENGINE = "vllm"
 
     def __init__(self, config: ServerConfig, options: VllmAgentOptions | None = None, *,
-                 agent_http: AgentHttp | None = None, secret: str | None = None, **kw: Any) -> None:
+                 secret: str | None = None, **kw: Any) -> None:
         options = options or VllmAgentOptions()
         if not options.agent_url or not str(options.agent_url).startswith(("http://", "https://")):
             raise SamplerEngineError(f"vllm-agent: options.agent_url must be the agent's http URL, "
@@ -175,7 +163,6 @@ class AgentEngine(VllmRemoteEngine):
         super().__init__(config, options, **kw)
         self.agent_url = str(options.agent_url).rstrip("/")
         self._secret = secret
-        self._agent_http: AgentHttp = agent_http or httpx_agent_call
         self._state_lock = threading.Lock()
         self._state: dict[str, Any] | None = None
         self._state_at: float | None = None
@@ -187,9 +174,8 @@ class AgentEngine(VllmRemoteEngine):
                    timeout_s: float | None = None) -> tuple[int, Any]:
         """One agent request; raises :class:`EngineUnavailable` when nothing answered
         and :class:`SamplerEngineError` when the agent refused the secret."""
-        status, data = self._agent_http(method, f"{self.agent_url}{path}", body,
-                                        float(timeout_s or self.options.agent_timeout_s),
-                                        {SECRET_HEADER: self._secret})
+        status, data = self.send(method, f"{self.agent_url}{path}", body,
+                                 float(timeout_s or self.options.agent_timeout_s), {SECRET_HEADER: self._secret})
         if status == 0:
             raise EngineUnavailable(f"engine agent at {self.agent_url} {method} {path}: no answer: "
                                     f"{str(data)[:300]}", status=0)
@@ -261,19 +247,16 @@ class AgentEngine(VllmRemoteEngine):
     # ------------------------------------------------------------------ lifecycle
     def start(self, release_dir: Any, version: int) -> LoadReport:
         """Have the agent serve ``release_dir`` (a release; None: its start weights) at
-        ``version``, then attach to the vLLM server as ``vllm-remote`` does."""
+        ``version``, then attach to the vLLM server
+        (:meth:`~.server.AttachedServer.attach_checked`)."""
         record = release_record(release_dir)
         began = self._clock()
         self._process, self._version = None, None
         self._forget_state()
         self.preflight(Path(self.config.base_dir))  # the R3 layer counts (vllm-remote's rule)
         answer = self._attach_agent(record, int(version), deadline=began + float(self.config.start_timeout_s))
-        self._wait_attached()
-        self._process = _AttachedHandle(self.config.url)
-        self.detached = None
         try:
-            detail: dict[str, Any] = {"attached": self.config.url, "agent": self.agent_url, **self.after_ready(),
-                                      **self.verify_attached()}
+            detail: dict[str, Any] = {"agent": self.agent_url, **self.attach_checked()}
             served = ((answer.get("state") or {}).get("served") or {}).get("version")
             if served is None or int(served) != int(version):
                 raise SamplerEngineError(f"engine agent at {self.agent_url} serves v{served} after the attach, "
@@ -286,6 +269,14 @@ class AgentEngine(VllmRemoteEngine):
         detail["agent_report"] = report
         return LoadReport(reload_mode=str(report.get("reload_mode") or RELOAD_IN_PLACE),
                           pause_s=self._clock() - began, detail=detail)
+
+    def server_identity(self) -> dict[str, float | None] | None:
+        """No restart detection (module doc): the agent reports what the server serves."""
+        return None
+
+    def after_attach(self) -> dict[str, Any]:
+        """No reload planning here (module doc): the agent loaded the release."""
+        return {"attached_serves": "the engine agent's report"}
 
     def _attach_agent(self, record: dict[str, Any] | None, version: int, *, deadline: float) -> dict[str, Any]:
         while True:

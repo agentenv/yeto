@@ -13,11 +13,10 @@ import pytest
 
 from yeto.rl.adapters.sampler_engines import ENGINE_ADAPTERS, engine_class, from_spec
 from yeto.rl.adapters.sampler_engines.fake import FakeEngine
-from yeto.rl.adapters.sampler_engines.server import ServerConfig
+from yeto.rl.adapters.sampler_engines.server import ServerConfig, httpx_call
 from yeto.rl.adapters.sampler_engines.vllm_agent import (
     AgentEngine,
     VllmAgentOptions,
-    httpx_agent_call,
     release_error,
     release_record,
 )
@@ -63,7 +62,7 @@ class _Vllm:
     """The data plane: routes ``(method, path)`` of the vLLM server."""
 
     def __init__(self, url=VLLM, **extra):
-        self.url, self.calls, self.down = url, [], False
+        self.url, self.calls, self.down, self.timeouts = url, [], False, []
         self.routes = {("GET", "/health"): {}, ("GET", "/version"): {"version": "0.33.0"},
                        ("GET", "/v1/models"): {"data": [{"id": "yeto-policy", "max_model_len": 32768}]},
                        ("POST", "/v1/completions"): _completions, ("POST", "/pause?mode=abort"): {},
@@ -73,6 +72,7 @@ class _Vllm:
         assert url.startswith(self.url), url
         path = url[len(self.url):]
         self.calls.append((method, path, body))
+        self.timeouts.append((path, timeout))
         if self.down:
             return 0, {"error": "connection refused"}
         handler = self.routes.get((method, path))
@@ -126,6 +126,31 @@ class _Agent:
         return [p for m, p, _ in self.calls if method is None or m == method]
 
 
+class _Wire:
+    """One transport for the adapter: agent URLs go to the scripted agent, the rest to
+    vLLM, which must never see the agent secret."""
+
+    def __init__(self, vllm, agent):
+        self.vllm, self.agent = vllm, agent
+
+    def __call__(self, method, url, body, timeout, headers=None):
+        if url.startswith(self.agent.url):
+            return self.agent(method, url, body, timeout, headers or {})
+        assert not headers, headers
+        return self.vllm(method, url, body, timeout)
+
+
+class _RealAgent:
+    """The agent over real HTTP (the adapter's default transport)."""
+
+    def __init__(self, url):
+        self.url = url
+
+    def __call__(self, method, url, body, timeout, headers):
+        assert headers.get(ea.SECRET_HEADER) == SECRET
+        return httpx_call(method, url, body, timeout, headers=headers)
+
+
 def _server(**kw):
     values = dict(base_dir=REMOTE_BASE, card_model="MI355X", device_family="rocm", engine_version="k31-test",
                   precision="bf16", quant_scheme="bf16", topology="tp8", max_model_len=32768,
@@ -142,7 +167,7 @@ def _engine(*, vllm=None, agent=None, clock=None, port=31000, agent_url=AGENT, *
     options.setdefault("tp", 8)
     options.setdefault("agent_state_ttl_s", 0.0)
     engine = AgentEngine(ServerConfig(**_server(port=port)), VllmAgentOptions(agent_url=agent_url, **options),
-                         http=vllm, agent_http=agent, secret=SECRET, clock=clock, sleep=clock.sleep)
+                         http=_Wire(vllm, agent), secret=SECRET, clock=clock, sleep=clock.sleep)
     return engine, vllm, agent
 
 
@@ -169,7 +194,9 @@ def test_generations_scores_and_aborts_go_to_vllm_not_to_the_agent():
     assert group[0].token_ids == (7, 8)
     engine.abort_generations()
     assert vllm.paths()[-3:] == ["/v1/completions", "/pause?mode=abort", "/resume"]
-    assert agent.calls == before  # no agent call on the data plane
+    assert agent.calls == before  # no agent call on the data plane (and no secret to vLLM: _Wire)
+    control = dict(vllm.timeouts[-2:])
+    assert max(control.values()) <= AgentEngine.CONTROL_TIMEOUT_S  # abort is a bounded control request
 
 
 def test_load_goes_to_the_agent_with_the_release_record():
@@ -287,10 +314,12 @@ def test_a_refused_secret_and_no_answer_are_reported():
     def refuse(method, url, body, timeout, headers):
         return 403, {"error_kind": "forbidden"}
 
-    engine._agent_http = refuse
+    refuse.url = AGENT
+
+    engine._http.agent = refuse
     with pytest.raises(SamplerEngineError, match="refused the secret"):
         engine.start(None, 0)
-    engine._agent_http = agent
+    engine._http.agent = agent
     agent.down = True
     with pytest.raises(EngineUnavailable, match="no answer"):
         engine.start(None, 0)
@@ -351,7 +380,8 @@ def test_a_probe_during_the_adapters_own_load_keeps_the_engine_in():
             states.append(pool.probe()["e0"])
         return _Agent.__call__(g0, method, url, body, timeout, headers)
 
-    a0._agent_http = loading
+    loading.url = g0.url
+    a0._http.agent = loading
     pool.load(_release(1), 1)
     assert states == ["up"] and pool.engine_states()["e0"]["state"] == "up"
     assert a0.served_version() == 1
@@ -391,7 +421,7 @@ def test_the_adapter_drives_a_real_agent_over_http(tmp_path, monkeypatch):
     try:
         threading.Thread(target=agent.boot, daemon=True).start()
         host, vllm, _ = _engine(agent_url=url)
-        host._agent_http = httpx_agent_call
+        host._http = _Wire(vllm, _RealAgent(url))
         deadline = time.monotonic() + 10
         while not agent.checked and time.monotonic() < deadline:
             time.sleep(0.01)
