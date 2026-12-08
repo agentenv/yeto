@@ -160,6 +160,69 @@ def test_the_sandbox_gate_of_a_session_host_counts_its_own_daemon(tmp_path):
     assert gate.host_name == "sbx-a" and reached[-1] == "ssh://sbx@192.0.2.11"  # no session host: as before
 
 
+def test_round_factory_on_a_session_host(tmp_path, monkeypatch):
+    """The host's tokenizer directory, the records proxy on ``proxy_listen`` (also its
+    public base, no path secret needed for the local bridge), its own engine
+    executor, and a round that does not stop while no engine serves."""
+    from pathlib import Path
+
+    from yeto.rl.engine import agentic_round as ar
+    from yeto.rl.engine.buffer_payload import GroupWriter
+    from yeto.rl.engine.sampler_engine import Provenance
+    from yeto.rl.harness import chat_templates, harbor
+    from yeto.rl.harness.gateway import proxy as proxy_mod
+    from yeto.rl.harness.gateway import recorder as recorder_mod
+
+    seen: dict = {}
+
+    class Proxy:
+        def __init__(self, engine, *a, **kw):
+            seen["engine"], seen["proxy_kw"] = engine, kw
+
+    def recorder(proxy, **kw):
+        seen["recorder_kw"] = kw
+        return object()
+
+    def load(cls, name, *, tokenizer_path=None, **kw):
+        seen["tokenizer"] = tokenizer_path
+        return object()
+
+    monkeypatch.setattr(proxy_mod, "RecordsProxy", Proxy)
+    monkeypatch.setattr(recorder_mod, "ProxyTokenRecorder", recorder)
+    monkeypatch.setattr(chat_templates.ChatTemplate, "load", classmethod(load))
+    monkeypatch.setattr(harbor, "HarborHarness", lambda *a, **k: object())
+    monkeypatch.setattr(harbor.HarborSettings, "from_env",
+                        classmethod(lambda cls: harbor.HarborSettings(tasks_dir=Path("tasks"))))
+    spec = {"sampling": {"n": 2}, "base_dir": "/models/not-on-this-host", "engine": {"adapter": "fake", "kwargs": {}},
+            "agentic": {"template": "chatml", "turn_max_tokens": 64, "max_in_flight": 3, "max_response_len": 128,
+                        "weight_switch": "drain"},
+            "session_host": {"host": "setup", "docker_host": "unix:///var/run/docker.sock",
+                             "proxy_listen": "172.17.0.1:18080", "tokenizer": "/srv/tokenizer",
+                             "engines": {"static": [{"id": "e0", "vllm": "http://127.0.0.1:31000",
+                                                     "agent": "http://127.0.0.1:32000"}],
+                                         "agent_secret": {"env": SECRET_ENV}}}}
+    engine = FakeEngine()
+    engine.start(None, 0)
+    make = ar.round_factory(spec, engine, {})
+    assert seen["tokenizer"] == "/srv/tokenizer"
+    assert (seen["recorder_kw"]["host"], seen["recorder_kw"]["port"]) == ("172.17.0.1", 18080)
+    assert seen["recorder_kw"]["public_base"] == "http://172.17.0.1:18080"
+    executor = seen["proxy_kw"]["engine_executor"]
+    assert executor._max_workers == 3 + 4
+    sampling = SamplingParams(max_tokens=8, n=2)
+    rnd = make(engine, GroupWriter(FileSampleBuffer(CheckpointStore(tmp_path), batch_size=1), "s"),
+               prompts=lambda r: [], sampling=sampling, emit=lambda n, **f: None,
+               provenance=Provenance.of(engine.identity, sampler_id="s", sampling=sampling))
+    try:
+        assert rnd.engine_waits is True and executor in rnd.loop.executors
+    finally:
+        rnd.close()
+    plain = {k: v for k, v in spec.items() if k != "session_host"}
+    ar.round_factory(plain, engine, {})
+    assert seen["tokenizer"] == "/models/not-on-this-host" and "engine_executor" not in seen["proxy_kw"]
+    assert seen["recorder_kw"]["public_base"] is None
+
+
 # ------------------------------------------------------------------ the records proxy over a pool
 
 class _Member(FakeEngine):
