@@ -221,6 +221,8 @@ _CANNOT_CHECK_RC = {126, 127, 255}
 UNCHECKED_LIMIT = 3  # checks in a row that cannot be made from here: the launch fails, naming why
 # The syncer's line once its port is bound (syncer/src/server.rs, no ANSI: main.rs with_ansi(false)).
 LISTENING_LINE = re.compile(r"syncer listening port=(\d+)")
+# Outbound-only syncer startup line when --no-inbound-listener is active.
+OUTBOUND_STARTED_LINE = re.compile(r"syncer outbound-only mode started")
 
 
 def _ssh_config(cluster: str) -> list[str]:
@@ -257,24 +259,57 @@ def _ssh_listening(cluster: str, ports: list[int], run: Callable[..., Any] | Non
 
 def syncer_listening(args: Any, *, head_mode: bool, syncer_cluster: str | None, syncer_job: Any = None,
                      ops: Any = None, run: Callable[..., Any] | None = None,
-                     tls_config: Any = None) -> bool | str:
+                     tls_config: Any = None, gateway_check: Callable[..., tuple[bool, str]] | None = None) -> bool | str:
     """Whether every syncer port is bound on the syncer's own machine: this host under
     ``--controller head`` (a connect to 127.0.0.1, or a TLS 1.3 mTLS handshake when
     ``--syncer-tls mtls``), else the syncer job's log (its
     ``syncer listening port=N`` lines, read through sky: no ssh), else ``ssh <syncer
-    cluster>`` and a connect to 127.0.0.1 there. A probe from this machine to the public
-    address cannot tell: a local proxy accepts any connection. A string: why it cannot be
-    checked from here (the log unreadable and ssh failed, or no python3 there)."""
+    cluster>`` and a connect to 127.0.0.1 there. In ``--syncer-transport outbound-fabric``
+    mode (zero inbound ports), skips all inbound TCP/SSH probes and verifies syncer
+    service registration against the ``yeto-fabric gateway`` read-only ``/healthz`` +
+    ``/nodes`` endpoints instead. A string: why it cannot be checked from here."""
     import socket
 
     from ..protocol import connect_syncer_socket
     from .syncer import (
+        SYNCER_OUTBOUND_NODE_ID_ENV,
+        _explicit_outbound_attr,
         _head_ports,
+        check_fabric_gateway_syncer_ready,
+        syncer_outbound_expected_services,
+        syncer_outbound_fabric_enabled,
+        syncer_outbound_gateway,
+        syncer_outbound_gateway_admin_url,
         syncer_tls_dir,
         syncer_tls_enabled,
+        syncer_tls_mode,
         syncer_tls_probe_config,
         syncer_tls_run_id,
     )
+
+    if syncer_outbound_fabric_enabled(args):
+        syncer_tls_mode(args)
+        syncer_outbound_gateway(args)
+        admin_url = syncer_outbound_gateway_admin_url(args)
+        services = syncer_outbound_expected_services(args)
+        node_id = _explicit_outbound_attr(args, "syncer_outbound_node_id", SYNCER_OUTBOUND_NODE_ID_ENV)
+        if gateway_check is not None or admin_url is not None:
+            checker = gateway_check or check_fabric_gateway_syncer_ready
+            ok, _detail = checker(admin_url or "", services=services, node_id=node_id)
+            return True if ok else False
+        lines = getattr(ops, "job_log_lines", None)
+        if not head_mode and syncer_cluster and callable(lines) and syncer_job is not None:
+            try:
+                return any(
+                    OUTBOUND_STARTED_LINE.search(str(line))
+                    for line in lines(syncer_cluster, syncer_job)
+                )
+            except Exception as error:  # noqa: BLE001
+                return f"its job log: {type(error).__name__}: {error}"
+        return (
+            "outbound-fabric mode requires --syncer-outbound-gateway-admin "
+            "(or YETO_SYNCER_OUTBOUND_GATEWAY_ADMIN) to verify gateway registration"
+        )
 
     ports = [int(port) for port in _head_ports(args)]
     mtls = syncer_tls_enabled(args)

@@ -302,6 +302,7 @@ _NON_RL_LITERALS = frozenset({
     "--max-subscribers", "--sample-relay",
     "--no-build-isolation", "--no-checkout", "--no-deps", "--no-follow", "--node",
     "--node-ip-address", "--nproc", "--num-cpus", "--num-gpus", "--num-inference-steps", "--object-store-memory",
+    "--no-inbound-listener", "--outbound-gateway", "--outbound-node-id", "--outbound-server-name", "--outbound-service",
     "--output-dir",
     "--password-stdin", "--policy-sweep-fragments", "--porcelain", "--port", "--profile",
     "--prompt", "--q-min",

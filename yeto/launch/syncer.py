@@ -15,8 +15,11 @@ import shlex
 import subprocess
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+import urllib.error
+import urllib.request
 
 from ..protocol import (
     SYNCER_TLS_CA_PEM_B64_ENV,
@@ -518,19 +521,163 @@ SYNCER_TLS_ENV = "YETO_SYNCER_TLS"
 SYNCER_TLS_MODES = ("plain", "mtls")
 SYNCER_TLS_DIR = "~/yeto-tls"
 
+# Zero-inbound outbound reverse-registration transport settings
+# (--syncer-transport direct|outbound-fabric, default direct).
+SYNCER_TRANSPORT_ENV = "YETO_SYNCER_TRANSPORT"
+SYNCER_TRANSPORTS = ("direct", "outbound-fabric")
+SYNCER_OUTBOUND_GATEWAY_ENV = "YETO_SYNCER_OUTBOUND_GATEWAY"
+SYNCER_OUTBOUND_GATEWAY_ADMIN_ENV = "YETO_SYNCER_OUTBOUND_GATEWAY_ADMIN"
+SYNCER_OUTBOUND_SERVICE_ENV = "YETO_SYNCER_OUTBOUND_SERVICE"
+SYNCER_OUTBOUND_SERVER_NAME_ENV = "YETO_SYNCER_OUTBOUND_SERVER_NAME"
+SYNCER_OUTBOUND_NODE_ID_ENV = "YETO_SYNCER_OUTBOUND_NODE_ID"
+DEFAULT_SYNCER_OUTBOUND_SERVICE = "syncer"
+DEFAULT_SYNCER_OUTBOUND_SERVER_NAME = "localhost"
+
 _TLS_RUN_ID_SANITIZE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_OUTBOUND_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _RUN_TLS_BUNDLES_LOCK = threading.Lock()
 _RUN_TLS_BUNDLES: dict[str, "SyncerTlsBundle"] = {}
 
 
+def syncer_transport(args) -> str:
+    """Resolve ``--syncer-transport direct|outbound-fabric`` (or ``YETO_SYNCER_TRANSPORT``).
+
+    Defaults to ``'direct'`` so legacy inbound syncer behavior stays byte-for-byte unchanged.
+    """
+    raw = getattr(args, "syncer_transport", None)
+    if raw is None:
+        raw = os.environ.get(SYNCER_TRANSPORT_ENV, "direct")
+    mode = str(raw).strip().lower() or "direct"
+    if mode not in SYNCER_TRANSPORTS:
+        raise ValueError(f"--syncer-transport must be one of {SYNCER_TRANSPORTS}, got {raw!r}")
+    return mode
+
+
+def syncer_outbound_fabric_enabled(args) -> bool:
+    """True when the syncer runs with zero inbound ports via outbound ``yeto-fabric``."""
+    return syncer_transport(args) == "outbound-fabric"
+
+
+def _explicit_outbound_attr(args, attr: str, env_name: str) -> str | None:
+    raw = getattr(args, attr, None)
+    if raw is None:
+        raw = os.environ.get(env_name)
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    return text or None
+
+
+def _validate_outbound_segment(flag: str, value: str) -> str:
+    if not _OUTBOUND_SEGMENT_RE.fullmatch(value):
+        raise ValueError(
+            f"{flag} must match {_OUTBOUND_SEGMENT_RE.pattern}, got {value!r}"
+        )
+    return value
+
+
+def syncer_outbound_gateway(args) -> str | None:
+    """Resolve ``--syncer-outbound-gateway <host:port>`` for ``outbound-fabric`` mode."""
+    gw = _explicit_outbound_attr(args, "syncer_outbound_gateway", SYNCER_OUTBOUND_GATEWAY_ENV)
+    if not syncer_outbound_fabric_enabled(args):
+        if gw is not None:
+            raise ValueError(
+                "--syncer-outbound-gateway requires --syncer-transport outbound-fabric"
+            )
+        return None
+    if gw is None:
+        raise ValueError(
+            "--syncer-transport outbound-fabric requires --syncer-outbound-gateway <host:port> "
+            f"(or {SYNCER_OUTBOUND_GATEWAY_ENV})"
+        )
+    host, sep, port_str = gw.rpartition(":")
+    if not sep or not host.strip() or not port_str.isdigit() or not (1 <= int(port_str) <= 65535):
+        raise ValueError(
+            f"--syncer-outbound-gateway must be host:port with port in 1..65535, got {gw!r}"
+        )
+    return gw
+
+
+def syncer_outbound_gateway_admin_url(args) -> str | None:
+    """Resolve the read-only ``yeto-fabric gateway`` admin HTTP base URL (for ``/healthz`` / ``/nodes``)."""
+    raw = _explicit_outbound_attr(
+        args, "syncer_outbound_gateway_admin", SYNCER_OUTBOUND_GATEWAY_ADMIN_ENV
+    )
+    if raw is None:
+        return None
+    if not raw.startswith(("http://", "https://")):
+        raw = f"http://{raw}"
+    return raw.rstrip("/")
+
+
+def syncer_outbound_service(args, *, role: str | None = None, shard_index: int = 0) -> str:
+    """Service name registered on the ``yeto-fabric gateway`` for one syncer process."""
+    custom = _explicit_outbound_attr(args, "syncer_outbound_service", SYNCER_OUTBOUND_SERVICE_ENV)
+    if custom is not None:
+        _validate_outbound_segment("--syncer-outbound-service", custom)
+        base = f"{custom}-{role}" if role and role != "actor" else custom
+    elif role:
+        base = f"syncer-{role}"
+    else:
+        base = DEFAULT_SYNCER_OUTBOUND_SERVICE
+    name = f"{base}-shard{shard_index}" if shard_index > 0 else base
+    return _validate_outbound_segment("--syncer-outbound-service", name)
+
+
+def syncer_outbound_expected_services(args) -> list[str]:
+    """Every ``yeto-fabric`` service name this run's syncer process(es) will register."""
+    if getattr(args, "training_mode", "sft") == "rl":
+        services: list[str] = []
+        for syncer in rl_role_syncers(args):
+            shards = role_syncer_shards(args, syncer)
+            for index in range(len(shards)):
+                services.append(syncer_outbound_service(args, role=syncer.role, shard_index=index))
+        return services
+    return [
+        syncer_outbound_service(args, role=None, shard_index=index)
+        for index in range(syncer_shard_count(args))
+    ]
+
+
+def syncer_outbound_node_id(args, *, role: str = "actor") -> str:
+    """Node identifier registered on the ``yeto-fabric gateway`` (matches syncer URI SAN id)."""
+    custom = _explicit_outbound_attr(args, "syncer_outbound_node_id", SYNCER_OUTBOUND_NODE_ID_ENV)
+    if custom is not None:
+        return _validate_outbound_segment("--syncer-outbound-node-id", custom)
+    return _validate_outbound_segment("--syncer-outbound-node-id", role)
+
+
+def syncer_outbound_server_name(args) -> str:
+    """TLS SNI server name verified against the ``yeto-fabric gateway`` certificate."""
+    custom = _explicit_outbound_attr(
+        args, "syncer_outbound_server_name", SYNCER_OUTBOUND_SERVER_NAME_ENV
+    )
+    return custom if custom is not None else DEFAULT_SYNCER_OUTBOUND_SERVER_NAME
+
+
 def syncer_tls_mode(args) -> str:
-    """Resolve ``--syncer-tls plain|mtls`` (or ``YETO_SYNCER_TLS``); defaults to ``'plain'``."""
+    """Resolve ``--syncer-tls plain|mtls`` (or ``YETO_SYNCER_TLS``); defaults to ``'plain'``.
+
+    When ``--syncer-transport outbound-fabric`` is active, mTLS is mandatory:
+    an unset ``--syncer-tls`` resolves to ``'mtls'`` and an explicit ``'plain'``
+    is refused.
+    """
+    outbound = syncer_outbound_fabric_enabled(args)
     raw = getattr(args, "syncer_tls", None)
     if raw is None:
-        raw = os.environ.get(SYNCER_TLS_ENV, "plain")
-    mode = str(raw).strip().lower() or "plain"
+        env_raw = os.environ.get(SYNCER_TLS_ENV)
+        if env_raw is not None and env_raw.strip():
+            raw = env_raw
+    if raw is None:
+        return "mtls" if outbound else "plain"
+    mode = str(raw).strip().lower() or ("mtls" if outbound else "plain")
     if mode not in SYNCER_TLS_MODES:
         raise ValueError(f"--syncer-tls must be one of {SYNCER_TLS_MODES}, got {raw!r}")
+    if outbound and mode != "mtls":
+        raise ValueError(
+            "--syncer-transport outbound-fabric requires mTLS (--syncer-tls mtls); "
+            f"got --syncer-tls {mode!r}"
+        )
     return mode
 
 
@@ -630,6 +777,15 @@ class SyncerTlsBundle:
     def controller_material(self, member_id: str = "launcher"):
         return self.leaf("controller", member_id)
 
+    def gateway_material(
+        self,
+        gw_id: str = "gw-0",
+        *,
+        dns_names: tuple[str, ...] = (),
+        ip_addresses: tuple[str, ...] = (),
+    ):
+        return self.leaf("fabric-gateway", gw_id, dns_names=dns_names, ip_addresses=ip_addresses)
+
     def learner_material(self, learner_id: int):
         return self.leaf("learner", int(learner_id))
 
@@ -668,7 +824,8 @@ def syncer_tls_secrets(args, *, role: str = "actor") -> dict[str, str]:
     if not syncer_tls_enabled(args):
         return {}
     bundle = get_or_create_syncer_tls_bundle(args)
-    return encode_tls_material_secret_envs(bundle.syncer_material(role=role))
+    member_id = syncer_outbound_node_id(args, role=role) if syncer_outbound_fabric_enabled(args) else role
+    return encode_tls_material_secret_envs(bundle.syncer_material(role=member_id))
 
 
 def syncer_tls_client_secrets(
@@ -677,16 +834,21 @@ def syncer_tls_client_secrets(
     role: str = "learner",
     member_id: str | int = 0,
 ) -> dict[str, str]:
-    """Secret env dict carrying a client leaf cert/key and CA cert (``{}`` in plain mode)."""
-    if not syncer_tls_enabled(args):
+    """Secret env dict carrying a client leaf cert/key and CA cert (``{}`` in plain mode).
+
+    In ``outbound-fabric`` mode, outer TLS 1.3 mTLS terminates on the ``yeto-fabric``
+    reverse tunnel and inner mux streams carry the syncer protocol directly, so
+    islands do not receive inner-TLS client certs.
+    """
+    if not syncer_tls_enabled(args) or syncer_outbound_fabric_enabled(args):
         return {}
     bundle = get_or_create_syncer_tls_bundle(args)
     return encode_tls_material_secret_envs(bundle.leaf(role, member_id))
 
 
 def syncer_tls_client_envs(args) -> dict[str, str]:
-    """Non-secret mTLS routing env vars for syncer clients (``{}`` in plain mode)."""
-    if not syncer_tls_enabled(args):
+    """Non-secret mTLS routing env vars for syncer clients (``{}`` in plain/outbound-fabric mode)."""
+    if not syncer_tls_enabled(args) or syncer_outbound_fabric_enabled(args):
         return {}
     from ..tls_pki import default_syncer_server_name
 
@@ -729,6 +891,7 @@ def materialize_syncer_tls_files(
     ca_b64 = (source_env.get(SYNCER_TLS_CA_PEM_B64_ENV) or "").strip()
     cert_b64 = (source_env.get(SYNCER_TLS_CERT_PEM_B64_ENV) or "").strip()
     key_b64 = (source_env.get(SYNCER_TLS_KEY_PEM_B64_ENV) or "").strip()
+    member_id = syncer_outbound_node_id(args, role=role) if syncer_outbound_fabric_enabled(args) else role
     if ca_b64 and cert_b64 and key_b64:
         ca_pem = base64.b64decode(ca_b64.encode("ascii"), validate=True)
         cert_pem = base64.b64decode(cert_b64.encode("ascii"), validate=True)
@@ -740,10 +903,10 @@ def materialize_syncer_tls_files(
             ca_path=ca_path,
             cert_path=cert_path,
             key_path=key_path,
-            identity=PeerIdentity(run_id=syncer_tls_run_id(args), role="syncer", member_id=role),
+            identity=PeerIdentity(run_id=syncer_tls_run_id(args), role="syncer", member_id=member_id),
         )
     bundle = get_or_create_syncer_tls_bundle(args)
-    material = bundle.syncer_material(role=role)
+    material = bundle.syncer_material(role=member_id)
     return material.write_files(
         target_dir,
         ca_filename="ca.crt",
@@ -765,6 +928,31 @@ def _syncer_tls_flags(args) -> str:
         f" --tls-key {tls_dir}/syncer.key"
         f" --tls-run-id {shlex.quote(run_id)}"
     )
+
+
+def _syncer_outbound_flags(args, *, role: str | None = None, shard_index: int = 0) -> str:
+    """Syncer CLI outbound-fabric reverse-registration flags; '' in direct mode."""
+    gateway = syncer_outbound_gateway(args)
+    if gateway is None:
+        return ""
+    # Enforce mTLS before emitting outbound flags (rejects explicit --syncer-tls plain).
+    syncer_tls_mode(args)
+    service = syncer_outbound_service(args, role=role, shard_index=shard_index)
+    flags = (
+        f" --outbound-gateway {shlex.quote(gateway)}"
+        f" --outbound-service {shlex.quote(service)}"
+        " --no-inbound-listener"
+    )
+    explicit_node = _explicit_outbound_attr(args, "syncer_outbound_node_id", SYNCER_OUTBOUND_NODE_ID_ENV)
+    if explicit_node is not None:
+        _validate_outbound_segment("--syncer-outbound-node-id", explicit_node)
+        flags += f" --outbound-node-id {shlex.quote(explicit_node)}"
+    explicit_sni = _explicit_outbound_attr(
+        args, "syncer_outbound_server_name", SYNCER_OUTBOUND_SERVER_NAME_ENV
+    )
+    if explicit_sni is not None:
+        flags += f" --outbound-server-name {shlex.quote(explicit_sni)}"
+    return flags
 
 
 def _syncer_tls_materialize_prefix(args) -> str:
@@ -1073,6 +1261,7 @@ def _rl_role_syncer_command(args, num_learners: int, binary: str,
         f"{shard_flags}"
         f"{_syncer_spot_rollout(args, syncer)}"
         f"{_syncer_tls_flags(args)}"
+        f"{_syncer_outbound_flags(args, role=syncer.role, shard_index=shard_plan[0] if shard_plan else 0)}"
     )
 
 
@@ -1255,6 +1444,7 @@ def _sft_syncer_command(args, num_learners: int, binary: str,
         # (known gap in design.md); the opt-out is explicit, never implicit.
         " --allow-unauthenticated-islands"
         f"{_syncer_tls_flags(args)}"
+        f"{_syncer_outbound_flags(args, role=None, shard_index=index)}"
     )
 
 
@@ -1383,10 +1573,22 @@ def syncer_cloud(args) -> str:
 
 
 def syncer_ports(args) -> list[int] | None:
-    """`ports=` for the syncer/head resources; None where sky can't open them."""
+    """`ports=` for the syncer/head resources; None where sky can't open them
+    or when ``--syncer-transport outbound-fabric`` binds zero inbound ports."""
+    if syncer_outbound_fabric_enabled(args):
+        return None
     if syncer_cloud(args) in NO_OPEN_PORTS_CLOUDS:
         return None
     return _head_ports(args)
+
+
+def syncer_needs_ufw(args) -> bool:
+    """True when the syncer exposes public ports on a cloud without security groups
+    (requires in-VM ``ufw_setup`` and an external port probe). Always False in
+    ``outbound-fabric`` mode because zero inbound ports are opened."""
+    if syncer_outbound_fabric_enabled(args):
+        return False
+    return syncer_ports(args) is None
 
 
 def _head_ports(args) -> list[int]:
@@ -1470,15 +1672,169 @@ def island_syncer_addrs(envs) -> str:
     return " ".join(f"{k}={envs[k]}" for k in ("SYNCER_ADDR", "CRITIC_SYNCER_ADDR") if k in envs) or "no syncer"
 
 
-def probe_syncer_ports(args, host: str, *, probe=None, tls_config: SyncerTlsConfig | None = None) -> list[str]:
+def _http_get_json(url: str, *, timeout: float = 5.0) -> tuple[int, dict]:
+    """Read-only HTTP GET returning ``(status_code, decoded_json_dict)``."""
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = int(resp.status)
+            raw = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        status = int(exc.code)
+        raw = exc.read().decode("utf-8", errors="replace")
+    data = json.loads(raw) if raw.strip() else {}
+    if not isinstance(data, dict):
+        raise ValueError(f"expected JSON object from {url}, got {type(data).__name__}")
+    return status, data
+
+
+def check_fabric_gateway_syncer_ready(
+    admin_url: str,
+    *,
+    services: Sequence[str],
+    node_id: str | None = None,
+    timeout: float = 5.0,
+    fetch=None,
+) -> tuple[bool, str]:
+    """Query the ``yeto-fabric gateway`` read-only ``/healthz`` (and ``/nodes``) endpoints
+    to verify every expected outbound syncer service is registered on a healthy pool.
+
+    Returns ``(ok, detail)`` without raising on transient network or HTTP errors.
+    """
+    base = str(admin_url).rstrip("/")
+    expected = [str(s) for s in services if str(s)]
+    if not expected:
+        expected = [DEFAULT_SYNCER_OUTBOUND_SERVICE]
+    getter = fetch or _http_get_json
+
+    try:
+        status, health = getter(f"{base}/healthz", timeout=timeout)
+    except Exception as exc:  # noqa: BLE001
+        return False, f"gateway {base}/healthz unreachable: {type(exc).__name__}: {exc}"
+
+    if status != 200 or health.get("draining") or str(health.get("status", "")).lower() != "ok":
+        return (
+            False,
+            f"gateway {base}/healthz not ready (http={status}, status={health.get('status')!r}, "
+            f"draining={bool(health.get('draining', False))})",
+        )
+
+    raw_nodes = health.get("nodes")
+    if raw_nodes is None:
+        if int(health.get("nodes_online", 0) or 0) < 1:
+            return False, f"gateway {base}/healthz reports 0 online nodes"
+        try:
+            nodes_status, nodes_payload = getter(f"{base}/nodes", timeout=timeout)
+        except Exception as exc:  # noqa: BLE001
+            return False, f"gateway {base}/nodes unreachable: {type(exc).__name__}: {exc}"
+        if nodes_status != 200:
+            return False, f"gateway {base}/nodes returned http={nodes_status}"
+        raw_nodes = nodes_payload.get("nodes", [])
+
+    if not isinstance(raw_nodes, list):
+        return False, f"gateway {base}/nodes returned invalid nodes list"
+
+    registered: set[str] = set()
+    healthy_conns = 0
+    matched_nodes: list[str] = []
+    for item in raw_nodes:
+        if not isinstance(item, dict):
+            continue
+        item_node = str(item.get("node_id") or "")
+        if node_id is not None and item_node != node_id:
+            continue
+        ctrl_healthy = int(item.get("control_healthy_conns", 0) or 0)
+        bulk_healthy = int(item.get("bulk_healthy_conns", 0) or 0)
+        if ctrl_healthy + bulk_healthy <= 0:
+            continue
+        matched_nodes.append(item_node or "<unknown>")
+        healthy_conns += ctrl_healthy + bulk_healthy
+        for svc in item.get("services") or ():
+            registered.add(str(svc))
+
+    missing = [svc for svc in expected if svc not in registered]
+    if missing:
+        scope = f" for node_id={node_id!r}" if node_id is not None else ""
+        return (
+            False,
+            f"gateway {base} missing registered syncer service(s) {missing}{scope} "
+            f"(registered={sorted(registered)})",
+        )
+    return (
+        True,
+        f"fabric gateway {base} ready (services={','.join(expected)}, "
+        f"nodes={','.join(matched_nodes)}, healthy_conns={healthy_conns})",
+    )
+
+
+def fabric_gateway_probe(
+    admin_url: str,
+    *,
+    services: Sequence[str],
+    node_id: str | None = None,
+    attempts: int = 20,
+    delay: float = 3.0,
+    timeout: float = 5.0,
+    fetch=None,
+    sleep=time.sleep,
+) -> tuple[bool, str]:
+    """Poll the ``yeto-fabric gateway`` ``/healthz`` + ``/nodes`` endpoints until all
+    expected outbound syncer services are registered and healthy."""
+    last = "not tried"
+    for i in range(max(1, attempts)):
+        ok, detail = check_fabric_gateway_syncer_ready(
+            admin_url,
+            services=services,
+            node_id=node_id,
+            timeout=timeout,
+            fetch=fetch,
+        )
+        if ok:
+            return True, f"{detail} (attempt {i + 1})"
+        last = detail
+        if i + 1 < attempts:
+            sleep(delay)
+    return False, f"fabric gateway {admin_url} not ready after {attempts} attempt(s): {last}"
+
+
+def probe_syncer_ports(
+    args,
+    host: str,
+    *,
+    probe=None,
+    tls_config: SyncerTlsConfig | None = None,
+    gateway_probe=None,
+) -> list[str]:
     """Fail fast, before any island is started, unless every syncer port
     (actor 29400 and, for a critic algorithm, critic 29401) accepts a TCP
     connection (or TLS 1.3 mTLS handshake when ``--syncer-tls mtls``) from this
-    machine. On clouds where sky opens the ports (security groups, e.g. Nebius)
-    this is the only check that the rule really took effect: one run spent the
-    900 s stall timeout with both islands silently redialing a Nebius syncer
-    that never saw a connection. A pass here does not prove the islands' egress
-    (Modal), only that the head side is open."""
+    machine. In ``--syncer-transport outbound-fabric`` mode (zero inbound ports),
+    skips external TCP probing of ``host`` and polls the ``yeto-fabric gateway``
+    read-only ``/healthz`` + ``/nodes`` endpoints instead."""
+    if syncer_outbound_fabric_enabled(args):
+        # Validate outbound + mTLS configuration even when probing is skipped.
+        syncer_tls_mode(args)
+        syncer_outbound_gateway(args)
+        admin_url = syncer_outbound_gateway_admin_url(args)
+        services = syncer_outbound_expected_services(args)
+        node_id = _explicit_outbound_attr(args, "syncer_outbound_node_id", SYNCER_OUTBOUND_NODE_ID_ENV)
+        if admin_url is None and gateway_probe is None:
+            detail = (
+                "outbound-fabric: skipped inbound port probe "
+                "(no --syncer-outbound-gateway-admin configured)"
+            )
+            print(f"[launcher] syncer probe: {detail}", flush=True)
+            return [detail]
+        gw_probe = gateway_probe or fabric_gateway_probe
+        ok, detail = gw_probe(admin_url or "", services=services, node_id=node_id)
+        if not ok:
+            raise RuntimeError(
+                f"outbound-fabric syncer service(s) {services} not registered on gateway "
+                f"{admin_url or '<custom>'} ({detail}); no island was started"
+            )
+        print(f"[launcher] syncer fabric gateway probe: {detail}", flush=True)
+        return [detail]
+
     probe = probe or tcp_probe
     effective_tls = tls_config if tls_config is not None else syncer_tls_probe_config(args)
     ports = _head_ports(args)
@@ -1539,7 +1895,7 @@ def make_syncer_task(args, num_learners: int):
                 **syncer_disk_resources(args),
             )
         )
-        if syncer_ports(args) is None:
+        if syncer_needs_ufw(args):
             task.setup = ufw_setup(*syncer_shard_ports(args)) + "\n" + (task.setup or "")
         return task
 
@@ -1572,6 +1928,6 @@ def make_syncer_task(args, num_learners: int):
             **syncer_disk_resources(args),
         )
     )
-    if syncer_ports(args) is None:
+    if syncer_needs_ufw(args):
         task.setup = ufw_setup(*syncer_shard_ports(args)) + "\n" + (task.setup or "")
     return task
