@@ -364,6 +364,9 @@ class _Session:
     affinity: str | None = None
     # optional prompt-group routing key shared by trials of the same prompt group
     group_key: str | None = None
+    session_id: str = ""
+    # WAL bookkeeping (durable mode only): (segment_index, turn_index) -> (stop_added, parse_error)
+    _persisted_turns: dict[tuple[int, int], tuple[tuple[int, ...], str | None]] = field(default_factory=dict)
 
 
 def _common_prefix(a: str, b: str) -> str:
@@ -387,7 +390,7 @@ class RecordingBackend:
     def __init__(self, engine: TokenSamplerEngine, template: ChatTemplate, *, sampler_id: str = "records-proxy",
                  compaction: CompactionConfig | None = None, check_render: bool = True,
                  r3_response_len: int | None = None, executor: Any = None,
-                 render_executor: Any = None) -> None:
+                 render_executor: Any = None, wal: Any = None) -> None:
         if r3_response_len is not None and int(r3_response_len) <= 0:
             raise ValueError("r3_response_len must be positive")
         if not isinstance(engine, TokenSamplerEngine):
@@ -400,12 +403,15 @@ class RecordingBackend:
         self.r3_response_len = None if r3_response_len is None else int(r3_response_len)
         self.executor = executor  # None: the event loop's default executor (module doc)
         self.render_executor = render_executor  # None: run render/encode/parse inline on the event loop
+        self.wal = wal  # None: pure in-memory mode (zero WAL I/O)
+        self._export_gateway_state: Any = None  # optional hook wired by RecordsProxy when wal is set
         self.sessions: dict[str, _Session] = {}
         self.tools: dict[str, list[Message]] = {}
         self.counters: dict[str, Counter[str]] = {}
         self.groups: dict[str, str] = {}
         self._groups_lock = threading.Lock()
         self._ids = itertools.count()
+        self._next_id = 0
 
     async def _run_render(self, func: Any, *args: Any, **kwargs: Any) -> Any:
         """Run CPU-bound template rendering/encoding/parsing on ``render_executor``
@@ -434,11 +440,16 @@ class RecordingBackend:
             raise RecordsMismatch("tool schemas changed within a trajectory; the rendered prompt would change")
 
     async def create_session(self, trajectory_id: str) -> str:
-        session_id = f"rec{next(self._ids)}"
+        n = next(self._ids)
+        while n < self._next_id or f"rec{n}" in self.sessions:
+            n = next(self._ids)
+        self._next_id = n + 1
+        session_id = f"rec{n}"
         with self._groups_lock:
             group_key = self.groups.get(trajectory_id)
         self.sessions[session_id] = _Session(trajectory_id, [Segment(0, head=[], base=0)],
-                                             affinity=f"{trajectory_id}/{session_id}", group_key=group_key)
+                                             affinity=f"{trajectory_id}/{session_id}", group_key=group_key,
+                                             session_id=session_id)
         self.counters.setdefault(trajectory_id, Counter())
         return session_id
 
@@ -593,6 +604,204 @@ class RecordingBackend:
             forget = getattr(self.engine, "forget_group", None)
             if callable(forget):
                 forget(key)
+
+    # -------------------------------------------------------------- durable WAL
+    def persist_session_wal(self, session_id: str) -> None:
+        """Atomically persist one session's metadata, segments, and new/modified turns to WAL."""
+        if self.wal is None:
+            return
+        session = self.sessions.get(session_id)
+        if session is None or session.forgotten:
+            return
+        if callable(self._export_gateway_state):
+            chain_id, chain_messages, chain_generated, gateway_state = self._export_gateway_state(
+                session.trajectory_id, session_id)
+        else:
+            chain_id, chain_messages, chain_generated, gateway_state = 0, [], [], {}
+        gw = dict(gateway_state)
+        gw["backend_counters"] = dict(self.counters.get(session.trajectory_id, Counter()))
+        gw["task_message"] = copy.deepcopy(session.task_message)
+        gw["session_turns"] = int(session.turns)
+        gw["group_key"] = session.group_key
+        self.wal.upsert_session(
+            session_id,
+            trajectory_id=session.trajectory_id,
+            chain_id=int(chain_id),
+            affinity=session.affinity,
+            tools=self.tools.get(session.trajectory_id, ()),
+            chain_messages=chain_messages,
+            chain_generated=chain_generated,
+            gateway_state=gw,
+        )
+        for seg in session.segments:
+            compaction_meta = {
+                "kept_steps": seg.kept_steps,
+                "summary_ok": seg.summary_ok,
+                "summary_truncated": seg.summary_truncated,
+                "task_truncated": seg.task_truncated,
+                "last_step_truncated": seg.last_step_truncated,
+            }
+            self.wal.upsert_segment(
+                session_id,
+                seg.index,
+                head=seg.head,
+                base_index=seg.base,
+                n_context=seg.n_context,
+                last_stop=seg.last_stop,
+                last_finish=seg.last_finish,
+                compaction_meta=compaction_meta,
+            )
+            for turn in seg.turns:
+                key = (int(seg.index), int(turn.turn))
+                marker = (tuple(turn.stop_added), turn.parse_error)
+                if session._persisted_turns.get(key) != marker:
+                    self.wal.record_turn(
+                        session_id,
+                        int(seg.index),
+                        int(turn.turn),
+                        kind=turn.kind,
+                        prompt_added=turn.prompt_added,
+                        stop_added=turn.stop_added,
+                        completion=turn.completion,
+                        logprobs=turn.logprobs,
+                        finish_reason=turn.finish_reason,
+                        policy_version=turn.policy_version,
+                        provenance=turn.provenance,
+                        render_diff=turn.render_diff,
+                        parse_error=turn.parse_error,
+                        top_ids=turn.top_ids,
+                        top_logprobs=turn.top_logprobs,
+                        routed_experts=turn.routed_experts,
+                        r3_cut=bool(turn.routed_experts_cut),
+                        served_at=turn.served_at,
+                    )
+                    session._persisted_turns[key] = marker
+
+    async def _persist_session_wal_async(self, session_id: str) -> None:
+        if self.wal is None:
+            return
+        if self.render_executor is not None:
+            await asyncio.get_running_loop().run_in_executor(
+                self.render_executor, self.persist_session_wal, session_id)
+        else:
+            await asyncio.to_thread(self.persist_session_wal, session_id)
+
+    async def persist_trajectory_wal(self, trajectory_id: str) -> None:
+        """Persist every live session belonging to ``trajectory_id`` to WAL before replying."""
+        if self.wal is None:
+            return
+        sids = [sid for sid, s in list(self.sessions.items()) if s.trajectory_id == trajectory_id and not s.forgotten]
+        for sid in sids:
+            await self._persist_session_wal_async(sid)
+
+    def restore_session(self, snapshot: Any, *, group_key: str | None = None) -> _Session:
+        """Rebuild one :class:`_Session` (segments, token streams, turns, sidecars) from a WAL
+        :class:`~yeto.rl.engine.session_wal.SessionSnapshot` (or mapping equivalent)."""
+        if isinstance(snapshot, Mapping):
+            s_row = snapshot["session"]
+            seg_rows = list(snapshot.get("segments") or ())
+            turns_by_seg = dict(snapshot.get("turns_by_segment") or {})
+        else:
+            s_row = snapshot.session
+            seg_rows = list(snapshot.segments)
+            turns_by_seg = dict(snapshot.turns_by_segment)
+
+        def _get(obj: Any, attr: str, default: Any = None) -> Any:
+            return obj.get(attr, default) if isinstance(obj, Mapping) else getattr(obj, attr, default)
+
+        session_id = str(_get(s_row, "session_id"))
+        trajectory_id = str(_get(s_row, "trajectory_id"))
+        affinity = _get(s_row, "affinity")
+        tools = list(_get(s_row, "tools") or ())
+        gw_state = _get(s_row, "gateway_state") or {}
+        if not isinstance(gw_state, Mapping):
+            gw_state = {}
+        eff_group = group_key if group_key is not None else gw_state.get("group_key")
+        if eff_group is not None:
+            eff_group = str(eff_group)
+            self.register_group(trajectory_id, eff_group)
+
+        segments: list[Segment] = []
+        persisted: dict[tuple[int, int], tuple[tuple[int, ...], str | None]] = {}
+        max_turn = -1
+        for seg_row in sorted(seg_rows, key=lambda r: int(_get(r, "segment_index", 0))):
+            seg_idx = int(_get(seg_row, "segment_index", 0))
+            meta = _get(seg_row, "compaction_meta") or {}
+            if not isinstance(meta, Mapping):
+                meta = {}
+            seg = Segment(
+                index=seg_idx,
+                head=[copy.deepcopy(dict(m)) for m in (_get(seg_row, "head") or ())],
+                base=int(_get(seg_row, "base_index", 0)),
+                n_context=int(_get(seg_row, "n_context", 0)),
+                last_stop=_get(seg_row, "last_stop"),
+                last_finish=_get(seg_row, "last_finish"),
+                kept_steps=meta.get("kept_steps"),
+                summary_ok=meta.get("summary_ok"),
+                summary_truncated=meta.get("summary_truncated"),
+                task_truncated=meta.get("task_truncated"),
+                last_step_truncated=meta.get("last_step_truncated"),
+            )
+            seg_turns = turns_by_seg.get(seg_idx, turns_by_seg.get(str(seg_idx), ()))
+            for t_row in sorted(seg_turns, key=lambda t: int(_get(t, "turn_index", _get(t, "turn", 0)))):
+                t_idx = int(_get(t_row, "turn_index", _get(t_row, "turn", 0)))
+                max_turn = max(max_turn, t_idx)
+                prompt_added = tuple(int(x) for x in (_get(t_row, "prompt_added") or ()))
+                stop_added = tuple(int(x) for x in (_get(t_row, "stop_added") or ()))
+                completion = tuple(int(x) for x in (_get(t_row, "completion") or ()))
+                logprobs = tuple(float(x) for x in (_get(t_row, "logprobs") or ()))
+                prov = {str(k): str(v) for k, v in (_get(t_row, "provenance") or {}).items()}
+                rec = TurnRecord(
+                    turn=t_idx,
+                    kind=str(_get(t_row, "kind", KIND_ACTION)),
+                    prompt_added=prompt_added,
+                    completion=completion,
+                    logprobs=logprobs,
+                    finish_reason=str(_get(t_row, "finish_reason", "stop")),
+                    policy_version=_get(t_row, "policy_version"),
+                    provenance=prov,
+                    stop_added=stop_added,
+                    render_diff=_get(t_row, "render_diff"),
+                    parse_error=_get(t_row, "parse_error"),
+                    top_ids=_get(t_row, "top_ids"),
+                    top_logprobs=_get(t_row, "top_logprobs"),
+                    routed_experts=_get(t_row, "routed_experts"),
+                    routed_experts_cut=bool(_get(t_row, "r3_cut", _get(t_row, "routed_experts_cut", False))),
+                    served_at=_get(t_row, "served_at"),
+                )
+                seg.extend(rec.prompt_added, mask=0)
+                seg.extend(rec.completion, mask=1, logprobs=rec.logprobs)
+                if rec.stop_added:
+                    seg.extend(rec.stop_added, mask=0)
+                seg.turns.append(rec)
+                persisted[(seg_idx, t_idx)] = (rec.stop_added, rec.parse_error)
+            segments.append(seg)
+        if not segments:
+            segments = [Segment(0, head=[], base=0)]
+
+        saved_turns = int(gw_state.get("session_turns") or 0)
+        task_msg = gw_state.get("task_message")
+        session = _Session(
+            trajectory_id=trajectory_id,
+            segments=segments,
+            turns=max(saved_turns, max_turn + 1),
+            task_message=None if task_msg is None else copy.deepcopy(dict(task_msg)),
+            affinity=affinity or f"{trajectory_id}/{session_id}",
+            group_key=eff_group,
+            session_id=session_id,
+            _persisted_turns=persisted,
+        )
+        self.sessions[session_id] = session
+        if session_id.startswith("rec") and session_id[3:].isdigit():
+            self._next_id = max(self._next_id, int(session_id[3:]) + 1)
+        if tools or trajectory_id not in self.tools:
+            self.tools[trajectory_id] = [copy.deepcopy(dict(t)) for t in tools]
+        restored_counters = gw_state.get("backend_counters")
+        if isinstance(restored_counters, Mapping):
+            self.counters[trajectory_id] = Counter({str(k): int(v) for k, v in restored_counters.items()})
+        else:
+            self.counters.setdefault(trajectory_id, Counter())
+        return session
 
     # -------------------------------------------------------------- internals
     @staticmethod
@@ -793,6 +1002,8 @@ class RecordingBackend:
                                         task_truncated=task_cut,
                                         last_step_truncated=None if cfg.keep_last_step_max_tokens is None
                                         else bool(step_cut)))
+        if self.wal is not None and session.session_id:
+            await self._persist_session_wal_async(session.session_id)
 
     def _parse_summary(self, completion: Completion) -> tuple[Message | None, str | None]:
         """Parse a summary completion, or decode its raw text when parsing fails."""

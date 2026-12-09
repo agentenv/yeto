@@ -59,7 +59,7 @@ from typing import Any, Callable, Protocol
 from yeto.rl.engine.tool_wait import _call as _board_call
 from yeto.rl.engine.tool_wait import _resolve as _board_resolve
 
-from .chains import Chain, ChainRegistry, Locate, LocateKind, SessionMismatch
+from .chains import Chain, ChainBreakReason, ChainRegistry, Locate, LocateKind, SessionMismatch
 from .context import ContextProvider, IdentityContextProvider
 from .translate import (
     UnsupportedShape,
@@ -187,6 +187,7 @@ class Gateway:
         # replay_retries: per (trajectory, chain) the newest generation, as
         # (messages it answered, future of its completion); counted replays per trajectory
         self._generations: dict[tuple[str, int], tuple[int, asyncio.Future[dict[str, Any]]]] = {}
+        self._restored_generations: dict[tuple[str, int], tuple[int, dict[str, Any]]] = {}
         self.replays: Counter[str] = Counter()
         self.forks_lost: Counter[str] = Counter()
         self.sidecars: dict[str, SidecarTally] = {}
@@ -359,6 +360,14 @@ class Gateway:
         if not self.config.replay_retries or chain is None:
             return None
         entry = self._generations.get((trajectory_id, chain.chain_id))
+        if entry is None:
+            restored = self._restored_generations.get((trajectory_id, chain.chain_id))
+            if restored is not None:
+                answered_r, payload_r = restored
+                fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+                fut.set_result(copy.deepcopy(payload_r))
+                entry = (answered_r, fut)
+                self._generations[(trajectory_id, chain.chain_id)] = entry
         if entry is None or entry[0] != len(messages) or located.prefix_len != len(messages):
             return None
         answered, generation = entry
@@ -393,6 +402,96 @@ class Gateway:
         self.sidecars.pop(trajectory_id, None)
         for key in [k for k in self._generations if k[0] == trajectory_id]:
             del self._generations[key]
+        for key in [k for k in self._restored_generations if k[0] == trajectory_id]:
+            del self._restored_generations[key]
+
+    def export_session_state(self, trajectory_id: str, session_id: str) -> tuple[int, list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+        """Serialize chain messages, generated flags, and gateway bookkeeping for WAL persistence."""
+        registry = self.registries.get(trajectory_id)
+        chain = None if registry is None else next((c for c in registry.chains if c.session_id == session_id), None)
+        chain_id = 0 if chain is None else int(chain.chain_id)
+        chain_messages = [] if chain is None else [copy.deepcopy(m) for m in chain.messages]
+        chain_generated = [] if chain is None else [{"generated": bool(g)} for g in chain.generated]
+        state: dict[str, Any] = {
+            "parent_chain": None if chain is None else chain.parent_chain,
+            "fork_index": None if chain is None else chain.fork_index,
+            "break_reason": None if (chain is None or chain.break_reason is None) else chain.break_reason.value,
+            "chain_breaks": {} if registry is None else dict(registry.chain_breaks),
+            "session_mismatch": 0 if registry is None else int(registry.session_mismatch),
+            "invalidated": self.invalidated.get(trajectory_id),
+            "replays": int(self.replays.get(trajectory_id, 0)),
+            "forks_lost": int(self.forks_lost.get(trajectory_id, 0)),
+        }
+        sidecars = self.sidecars.get(trajectory_id)
+        if sidecars is not None and sidecars.calls:
+            state["sidecars"] = sidecars.snapshot()
+        if self.config.replay_retries and chain is not None:
+            key = (trajectory_id, chain.chain_id)
+            gen_entry = self._generations.get(key)
+            if gen_entry is not None and gen_entry[1].done() and not gen_entry[1].cancelled() and gen_entry[1].exception() is None:
+                state["last_generation_answered"] = int(gen_entry[0])
+                state["last_generation_completion"] = copy.deepcopy(gen_entry[1].result())
+            elif key in self._restored_generations:
+                answered_r, payload_r = self._restored_generations[key]
+                state["last_generation_answered"] = int(answered_r)
+                state["last_generation_completion"] = copy.deepcopy(payload_r)
+        return chain_id, chain_messages, chain_generated, state
+
+    def restore_trajectory(self, trajectory_id: str, sessions: list[Mapping[str, Any]]) -> None:
+        """Rebuild ``ChainRegistry`` and per-trajectory gateway state from WAL session snapshots."""
+        registry = ChainRegistry(
+            allowed_append_roles=self.config.allowed_append_roles,
+            keeps_history_reasoning=self.config.keeps_history_reasoning,
+        )
+        ordered = sorted(sessions, key=lambda s: int(s.get("chain_id", 0)))
+        for entry in ordered:
+            chain_id = int(entry.get("chain_id", len(registry.chains)))
+            session_id = str(entry["session_id"])
+            raw_state = entry.get("gateway_state") if isinstance(entry.get("gateway_state"), Mapping) else {}
+            raw_break = raw_state.get("break_reason")
+            break_reason = ChainBreakReason(raw_break) if isinstance(raw_break, str) and raw_break else None
+            chain = Chain(
+                chain_id=chain_id,
+                session_id=session_id,
+                parent_chain=None if raw_state.get("parent_chain") is None else int(raw_state["parent_chain"]),
+                fork_index=None if raw_state.get("fork_index") is None else int(raw_state["fork_index"]),
+                break_reason=break_reason,
+            )
+            messages = list(entry.get("chain_messages") or ())
+            raw_generated = list(entry.get("chain_generated") or ())
+            for idx, msg in enumerate(messages):
+                if idx < len(raw_generated):
+                    item = raw_generated[idx]
+                    gen = bool(item["generated"]) if isinstance(item, Mapping) and "generated" in item else bool(item)
+                else:
+                    gen = msg.get("role") == "assistant"
+                chain.append(copy.deepcopy(dict(msg)), generated=gen)
+            registry.chains.append(chain)
+            if isinstance(raw_state.get("chain_breaks"), Mapping):
+                registry.chain_breaks = Counter({str(k): int(v) for k, v in raw_state["chain_breaks"].items()})
+            if raw_state.get("session_mismatch") is not None:
+                registry.session_mismatch = int(raw_state["session_mismatch"])
+            if raw_state.get("invalidated"):
+                self.invalidated[trajectory_id] = str(raw_state["invalidated"])
+            if raw_state.get("replays"):
+                self.replays[trajectory_id] = int(raw_state["replays"])
+            if raw_state.get("forks_lost"):
+                self.forks_lost[trajectory_id] = int(raw_state["forks_lost"])
+            if isinstance(raw_state.get("sidecars"), Mapping):
+                sc = raw_state["sidecars"]
+                self.sidecars[trajectory_id] = SidecarTally(
+                    calls=Counter({str(k): int(v) for k, v in (sc.get("sidecar_calls") or {}).items()}),
+                    prompt_tokens=Counter({str(k): int(v) for k, v in (sc.get("sidecar_prompt_tokens") or {}).items()}),
+                    completion_tokens=Counter({str(k): int(v) for k, v in (sc.get("sidecar_completion_tokens") or {}).items()}),
+                )
+            if (self.config.replay_retries
+                    and raw_state.get("last_generation_answered") is not None
+                    and isinstance(raw_state.get("last_generation_completion"), Mapping)):
+                self._restored_generations[(trajectory_id, chain_id)] = (
+                    int(raw_state["last_generation_answered"]),
+                    copy.deepcopy(dict(raw_state["last_generation_completion"])),
+                )
+        self.registries[trajectory_id] = registry
 
     def snapshot(self, trajectory_id: str) -> dict[str, Any]:
         snap = self.registry(trajectory_id).snapshot()

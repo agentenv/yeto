@@ -96,7 +96,7 @@ import secrets
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from typing import Any
 
@@ -106,7 +106,7 @@ from yeto.rl.harness.chat_templates import ChatTemplate, TemplateError
 
 from .core import (AdmissionClosed, Gateway, GatewayConfig, GatewayError, SamplingOverrideError, TrajectoryInvalid,
                    sidecar_class)
-from .records import RecordingBackend
+from .records import ContextFull, RecordingBackend
 from .streaming import (
     STREAMING_BUFFERED,
     STREAMING_MODES,
@@ -208,19 +208,23 @@ class RecordsProxy:
                  compaction: CompactionConfig | None = None, max_chains: int | None = None,
                  harness_board: Any = None, member: str | None = None,
                  r3_response_len: int | None = None, engine_executor: Any = None,
-                 render_executor: Any = None, streaming_mode: str = STREAMING_BUFFERED) -> None:
+                 render_executor: Any = None, streaming_mode: str = STREAMING_BUFFERED,
+                 wal: Any = None) -> None:
         if streaming_mode not in STREAMING_MODES:
             raise ValueError(f"streaming_mode must be one of {STREAMING_MODES}, got {streaming_mode!r}")
         self.streaming_mode = streaming_mode
         self.render_executor = render_executor
+        self.wal = wal
         self.backend = RecordingBackend(engine, template, sampler_id=sampler_id, compaction=compaction,
                                         r3_response_len=r3_response_len, executor=engine_executor,
-                                        render_executor=render_executor)
+                                        render_executor=render_executor, wal=wal)
         self.gateway = Gateway(GatewayConfig(
             model=model, signed_sampling=dict(signed_sampling), max_chains=max_chains,
             keeps_history_reasoning=template.spec.keeps_history_reasoning,
             harness_board=harness_board, member=member, replay_retries=compaction is not None,
             session_compacted=None if compaction is None else self._session_compacted), self.backend)
+        if wal is not None:
+            self.backend._export_gateway_state = self.gateway.export_session_state
         self.max_request_bytes = MAX_REQUEST_BYTES
         self.keepalive_s: float | None = None if compaction is None else KEEPALIVE_S
         self.ping_s = PING_S
@@ -248,6 +252,62 @@ class RecordsProxy:
         if group_key is not None:
             self.backend.register_group(trajectory_id, group_key)
         return trajectory_id
+
+    def restore_trajectory(
+        self,
+        trajectory_id: str,
+        token: str,
+        *,
+        sessions: Sequence[Any] = (),
+        group_key: str | None = None,
+        tools: Sequence[Message] | None = None,
+    ) -> str:
+        """Restore an active trajectory with its original ``(trajectory_id, token)`` and
+        recorded sessions/chains/turns from WAL snapshots.
+
+        Returning agents calling the original ``/t/{trajectory_id}/{token}/v1`` URL
+        seamlessly continue their TITO token stream with zero drift."""
+        if "/" in trajectory_id or not trajectory_id:
+            raise TrajectoryForbidden(f"bad trajectory id {trajectory_id!r}")
+        if not isinstance(token, str) or not token:
+            raise TrajectoryForbidden("restore_trajectory requires a non-empty proxy token")
+        with self._tokens_lock:
+            if trajectory_id in self._tokens:
+                raise TrajectoryForbidden(f"trajectory {trajectory_id!r} is already open")
+            self._tokens[trajectory_id] = token
+            self._forgotten.pop(trajectory_id, None)
+        if group_key is not None:
+            self.backend.register_group(trajectory_id, group_key)
+        if tools is not None:
+            self.backend.tools[trajectory_id] = [copy.deepcopy(dict(t)) for t in tools]
+        gateway_sessions: list[Mapping[str, Any]] = []
+        for snap in sessions:
+            self.backend.restore_session(snap, group_key=group_key)
+            s_row = snap["session"] if isinstance(snap, Mapping) else snap.session
+            if isinstance(s_row, Mapping):
+                gateway_sessions.append(s_row)
+            else:
+                gateway_sessions.append({
+                    "session_id": s_row.session_id,
+                    "chain_id": s_row.chain_id,
+                    "chain_messages": s_row.chain_messages,
+                    "chain_generated": s_row.chain_generated,
+                    "gateway_state": s_row.gateway_state,
+                })
+        if gateway_sessions:
+            self.gateway.restore_trajectory(trajectory_id, gateway_sessions)
+        return trajectory_id
+
+    def restore_from_trial_snapshot(self, snapshot: Any, *, group_key: str | None = None) -> str:
+        """Convenience wrapper around :meth:`restore_trajectory` for a WAL ``TrialSnapshot``."""
+        trial = snapshot["trial"] if isinstance(snapshot, Mapping) else snapshot.trial
+        sessions = snapshot.get("sessions", ()) if isinstance(snapshot, Mapping) else snapshot.sessions
+        tid = trial["trajectory_id"] if isinstance(trial, Mapping) else trial.trajectory_id
+        tok = trial["proxy_token"] if isinstance(trial, Mapping) else trial.proxy_token
+        gk = group_key
+        if gk is None:
+            gk = trial.get("group_key") if isinstance(trial, Mapping) else trial.group_key
+        return self.restore_trajectory(str(tid), str(tok), sessions=sessions, group_key=gk)
 
     def token(self, trajectory_id: str) -> str:
         """The token of an open trajectory (the trainer side only; never logged)."""
@@ -281,10 +341,18 @@ class RecordsProxy:
             self.backend.declare_tools(trajectory_id, tools)
         token = CURRENT_TRAJECTORY.set(trajectory_id)
         try:
-            return await self.gateway.handle(
-                entry, body, trajectory_id=trajectory_id, call_class=call_class,
-                tools=None if call_class is None else tools,
-                stream_sink=stream_sink if call_class is None else None)
+            try:
+                result = await self.gateway.handle(
+                    entry, body, trajectory_id=trajectory_id, call_class=call_class,
+                    tools=None if call_class is None else tools,
+                    stream_sink=stream_sink if call_class is None else None)
+            except (TemplateError, ContextFull):
+                if self.wal is not None and call_class is None:
+                    await self.backend.persist_trajectory_wal(trajectory_id)
+                raise
+            if self.wal is not None and call_class is None:
+                await self.backend.persist_trajectory_wal(trajectory_id)
+            return result
         finally:
             CURRENT_TRAJECTORY.reset(token)
 

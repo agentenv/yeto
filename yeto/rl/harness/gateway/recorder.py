@@ -267,6 +267,40 @@ class ProxyTokenRecorder:
             raise HarnessConfigError(f"trainer sampling differs from the records proxy's signed sampling "
                                      f"(key: (trainer, proxy)): {differ}")
 
+    async def start(self) -> str:
+        """Ensure the HTTP server is listening and return its base URL."""
+        return await self._base()
+
+    def token(self, trajectory_id: str) -> str:
+        """The 256-bit proxy URL token of an open trajectory (never logged)."""
+        return self.proxy.token(trajectory_id)
+
+    async def restore(
+        self,
+        trajectory_id: str,
+        token: str,
+        sampling_params: Mapping[str, Any],
+        *,
+        sessions: Sequence[Any] = (),
+        group_key: str | None = None,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        start_server: bool = True,
+    ) -> str:
+        """Restore an active trajectory under its original URL token before or as the
+        proxy starts listening."""
+        self.check_sampling(sampling_params)
+        if trajectory_id in self._open:
+            raise SessionAlreadyOpen(f"recorder session {trajectory_id!r} is already open")
+        self.proxy.restore_trajectory(
+            trajectory_id, token, sessions=sessions, group_key=group_key, tools=tools)
+        self._open.add(trajectory_id)
+        if start_server:
+            base = await self._base()
+            return f"{base}{self.proxy.path(trajectory_id)}/v1"
+        base = self._base_url or self.public_base or f"http://{self.public_host}:{self.port}"
+        prefix = "" if self._base_url is not None else self._prefix
+        return f"{base}{prefix}{self.proxy.path(trajectory_id)}/v1"
+
     async def open(self, trajectory_id: str, sampling_params: Mapping[str, Any], *,
                    group_key: str | None = None) -> str:
         self.check_sampling(sampling_params)
