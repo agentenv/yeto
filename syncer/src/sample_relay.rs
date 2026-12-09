@@ -500,7 +500,13 @@ fn encode_depth(depth: &Depth, out: &mut Vec<u8>) {
 
 /// Serve one relay connection whose RELAY_HELLO payload is `first_payload`.
 /// `hub` None: the relay is off and the connection is refused.
-pub async fn serve<R, W>(rd: &mut R, wr: &mut W, first_payload: &[u8], hub: Option<Arc<RelayHub>>) -> Result<()>
+pub async fn serve<R, W>(
+    rd: &mut R,
+    wr: &mut W,
+    first_payload: &[u8],
+    peer: &crate::tls::PeerIdentity,
+    hub: Option<Arc<RelayHub>>,
+) -> Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -518,6 +524,11 @@ where
             return Err(error);
         }
     };
+    if let Err(error) = crate::tls::authorize_relay_hello(peer, hello.role, hello.client) {
+        let message = format!("relay refused: {error:#}");
+        let _ = write_frame(wr, MSG_ERROR, &[message.as_bytes()]).await;
+        return Err(error);
+    }
     let Some(_slot) = Slot::acquire() else {
         let message = "relay refused: too many relay connections";
         let _ = write_frame(wr, MSG_ERROR, &[message.as_bytes()]).await;
@@ -910,7 +921,9 @@ mod tests {
         let (mut srd, mut swr) = tokio::io::split(server);
         let h = Arc::clone(&hub);
         let hello = hello_frame(ROLE_PRODUCER, 0, id, 1);
-        let old = tokio::spawn(async move { serve(&mut srd, &mut swr, &hello, Some(h)).await });
+        let old = tokio::spawn(async move {
+            serve(&mut srd, &mut swr, &hello, &crate::tls::PeerIdentity::plain(None), Some(h)).await
+        });
         let (mut crd, mut cwr) = tokio::io::split(client);
         assert_eq!(read_reply(&mut crd).await.unwrap().msg_type, MSG_RELAY_WELCOME);
         let mut put = 1u64.to_le_bytes().to_vec();
@@ -929,7 +942,9 @@ mod tests {
         let (mut srd, mut swr) = tokio::io::split(server);
         let h = Arc::clone(&hub);
         let hello = hello_frame_stream(ROLE_PRODUCER, 0, id, 1, 9);
-        let again = tokio::spawn(async move { serve(&mut srd, &mut swr, &hello, Some(h)).await });
+        let again = tokio::spawn(async move {
+            serve(&mut srd, &mut swr, &hello, &crate::tls::PeerIdentity::plain(None), Some(h)).await
+        });
         let (mut crd, _cwr) = tokio::io::split(client);
         let err = read_reply(&mut crd).await.unwrap();
         assert_eq!(err.msg_type, MSG_ERROR);
@@ -948,7 +963,9 @@ mod tests {
         let (mut srd, mut swr) = tokio::io::split(server);
         let h = Arc::clone(&hub);
         let hello = hello_frame(ROLE_PRODUCER, 0, 4, 1);
-        let task = tokio::spawn(async move { serve(&mut srd, &mut swr, &hello, Some(h)).await });
+        let task = tokio::spawn(async move {
+            serve(&mut srd, &mut swr, &hello, &crate::tls::PeerIdentity::plain(None), Some(h)).await
+        });
         let (mut crd, mut cwr) = tokio::io::split(client);
         let welcome = read_reply(&mut crd).await.unwrap();
         assert_eq!(welcome.msg_type, MSG_RELAY_WELCOME);
@@ -968,7 +985,9 @@ mod tests {
         let (mut srd, mut swr) = tokio::io::split(server);
         let h = Arc::clone(&hub);
         let hello = hello_frame(ROLE_CONSUMER, 0, 0, 2);
-        tokio::spawn(async move { serve(&mut srd, &mut swr, &hello, Some(h)).await });
+        tokio::spawn(async move {
+            serve(&mut srd, &mut swr, &hello, &crate::tls::PeerIdentity::plain(None), Some(h)).await
+        });
         let (mut crd, mut cwr) = tokio::io::split(client);
         read_reply(&mut crd).await.unwrap();
         let mut take = Vec::new();
@@ -986,7 +1005,9 @@ mod tests {
         let (client, server) = tokio::io::duplex(1 << 16);
         let (mut srd, mut swr) = tokio::io::split(server);
         let hello = hello_frame(ROLE_CONSUMER, 0, 0, 2);
-        let task = tokio::spawn(async move { serve(&mut srd, &mut swr, &hello, None).await });
+        let task = tokio::spawn(async move {
+            serve(&mut srd, &mut swr, &hello, &crate::tls::PeerIdentity::plain(None), None).await
+        });
         let (mut crd, _cwr) = tokio::io::split(client);
         let err = read_reply(&mut crd).await.unwrap();
         assert_eq!(err.msg_type, MSG_ERROR);

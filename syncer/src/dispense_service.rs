@@ -17,8 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{bail, ensure, Context, Result};
-use tokio::io::AsyncWriteExt;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tracing::{info, warn};
 
 use crate::dispense::{
@@ -383,7 +382,7 @@ impl crate::state::CheckpointSidecar for DispenseService {
     }
 }
 
-async fn send(wr: &mut OwnedWriteHalf, msg_type: u8, payload: &[u8]) -> Result<()> {
+async fn send<W: AsyncWrite + Unpin>(wr: &mut W, msg_type: u8, payload: &[u8]) -> Result<()> {
     let mut header = [0u8; 13];
     header[0..4].copy_from_slice(&MAGIC.to_le_bytes());
     header[4] = msg_type;
@@ -393,18 +392,31 @@ async fn send(wr: &mut OwnedWriteHalf, msg_type: u8, payload: &[u8]) -> Result<(
     Ok(())
 }
 
-async fn refuse(wr: &mut OwnedWriteHalf, error: impl std::fmt::Display) -> Result<()> {
+async fn refuse<W: AsyncWrite + Unpin>(wr: &mut W, error: impl std::fmt::Display) -> Result<()> {
     let message = error.to_string();
     let _ = send(wr, MSG_ERROR, message.as_bytes()).await;
     bail!(message)
 }
 
 /// Serve one dispense connection whose first frame (TASK_HELLO) is `first`.
-pub async fn serve(mut rd: OwnedReadHalf, mut wr: OwnedWriteHalf, first: &[u8], service: Arc<DispenseService>) -> Result<()> {
+pub async fn serve<R, W>(
+    mut rd: R,
+    mut wr: W,
+    first: &[u8],
+    peer: &crate::tls::PeerIdentity,
+    service: Arc<DispenseService>,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let hello = match open_task_hello(service.hmac_key(), first).and_then(decode_task_hello) {
         Ok(hello) => hello,
         Err(error) => return refuse(&mut wr, format!("invalid TASK_HELLO: {error:#}")).await,
     };
+    if let Err(error) = crate::tls::authorize_task_hello(peer, hello.holder.learner_id) {
+        return refuse(&mut wr, format!("TASK_HELLO authorization failed: {error:#}")).await;
+    }
     let holder = hello.holder;
     let opened = service.with(|d, now| {
         d.open_with(holder, &hello.data, hello.accept.as_deref(), now).map(|outcome| {

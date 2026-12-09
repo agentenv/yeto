@@ -24,6 +24,7 @@ mod sha256;
 mod shutdown;
 mod state;
 mod subscriber;
+mod tls;
 mod work_contract;
 
 use clap::Parser;
@@ -394,6 +395,30 @@ struct Args {
     /// Sample relay: largest item, in MiB.
     #[arg(long, default_value_t = 64)]
     sample_relay_max_item_mib: u64,
+    /// Transport security mode: `plain` (default, legacy TCP + HMAC) or `mtls`
+    /// (TLS 1.3 mutual authentication with per-run CA and URI SAN identity).
+    #[arg(long, default_value = "plain", value_parser = ["plain", "mtls"])]
+    tls_mode: String,
+    /// Path to the per-run root CA certificate PEM (required with --tls-mode mtls).
+    #[arg(long)]
+    tls_ca: Option<std::path::PathBuf>,
+    /// Path to the syncer leaf certificate PEM (required with --tls-mode mtls).
+    #[arg(long)]
+    tls_cert: Option<std::path::PathBuf>,
+    /// Path to the syncer leaf private key PEM (required with --tls-mode mtls).
+    #[arg(long)]
+    tls_key: Option<std::path::PathBuf>,
+    /// Expected run identifier enforced against server and client URI SANs
+    /// (defaults to the run_id embedded in --tls-cert when omitted).
+    #[arg(long)]
+    tls_run_id: Option<String>,
+    /// When --tls-mode mtls is active, allow running without an island HMAC key
+    /// (relying on mTLS client certificates alone).
+    #[arg(long, default_value_t = false)]
+    tls_auth_only: bool,
+    /// Linux TCP_NOTSENT_LOWAT socket option in bytes (0 disables).
+    #[arg(long, default_value_t = tls::DEFAULT_TCP_NOTSENT_LOWAT)]
+    tcp_notsent_lowat: u32,
 }
 
 /// Membership options of the fragment-round server; every unset flag keeps
@@ -524,6 +549,15 @@ fn main() -> anyhow::Result<()> {
         device: args.iso_worker_device,
     }
     .with_pool(devices, args.iso_worker_queue_capacity)?;
+    let tls_cfg = tls::ServerTlsConfig {
+        mode: args.tls_mode.parse()?,
+        ca_path: args.tls_ca.clone(),
+        cert_path: args.tls_cert.clone(),
+        key_path: args.tls_key.clone(),
+        expected_run_id: args.tls_run_id.clone(),
+        auth_only: args.tls_auth_only,
+    };
+    tls_cfg.validate()?;
     let island_hmac_key = args
         .island_hmac_key
         .clone()
@@ -532,6 +566,7 @@ fn main() -> anyhow::Result<()> {
         .map(String::into_bytes);
     if island_hmac_key.is_none() {
         let allowed = args.allow_unauthenticated_islands
+            || (tls_cfg.mode == tls::TlsMode::Mtls && tls_cfg.auth_only)
             || std::env::var("YETO_SYNCER_ALLOW_UNAUTHENTICATED").as_deref() == Ok("1");
         if !allowed {
             anyhow::bail!(
@@ -614,6 +649,8 @@ fn main() -> anyhow::Result<()> {
             max_bytes: args.sample_relay_max_mib << 20,
             max_item_bytes: args.sample_relay_max_item_mib << 20,
         }),
+        tls: tls_cfg,
+        tcp_notsent_lowat: args.tcp_notsent_lowat,
     };
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -855,5 +892,55 @@ mod tests {
         ])
         .unwrap();
         assert!(parse_membership(&dup).is_err());
+    }
+
+    #[test]
+    fn tls_and_socket_flags_default_to_plain_and_parse_mtls() {
+        let plain = Args::try_parse_from(["yeto-syncer", "--learners", "2", "--total-steps", "4"])
+            .unwrap();
+        assert_eq!(plain.tls_mode, "plain");
+        assert!(plain.tls_ca.is_none());
+        assert!(plain.tls_cert.is_none());
+        assert!(plain.tls_key.is_none());
+        assert!(plain.tls_run_id.is_none());
+        assert!(!plain.tls_auth_only);
+        assert_eq!(plain.tcp_notsent_lowat, tls::DEFAULT_TCP_NOTSENT_LOWAT);
+
+        let mtls = Args::try_parse_from([
+            "yeto-syncer",
+            "--learners",
+            "2",
+            "--total-steps",
+            "4",
+            "--tls-mode",
+            "mtls",
+            "--tls-ca",
+            "/tmp/ca.crt",
+            "--tls-cert",
+            "/tmp/syncer.crt",
+            "--tls-key",
+            "/tmp/syncer.key",
+            "--tls-run-id",
+            "run-42",
+            "--tls-auth-only",
+            "--tcp-notsent-lowat",
+            "65536",
+        ])
+        .unwrap();
+        assert_eq!(mtls.tls_mode, "mtls");
+        assert_eq!(mtls.tls_run_id.as_deref(), Some("run-42"));
+        assert!(mtls.tls_auth_only);
+        assert_eq!(mtls.tcp_notsent_lowat, 65536);
+
+        assert!(Args::try_parse_from([
+            "yeto-syncer",
+            "--learners",
+            "2",
+            "--total-steps",
+            "4",
+            "--tls-mode",
+            "bogus",
+        ])
+        .is_err());
     }
 }

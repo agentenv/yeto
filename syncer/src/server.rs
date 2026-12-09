@@ -13,11 +13,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
-use tokio::net::tcp::OwnedWriteHalf;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
+#[cfg(test)]
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
+
+use crate::tls::{PeerIdentity, SyncStream};
 
 use crate::local_init::{InitDigests, LocalInit};
 use crate::recovery::{self, HelloExt, PeerRecovery};
@@ -253,6 +256,12 @@ pub struct Config {
     /// dispenser is off (`--dispense-lease-s`; with the dispenser its lease
     /// is the table's). Used by the subscribers and the relay producers.
     pub member_lease: Duration,
+    /// Transport-layer TLS configuration (`plain` by default; `mtls` opt-in).
+    /// Transport-only, deliberately excluded from the semantic profile hash.
+    pub tls: crate::tls::ServerTlsConfig,
+    /// Linux `TCP_NOTSENT_LOWAT` in bytes applied to accepted sockets before
+    /// any TLS handshake (0 = off). Transport-only, not in the profile hash.
+    pub tcp_notsent_lowat: u32,
 }
 
 // v2 drops `resume`: it is how a run (re)starts, not its semantics, so a
@@ -1904,6 +1913,7 @@ fn validate_config(cfg: &Config) -> Result<()> {
     if let Some(relay) = &cfg.sample_relay {
         relay.validate()?;
     }
+    cfg.tls.validate()?;
     cfg.membership.validate(cfg.learners, cfg.quorum)?;
     if !cfg.membership.is_static() {
         // Dynamic membership needs rounds that may merge without some island.
@@ -2256,6 +2266,14 @@ pub async fn run(cfg: Config) -> Result<()> {
         // before accepting any learner so every early failure stays recovery-only.
         remove_final_marker(cfg.checkpoint_path.as_ref().unwrap())?;
     }
+    let tls_runtime = match cfg.tls.validate()? {
+        Some(paths) => {
+            let rt = Arc::new(crate::tls::ServerTlsRuntime::from_paths(paths)?);
+            rt.install_sighup_handler()?;
+            Some(rt)
+        }
+        None => None,
+    };
     let listener = TcpListener::bind(("0.0.0.0", cfg.port))
         .await
         .with_context(|| format!("bind port {}", cfg.port))?;
@@ -2274,6 +2292,13 @@ pub async fn run(cfg: Config) -> Result<()> {
         require_profile_binding = cfg.require_profile_binding,
         "syncer listening"
     );
+    if tls_runtime.is_some() {
+        info!(
+            tls_mode = "mtls",
+            tls_auth_only = cfg.tls.auth_only,
+            "syncer mTLS enabled (TLS 1.3 client auth + SIGHUP hot-reload)"
+        );
+    }
     let (event_tx, event_rx) = mpsc::channel::<Event>(1024);
     let expected_learners = cfg.membership.id_limit(cfg.learners);
     let (membership, membership_record) = initial_membership(&cfg, expected_learners)?;
@@ -2341,17 +2366,24 @@ pub async fn run(cfg: Config) -> Result<()> {
         strict_identity: cfg.strict_identity,
         event_tape: cfg.event_tape.clone(),
     });
-    if hello_auth.key.is_none() {
+    if hello_auth.key.is_none() && tls_runtime.is_none() {
         warn!("syncer runs WITHOUT island authentication (HELLO is not HMAC-checked)");
     }
     let accept_relay = relay.clone();
     let accept_members = members.clone();
     let first_frame_timeout = Duration::from_secs(cfg.first_frame_timeout_s.max(1));
+    let socket_cfg = crate::tls::TcpSocketConfig {
+        keepalive_time: KEEPALIVE_TIME,
+        keepalive_interval: KEEPALIVE_INTERVAL,
+        keepalive_retries: KEEPALIVE_RETRIES,
+        notsent_lowat: cfg.tcp_notsent_lowat,
+        ..Default::default()
+    };
     tokio::spawn(async move {
         loop {
             match listener.accept().await {
                 Ok((stream, peer)) => {
-                    enable_keepalive(&stream, &peer);
+                    crate::tls::configure_tcp_socket(&stream, &socket_cfg);
                     let reg = accept_registry.clone();
                     let session = accept_session.clone();
                     let budget_cutoff = accept_budget_cutoff.clone();
@@ -2360,10 +2392,21 @@ pub async fn run(cfg: Config) -> Result<()> {
                     let dispense = dispense.clone();
                     let relay = accept_relay.clone();
                     let members = accept_members.clone();
+                    let tls_rt = tls_runtime.clone();
                     tokio::spawn(async move {
+                        let (sync_stream, peer_identity) = match tls_rt {
+                            Some(rt) => match rt.accept(stream, Some(peer), first_frame_timeout).await {
+                                Ok(pair) => pair,
+                                Err(e) => {
+                                    warn!(%peer, "mTLS handshake rejected: {e:#}");
+                                    return;
+                                }
+                            },
+                            None => (SyncStream::from_plain(stream), PeerIdentity::plain(Some(peer))),
+                        };
                         if let Err(e) = handle_connection(
-                            stream,
-                            Some(peer),
+                            sync_stream,
+                            peer_identity,
                             members,
                             reg,
                             session,
@@ -2702,11 +2745,15 @@ async fn read_first_frame<F: Future<Output = Result<Frame>>>(timeout: Duration, 
 
 /// Kernel TCP keepalive on an accepted socket so a peer that vanished
 /// (half-open connection) is eventually reset instead of held forever.
+#[cfg(test)]
 fn enable_keepalive(stream: &TcpStream, peer: &std::net::SocketAddr) {
-    let keepalive = socket2::TcpKeepalive::new().with_time(KEEPALIVE_TIME);
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", target_os = "freebsd"))]
-    let keepalive = keepalive.with_interval(KEEPALIVE_INTERVAL).with_retries(KEEPALIVE_RETRIES);
-    if let Err(e) = socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive) {
+    let cfg = crate::tls::TcpSocketConfig {
+        keepalive_time: KEEPALIVE_TIME,
+        keepalive_interval: KEEPALIVE_INTERVAL,
+        keepalive_retries: KEEPALIVE_RETRIES,
+        ..Default::default()
+    };
+    if let Err(e) = yeto_net_common::socket::apply_keepalive(stream, &cfg) {
         warn!(%peer, "enabling TCP keepalive failed: {e}");
     }
 }
@@ -2747,8 +2794,8 @@ impl RateLimitedLog {
 }
 
 async fn handle_connection(
-    stream: TcpStream,
-    peer: Option<std::net::SocketAddr>,
+    stream: SyncStream,
+    peer_identity: PeerIdentity,
     members: crate::members::SharedMembers,
     registry: Registry,
     session: Session,
@@ -2763,8 +2810,8 @@ async fn handle_connection(
     relay: Option<Arc<crate::sample_relay::RelayHub>>,
     first_frame_timeout: Duration,
 ) -> Result<()> {
-    stream.set_nodelay(true)?;
-    let (mut rd, mut wr) = stream.into_split();
+    stream.ensure_nodelay();
+    let (mut rd, mut wr) = tokio::io::split(stream);
     let first = match read_first_frame(first_frame_timeout, read_frame_limited(&mut rd, |msg_type| match msg_type {
         MSG_HELLO | MSG_DATA_HELLO | MSG_BW_PROBE | MSG_SUBSCRIBE => Ok(MAX_HELLO_FRAME),
         MSG_TASK_HELLO => Ok(crate::protocol::MAX_TASK_HELLO),
@@ -2807,6 +2854,11 @@ async fn handle_connection(
                     return Err(error);
                 }
             };
+            if let Err(error) = crate::tls::authorize_hello(&peer_identity, parsed.learner_id) {
+                let message = format!("HELLO authorization failed: {error:#}");
+                let _ = send_direct(&mut wr, MSG_ERROR, message.as_bytes()).await;
+                return Err(error);
+            }
             let ParsedHello {
                 learner_id,
                 generation,
@@ -2973,6 +3025,11 @@ async fn handle_connection(
                     return Err(error);
                 }
             };
+            if let Err(error) = crate::tls::authorize_data_hello(&peer_identity, member.learner_id) {
+                let message = format!("DATA_HELLO authorization failed: {error:#}");
+                let _ = send_direct(&mut wr, MSG_ERROR, message.as_bytes()).await;
+                return Err(error);
+            }
             let learner_id = member.learner_id;
             let generation = member.generation;
             let subscriber = crate::subscriber::is_subscriber_id(learner_id);
@@ -3042,12 +3099,27 @@ async fn handle_connection(
             read_loop(&mut rd, &group, &event_tx, &budget_cutoff).await
         }
         MSG_SUBSCRIBE => {
-            serve_subscriber(rd, wr, &first.payload, registry, session, semantic_profile_hash, hello_auth).await
+            serve_subscriber(
+                rd,
+                wr,
+                &first.payload,
+                &peer_identity,
+                registry,
+                session,
+                semantic_profile_hash,
+                hello_auth,
+            )
+            .await
         }
         crate::sample_relay::MSG_RELAY_HELLO => {
-            crate::sample_relay::serve(&mut rd, &mut wr, &first.payload, relay).await
+            crate::sample_relay::serve(&mut rd, &mut wr, &first.payload, &peer_identity, relay).await
         }
         MSG_BW_PROBE => {
+            if let Err(error) = crate::tls::authorize_bw_probe(&peer_identity) {
+                let message = format!("BW_PROBE authorization failed: {error:#}");
+                let _ = send_direct(&mut wr, MSG_ERROR, message.as_bytes()).await;
+                return Err(error);
+            }
             let request = open_hello(hello_auth.key.as_deref(), &first.payload)
                 .and_then(parse_bw_probe);
             let (upload, download) = match request {
@@ -3068,7 +3140,9 @@ async fn handle_connection(
                 .context("BW_PROBE timed out")?
         }
         MSG_TASK_HELLO => match dispense {
-            Some(service) => crate::dispense_service::serve(rd, wr, &first.payload, service).await,
+            Some(service) => {
+                crate::dispense_service::serve(rd, wr, &first.payload, &peer_identity, service).await
+            }
             None => {
                 let message = "dispense refused: this syncer has no task dispenser (--dispense)";
                 let _ = send_direct(&mut wr, MSG_ERROR, message.as_bytes()).await;
@@ -3076,7 +3150,15 @@ async fn handle_connection(
             }
         },
         crate::member_retire::MSG_MEMBER_RETIRE => {
-            crate::member_retire::serve(&mut wr, &first.payload, peer, hello_auth.key.as_deref(), &members, dispense).await
+            crate::member_retire::serve(
+                &mut wr,
+                &first.payload,
+                &peer_identity,
+                hello_auth.key.as_deref(),
+                &members,
+                dispense,
+            )
+            .await
         }
         t => bail!("first frame must be HELLO/DATA_HELLO/BW_PROBE/TASK_HELLO/SUBSCRIBE/RELAY_HELLO/MEMBER_RETIRE, got {t}"),
     }
@@ -3095,15 +3177,20 @@ const SUBSCRIBE_SESSION_WAIT: Duration = Duration::from_secs(1800);
 /// and fingerprint (and profile hash when offered). The session contract and
 /// compat group are not compared: a subscriber never merges, so it may run
 /// another card type. Nothing here touches the roster or the scheduler.
-async fn serve_subscriber(
-    mut rd: tokio::net::tcp::OwnedReadHalf,
-    mut wr: OwnedWriteHalf,
+async fn serve_subscriber<R, W>(
+    mut rd: R,
+    mut wr: W,
     payload: &[u8],
+    peer_identity: &PeerIdentity,
     registry: Registry,
     session: Session,
     semantic_profile_hash: [u8; 32],
     hello_auth: Arc<HelloAuth>,
-) -> Result<()> {
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
     let hub = registry.lock().unwrap().subscribers.clone();
     let Some(hub) = hub else {
         let message = "subscriber refused: this syncer runs without --max-subscribers";
@@ -3121,6 +3208,11 @@ async fn serve_subscriber(
             return Err(error);
         }
     };
+    if let Err(error) = crate::tls::authorize_subscribe(peer_identity, parsed.learner_id) {
+        let message = format!("subscriber refused: {error:#}");
+        let _ = send_direct(&mut wr, MSG_ERROR, message.as_bytes()).await;
+        return Err(error);
+    }
     let subscriber_id = parsed.learner_id & !crate::subscriber::SUBSCRIBER_ID_BIT;
     let holder = crate::members::Holder { learner_id: parsed.learner_id, incarnation };
     let refusal = if let Some(fenced) = hub.fenced(holder) {
@@ -3227,7 +3319,11 @@ async fn serve_subscriber(
 
 /// Wait for the first learner HELLO to establish the session, then compare
 /// the SUBSCRIBE layout with it; on a refusal the ERROR is already sent.
-async fn admit_subscriber(wr: &mut OwnedWriteHalf, parsed: &ParsedHello, session: &Session) -> Result<()> {
+async fn admit_subscriber<W: AsyncWrite + Unpin>(
+    wr: &mut W,
+    parsed: &ParsedHello,
+    session: &Session,
+) -> Result<()> {
     let deadline = Instant::now() + SUBSCRIBE_SESSION_WAIT;
     let expected = loop {
         if let Some(spec) = session.lock().unwrap().as_ref() {
@@ -3318,9 +3414,9 @@ fn parse_bw_probe(body: &[u8]) -> Result<(u64, u64)> {
 
 /// Read and discard `upload` raw bytes, acknowledge with their count, then
 /// write `download` zero bytes and close. Nothing touches session state.
-async fn serve_bw_probe(
+async fn serve_bw_probe<W: AsyncWrite + Unpin>(
     rd: &mut (impl tokio::io::AsyncReadExt + Unpin),
-    wr: &mut OwnedWriteHalf,
+    wr: &mut W,
     upload: u64,
     download: u64,
 ) -> Result<()> {
@@ -3346,7 +3442,7 @@ async fn serve_bw_probe(
     Ok(())
 }
 
-async fn send_direct(wr: &mut OwnedWriteHalf, msg_type: u8, payload: &[u8]) -> Result<()> {
+async fn send_direct<W: AsyncWrite + Unpin>(wr: &mut W, msg_type: u8, payload: &[u8]) -> Result<()> {
     let mut header = [0u8; 13];
     header[0..4].copy_from_slice(&MAGIC.to_le_bytes());
     header[4] = msg_type;
@@ -3429,7 +3525,11 @@ async fn wire_bytes_logger() {
     }
 }
 
-async fn writer_task(mut wr: OwnedWriteHalf, mut rx: mpsc::Receiver<OutFrame>, wire: Arc<WireCounter>) {
+async fn writer_task<W: AsyncWrite + Unpin + Send + 'static>(
+    mut wr: W,
+    mut rx: mpsc::Receiver<OutFrame>,
+    wire: Arc<WireCounter>,
+) {
     while let Some(frame) = rx.recv().await {
         let len: usize = frame.parts.iter().map(|p| p.len()).sum();
         let mut header = [0u8; 13];
@@ -11003,6 +11103,8 @@ mod tests {
             sample_relay: None,
             member_lease: Duration::from_secs(300),
             shard: Default::default(),
+            tls: Default::default(),
+            tcp_notsent_lowat: crate::tls::DEFAULT_TCP_NOTSENT_LOWAT,
         }
     }
 
@@ -11045,6 +11147,15 @@ mod tests {
         config.final_state = Some(std::path::PathBuf::from("/ignored/final.bin"));
         config.event_tape = Some(std::path::PathBuf::from("/ignored/events.jsonl"));
         config.resume = false; // how the syncer starts, not semantics
+        config.tls = crate::tls::ServerTlsConfig {
+            mode: crate::tls::TlsMode::Mtls,
+            ca_path: Some(std::path::PathBuf::from("/ignored/ca.crt")),
+            cert_path: Some(std::path::PathBuf::from("/ignored/srv.crt")),
+            key_path: Some(std::path::PathBuf::from("/ignored/srv.key")),
+            expected_run_id: Some("run-1".into()),
+            auth_only: true,
+        };
+        config.tcp_notsent_lowat = 65536;
         assert_eq!(config.semantic_profile_hash(), original);
         config.pipeline = 3;
         assert_ne!(config.semantic_profile_hash(), original);

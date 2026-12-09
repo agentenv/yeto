@@ -33,7 +33,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::{bail, ensure, Result};
-use tokio::net::tcp::OwnedWriteHalf;
+use tokio::io::AsyncWrite;
 use tracing::info;
 
 use crate::members::{Holder, SharedMembers};
@@ -177,15 +177,26 @@ pub fn apply(
 }
 
 /// Serve one MEMBER_RETIRE connection whose first frame is `payload`.
-pub async fn serve(
-    wr: &mut OwnedWriteHalf,
+pub async fn serve<W: AsyncWrite + Unpin>(
+    wr: &mut W,
     payload: &[u8],
-    peer: Option<SocketAddr>,
+    peer: &crate::tls::PeerIdentity,
     key: Option<&[u8]>,
     members: &SharedMembers,
     dispense: Option<Arc<crate::dispense_service::DispenseService>>,
 ) -> Result<()> {
-    let request = match open_retire(key, peer, payload).and_then(decode_retire) {
+    if let Err(error) = crate::tls::authorize_member_retire(peer) {
+        let message = format!("retire refused: {error:#}");
+        let _ = send(wr, crate::protocol::MSG_ERROR, message.as_bytes()).await;
+        bail!(message);
+    }
+    let decoded = if key.is_none() && peer.mtls_verified {
+        // Verified mTLS controller identity satisfies authentication even off loopback.
+        decode_retire(payload)
+    } else {
+        open_retire(key, peer.peer_addr, payload).and_then(decode_retire)
+    };
+    let request = match decoded {
         Ok(request) => request,
         Err(error) => {
             let message = format!("retire refused: {error:#}");
@@ -197,7 +208,7 @@ pub async fn serve(
     send(wr, MSG_MEMBER_RETIRED, &encode_answer(&answer)).await
 }
 
-async fn send(wr: &mut OwnedWriteHalf, msg_type: u8, payload: &[u8]) -> Result<()> {
+async fn send<W: AsyncWrite + Unpin>(wr: &mut W, msg_type: u8, payload: &[u8]) -> Result<()> {
     use tokio::io::AsyncWriteExt;
     let mut header = [0u8; 13];
     header[0..4].copy_from_slice(&crate::protocol::MAGIC.to_le_bytes());
