@@ -95,6 +95,7 @@ after every attach).
 
 from __future__ import annotations
 
+import inspect
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -220,7 +221,20 @@ class HostEngine:
     def served_version(self) -> int | None:
         return self.engine.served_version()
 
-    def generate_tokens(self, prompts: Any, sampling: Any, *, stop_token_ids: Any = ()) -> Any:
+    def generate_tokens(self, prompts: Any, sampling: Any, *, stop_token_ids: Any = (),
+                        priority: int | None = None) -> Any:
+        if priority is not None:
+            fn = getattr(self.engine, "generate_tokens", None)
+            try:
+                params = inspect.signature(fn).parameters if callable(fn) else {}
+            except (TypeError, ValueError):
+                params = {}
+            accepts = ("priority" in params and params["priority"].kind in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)) or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if accepts:
+                return self.engine.generate_tokens(prompts, sampling, stop_token_ids=stop_token_ids,
+                                                   priority=int(priority))
         return self.engine.generate_tokens(prompts, sampling, stop_token_ids=stop_token_ids)
 
     def generate(self, prompts: Any, sampling: Any) -> Any:

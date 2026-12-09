@@ -134,6 +134,7 @@ request ends on the engine's own timeout and its answer is dropped).
 from __future__ import annotations
 
 import contextlib
+import inspect
 import threading
 import time
 from collections import Counter, OrderedDict
@@ -345,10 +346,35 @@ def _capabilities(engine: Any) -> dict[str, Any]:
 class _HeldCall:
     """The token of one call while it waits for an engine (:attr:`EnginePool._held`)."""
 
-    __slots__ = ("waiting",)
+    __slots__ = ("waiting", "waiter")
 
     def __init__(self) -> None:
         self.waiting = False
+        self.waiter: _Waiter | None = None
+
+
+@dataclass
+class _Waiter:
+    """One call waiting for an engine in :attr:`EnginePool._waiters`."""
+
+    priority: int  # 0 for fast_lane, 1 for normal
+    seq: int
+    event: threading.Event
+    key: str | None = None
+    ready: bool = False
+
+
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    """Whether ``fn`` accepts ``name`` as a keyword argument (explicit or via ``**kwargs``)."""
+    if not callable(fn):
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in params:
+        return params[name].kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 class EnginePool:
@@ -376,6 +402,7 @@ class EnginePool:
                  group_overflow_inflight: int | None = None,
                  group_overflow_slack: int = DEFAULT_GROUP_OVERFLOW_SLACK,
                  group_overflow_tokens: int | None = None,
+                 fast_lane_reserve_slots: int = 0,
                  clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] | None = None,
                  threaded: bool = True) -> None:
         pairs = list(engines.items() if isinstance(engines, Mapping) else engines)
@@ -389,11 +416,13 @@ class EnginePool:
                 or (group_overflow_inflight is not None
                     and (isinstance(group_overflow_inflight, bool) or int(group_overflow_inflight) < 1))
                 or (group_overflow_tokens is not None
-                    and (isinstance(group_overflow_tokens, bool) or int(group_overflow_tokens) < 1))):
+                    and (isinstance(group_overflow_tokens, bool) or int(group_overflow_tokens) < 1))
+                or isinstance(fast_lane_reserve_slots, bool) or int(fast_lane_reserve_slots) < 0):
             raise SamplerEngineError("engine pool: health_failures >= 1, max_resends >= 0, request_retries >= 0, "
                                      "wait_limit_s >= 0, poll_s > 0, abort_timeout_s > 0, stop_wait_s >= 0, "
                                      "group_overflow_slack >= 1, group_overflow_inflight >= 1 or None, "
-                                     "group_overflow_tokens >= 1 or None and probe_interval_s > 0 or None")
+                                     "group_overflow_tokens >= 1 or None, fast_lane_reserve_slots >= 0 "
+                                     "and probe_interval_s > 0 or None")
         self.wait_limit_s = float(wait_limit_s)
         self.poll_s = float(poll_s)
         self.probe_interval_s = None if probe_interval_s is None else float(probe_interval_s)
@@ -406,6 +435,7 @@ class EnginePool:
         self.group_overflow_inflight = None if group_overflow_inflight is None else int(group_overflow_inflight)
         self.group_overflow_slack = int(group_overflow_slack)
         self.group_overflow_tokens = None if group_overflow_tokens is None else int(group_overflow_tokens)
+        self.fast_lane_reserve_slots = int(fast_lane_reserve_slots)
         self._clock = clock
         self._sleep = sleep
         self._threaded = threaded
@@ -439,11 +469,15 @@ class EnginePool:
         self.stop_waiting: Callable[[], bool] = lambda: False
         self._stats = {"calls": 0, "affinity_hits": 0, "group_affinity_hits": 0, "group_overflows": 0,
                        "rolling_affinity_waits": 0, "rolling_affinity_overflows": 0,
+                       "fast_lane_calls": 0, "fast_lane_wait_wakeups": 0,
                        "migrations": 0, "resends": 0, "request_failures": 0, "post_dispatch_failures": 0,
                        "aborted": 0, "waits": 0, "wait_s": 0.0, "wait_max_s": 0.0, "marked_down": 0,
                        "readmitted": 0}
         # the calls waiting for an engine now: their token -> when the wait began (clock())
         self._held: dict[_HeldCall, float] = {}
+        # priority-ordered engine waiters (fast_lane priority 0 ahead of normal priority 1)
+        self._waiters: list[_Waiter] = []
+        self._waiter_seq = 0
         for engine_id, engine in pairs:
             self._check_member(str(engine_id), engine)
             with self._cond:
@@ -476,6 +510,7 @@ class EnginePool:
         self._order += 1
         self._entries[engine_id] = _Entry(engine=engine, order=self._order, served_version=served_version)
         self._cond.notify_all()
+        self._wake_next_waiter_locked()
 
     def add(self, engine_id: str, engine: Any, *, start: bool = True) -> LoadReport | None:
         """Admit an engine (a replacement under an old id replaces it). ``start``:
@@ -530,6 +565,7 @@ class EnginePool:
                 if self._current is not None:
                     entry.served_version = int(self._current[1])
                 self._cond.notify_all()
+                self._wake_next_waiter_locked()
             target, held = self._current, self._held_locked()
         if came_up:
             self._up_event(str(engine_id), "marked_up", target, held)
@@ -754,6 +790,7 @@ class EnginePool:
                         self._stats["readmitted"] += 1
                         held = self._held_locked()
                         self._cond.notify_all()
+                        self._wake_next_waiter_locked()
                 if stale:
                     self._stop_engine(engine_id, entry.engine)
                     return
@@ -861,6 +898,7 @@ class EnginePool:
         with self._cond:
             self._abort_epoch += 1
             self._cond.notify_all()
+            self._wake_all_waiters_locked()
             targets = [(eid, e) for eid, e in sorted(self._entries.items(), key=lambda kv: kv[1].order)
                        if e.state == UP]
         return self._abort_targets(targets)
@@ -1150,6 +1188,7 @@ class EnginePool:
                                 entry.served_version = version
                                 entry.state, entry.down_by, entry.down_reason, entry.failures = UP, None, None, 0
                                 self._cond.notify_all()
+                                self._wake_next_waiter_locked()
                     else:
                         batch_failed.append(engine_id)
                         detail[engine_id] = {"error": f"{type(result).__name__}: {result}"[:300]}
@@ -1199,6 +1238,7 @@ class EnginePool:
                             and not self._stopping.is_set()):
                         entry.state = UP
                 self._cond.notify_all()
+                self._wake_next_waiter_locked()
                 affinity_waits = self._stats["rolling_affinity_waits"] - waits_before
                 affinity_overflows = self._stats["rolling_affinity_overflows"] - overflows_before
         span_values = [v for lo, hi in seen_spans for v in (lo, hi) if v is not None]
@@ -1268,12 +1308,14 @@ class EnginePool:
                 with self._cond:  # it serves the release: up, unless the lifecycle manager took it out
                     if self._entries.get(engine_id) is entry and entry.down_by != BY_EXTERNAL \
                             and (op == "start" or self._generation == generation) and not self._stopping.is_set():
-                        if entry.state != UP:
-                            self._cond.notify_all()
-                        # a start attaches every engine (an engine admitted before it is up already)
                         came_up = op == "start" or entry.state != UP
+                        was_down = entry.state != UP
                         entry.served_version = int(version)
                         entry.state, entry.down_by, entry.down_reason, entry.failures = UP, None, None, 0
+                        if was_down:
+                            self._cond.notify_all()
+                        if came_up:
+                            self._wake_next_waiter_locked()
                         held = self._held_locked()
                 if came_up:
                     self._up_event(engine_id, op, (release, version), held)
@@ -1325,24 +1367,33 @@ class EnginePool:
 
     def generate_tokens(self, prompts: Sequence[Sequence[int]], sampling: SamplingParams, *,
                         stop_token_ids: Sequence[int] = (), affinity: str | None = None,
-                        group_key: str | None = None) -> list[list[Completion]]:
+                        group_key: str | None = None, fast_lane: bool = False,
+                        priority: int | None = None) -> list[list[Completion]]:
         """``TokenSamplerEngine.generate_tokens`` on one engine of the pool (module
         doc); ``affinity``: the trajectory id the call belongs to; ``group_key``:
-        optional prompt-group key used to concentrate sibling trials on a primary engine."""
+        optional prompt-group key used to concentrate sibling trials on a primary engine;
+        ``fast_lane`` / ``priority``: optional group-blocking fast-lane hints."""
         return self.generate_tokens_routed(prompts, sampling, stop_token_ids=stop_token_ids,
-                                           affinity=affinity, group_key=group_key).completions
+                                           affinity=affinity, group_key=group_key,
+                                           fast_lane=fast_lane, priority=priority).completions
 
     def generate_tokens_routed(self, prompts: Sequence[Sequence[int]], sampling: SamplingParams, *,
                                stop_token_ids: Sequence[int] = (),
                                affinity: str | None = None,
-                               group_key: str | None = None) -> RoutedCompletions:
+                               group_key: str | None = None,
+                               fast_lane: bool = False,
+                               priority: int | None = None) -> RoutedCompletions:
         """:meth:`generate_tokens` with the :class:`Route` of the call."""
         prompt_tokens = sum(len(p) for p in prompts)
 
         def call(engine: Any) -> Any:
+            if priority is not None and _accepts_kwarg(getattr(engine, "generate_tokens", None), "priority"):
+                return engine.generate_tokens(prompts, sampling, stop_token_ids=stop_token_ids,
+                                              priority=int(priority))
             return engine.generate_tokens(prompts, sampling, stop_token_ids=stop_token_ids)
 
-        return self._dispatch(call, affinity, group_key=group_key, prompt_tokens=prompt_tokens)
+        return self._dispatch(call, affinity, group_key=group_key, prompt_tokens=prompt_tokens,
+                              fast_lane=bool(fast_lane))
 
     def generate_tokens_stream(
         self,
@@ -1352,6 +1403,8 @@ class EnginePool:
         stop_token_ids: Sequence[int] = (),
         affinity: str | None = None,
         group_key: str | None = None,
+        fast_lane: bool = False,
+        priority: int | None = None,
         on_delta: Callable[[Sequence[int]], None] | None = None,
         emitted: Callable[[], bool] | None = None,
         on_reset: Callable[[], None] | None = None,
@@ -1367,7 +1420,7 @@ class EnginePool:
           without replaying on another engine."""
         return self.generate_tokens_stream_routed(
             prompts, sampling, stop_token_ids=stop_token_ids, affinity=affinity,
-            group_key=group_key,
+            group_key=group_key, fast_lane=fast_lane, priority=priority,
             on_delta=on_delta, emitted=emitted, on_reset=on_reset).completions
 
     def generate_tokens_stream_routed(
@@ -1378,6 +1431,8 @@ class EnginePool:
         stop_token_ids: Sequence[int] = (),
         affinity: str | None = None,
         group_key: str | None = None,
+        fast_lane: bool = False,
+        priority: int | None = None,
         on_delta: Callable[[Sequence[int]], None] | None = None,
         emitted: Callable[[], bool] | None = None,
         on_reset: Callable[[], None] | None = None,
@@ -1386,11 +1441,19 @@ class EnginePool:
         prompt_tokens = sum(len(p) for p in prompts)
 
         def make_call(guarded_delta: Callable[[Sequence[int]], None]) -> Callable[[Any], Any]:
-            return lambda engine: engine.generate_tokens_stream(
-                prompts, sampling, stop_token_ids=stop_token_ids, on_delta=guarded_delta)
+            def _invoke(engine: Any) -> Any:
+                if priority is not None and _accepts_kwarg(getattr(engine, "generate_tokens_stream", None), "priority"):
+                    return engine.generate_tokens_stream(
+                        prompts, sampling, stop_token_ids=stop_token_ids,
+                        on_delta=guarded_delta, priority=int(priority))
+                return engine.generate_tokens_stream(
+                    prompts, sampling, stop_token_ids=stop_token_ids, on_delta=guarded_delta)
+
+            return _invoke
 
         return self._dispatch(
             None, affinity, group_key=group_key, prompt_tokens=prompt_tokens,
+            fast_lane=bool(fast_lane),
             make_stream_call=make_call,
             on_delta=on_delta, emitted=emitted, on_reset=on_reset)
 
@@ -1413,6 +1476,7 @@ class EnginePool:
             self._forgotten.move_to_end(key)
             while len(self._forgotten) > self._affinity_capacity:
                 self._forgotten.popitem(last=False)
+            self._wake_all_waiters_locked(key=key)
 
     def forget_group(self, group_key: str) -> None:
         """Drop a finished prompt group's primary engine binding."""
@@ -1444,6 +1508,7 @@ class EnginePool:
         self._stopping.set()
         with self._cond:
             self._cond.notify_all()
+            self._wake_all_waiters_locked()
         prober, self._prober = self._prober, None
         with self._cond:
             readmitters, self._readmitters = list(self._readmitters), set()
@@ -1458,6 +1523,7 @@ class EnginePool:
                     entry.state, entry.down_by, entry.down_reason = DOWN, BY_STOP, "the pool stopped"
                 entry.epoch += 1
             self._cond.notify_all()
+            self._wake_all_waiters_locked()
         deadline = time.monotonic() + self.stop_wait_s
         for engine_id, entry in entries:
             held = entry.op_lock.acquire(timeout=max(deadline - time.monotonic(), 0.0))
@@ -1488,17 +1554,22 @@ class EnginePool:
             self._group_affinity.popitem(last=False)
 
     def _overloaded(self, entry: _Entry, candidates: Sequence[tuple[str, _Entry]],
-                    prompt_tokens: int = 0) -> bool:
+                    prompt_tokens: int = 0, *, fast_lane: bool = False) -> bool:
         """Under the lock: whether ``entry`` crossed a group overflow watermark while
-        another healthy candidate engine is available."""
+        another healthy candidate engine is available. When ``fast_lane_reserve_slots``
+        is positive, normal calls reserve that much headroom ahead of the watermark so
+        fast-lane calls can still land on low-concurrency slots."""
         if len(candidates) <= 1:
             return False
+        reserve = 0 if fast_lane else self.fast_lane_reserve_slots
         if self.group_overflow_inflight is not None:
-            if entry.inflight >= self.group_overflow_inflight:
+            limit = max(1, self.group_overflow_inflight - reserve)
+            if entry.inflight >= limit:
                 return True
         else:
             min_inflight = min(e.inflight for _, e in candidates)
-            if entry.inflight >= max(min_inflight + self.group_overflow_slack, 1):
+            slack = max(1, self.group_overflow_slack - reserve)
+            if entry.inflight >= max(min_inflight + slack, 1):
                 return True
         if self.group_overflow_tokens is not None and entry.inflight_tokens > 0:
             if (entry.inflight_tokens >= self.group_overflow_tokens
@@ -1507,12 +1578,15 @@ class EnginePool:
         return False
 
     def _pick(self, affinity: str | None, avoid: set[str], *,
-              group_key: str | None = None, prompt_tokens: int = 0) -> str | None:
+              group_key: str | None = None, prompt_tokens: int = 0,
+              fast_lane: bool = False) -> str | None:
         """Under the lock: the engine for the next attempt (None: no engine up)."""
         up = [(eid, e) for eid, e in self._entries.items() if e.state == UP]
         if not up:
             return None
         up_map = dict(up)
+        # Tier 1: per-trajectory prefix-cache affinity is always preserved for healthy
+        # engines (both normal and fast-lane calls), keeping engine_migrations unchanged.
         if affinity is not None:
             mapped = self._affinity.get(affinity)
             if mapped is not None and mapped not in avoid and mapped in up_map:
@@ -1523,14 +1597,24 @@ class EnginePool:
             primary_up = primary is not None and primary in up_map
             if primary_up and primary not in avoid:
                 assert primary is not None
-                if not self._overloaded(up_map[primary], fresh, prompt_tokens):
+                primary_entry = up_map[primary]
+                # When reserve_slots is configured, a new fast-lane trajectory can spill
+                # directly to a strictly lighter healthy peer without overwriting primary.
+                if fast_lane and self.fast_lane_reserve_slots > 0 and len(fresh) > 1:
+                    min_inflight = min(e.inflight for _, e in fresh)
+                    if primary_entry.inflight > min_inflight:
+                        chosen = min(fresh, key=lambda kv: (kv[1].inflight, kv[1].inflight_tokens, kv[1].order))[0]
+                        if chosen != primary:
+                            self._stats["group_overflows"] += 1
+                            return chosen
+                if not self._overloaded(primary_entry, fresh, prompt_tokens, fast_lane=fast_lane):
                     self._group_affinity.move_to_end(group_key)
                     self._stats["group_affinity_hits"] += 1
                     return primary
                 # Temporary watermark overflow: spill to a lighter healthy peer without
                 # overwriting the group's primary engine binding.
                 candidates = [(eid, e) for eid, e in fresh
-                              if eid != primary and not self._overloaded(e, fresh, prompt_tokens)]
+                              if eid != primary and not self._overloaded(e, fresh, prompt_tokens, fast_lane=fast_lane)]
                 if candidates:
                     chosen = min(candidates, key=lambda kv: (kv[1].inflight, kv[1].inflight_tokens, kv[1].order))[0]
                     self._stats["group_overflows"] += 1
@@ -1547,7 +1631,53 @@ class EnginePool:
             if not primary_up and (primary_entry is None or primary_entry.state == DOWN):
                 self._bind_group_locked(group_key, chosen)
             return chosen
+        if not fast_lane and self.fast_lane_reserve_slots > 0 and self.group_overflow_inflight is not None \
+                and len(fresh) > 1:
+            normal_cap = max(1, self.group_overflow_inflight - self.fast_lane_reserve_slots)
+            below_cap = [(eid, e) for eid, e in fresh if e.inflight < normal_cap]
+            if below_cap:
+                return min(below_cap, key=lambda kv: (kv[1].inflight, kv[1].order))[0]
         return min(fresh, key=lambda kv: (kv[1].inflight, kv[1].order))[0]
+
+    def _register_waiter_locked(self, *, fast_lane: bool, key: str | None) -> _Waiter:
+        """Under the lock: enqueue a priority-ordered waiter (fast_lane 0 before normal 1)."""
+        self._waiter_seq += 1
+        waiter = _Waiter(priority=0 if fast_lane else 1, seq=self._waiter_seq,
+                         event=threading.Event(), key=key)
+        self._waiters.append(waiter)
+        self._waiters.sort(key=lambda w: (w.priority, w.seq))
+        return waiter
+
+    def _remove_waiter_locked(self, waiter: _Waiter | None) -> None:
+        if waiter is not None:
+            try:
+                self._waiters.remove(waiter)
+            except ValueError:
+                pass
+
+    def _wake_next_waiter_locked(self, *, exclude: _Waiter | None = None) -> None:
+        """Under the lock: wake the highest-priority unready waiter."""
+        if not self._waiters:
+            return
+        for waiter in self._waiters:
+            if waiter is exclude or waiter.ready:
+                continue
+            if waiter.priority == 0 and any(other.priority > 0 for other in self._waiters):
+                self._stats["fast_lane_wait_wakeups"] += 1
+            waiter.ready = True
+            waiter.event.set()
+            return
+
+    def _wake_all_waiters_locked(self, *, key: str | None = None) -> None:
+        """Under the lock: wake all waiters (or only waiters matching ``key``)."""
+        for waiter in self._waiters:
+            if key is None or waiter.key == key:
+                waiter.ready = True
+                waiter.event.set()
+
+    def _higher_priority_ready_locked(self, waiter: _Waiter | None, fast_lane: bool) -> bool:
+        my_priority = 0 if fast_lane else 1
+        return any(w is not waiter and w.priority < my_priority and w.ready for w in self._waiters)
 
     def _pause(self, seconds: float) -> None:
         if self._sleep is not None:
@@ -1579,6 +1709,7 @@ class EnginePool:
         *,
         group_key: str | None = None,
         prompt_tokens: int = 0,
+        fast_lane: bool = False,
         make_stream_call: Callable[[Callable[[Sequence[int]], None]], Callable[[Any], Any]] | None = None,
         on_delta: Callable[[Sequence[int]], None] | None = None,
         emitted: Callable[[], bool] | None = None,
@@ -1588,11 +1719,17 @@ class EnginePool:
         try:
             return self._route_call(
                 call, affinity, held, group_key=group_key, prompt_tokens=prompt_tokens,
+                fast_lane=fast_lane,
                 make_stream_call=make_stream_call, on_delta=on_delta, emitted=emitted, on_reset=on_reset)
         finally:
-            if held.waiting:  # it ended while it waited (an abort, a stop, its trajectory ended)
+            if held.waiting or held.waiter is not None:  # ended while waiting (abort, stop, forgotten)
                 with self._cond:
                     self._held.pop(held, None)
+                    if held.waiter is not None:
+                        self._remove_waiter_locked(held.waiter)
+                        held.waiter = None
+                        if any(e.state == UP for e in self._entries.values()):
+                            self._wake_next_waiter_locked()
 
     def _route_call(
         self,
@@ -1602,6 +1739,7 @@ class EnginePool:
         *,
         group_key: str | None = None,
         prompt_tokens: int = 0,
+        fast_lane: bool = False,
         make_stream_call: Callable[[Callable[[Sequence[int]], None]], Callable[[Any], Any]] | None = None,
         on_delta: Callable[[Sequence[int]], None] | None = None,
         emitted: Callable[[], bool] | None = None,
@@ -1620,11 +1758,15 @@ class EnginePool:
         is_stream = make_stream_call is not None
         with self._cond:
             self._stats["calls"] += 1
+            if fast_lane:
+                self._stats["fast_lane_calls"] += 1
             abort_epoch = self._abort_epoch
             # a forget() of the key while the call runs: its routing is not written back
             forgotten = None if key is None else self._forgotten.get(key)
         while True:
             affinity_sleep: float | None = None
+            yield_to_fast = False
+            engine_id: str | None = None
             with self._cond:
                 aborted = self._aborted(abort_epoch)
                 if aborted is not None:
@@ -1676,24 +1818,45 @@ class EnginePool:
                                 continue
                             affinity_sleep = step
                 if affinity_sleep is None:
-                    engine_id = self._pick(key, avoid, group_key=gkey, prompt_tokens=tokens)
-                    if engine_id is not None:
-                        entry = self._entries[engine_id]
-                        entry.inflight += 1
-                        entry.inflight_tokens += tokens
-                        if key is not None:
-                            entry.keys[key] += 1
-                        epoch = entry.epoch
-                        switch_epoch = entry.switch_epoch
-                        version = (entry.served_version if entry.served_version is not None
-                                   else (None if self._current is None else int(self._current[1])))
-                        if key is not None and self._forgotten.get(key) == forgotten:
-                            self._affinity[key] = engine_id
-                            self._affinity.move_to_end(key)
-                            while len(self._affinity) > self._affinity_capacity:
-                                self._affinity.popitem(last=False)
+                    if held.waiter is not None:
+                        held.waiter.ready = False
+                        held.waiter.event.clear()
+                    if self._sleep is None and self._higher_priority_ready_locked(held.waiter, fast_lane):
+                        yield_to_fast = True
+                    else:
+                        engine_id = self._pick(key, avoid, group_key=gkey, prompt_tokens=tokens,
+                                               fast_lane=fast_lane)
+                        if engine_id is not None:
+                            if held.waiter is not None:
+                                self._remove_waiter_locked(held.waiter)
+                                held.waiter = None
+                                self._wake_next_waiter_locked()
+                            entry = self._entries[engine_id]
+                            entry.inflight += 1
+                            entry.inflight_tokens += tokens
+                            if key is not None:
+                                entry.keys[key] += 1
+                            epoch = entry.epoch
+                            switch_epoch = entry.switch_epoch
+                            version = (entry.served_version if entry.served_version is not None
+                                       else (None if self._current is None else int(self._current[1])))
+                            if key is not None and self._forgotten.get(key) == forgotten:
+                                self._affinity[key] = engine_id
+                                self._affinity.move_to_end(key)
+                                while len(self._affinity) > self._affinity_capacity:
+                                    self._affinity.popitem(last=False)
+                        elif held.waiter is not None and any(e.state == UP for e in self._entries.values()):
+                            # This waiter could not use the UP engine (e.g. avoided it); wake the next waiter.
+                            self._wake_next_waiter_locked(exclude=held.waiter)
             if affinity_sleep is not None:
                 self._sleep(affinity_sleep)
+                continue
+            if yield_to_fast:
+                with self._cond:
+                    if held.waiter is None:
+                        held.waiter = self._register_waiter_locked(fast_lane=fast_lane, key=key)
+                    ev = held.waiter.event
+                ev.wait(0.01)
                 continue
             if engine_id is None:
                 with self._cond:  # forgotten before or while it waits (a key is forgotten for good)
@@ -1715,13 +1878,29 @@ class EnginePool:
                         self._stats["wait_max_s"] = max(self._stats["wait_max_s"], waited)
                         self._held.pop(held, None)
                         held.waiting = False
+                        if held.waiter is not None:
+                            self._remove_waiter_locked(held.waiter)
+                            held.waiter = None
                         aborted = self._aborted(abort_epoch)
                     if aborted is not None:
                         raise aborted
                     why = "the pool's owner stops" if given_up else f"wait_limit_s {self.wait_limit_s:g}"
                     raise NoHealthyEngine(f"engine pool: no engine up after waiting {waited:.0f} s "
                                           f"({why}); engines: {self.engine_states()}")
-                self._pause(max(min(self.poll_s, self.wait_limit_s - waited - (now - waiting_since)), 0.0))
+                step = max(min(self.poll_s, self.wait_limit_s - waited - (now - waiting_since)), 0.0)
+                if self._sleep is not None:
+                    self._sleep(step)
+                else:
+                    with self._cond:
+                        if self._aborted(abort_epoch) is not None or (key is not None and key in self._forgotten):
+                            continue
+                        if held.waiter is None:
+                            held.waiter = self._register_waiter_locked(fast_lane=fast_lane, key=key)
+                        if (any(e.state == UP and eid not in avoid for eid, e in self._entries.items())
+                                and not self._higher_priority_ready_locked(held.waiter, fast_lane)):
+                            continue
+                        ev = held.waiter.event
+                    ev.wait(step)
                 continue
             if waiting_since is not None:
                 step = max(self._clock() - waiting_since, 0.0)

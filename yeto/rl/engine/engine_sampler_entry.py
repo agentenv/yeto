@@ -238,6 +238,21 @@ def build_engine(spec: Mapping[str, Any]) -> SamplerEngine:
         if PLATFORM in engine and engine[PLATFORM] != platform:
             raise SamplerSpecError(f"{PLATFORM} given twice (spec and engine section) and they differ")
         engine[PLATFORM] = platform
+    agentic = spec.get("agentic")
+    if isinstance(agentic, Mapping) and agentic.get("fast_lane") is not None \
+            and engine.get("adapter") in ("vllm-server", "vllm-remote", "vllm-agent"):
+        from yeto.rl.agentic import HarnessConfigError  # noqa: PLC0415
+
+        from .agentic_round import fast_lane_settings  # noqa: PLC0415
+
+        try:
+            fl = fast_lane_settings(spec)
+        except HarnessConfigError as error:
+            raise SamplerSpecError(str(error)) from None
+        if fl is not None and fl.pass_vllm_priority:
+            options = dict(engine.get("options") or {})
+            options.setdefault("pass_vllm_priority", True)
+            engine["options"] = options
     factory = _import(_require(engine, "factory", "engine"))
     try:
         built = factory(engine)
@@ -265,7 +280,7 @@ def session_host_pool(spec: Mapping[str, Any], host: Any, *, store: Any = None,
     from .host_loader import WAITING_EVENT, WAITING_FOR_ENGINES, build_host_pool  # noqa: PLC0415
     from .session_host import agent_engine_spec  # noqa: PLC0415
 
-    kw = {
+    kw: dict[str, Any] = {
         "wait_limit_s": host.wait_limit_s,
         "health_failures": host.health_failures,
         "group_affinity": host.group_affinity,
@@ -273,6 +288,13 @@ def session_host_pool(spec: Mapping[str, Any], host: Any, *, store: Any = None,
         "group_overflow_slack": host.group_overflow_slack,
         "group_overflow_tokens": host.group_overflow_tokens,
     }
+    fast_lane = getattr(host, "fast_lane", None)
+    if fast_lane is None and isinstance(spec.get("agentic"), Mapping) and spec["agentic"].get("fast_lane") is not None:
+        from .agentic_round import fast_lane_settings  # noqa: PLC0415
+
+        fast_lane = fast_lane_settings(spec)
+    if fast_lane is not None and getattr(fast_lane, "reserve_slots", 0) > 0:
+        kw["fast_lane_reserve_slots"] = int(fast_lane.reserve_slots)
     if host.pool is None:
         engines = [(entry.id, build_engine(agent_engine_spec(spec, host, entry))) for entry in host.static]
         return build_host_pool(engines, **kw)
@@ -1047,6 +1069,15 @@ def check_prompts_static(spec: Mapping[str, Any]) -> None:
 
         try:
             turn_rolling_settings(spec)
+        except HarnessConfigError as error:
+            raise SamplerSpecError(str(error)) from None
+    if isinstance(agentic, Mapping) and agentic.get("fast_lane") is not None:
+        from yeto.rl.agentic import HarnessConfigError  # noqa: PLC0415
+
+        from .agentic_round import fast_lane_settings  # noqa: PLC0415
+
+        try:
+            fast_lane_settings(spec)
         except HarnessConfigError as error:
             raise SamplerSpecError(str(error)) from None
     check_gateway_dispenser(spec)

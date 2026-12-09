@@ -148,13 +148,29 @@ def _accepts_kwarg(fn: Any, name: str) -> bool:
     return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
-def _routed_accepts_group_key(engine: Any) -> bool:
-    """Whether a routing engine (or the pool behind a TurnSwitch) accepts ``group_key``."""
-    if not _accepts_kwarg(getattr(engine, "generate_tokens_routed", None), "group_key"):
+def _routed_accepts_kwarg(engine: Any, name: str) -> bool:
+    """Whether a routing engine (or the pool behind a TurnSwitch) accepts ``name``."""
+    if not _accepts_kwarg(getattr(engine, "generate_tokens_routed", None), name):
         return False
     if turn_switched(engine):
         inner = getattr(engine, "engine", None)
-        if inner is not None and not _accepts_kwarg(getattr(inner, "generate_tokens_routed", None), "group_key"):
+        if inner is not None and not _accepts_kwarg(getattr(inner, "generate_tokens_routed", None), name):
+            return False
+    return True
+
+
+def _routed_accepts_group_key(engine: Any) -> bool:
+    """Whether a routing engine (or the pool behind a TurnSwitch) accepts ``group_key``."""
+    return _routed_accepts_kwarg(engine, "group_key")
+
+
+def _generate_accepts_kwarg(engine: Any, name: str) -> bool:
+    """Whether ``engine.generate_tokens`` (and the engine behind a TurnSwitch) accepts ``name``."""
+    if not _accepts_kwarg(getattr(engine, "generate_tokens", None), name):
+        return False
+    if turn_switched(engine):
+        inner = getattr(engine, "engine", None)
+        if inner is not None and not _accepts_kwarg(getattr(inner, "generate_tokens", None), name):
             return False
     return True
 
@@ -386,11 +402,13 @@ class RecordingBackend:
 
     executor: Any = None  # the engine calls' executor (None: the event loop's default one)
     render_executor: Any = None  # CPU-bound render/encode/parse executor (None: run inline)
+    wal: Any = None  # optional SessionWAL (None: pure in-memory mode)
+    progress_table: Any = None  # optional GroupProgressTable (None: fast lane disabled)
 
     def __init__(self, engine: TokenSamplerEngine, template: ChatTemplate, *, sampler_id: str = "records-proxy",
                  compaction: CompactionConfig | None = None, check_render: bool = True,
                  r3_response_len: int | None = None, executor: Any = None,
-                 render_executor: Any = None, wal: Any = None) -> None:
+                 render_executor: Any = None, wal: Any = None, progress_table: Any = None) -> None:
         if r3_response_len is not None and int(r3_response_len) <= 0:
             raise ValueError("r3_response_len must be positive")
         if not isinstance(engine, TokenSamplerEngine):
@@ -405,6 +423,7 @@ class RecordingBackend:
         self.render_executor = render_executor  # None: run render/encode/parse inline on the event loop
         self.wal = wal  # None: pure in-memory mode (zero WAL I/O)
         self._export_gateway_state: Any = None  # optional hook wired by RecordsProxy when wal is set
+        self.progress_table = progress_table
         self.sessions: dict[str, _Session] = {}
         self.tools: dict[str, list[Message]] = {}
         self.counters: dict[str, Counter[str]] = {}
@@ -512,16 +531,31 @@ class RecordingBackend:
         """``(completions, route)`` of one blocking engine call off the event loop (module
         doc: executor, an engine outage). An engine that routes calls
         (:func:`~yeto.rl.engine.sampler_engine.routes_calls`) gets ``affinity`` (None: a
-        sidecar call, the least busy engine) and optionally ``group_key``, and gives the
-        call's route; any other engine is called as before and gives route None."""
+        sidecar call, the least busy engine) and optionally ``group_key``, ``fast_lane``
+        and ``priority`` (from :attr:`progress_table`), and gives the call's route; any
+        other engine is called as before (with optional ``priority`` when configured) and
+        gives route None."""
+        fast_lane = False
+        priority: int | None = None
+        table = getattr(self, "progress_table", None)
+        if table is not None and group_key is not None:
+            hint = table.call_hint(group_key, pool_version=self.engine.served_version())
+            fast_lane = bool(getattr(hint, "fast_lane", False))
+            priority = getattr(hint, "priority", None)
         if routes_calls(self.engine):  # several engines: the session's calls stay on one (prefix cache)
             routed_kw: dict[str, Any] = {"stop_token_ids": self.template.stop_token_ids, "affinity": affinity}
             if group_key is not None and _routed_accepts_group_key(self.engine):
                 routed_kw["group_key"] = group_key
+            if fast_lane and _routed_accepts_kwarg(self.engine, "fast_lane"):
+                routed_kw["fast_lane"] = True
+            if priority is not None and _routed_accepts_kwarg(self.engine, "priority"):
+                routed_kw["priority"] = int(priority)
             call = functools.partial(self.engine.generate_tokens_routed, [prompt], params, **routed_kw)
         else:
-            call = functools.partial(self.engine.generate_tokens, [prompt], params,
-                                     stop_token_ids=self.template.stop_token_ids)
+            gen_kw: dict[str, Any] = {"stop_token_ids": self.template.stop_token_ids}
+            if priority is not None and _generate_accepts_kwarg(self.engine, "priority"):
+                gen_kw["priority"] = int(priority)
+            call = functools.partial(self.engine.generate_tokens, [prompt], params, **gen_kw)
         try:
             if self.executor is None:
                 result = await asyncio.to_thread(call)
@@ -544,22 +578,43 @@ class RecordingBackend:
 
         Forwards ``stream_sink`` callbacks to ``generate_tokens_stream`` (or
         ``generate_tokens_stream_routed`` on an engine pool) off the event loop."""
+        fast_lane = False
+        priority: int | None = None
+        table = getattr(self, "progress_table", None)
+        if table is not None and group_key is not None:
+            hint = table.call_hint(group_key, pool_version=self.engine.served_version())
+            fast_lane = bool(getattr(hint, "fast_lane", False))
+            priority = getattr(hint, "priority", None)
         if routes_calls(self.engine):
             extra: dict[str, Any] = {} if group_key is None else {"group_key": group_key}
+            target = self.engine.engine if turn_switched(self.engine) else self.engine
+            routed_stream = getattr(target, "generate_tokens_stream_routed", None)
+            if fast_lane and _accepts_kwarg(routed_stream, "fast_lane"):
+                extra["fast_lane"] = True
+            if priority is not None and _accepts_kwarg(routed_stream, "priority"):
+                extra["priority"] = int(priority)
             call = functools.partial(
                 self.engine.generate_tokens_stream_routed, [prompt], params,
                 stop_token_ids=self.template.stop_token_ids, affinity=affinity,
                 on_delta=stream_sink.on_tokens, emitted=stream_sink.emitted, on_reset=stream_sink.on_reset,
                 **extra)
         elif turn_switched(self.engine):
+            stream_kw: dict[str, Any] = {}
+            inner_stream = getattr(self.engine.engine, "generate_tokens_stream", None)
+            if priority is not None and _accepts_kwarg(inner_stream, "priority"):
+                stream_kw["priority"] = int(priority)
             call = functools.partial(
                 self.engine.generate_tokens_stream, [prompt], params,
                 stop_token_ids=self.template.stop_token_ids,
-                on_delta=stream_sink.on_tokens, emitted=stream_sink.emitted, on_reset=stream_sink.on_reset)
+                on_delta=stream_sink.on_tokens, emitted=stream_sink.emitted, on_reset=stream_sink.on_reset,
+                **stream_kw)
         else:
+            stream_kw = {}
+            if priority is not None and _accepts_kwarg(getattr(self.engine, "generate_tokens_stream", None), "priority"):
+                stream_kw["priority"] = int(priority)
             call = functools.partial(
                 self.engine.generate_tokens_stream, [prompt], params,
-                stop_token_ids=self.template.stop_token_ids, on_delta=stream_sink.on_tokens)
+                stop_token_ids=self.template.stop_token_ids, on_delta=stream_sink.on_tokens, **stream_kw)
         try:
             if self.executor is None:
                 result = await asyncio.to_thread(call)
@@ -1157,6 +1212,13 @@ class RecordingBackend:
             served_at=served_at, thinking_tokens=thinking_tokens))
         self._cut_routed_experts(session, segment, segment.turns[-1])
         session.turns += 1
+        table = getattr(self, "progress_table", None)
+        if table is not None and session.group_key is not None:
+            if version is not None:
+                table.update_version(session.group_key, int(version), pool_version=self.engine.served_version())
+            engine_id = getattr(route, "engine_id", None) if route is not None else None
+            if engine_id is not None:
+                table.set_primary_engine(session.group_key, engine_id)
         return completion
 
     def _r3_rows_cap(self, trajectory_id: str, segment: Segment | None = None) -> int | None:
