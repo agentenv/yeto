@@ -54,7 +54,12 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from .engine_pool import CallAborted, RollingConfig
-from .sampler_engine import updates_during_generation
+from .sampler_engine import (
+    StreamAbortedAfterEmit,
+    routes_calls,
+    supports_streaming,
+    updates_during_generation,
+)
 
 _UNSET = object()
 
@@ -189,6 +194,11 @@ class TurnSwitch:
     def closed(self) -> bool:
         return self._closed
 
+    @property
+    def supports_streaming(self) -> bool:
+        """Whether the wrapped engine safely supports incremental streaming."""
+        return supports_streaming(self.engine)
+
     def generating(self) -> int:
         """Engine calls running now (held calls are not running)."""
         with self._cond:
@@ -228,6 +238,130 @@ class TurnSwitch:
             return dataclasses.replace(routed, completions=self._stamp(
                 routed.completions, route_version, ended=route_version))
         return dataclasses.replace(routed, completions=self._stamp(routed.completions, version))
+
+    def generate_tokens_stream(
+        self,
+        prompts: Sequence[Sequence[int]],
+        sampling: Any,
+        *,
+        stop_token_ids: Sequence[int] = (),
+        on_delta: Callable[[Sequence[int]], None] | None = None,
+        emitted: Callable[[], bool] | None = None,
+        on_reset: Callable[[], None] | None = None,
+        **routing: Any,
+    ) -> list[list[Any]]:
+        """Streaming ``generate_tokens_stream`` behind the gate with pre/post
+        first-delta fault semantics:
+
+        * before the first client-visible delta (``emitted()`` is False), an
+          abort at a weight switch still replays on the new weights (after
+          calling ``on_reset`` if provided);
+        * after the first client-visible delta (``emitted()`` is True), an
+          abort or engine failure raises :class:`StreamAbortedAfterEmit` and is
+          never silently replayed."""
+        def make_send(guarded_delta: Callable[[Sequence[int]], None]) -> Callable[[], Any]:
+            if routes_calls(self.engine):
+                return lambda: self.engine.generate_tokens_stream(
+                    prompts, sampling, stop_token_ids=stop_token_ids,
+                    on_delta=guarded_delta, emitted=emitted, on_reset=on_reset, **routing)
+            return lambda: self.engine.generate_tokens_stream(
+                prompts, sampling, stop_token_ids=stop_token_ids, on_delta=guarded_delta, **routing)
+
+        out, version = self._gated_stream(
+            prompts, make_send, on_delta=on_delta, emitted=emitted, on_reset=on_reset)
+        return self._stamp(out, version)
+
+    def generate_tokens_stream_routed(
+        self,
+        prompts: Sequence[Sequence[int]],
+        sampling: Any,
+        *,
+        stop_token_ids: Sequence[int] = (),
+        on_delta: Callable[[Sequence[int]], None] | None = None,
+        emitted: Callable[[], bool] | None = None,
+        on_reset: Callable[[], None] | None = None,
+        **routing: Any,
+    ) -> Any:
+        """Routed streaming generation behind the gate (``EnginePool``)."""
+        def make_send(guarded_delta: Callable[[Sequence[int]], None]) -> Callable[[], Any]:
+            return lambda: self.engine.generate_tokens_stream_routed(
+                prompts, sampling, stop_token_ids=stop_token_ids,
+                on_delta=guarded_delta, emitted=emitted, on_reset=on_reset, **routing)
+
+        routed, version = self._gated_stream(
+            prompts, make_send, on_delta=on_delta, emitted=emitted, on_reset=on_reset)
+        return dataclasses.replace(routed, completions=self._stamp(routed.completions, version))
+
+    def _gated_stream(
+        self,
+        prompts: Sequence[Sequence[int]],
+        make_send: Callable[[Callable[[Sequence[int]], None]], Callable[[], Any]],
+        *,
+        on_delta: Callable[[Sequence[int]], None] | None,
+        emitted: Callable[[], bool] | None,
+        on_reset: Callable[[], None] | None,
+    ) -> tuple[Any, int | None]:
+        """Streaming counterpart of :meth:`_gated` enforcing the
+        ``emitted_to_client`` pre/post first-delta fence."""
+        tokens = sum(len(p) for p in prompts)
+        released = False
+        while True:
+            attempt_lock = threading.Lock()
+            attempt_closed = False
+            attempt_emitted = False
+
+            def guarded_delta(chunk: Sequence[int]) -> None:
+                nonlocal attempt_emitted
+                with attempt_lock:
+                    if attempt_closed:
+                        return
+                    if on_delta is not None:
+                        on_delta(chunk)
+                    if emitted is None or emitted():
+                        attempt_emitted = True
+
+            def freeze_emitted() -> bool:
+                nonlocal attempt_closed
+                with attempt_lock:
+                    attempt_closed = True
+                    return attempt_emitted or (emitted is not None and bool(emitted()))
+
+            call = self._enter(tokens, released)
+            send = make_send(guarded_delta)
+            try:
+                out = send()
+            except StreamAbortedAfterEmit:
+                self._leave(call, ok=False, count_resend=False)
+                raise
+            except BaseException as exc:
+                was_emitted = freeze_emitted()
+                if self._leave(call, ok=False, count_resend=not was_emitted):
+                    if was_emitted:
+                        raise StreamAbortedAfterEmit(
+                            "turn switch aborted streaming generation after first delta was emitted to client",
+                            cause=exc,
+                        ) from exc
+                    if on_reset is not None:
+                        on_reset()
+                    released = True
+                    continue
+                if was_emitted:
+                    raise StreamAbortedAfterEmit(
+                        f"streaming generation failed after first delta was emitted to client: {exc}",
+                        cause=exc,
+                    ) from exc
+                raise
+            was_emitted = freeze_emitted()
+            if self._leave(call, ok=True, count_resend=not was_emitted):
+                if was_emitted:
+                    raise StreamAbortedAfterEmit(
+                        "turn switch aborted streaming generation after first delta was emitted to client"
+                    )
+                if on_reset is not None:
+                    on_reset()
+                released = True
+                continue
+            return out, call.version
 
     def _gated(self, prompts: Sequence[Sequence[int]], send: Callable[[], Any]) -> tuple[Any, int | None]:
         """``send()`` behind the gate until it returns from one weight version: what
@@ -271,7 +405,7 @@ class TurnSwitch:
             self._running.add(call)
             return call
 
-    def _leave(self, call: _Call, *, ok: bool, pool_aborted: bool = False) -> bool:
+    def _leave(self, call: _Call, *, ok: bool, pool_aborted: bool = False, count_resend: bool = True) -> bool:
         """End ``call``; True when it must be sent again (aborted at a switch)."""
         with self._cond:
             self._running.discard(call)
@@ -280,7 +414,8 @@ class TurnSwitch:
             if call.released:
                 self._note_released(call, ok=ok and not aborted)
             if aborted:
-                self.resent_total += 1
+                if count_resend:
+                    self.resent_total += 1
                 return True
             return False
 

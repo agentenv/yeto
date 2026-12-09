@@ -173,7 +173,8 @@ from .engine_sampler import (DEFAULT_RELOAD_MAX_DEFER_S, ROUND_EVENT, EngineRoun
 from .sample_buffer import ShardFenced
 from .policy_versions import engine_weight_version
 from .sampler_breakers import trip
-from .sampler_engine import FINISH_LENGTH, FINISH_STOP, SamplerEngineError, updates_during_generation
+from .sampler_engine import (FINISH_LENGTH, FINISH_STOP, SamplerEngineError, returns_routed_experts,
+                             supports_streaming, updates_during_generation)
 from .timeline import (CALL_ACCOUNTING, COMPACTION_KEY, SIDECAR_CLASSES, CallTally,  # noqa: F401 - re-exported
                        CompactionTally, compaction_config, compaction_log_line, drained_fields, live_segments,
                        segment_bucket)
@@ -2193,6 +2194,20 @@ def _render_workers_setting(proxy_cfg: Mapping[str, Any], *, session_host: bool)
     return None if raw == 0 else raw
 
 
+def _streaming_mode_setting(proxy_cfg: Mapping[str, Any]) -> str:
+    """``agentic.proxy.streaming_mode``: ``"buffered"`` (default) or ``"passthrough"``."""
+    from yeto.rl.agentic import HarnessConfigError
+    from yeto.rl.harness.gateway.streaming import STREAMING_BUFFERED, STREAMING_MODES
+
+    if "streaming_mode" not in proxy_cfg or proxy_cfg["streaming_mode"] is None:
+        return STREAMING_BUFFERED
+    raw = proxy_cfg["streaming_mode"]
+    if not isinstance(raw, str) or raw not in STREAMING_MODES:
+        raise HarnessConfigError(
+            f"spec agentic.proxy.streaming_mode must be one of {STREAMING_MODES}, got {raw!r}")
+    return raw
+
+
 def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, str]) -> Callable[..., AgenticRound]:
     """``make_round`` of :func:`~.engine_sampler.build_engine_sampler` from the
     spec's ``agentic`` section (``engine_sampler_entry``):
@@ -2237,14 +2252,16 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
       trials start (``agentic.detached_in_flight`` in the round event). Its
       recorder session is closed, so it gets no further model output; its
       sandbox is left to the trial's own teardown;
-    * ``proxy``: ``{"host", "port", "render_workers"}`` of the records proxy;
+    * ``proxy``: ``{"host", "port", "render_workers", "streaming_mode"}`` of the records proxy;
       the public base and the path secret come from
       ``YETO_RECORDS_PROXY_PUBLIC_BASE`` and ``YETO_RECORDS_PROXY_SECRET_FILE``
       (the Modal tunnel, written in the container). ``render_workers`` (optional
       int >= 0) sizes the isolated CPU worker pool (``records-cpu``) that
       offloads template rendering, encoding, parsing and large JSON
       serialization off the ``aiohttp`` event loop (``0`` disables offloading;
-      defaults to ``min(cpu_count, 8)`` on a session host and inline otherwise);
+      defaults to ``min(cpu_count, 8)`` on a session host and inline otherwise).
+      ``streaming_mode`` (optional, default ``"buffered"``) selects buffered SSE
+      or incremental token SSE (``"passthrough"``);
     * ``infra_retries``: runs again of a trial that failed on infrastructure before
       the policy ran, per slot (default 2; 0 = off);
     * ``infra_retry_backoff_s``: the first such retry's wait, doubled per retry of
@@ -2309,6 +2326,7 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
         raise HarnessConfigError(f"spec agentic section: bad or missing {exc}") from exc
     proxy_cfg = dict(section.get("proxy") or {})
     render_workers = _render_workers_setting(proxy_cfg, session_host=host is not None)
+    streaming_mode = _streaming_mode_setting(proxy_cfg)
     path_secret = resolve_proxy_secret(host, environ)
     public_base = str(environ.get(records_env.PROXY_PUBLIC_BASE_ENV, "") or "").strip() or None
     if host is not None and public_base is None and host.proxy_public_base:
@@ -2348,15 +2366,34 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
                                                                 thread_name_prefix="records-cpu")
     owned_executors = [ex for ex in (engine_executor, render_executor) if ex is not None]
     try:
+        from yeto.rl.harness.gateway.streaming import STREAMING_PASSTHROUGH, IncrementalDeltaEmitter
+
+        proxy_engine = turn_switch or engine
+        if streaming_mode == STREAMING_PASSTHROUGH:
+            if not supports_streaming(proxy_engine):
+                if returns_routed_experts(proxy_engine):
+                    logger.warning(
+                        "agentic.proxy.streaming_mode='passthrough' with R3 enabled: engine does not "
+                        "advertise streaming R3 support; safely falling back to buffered SSE so R3 "
+                        "routed_experts are never dropped")
+                else:
+                    logger.warning(
+                        "agentic.proxy.streaming_mode='passthrough': engine %s does not support "
+                        "streaming; safely falling back to buffered SSE", type(proxy_engine).__name__)
+            elif not IncrementalDeltaEmitter.can_stream(template):
+                logger.warning(
+                    "agentic.proxy.streaming_mode='passthrough': template %r declares no stream_markers; "
+                    "safely falling back to buffered SSE", template.spec.name)
         proxy_executors: dict[str, Any] = {}
         if engine_executor is not None:
             proxy_executors["engine_executor"] = engine_executor
         if render_executor is not None:
             proxy_executors["render_executor"] = render_executor
-        proxy = RecordsProxy(turn_switch or engine, template, model=model, signed_sampling=signed,
+        proxy = RecordsProxy(proxy_engine, template, model=model, signed_sampling=signed,
                              sampler_id=str(spec.get("sampler_id", "records-proxy")),
                              compaction=compaction,  # None (no agentic.compaction): as before
                              r3_response_len=max_response_len,  # R3 rows cut to the training window
+                             streaming_mode=streaming_mode,
                              **proxy_executors)
         recorder = ProxyTokenRecorder(proxy, host=str(proxy_cfg.get("host", "127.0.0.1")),
                                       port=int(proxy_cfg.get("port", 0)), public_base=public_base,

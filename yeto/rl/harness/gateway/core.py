@@ -232,11 +232,14 @@ class Gateway:
         sampling[key] = min(int(sampling[key]), value)
 
     async def handle(self, entry: str, body: dict[str, Any], *, trajectory_id: str, compaction_window: bool = False,
-                     call_class: str | None = None, tools: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+                     call_class: str | None = None, tools: list[dict[str, Any]] | None = None,
+                     stream_sink: Any = None) -> dict[str, Any]:
         """Answer one model call of ``trajectory_id``. ``call_class``: a sidecar class
         (:func:`sidecar_class`; module doc), None for a policy turn; ``tools``: the
         request's tool schemas in Chat form, rendered into a sidecar call's prompt
-        (a policy turn renders the tools the backend has for the trajectory)."""
+        (a policy turn renders the tools the backend has for the trajectory).
+        ``stream_sink``: optional incremental SSE sink forwarded to the backend on
+        normal policy turns when ``streaming_mode="passthrough"``."""
         if entry not in ENTRIES:
             raise UnsupportedShape(f"unknown entry {entry!r}")
         if trajectory_id in self.invalidated:
@@ -296,8 +299,14 @@ class Gateway:
             if located.reason is not None:
                 self._board("record_chain_break", located.reason.value)
         provided = self.config.context_provider.provide(trajectory_id, chain.chain_id, list(chain.messages))
+
+        def _backend_chat() -> Any:
+            if stream_sink is None:
+                return self.backend.chat(chain.session_id, provided, sampling)
+            return self.backend.chat(chain.session_id, provided, sampling, stream_sink=stream_sink)
+
         if not self.config.replay_retries:
-            completion = await self._ended(trajectory_id, self.backend.chat(chain.session_id, provided, sampling))
+            completion = await self._ended(trajectory_id, _backend_chat())
             registry.record_generation(chain, dict(completion["choices"][0]["message"]))
             return self._reply(entry, completion)
         key = (trajectory_id, chain.chain_id)
@@ -305,7 +314,7 @@ class Gateway:
         generation.add_done_callback(lambda f: f.cancelled() or f.exception())  # retrieved, never logged
         self._generations[key] = (len(chain.messages), generation)
         try:
-            completion = await self._ended(trajectory_id, self.backend.chat(chain.session_id, provided, sampling))
+            completion = await self._ended(trajectory_id, _backend_chat())
             registry.record_generation(chain, dict(completion["choices"][0]["message"]))
         except BaseException as exc:
             if self._generations.get(key, (0, None))[1] is generation:

@@ -5,8 +5,8 @@ adapter of a session host's engine pool.
 It is :class:`~.vllm_remote.VllmRemoteEngine` split in two planes:
 
 * data plane, straight to the vLLM server at ``ServerConfig.url`` (as
-  ``vllm-remote``): ``generate_tokens`` / ``generate`` / ``score`` and
-  ``abort_generations`` (the ``turn`` weight switch);
+  ``vllm-remote``): ``generate_tokens`` / ``generate_tokens_stream`` /
+  ``generate`` / ``score`` and ``abort_generations`` (the ``turn`` weight switch);
 * control plane, to the agent at ``options.agent_url`` through the same HTTP call
   (:meth:`~.server.AttachedServer.send`) with the shared secret
   (``options.agent_secret_file``, or ``options.agent_secret_env``: the name of an

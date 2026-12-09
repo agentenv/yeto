@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -134,6 +134,20 @@ class EngineUnavailable(SamplerEngineError):
         super().__init__(message)
         self.status = int(status)
         self.non_delivery = bool(non_delivery)
+
+
+class StreamAbortedAfterEmit(SamplerEngineError):
+    """A streaming generation failed or was aborted after at least one content
+    delta was already emitted to the client.
+
+    Callers (``EnginePool``, ``TurnSwitch``, ``RecordingBackend``) must not
+    silently replay this call on another engine or after a weight switch, and
+    must not record any partial turn."""
+
+    def __init__(self, message: str, *, cause: BaseException | None = None) -> None:
+        super().__init__(message)
+        self.cause = cause
+        self.emitted_to_client = True
 
 
 class SamplingConfigError(ValueError):
@@ -435,6 +449,43 @@ class TokenSamplerEngine(SamplerEngine, Protocol):
                         stop_token_ids: Sequence[int] = ()) -> list[list[Completion]]:
         """``sampling.n`` completions for each token-id prompt, in prompt order."""
         ...
+
+
+@runtime_checkable
+class StreamingSamplerEngine(TokenSamplerEngine, Protocol):
+    """Optional capability: stream completion token ids incrementally as chunks
+    arrive from the engine.
+
+    ``on_delta`` is invoked synchronously on the engine call thread with each
+    newly generated batch of response token ids. Returns the exact same final
+    :class:`Completion` structure as :meth:`TokenSamplerEngine.generate_tokens`
+    (including complete ``token_ids``, ``logprobs``, ``top_logprobs_ids``,
+    ``top_logprobs``, ``routed_experts``, ``prompt_token_ids``, ``finish_reason``
+    and weight versions)."""
+
+    def generate_tokens_stream(
+        self,
+        prompts: Sequence[Sequence[int]],
+        sampling: SamplingParams,
+        *,
+        stop_token_ids: Sequence[int] = (),
+        on_delta: Callable[[Sequence[int]], None] | None = None,
+    ) -> list[list[Completion]]:
+        """Stream ``sampling.n`` completions for each token-id prompt."""
+        ...
+
+
+def supports_streaming(engine: Any) -> bool:
+    """Whether ``engine`` can safely serve incremental streaming generations.
+
+    Respects an explicit boolean ``supports_streaming`` attribute (used by
+    adapters or wrappers such as ``VllmServerEngine`` when R3 streaming is not
+    enabled, ``EnginePool``, and ``TurnSwitch``); otherwise checks
+    :class:`StreamingSamplerEngine`."""
+    declared = getattr(engine, "supports_streaming", None)
+    if isinstance(declared, bool):
+        return declared
+    return isinstance(engine, StreamingSamplerEngine)
 
 
 # ---------------------------------------------------------------------- provenance
