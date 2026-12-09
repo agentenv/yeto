@@ -121,6 +121,24 @@ engines without waiting, while calls with trajectory ``affinity`` bound to a
 :data:`SWITCHING` engine may wait up to ``affinity_wait_s`` for their engine to
 return before spilling over to another healthy engine.
 
+Graceful engine draining (:meth:`EnginePool.drain_engine`, :data:`DRAINING`,
+:class:`DrainReport`): a lifecycle controller reclaiming an engine (for example,
+a preemptible spare node returning to a trainer island) transitions it to
+:data:`DRAINING` so no new calls route to it (including later turns of bound
+trajectories and prompt-group primary bindings, which rebind to a healthy peer)
+and it is excluded from load targets. In ``"turn_cut"`` mode the drain waits up
+to ``timeout_s`` for in-flight single-turn calls on that engine to finish; in
+``"graceful_drain"`` mode it waits up to ``timeout_s`` for in-flight calls to
+reach zero and degrades to ``"turn_cut"`` on timeout. On timeout, only the
+draining engine is locally aborted (its ``switch_epoch`` and ``epoch`` advance
+together under ``BY_EXTERNAL`` and ``abort_generations`` runs strictly against
+that engine, never disturbing healthy peers) so interrupted calls fail over
+losslessly to healthy peers. If the reclaimed engine was the last healthy engine
+in the pool, ``last_engine_reclaimed=True`` is recorded in the
+:class:`DrainReport` and emitted ``rl_engine_pool_drain`` /
+``rl_engine_pool_down`` events and subsequent calls wait under ``wait_limit_s``
+without crashing.
+
 Only engines that declare ``pool_member = True`` are taken: an adapter whose
 failures the pool can tell apart (:class:`EngineUnavailable` for no answer / 5xx)
 and whose server the pool does not own (``vllm-remote``). Every engine must have
@@ -169,6 +187,7 @@ DEFAULT_GROUP_AFFINITY = True
 DEFAULT_GROUP_OVERFLOW_SLACK = 8
 DEFAULT_ABORT_TIMEOUT_S = 30.0
 DEFAULT_ABORT_GRACE_S = 60.0
+DEFAULT_DRAIN_TIMEOUT_S = 30.0
 DEFAULT_ROLLING_INTER_BATCH_DELAY_S = 0.0
 DEFAULT_ROLLING_AFFINITY_WAIT_S = 15.0
 _ROLLING_POLL_S = 0.05  # wake-up cadence while waiting on batch drain / affinity / inter-batch delay
@@ -177,12 +196,17 @@ DEFAULT_STATS_INTERVAL_S = 60.0  # the probe loop's rl_engine_pool_stats cadence
 VOIDED_KEYS_SHOWN = 20  # affinity keys listed in rl_engine_pool_down (the total is always given)
 DOWN_EVENT = "rl_engine_pool_down"
 UP_EVENT = "rl_engine_pool_up"
+DRAIN_EVENT = "rl_engine_pool_drain"
 STATS_EVENT = "rl_engine_pool_stats"
 DEFAULT_STOP_WAIT_S = 300.0  # stop waits this long in all for the starts / loads in flight
 
 UP = "up"
 SWITCHING = "switching"
+DRAINING = "draining"
 DOWN = "down"
+DRAIN_MODE_TURN_CUT = "turn_cut"
+DRAIN_MODE_GRACEFUL = "graceful_drain"
+DRAIN_MODES = (DRAIN_MODE_TURN_CUT, DRAIN_MODE_GRACEFUL)
 # why an engine is down; all but "external" come back through the health probes
 BY_CALL, BY_HEALTH, BY_LOAD, BY_EXTERNAL, BY_STOP = "call", "health", "load", "external", "stopped"
 BY_STARTING = "starting"  # a stopped engine while the pool starts again (a failed start is BY_LOAD)
@@ -262,6 +286,20 @@ class _RollingContext:
 
     config: RollingConfig | None  # None: sync gate already closed (suppress rolling inside load)
     summary: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class DrainReport:
+    """Outcome of :meth:`EnginePool.drain_engine`."""
+
+    engine_id: str
+    mode: str
+    drained_clean: bool
+    aborted_calls: int
+    waited_s: float
+    last_engine_reclaimed: bool
+    already_down: bool
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -472,7 +510,7 @@ class EnginePool:
                        "fast_lane_calls": 0, "fast_lane_wait_wakeups": 0,
                        "migrations": 0, "resends": 0, "request_failures": 0, "post_dispatch_failures": 0,
                        "aborted": 0, "waits": 0, "wait_s": 0.0, "wait_max_s": 0.0, "marked_down": 0,
-                       "readmitted": 0}
+                       "drained": 0, "readmitted": 0}
         # the calls waiting for an engine now: their token -> when the wait began (clock())
         self._held: dict[_HeldCall, float] = {}
         # priority-ordered engine waiters (fast_lane priority 0 ahead of normal priority 1)
@@ -570,34 +608,191 @@ class EnginePool:
         if came_up:
             self._up_event(str(engine_id), "marked_up", target, held)
 
-    def _down(self, engine_id: str, by: str, reason: str, *, entry: _Entry | None = None,
-              call: Any = _NO_CALL) -> None:
-        """Take an engine out. ``call``: the affinity key (None: none) of the call that
-        found the engine down; that call no longer counts in flight on it, so it is
-        added to the voided calls here (once) and named in the event."""
+    def drain_engine(self, engine_id: str, *, mode: str = DRAIN_MODE_TURN_CUT,
+                     timeout_s: float = DEFAULT_DRAIN_TIMEOUT_S,
+                     reason: str = "reclaimed_for_trainer") -> DrainReport:
+        """Gracefully drain and take ``engine_id`` down (module doc).
+
+        Transitions ``engine_id`` to :data:`DRAINING` so no new calls route to it
+        (including later turns of bound trajectories and prompt-group primary
+        bindings) and rolling/full loads skip it.
+
+        * ``mode == "turn_cut"``: waits up to ``timeout_s`` for currently in-flight
+          single-turn calls on ``engine_id`` to complete; on timeout, atomically
+          advances ``engine_id``'s local ``switch_epoch`` and ``epoch`` under
+          ``BY_EXTERNAL`` and runs ``abort_generations`` strictly against
+          ``engine_id`` (never disturbing healthy peers), triggering lossless
+          failover of interrupted calls to healthy :data:`UP` peers.
+        * ``mode == "graceful_drain"``: waits up to ``timeout_s`` for in-flight
+          calls on ``engine_id`` to reach zero, smoothly degrading to ``turn_cut``
+          local abort + ``BY_EXTERNAL`` down on timeout.
+
+        Idempotent for unknown or already :data:`DOWN` engines (upgrading any
+        auto-readmittable :data:`DOWN` engine to ``BY_EXTERNAL`` so health probes
+        do not re-admit it). When ``engine_id`` was the last healthy engine in the
+        pool, sets ``last_engine_reclaimed=True`` in the report and emitted events;
+        subsequent calls enter ``wait_limit_s`` without crashing."""
+        engine_id = str(engine_id)
+        if mode not in DRAIN_MODES:
+            raise ValueError(f"engine pool: drain mode must be one of {DRAIN_MODES}, got {mode!r}")
+        if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) \
+                or not 0.0 <= float(timeout_s) < float("inf"):
+            raise ValueError(f"engine pool: drain timeout_s must be a finite number >= 0, got {timeout_s!r}")
+        timeout = float(timeout_s)
+        reason_str = str(reason)[:300]
+        began = self._clock()
+        limit = began + timeout
+        was_last_up = False
+        concurrent_drainer = False
+        down_payload = None
         with self._cond:
+            entry = self._entries.get(engine_id)
+            if entry is None:
+                return DrainReport(
+                    engine_id=engine_id, mode=mode, drained_clean=True, aborted_calls=0,
+                    waited_s=0.0, last_engine_reclaimed=False, already_down=True, reason=reason_str,
+                )
+            if entry.state == DOWN:
+                if entry.down_by != BY_EXTERNAL:
+                    down_payload = self._down_locked(engine_id, BY_EXTERNAL, reason_str, entry=entry)
+                already = True
+            elif entry.state == DRAINING:
+                concurrent_drainer = True
+                already = False
+                was_last_up = not any(eid != engine_id and e.state == UP for eid, e in self._entries.items())
+            else:
+                already = False
+                was_last_up = not any(eid != engine_id and e.state == UP for eid, e in self._entries.items())
+                entry.state = DRAINING
+                self._cond.notify_all()
+        if already:
+            if down_payload is not None:
+                self._emit_down(engine_id, *down_payload)
+            return DrainReport(
+                engine_id=engine_id, mode=mode, drained_clean=True, aborted_calls=0,
+                waited_s=0.0, last_engine_reclaimed=False, already_down=True, reason=reason_str,
+            )
+        while True:
+            with self._cond:
+                if (self._stopping.is_set()
+                        or self._entries.get(engine_id) is not entry
+                        or entry.state != DRAINING):
+                    break
+                if not concurrent_drainer and entry.inflight == 0:
+                    break
+                now = self._clock()
+                if now >= limit:
+                    break
+                step = max(0.0, min(_ROLLING_POLL_S if self._sleep is None else self.poll_s, limit - now))
+                if self._sleep is None:
+                    self._cond.wait(step)
+                    continue
+            self._sleep(step)
+        with self._cond:
+            waited_s = round(max(self._clock() - began, 0.0), 3)
             current = self._entries.get(engine_id)
-            if current is None or (entry is not None and current is not entry):
-                return
-            if current.state == DOWN and not (by == BY_EXTERNAL and current.down_by != BY_EXTERNAL) \
-                    and not (current.down_by in (BY_STOP, BY_STARTING) and by != current.down_by):
-                return
-            if current.state in (UP, SWITCHING):
-                self._stats["marked_down"] += 1
-            current.state, current.down_by, current.down_reason = DOWN, by, str(reason)[:300]
-            current.epoch += 1
-            voided, voided_keys = current.inflight, set(current.keys)
-            self._cond.notify_all()
+            if current is not entry:
+                return DrainReport(
+                    engine_id=engine_id, mode=mode, drained_clean=True, aborted_calls=0,
+                    waited_s=waited_s, last_engine_reclaimed=False, already_down=True, reason=reason_str,
+                )
+            if entry.state == DOWN and entry.down_by == BY_EXTERNAL:
+                return DrainReport(
+                    engine_id=engine_id, mode=mode, drained_clean=True, aborted_calls=0,
+                    waited_s=waited_s, last_engine_reclaimed=False, already_down=True, reason=reason_str,
+                )
+            if entry.state == DOWN:
+                aborted_calls = 0
+                drained_clean = True
+                no_up_left = not any(eid != engine_id and e.state == UP for eid, e in self._entries.items())
+                last_engine_reclaimed = was_last_up or no_up_left
+                self._stats["drained"] += 1
+                if not self._stopping.is_set():
+                    down_payload = self._down_locked(engine_id, BY_EXTERNAL, reason_str, entry=entry)
+            else:
+                aborted_calls = entry.inflight
+                drained_clean = aborted_calls == 0
+                no_up_left = not any(eid != engine_id and e.state == UP for eid, e in self._entries.items())
+                last_engine_reclaimed = was_last_up or no_up_left
+                self._stats["drained"] += 1
+                down_payload = self._down_locked(
+                    engine_id, BY_EXTERNAL, reason_str, entry=entry,
+                    bump_switch_epoch=aborted_calls > 0,
+                )
+        if down_payload is not None:
+            extra = {"last_engine_reclaimed": True} if last_engine_reclaimed else None
+            self._emit_down(engine_id, *down_payload, extra_event_fields=extra)
+        if aborted_calls > 0:
+            self._abort_targets([(engine_id, entry)])
+        self._event(
+            DRAIN_EVENT,
+            engine_id=engine_id,
+            mode=mode,
+            drained_clean=drained_clean,
+            aborted_calls=aborted_calls,
+            waited_s=waited_s,
+            last_engine_reclaimed=last_engine_reclaimed,
+            already_down=False,
+            degraded_to_turn_cut=(mode == DRAIN_MODE_GRACEFUL and aborted_calls > 0),
+            reason=reason_str,
+        )
+        return DrainReport(
+            engine_id=engine_id,
+            mode=mode,
+            drained_clean=drained_clean,
+            aborted_calls=aborted_calls,
+            waited_s=waited_s,
+            last_engine_reclaimed=last_engine_reclaimed,
+            already_down=False,
+            reason=reason_str,
+        )
+
+    def _down_locked(self, engine_id: str, by: str, reason: str, *, entry: _Entry | None = None,
+                     call: Any = _NO_CALL,
+                     bump_switch_epoch: bool = False) -> tuple[str, str, int, list[str], dict[str, Any]] | None:
+        """Under the lock: transition ``engine_id`` to :data:`DOWN` and return the
+        payload for :meth:`_emit_down` (None when no transition took place)."""
+        current = self._entries.get(engine_id)
+        if current is None or (entry is not None and current is not entry):
+            return None
+        if current.state == DOWN and not (by == BY_EXTERNAL and current.down_by != BY_EXTERNAL) \
+                and not (current.down_by in (BY_STOP, BY_STARTING) and by != current.down_by):
+            return None
+        if current.state in (UP, SWITCHING, DRAINING):
+            self._stats["marked_down"] += 1
+        reason_str = str(reason)[:300]
+        current.state, current.down_by, current.down_reason = DOWN, by, reason_str
+        current.epoch += 1
+        if bump_switch_epoch:
+            current.switch_epoch += 1
+        voided, voided_keys = current.inflight, set(current.keys)
+        self._cond.notify_all()
         found_by: dict[str, Any] = {}
         if call is not _NO_CALL:
             voided += 1
             if call is not None:
                 voided_keys.add(call)
             found_by["call_affinity"] = call
-        keys = sorted(voided_keys)
-        print(f"[engine-pool] {engine_id} down ({by}): {str(reason)[:300]}", flush=True)
-        self._event(DOWN_EVENT, engine_id=engine_id, by=by, reason=str(reason)[:300], voided_calls=voided,
-                    voided_affinity=keys[:VOIDED_KEYS_SHOWN], voided_affinity_total=len(keys), **found_by)
+        return by, reason_str, voided, sorted(voided_keys), found_by
+
+    def _emit_down(self, engine_id: str, by: str, reason: str, voided: int, keys: list[str],
+                   found_by: Mapping[str, Any], *,
+                   extra_event_fields: Mapping[str, Any] | None = None) -> None:
+        print(f"[engine-pool] {engine_id} down ({by}): {reason}", flush=True)
+        extra = dict(extra_event_fields) if extra_event_fields else {}
+        self._event(DOWN_EVENT, engine_id=engine_id, by=by, reason=reason, voided_calls=voided,
+                    voided_affinity=keys[:VOIDED_KEYS_SHOWN], voided_affinity_total=len(keys),
+                    **found_by, **extra)
+
+    def _down(self, engine_id: str, by: str, reason: str, *, entry: _Entry | None = None,
+              call: Any = _NO_CALL) -> None:
+        """Take an engine out. ``call``: the affinity key (None: none) of the call that
+        found the engine down; that call no longer counts in flight on it, so it is
+        added to the voided calls here (once) and named in the event."""
+        with self._cond:
+            payload = self._down_locked(engine_id, by, reason, entry=entry, call=call)
+        if payload is not None:
+            self._emit_down(engine_id, *payload)
 
     def _event(self, event: str, **fields: Any) -> None:
         """One event to ``on_event`` (none without it); a failing writer is only logged."""
@@ -675,6 +870,7 @@ class EnginePool:
             out["wait_max_s"] = round(out["wait_max_s"], 3)
             out.update(self._held_locked())
             out["engines_up"] = sum(1 for e in self._entries.values() if e.state == UP)
+            out["engines_draining"] = sum(1 for e in self._entries.values() if e.state == DRAINING)
             out["engines"] = len(self._entries)
             return out
 
@@ -736,7 +932,7 @@ class EnginePool:
                     out = entry.failures >= self.health_failures
                 if out:
                     self._down(engine_id, BY_HEALTH, f"{entry.failures} failed health checks in a row", entry=entry)
-            elif entry.state == DOWN and entry.down_by in AUTO_READMIT:  # SWITCHING engines are left alone
+            elif entry.state == DOWN and entry.down_by in AUTO_READMIT:  # SWITCHING and DRAINING engines are left alone
                 if background and self._threaded:
                     if not entry.readmitting:
                         thread = threading.Thread(target=self._readmit, args=(engine_id, entry), daemon=True,
@@ -752,7 +948,7 @@ class EnginePool:
 
     def _readmit(self, engine_id: str, entry: _Entry) -> None:
         with self._cond:
-            if entry.readmitting or entry.state == UP or self._entries.get(engine_id) is not entry \
+            if entry.readmitting or entry.state != DOWN or self._entries.get(engine_id) is not entry \
                     or self._stopping.is_set():
                 return
             entry.readmitting = True
@@ -1184,6 +1380,7 @@ class EnginePool:
                         detail[engine_id] = {"reload_mode": result.reload_mode, "pause_s": round(result.pause_s, 3)}
                         with self._cond:
                             if (self._entries.get(engine_id) is entry and entry.down_by != BY_EXTERNAL
+                                    and entry.state != DRAINING
                                     and self._generation == generation and not self._stopping.is_set()):
                                 entry.served_version = version
                                 entry.state, entry.down_by, entry.down_reason, entry.failures = UP, None, None, 0
@@ -1307,6 +1504,7 @@ class EnginePool:
                 came_up = False
                 with self._cond:  # it serves the release: up, unless the lifecycle manager took it out
                     if self._entries.get(engine_id) is entry and entry.down_by != BY_EXTERNAL \
+                            and entry.state != DRAINING \
                             and (op == "start" or self._generation == generation) and not self._stopping.is_set():
                         came_up = op == "start" or entry.state != UP
                         was_down = entry.state != UP
@@ -1628,7 +1826,7 @@ class EnginePool:
                 key=lambda kv: (kv[1].inflight, kv[1].inflight_tokens, kv[1].last_group_seq, kv[1].order),
             )[0]
             primary_entry = None if primary is None else self._entries.get(primary)
-            if not primary_up and (primary_entry is None or primary_entry.state == DOWN):
+            if not primary_up and (primary_entry is None or primary_entry.state in (DOWN, DRAINING)):
                 self._bind_group_locked(group_key, chosen)
             return chosen
         if not fast_lane and self.fast_lane_reserve_slots > 0 and self.group_overflow_inflight is not None \
@@ -1687,12 +1885,15 @@ class EnginePool:
             self._cond.wait(seconds)
 
     def _aborted(self, abort_epoch: int, *, entry: _Entry | None = None,
-                 switch_epoch: int | None = None) -> SamplerEngineError | None:
+                 switch_epoch: int | None = None, epoch: int | None = None) -> SamplerEngineError | None:
         """Under the lock: the error of a call begun before an abort or a stop (None:
-        neither since)."""
+        neither since). A local drain timeout bumps both ``switch_epoch`` and
+        ``epoch`` under ``BY_EXTERNAL`` so the call fails over to a healthy peer
+        instead of raising :class:`CallAborted`."""
         if self._stopping.is_set():
             return PoolStopped("engine pool: stopped")
-        if entry is not None and switch_epoch is not None and entry.switch_epoch != switch_epoch:
+        if (entry is not None and switch_epoch is not None and entry.switch_epoch != switch_epoch
+                and not (epoch is not None and entry.epoch != epoch and entry.down_by == BY_EXTERNAL)):
             self._stats["aborted"] += 1
             return CallAborted("engine pool: rolling batch abort_generations ended the call "
                                "(finish_reason abort); nothing of it is returned", rolling=True)
@@ -1944,7 +2145,7 @@ class EnginePool:
             was_emitted = freeze_emitted() if is_stream else False
             attempts += 1
             with self._cond:
-                aborted = self._aborted(abort_epoch, entry=entry, switch_epoch=switch_epoch)
+                aborted = self._aborted(abort_epoch, entry=entry, switch_epoch=switch_epoch, epoch=epoch)
             if aborted is not None:
                 if was_emitted:
                     raise StreamAbortedAfterEmit(
@@ -1976,7 +2177,8 @@ class EnginePool:
                         f"engine pool: streaming call failed after first delta was emitted: {attempt.error}",
                         cause=attempt.error,
                     ) from attempt.error
-                self._raise_unless_aborted(abort_epoch, attempt.error, entry=entry, switch_epoch=switch_epoch)
+                self._raise_unless_aborted(abort_epoch, attempt.error, entry=entry,
+                                           switch_epoch=switch_epoch, epoch=epoch)
             avoid.add(engine_id)
             if attempt.done:
                 error: BaseException = attempt.error  # type: ignore[assignment]
@@ -2000,12 +2202,14 @@ class EnginePool:
                         with self._cond:
                             self._stats["request_failures"] += 1
                             self._stats["post_dispatch_failures"] += 1
-                        self._raise_unless_aborted(abort_epoch, error, entry=entry, switch_epoch=switch_epoch)
+                        self._raise_unless_aborted(abort_epoch, error, entry=entry,
+                                                   switch_epoch=switch_epoch, epoch=epoch)
                     request_failures += 1
                     with self._cond:
                         self._stats["request_failures"] += 1
                     if request_failures > self.request_retries:
-                        self._raise_unless_aborted(abort_epoch, error, entry=entry, switch_epoch=switch_epoch)
+                        self._raise_unless_aborted(abort_epoch, error, entry=entry,
+                                                   switch_epoch=switch_epoch, epoch=epoch)
                     if is_stream and on_reset is not None:
                         on_reset()
                     continue
@@ -2019,7 +2223,7 @@ class EnginePool:
             if resends > self.max_resends:
                 self._raise_unless_aborted(abort_epoch, EngineUnavailable(
                     f"engine pool: the call failed on {attempts} attempts (max_resends {self.max_resends}); "
-                    f"last: {last}"), cause=last, entry=entry, switch_epoch=switch_epoch)
+                    f"last: {last}"), cause=last, entry=entry, switch_epoch=switch_epoch, epoch=epoch)
             with self._cond:
                 self._stats["resends"] += 1
             if is_stream and on_reset is not None:
@@ -2027,11 +2231,11 @@ class EnginePool:
 
     def _raise_unless_aborted(self, abort_epoch: int, error: BaseException, *,
                               cause: BaseException | None = None, entry: _Entry | None = None,
-                              switch_epoch: int | None = None) -> None:
+                              switch_epoch: int | None = None, epoch: int | None = None) -> None:
         """Raise ``error`` (from ``cause``), or :class:`CallAborted` / :class:`PoolStopped`
         when the pool aborted / stopped meanwhile (e.g. during the health check)."""
         with self._cond:
-            aborted = self._aborted(abort_epoch, entry=entry, switch_epoch=switch_epoch)
+            aborted = self._aborted(abort_epoch, entry=entry, switch_epoch=switch_epoch, epoch=epoch)
         if aborted is not None:
             raise aborted from error
         if cause is not None:
