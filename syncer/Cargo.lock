@@ -1578,8 +1578,11 @@ dependencies = [
  "socket2",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "yamux",
+ "yeto-fabric",
  "yeto-net-common",
 ]
 

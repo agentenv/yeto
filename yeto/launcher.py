@@ -100,9 +100,11 @@ from .launch.topology import (  # noqa: F401
 from .launch.syncer import (  # noqa: F401
     CRITIC_SYNCER_PORT, DEFAULT_ISLAND_LEASE_S, PROBE_BANNER, RL_SYNCER_CHECKPOINT,
     RL_SYNCER_EVENT_TAPE, ROLE_SYNCERS, SYNCER_EVENT_TAPE, SYNCER_REMOTE_BUILD,
-    _syncer_expected_contract, _syncer_quorum_timeout, build_syncer_binary, critic_syncer_address,
-    elastic_debug_delay_env, elastic_debug_pause_env, island_hmac_secret, probe_listener_command,
-    rl_syncer_profile, syncer_command, syncer_disk_resources, syncer_ports, syncer_tape_sidecar, tcp_probe,
+    _syncer_expected_contract, _syncer_quorum_timeout, build_syncer_binary,
+    check_fabric_gateway_syncer_ready, critic_syncer_address, elastic_debug_delay_env,
+    elastic_debug_pause_env, fabric_gateway_probe, island_hmac_secret, probe_listener_command,
+    rl_syncer_profile, syncer_command, syncer_disk_resources, syncer_needs_ufw,
+    syncer_outbound_fabric_enabled, syncer_ports, syncer_tape_sidecar, syncer_transport, tcp_probe,
     ufw_setup,
 )
 from .launch.loss import PICKLED_LOSS_PREFIX, pickled_loss_path, resolve_loss_function  # noqa: F401

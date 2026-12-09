@@ -12,6 +12,7 @@ use std::time::Duration;
 use anyhow::{bail, ensure, Context, Result};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt};
 use tracing::{info, warn};
 
 pub use yeto_net_common::identity::{
@@ -31,6 +32,9 @@ pub enum SyncStream {
     TlsServer(Box<tokio_rustls::server::TlsStream<TcpStream>>),
     #[allow(dead_code)]
     TlsClient(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    /// Authenticated logical stream accepted over an outbound `yeto-fabric`
+    /// TLS 1.3 mTLS + Yamux reverse tunnel.
+    Mux(Box<Compat<yamux::Stream>>),
 }
 
 impl SyncStream {
@@ -47,11 +51,23 @@ impl SyncStream {
         Self::TlsClient(Box::new(stream))
     }
 
+    #[allow(dead_code)]
+    pub fn from_mux(stream: yamux::Stream) -> Self {
+        Self::from_mux_compat(stream.compat())
+    }
+
+    pub fn from_mux_compat(stream: Compat<yamux::Stream>) -> Self {
+        Self::Mux(Box::new(stream))
+    }
+
     pub fn ensure_nodelay(&self) {
         let tcp = match self {
             Self::Plain(s) => s,
             Self::TlsServer(s) => s.get_ref().0,
             Self::TlsClient(s) => s.get_ref().0,
+            // Underlying outbound TCP socket already has TCP_NODELAY and
+            // TCP_NOTSENT_LOWAT configured prior to the TLS handshake.
+            Self::Mux(_) => return,
         };
         let _ = tcp.set_nodelay(true);
     }
@@ -67,6 +83,7 @@ impl AsyncRead for SyncStream {
             Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
             Self::TlsServer(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
             Self::TlsClient(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+            Self::Mux(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
         }
     }
 }
@@ -81,6 +98,7 @@ impl AsyncWrite for SyncStream {
             Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
             Self::TlsServer(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
             Self::TlsClient(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+            Self::Mux(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
         }
     }
 
@@ -93,6 +111,7 @@ impl AsyncWrite for SyncStream {
             Self::Plain(s) => Pin::new(s).poll_write_vectored(cx, bufs),
             Self::TlsServer(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
             Self::TlsClient(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
+            Self::Mux(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
         }
     }
 
@@ -101,6 +120,7 @@ impl AsyncWrite for SyncStream {
             Self::Plain(s) => s.is_write_vectored(),
             Self::TlsServer(s) => s.is_write_vectored(),
             Self::TlsClient(s) => s.is_write_vectored(),
+            Self::Mux(s) => s.is_write_vectored(),
         }
     }
 
@@ -109,6 +129,7 @@ impl AsyncWrite for SyncStream {
             Self::Plain(s) => Pin::new(s).poll_flush(cx),
             Self::TlsServer(s) => Pin::new(s.as_mut()).poll_flush(cx),
             Self::TlsClient(s) => Pin::new(s.as_mut()).poll_flush(cx),
+            Self::Mux(s) => Pin::new(s.as_mut()).poll_flush(cx),
         }
     }
 
@@ -117,6 +138,7 @@ impl AsyncWrite for SyncStream {
             Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
             Self::TlsServer(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
             Self::TlsClient(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+            Self::Mux(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
         }
     }
 }

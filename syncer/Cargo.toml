@@ -18,8 +18,11 @@ sha2 = "0.10"
 socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1", features = ["full"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging"] }
+tokio-util = { version = "0.7", features = ["compat"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+yamux = "0.14"
+yeto-fabric = { path = "crates/fabric" }
 yeto-net-common = { path = "crates/yeto-net-common" }
 
 [dev-dependencies]

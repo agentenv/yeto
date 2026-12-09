@@ -768,6 +768,46 @@ def _add_launch_args(p: argparse.ArgumentParser) -> None:
         "role-bound leaf certificates); also configurable via YETO_SYNCER_TLS",
     )
     infra.add_argument(
+        "--syncer-transport",
+        choices=("direct", "outbound-fabric"),
+        default=None,
+        help="syncer network transport mode: 'direct' (default, inbound listener) or "
+        "'outbound-fabric' (zero inbound ports; dials --syncer-outbound-gateway over "
+        "TLS 1.3 mTLS + Yamux; forces mTLS); also configurable via YETO_SYNCER_TRANSPORT",
+    )
+    infra.add_argument(
+        "--syncer-outbound-gateway",
+        default=None,
+        help="HOST:PORT of the yeto-fabric gateway mTLS listener dialed by the syncer "
+        "under --syncer-transport outbound-fabric (also YETO_SYNCER_OUTBOUND_GATEWAY)",
+    )
+    infra.add_argument(
+        "--syncer-outbound-gateway-admin",
+        default=None,
+        help="read-only HTTP admin base URL (e.g. http://127.0.0.1:8444) of the "
+        "yeto-fabric gateway polled at /healthz and /nodes to verify outbound syncer "
+        "registration (also YETO_SYNCER_OUTBOUND_GATEWAY_ADMIN)",
+    )
+    infra.add_argument(
+        "--syncer-outbound-service",
+        default=None,
+        help="allowlisted service name registered by the syncer on the yeto-fabric "
+        "gateway under --syncer-transport outbound-fabric (default: syncer-actor / "
+        "syncer-critic in RL, syncer in SFT)",
+    )
+    infra.add_argument(
+        "--syncer-outbound-server-name",
+        default=None,
+        help="TLS SNI server name verified against the yeto-fabric gateway certificate "
+        "under --syncer-transport outbound-fabric (default: localhost)",
+    )
+    infra.add_argument(
+        "--syncer-outbound-node-id",
+        default=None,
+        help="explicit node identifier registered on the yeto-fabric gateway under "
+        "--syncer-transport outbound-fabric (must match the syncer leaf certificate SAN id)",
+    )
+    infra.add_argument(
         "--controller",
         choices=["head", "local"],
         default="head",
@@ -1745,7 +1785,7 @@ def _make_head_task(args, extra_mounts: dict | None = None):
             **launcher.syncer_disk_resources(args),
         )
     )
-    if launcher.syncer_ports(args) is None:
+    if launcher.syncer_needs_ufw(args):
         # No security groups (Verda): firewall inside the VM, first thing.
         task.setup = launcher.ufw_setup(SYNCER_PORT) + "\n" + task.setup
     return task
@@ -1900,7 +1940,7 @@ def cmd_launch_head(args) -> int:
     print(f"[yeto] provisioning head cluster {head_cluster} in {args.syncer_region}")
     handle = _sky_launch_head(_make_head_task(args, data_mounts), head_cluster)
     head_ip = handle.head_ip
-    if launcher.syncer_ports(args) is None and not _probe_head_port(head_cluster, str(head_ip)):
+    if launcher.syncer_needs_ufw(args) and not _probe_head_port(head_cluster, str(head_ip)):
         print(f"[yeto] tearing down {head_cluster}: its syncer port is not reachable", file=sys.stderr)
         if not _down_and_verify(head_cluster):
             print(f"[yeto] {head_cluster}: NOT confirmed down — check the cloud console", file=sys.stderr)
