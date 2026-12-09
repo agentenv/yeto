@@ -117,6 +117,7 @@ from yeto.rl.engine.policy_release import (
     check_release_digest,
     copy_with_digest,
     delta_base_blocker,
+    node_encoding,
     release_file_digests,
     ReleaseNotLoaded,
 )
@@ -810,6 +811,7 @@ class ReleasingPublisher:
                  uploader: Callable[[Path], Callable[..., Any] | None] | None = None,
                  baselines: ReleaseBaselines | None = None,
                  loaded_release: Callable[[Any], None] | None = None,
+                 direct_stream: Any = None,
                  ) -> None:
         """``read_positions()``: ``(read position, per shard)`` in one read, callable
         from any thread without the rollout executor (module doc, staged full releases;
@@ -890,6 +892,7 @@ class ReleasingPublisher:
             baselines = ReleaseBaselines(self.staging, delta=delta is not None)
         self.baselines = baselines
         self.loaded_release = loaded_release
+        self.direct_stream = direct_stream
 
     def _engine_checksum(self) -> str | None:
         checksums = getattr(self.inner, "last_engine_checksums", None)
@@ -972,51 +975,100 @@ class ReleasingPublisher:
                                             buffer_selected=position, buffer_shards=shards, **fields)
             self._emit_released(release, event, self.releases.last_timings)
             return
+        planned: tuple[int, str] | None = None
+        if self.direct_stream is not None:
+            planned = self.releases.plan_next_release(version, policy_hash)
+            if planned is None:
+                return
         staged = self._stage(version)
+        base = None if self.delta is None else self.delta.base()
+        baseline = self.baselines.stamp  # the release this one's flips are counted against
+        stream_session: Any = None
+        if self.direct_stream is not None:
+            assert planned is not None
+            prepare = getattr(self.direct_stream, "prepare", None)
+            if callable(prepare):
+                encode_hint = node_encoding(base) if (self.weights == FULL and (base is not None or self.delta is not None)) else None
+                stream_session = prepare(
+                    seq=planned[0],
+                    version=version,
+                    path=planned[1],
+                    policy_hash=policy_hash,
+                    staged=staged,
+                    encode=encode_hint,
+                    baseline=self.baselines.expected(),
+                )
+            else:
+                stream_session = self.direct_stream
         export_started = self.timer()
         try:
             self.export(version, staged)
             by_node = None if self.uploader is None else self.uploader(staged)
         except BaseException:
+            if stream_session is not None:
+                abort = getattr(stream_session, "abort", None)
+                if callable(abort):
+                    try:
+                        abort(reason="export_failed")
+                    except Exception:  # noqa: BLE001 - never mask the export error
+                        pass
             self.baselines.finish(staged, None, None)  # nothing published: every pending copy goes
             raise
         stage = {"wait_previous_s": waited_s, "stage_export_s": round(self.timer() - export_started, 3)}
+        is_by_node_export = by_node is not None or staged in getattr(self.baselines, "_nodes", ())
 
         def positions() -> tuple[int | None, dict[str, int] | None]:
             return self._positions(self.read_position_from_thread, self.read_shards_from_thread)
-
-        base = None if self.delta is None else self.delta.base()
-        baseline = self.baselines.stamp  # the release this one's flips are counted against
 
         def upload() -> None:
             measuring = self.baselines.measure_flips(staged)  # the census now, the flips beside the upload
             release = None
             try:
                 # The full releases of a delta chain carry each file's sha256
+                extra_release_kwargs: dict[str, Any] = {}
+                if stream_session is not None:
+                    archive_mode = str(getattr(stream_session, "archive_mode", "off"))
+                    extra_release_kwargs["direct_stream"] = stream_session
+                    extra_release_kwargs["archive_mode"] = archive_mode
+                    if by_node is not None and archive_mode == "sync":
+                        extra_release_kwargs["uploader"] = by_node
+                elif by_node is not None:
+                    extra_release_kwargs["uploader"] = by_node
                 release = self.releases.release_staged(version, policy_hash, staged,
                                                        position=positions, delta_base=base,
                                                        digest_full=self.delta is not None,
-                                                       **({"uploader": by_node} if by_node is not None else {}),
+                                                       **extra_release_kwargs,
                                                        **fields)
                 if release is not None:
                     flips = measuring.collect()  # never waits: a measurement still running is pending
                     delta = release.delta
-                    nodes = getattr(self.releases, "last_node_upload", None) if by_node is not None else None
+                    nodes = getattr(self.releases, "last_node_upload", None) if (by_node is not None or stream_session is not None) else None
+                    direct_meta = getattr(self.releases, "last_direct_stream", None) if stream_session is not None else None
                     self._emit_released(release, {**event, "staged": True,
                                                   "visible_at": self.releases.last_visible_at,
                                                   "delta_base_seq": None if delta is None else delta["base_seq"],
                                                   "delta_ratio": None if delta is None else delta["ratio"],
                                                   "delta_files": None if delta is None else delta_files(delta["files"]),
                                                   **({"node_uploads": nodes} if nodes else {}),
+                                                  **(dict(direct_meta) if isinstance(direct_meta, Mapping) else {}),
                                                   **self.baselines.flip_fields(flips, baseline)},
                                         {**stage, **self.releases.last_timings})
+            except BaseException:
+                if stream_session is not None:
+                    abort = getattr(stream_session, "abort", None)
+                    if callable(abort):
+                        try:
+                            abort(reason="release_failed")
+                        except Exception:  # noqa: BLE001 - never mask the release error
+                            pass
+                raise
             finally:
                 # after LATEST: a pending measurement ends first (waited for, bounded; stopped when
                 # nothing was published), then the copies become the baselines or go (release_baseline)
                 kept = self.baselines.finish(staged, release, measuring.census, measuring)
                 if self.delta is not None and kept is not None:
                     self.delta.advance(release, kept)  # a single writer's delta base is its baseline
-                elif self.delta is not None and by_node is not None and release is not None:
+                elif self.delta is not None and is_by_node_export and release is not None:
                     # each node's delta base is its own baseline: a node that holds no copy
                     # of this release sends its files whole (release_nodes)
                     self.delta.advance(release, self.baselines.root / CURRENT)
@@ -1131,7 +1183,7 @@ def trainer_probe_s(environ: Any = None) -> float | None:
 
 
 def wire_policy_releases(driver: Any, *, miles_args: Any, actor_model: Any, runner: Any,
-                         environ: Any = None) -> ReleasingPublisher | None:
+                         environ: Any = None, direct_stream: Any = None) -> ReleasingPublisher | None:
     """A trainer island (``--rl-sample-role trainer``) releases every publish; so does
     the trainer of a convertible node (the other nodes follow the releases).
 
@@ -1338,6 +1390,7 @@ def wire_policy_releases(driver: Any, *, miles_args: Any, actor_model: Any, runn
                                    base_fingerprint=base_checkpoint_fingerprint(miles_args, lora=lora, lane=lane),
                                    uploader=node_uploader if by_node else None,
                                    baselines=baselines,
+                                   direct_stream=direct_stream,
                                    **synced)
     driver.publisher = publisher
     if _quant_tier(miles_args) == TIER_TRAINER_FP8:

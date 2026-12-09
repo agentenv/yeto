@@ -695,6 +695,8 @@ class PolicyReleaseStore:
         self.last_visible_at: float | None = None  # wall time LATEST named the last staged release
         # {host: what that node did} of the last release uploaded by node (NodeUpload.nodes)
         self.last_node_upload: dict[str, dict[str, Any]] | None = None
+        # direct-stream metadata of the last release published via direct_stream (None when off)
+        self.last_direct_stream: dict[str, Any] | None = None
         # the release the engines serve (``mark_served``): a download never drops it,
         # its files are what a restart or a whole reload reads
         self.serving: str | None = None
@@ -995,6 +997,22 @@ class PolicyReleaseStore:
         self.last_timings = timer.as_dict()
         return record
 
+    def plan_next_release(self, version: int, policy_hash: str) -> tuple[int, str] | None:
+        """Predict the ``(seq, path)`` of the next staged release without mutating the store.
+
+        Returns None when the effective latest release already has ``(version, policy_hash)``.
+        Considers ``self._written`` alongside the store's ``LATEST`` so consecutive
+        direct-stream releases without synchronous store archiving still advance ``seq``.
+        """
+        version = int(version)
+        latest = self._latest_for_release()
+        if self._written is not None and (latest is None or self._written.seq > latest.seq):
+            latest = self._written
+        if latest is not None and (latest.version, latest.policy_hash) == (version, str(policy_hash)):
+            return None
+        seq = 1 if latest is None else latest.seq + 1
+        return seq, f"r{seq}-v{version}"
+
     def release_staged(self, version: int, policy_hash: str, staged: Path, *,
                        position: Callable[[], tuple[int | None, dict[str, int] | None]],
                        buffer_trained: int | None = None,
@@ -1003,7 +1021,9 @@ class PolicyReleaseStore:
                        delta_base: DeltaBase | None = None,
                        digest_full: bool = False,
                        manifest: dict[str, Any] | None = None,
-                       uploader: Callable[[str], dict[str, int]] | None = None) -> PolicyRelease | None:
+                       uploader: Callable[[str], dict[str, int]] | None = None,
+                       direct_stream: Any = None,
+                       archive_mode: str = "sync") -> PolicyRelease | None:
         """Publish the weights already written into the local directory ``staged``
         (module doc, staged releases): the weight files go into the store first;
         then the record, in the release directory and as LATEST, in one put.
@@ -1034,7 +1054,20 @@ class PolicyReleaseStore:
         its files against its own copy of ``delta_base`` (a file without a good
         copy goes whole) and returns a :class:`NodeUpload` with every file's entry.
 
+        ``direct_stream``: opt-in direct weight streaming publisher (None by
+        default; existing object-store behavior is completely unchanged when None).
+        ``archive_mode``: ``"sync"``, ``"async"``, or ``"off"`` when
+        ``direct_stream`` is active.
+
         Returns None (puts nothing) when the latest release is this version and hash."""
+        if direct_stream is not None:
+            return self._release_staged_direct(
+                version, policy_hash, staged, position=position, buffer_trained=buffer_trained,
+                weights=weights, engine_checksum=engine_checksum, origin=origin,
+                delta_base=delta_base, digest_full=digest_full, manifest=manifest,
+                uploader=uploader, direct_stream=direct_stream, archive_mode=archive_mode,
+            )
+        self.last_direct_stream = None
         version = int(version)
         if not policy_hash:
             raise ValueError("policy_hash must be non-empty")
@@ -1131,6 +1164,138 @@ class PolicyReleaseStore:
         self._written = record
         self.last_timings = timer.as_dict()
         self.last_visible_at = round(self.clock(), 3)  # LATEST names it
+        return record
+
+    def _release_staged_direct(self, version: int, policy_hash: str, staged: Path, *,
+                               position: Callable[[], tuple[int | None, dict[str, int] | None]],
+                               buffer_trained: int | None, weights: str,
+                               engine_checksum: str | None, origin: dict[str, Any] | None,
+                               delta_base: DeltaBase | None, digest_full: bool,
+                               manifest: dict[str, Any] | None,
+                               uploader: Callable[..., Any] | None,
+                               direct_stream: Any, archive_mode: str) -> PolicyRelease | None:
+        """Direct-stream path for :meth:`release_staged` (opt-in only)."""
+        version = int(version)
+        if not policy_hash:
+            raise ValueError("policy_hash must be non-empty")
+        if weights not in WEIGHT_FORMATS:
+            raise ValueError(f"weights must be one of {WEIGHT_FORMATS}, not {weights!r}")
+        if archive_mode not in ("async", "sync", "off"):
+            raise ValueError(f"archive_mode must be one of ('async', 'sync', 'off'), not {archive_mode!r}")
+        if uploader is not None and weights != FULL:
+            raise ValueError("a release uploaded by node is a full-weight release")
+        self.last_node_upload = None
+        self.last_direct_stream = None
+        staged = Path(staged)
+        timer = PhaseTimer(self.timer)
+        with timer.phase("read_latest_s"):
+            latest = self._latest_for_release()
+        if self._written is not None and (latest is None or self._written.seq > latest.seq):
+            latest = self._written
+        if latest is not None and (latest.version, latest.policy_hash) == (version, policy_hash):
+            self._written = latest
+            return None
+
+        names: list[str] = []
+        if archive_mode == "sync":
+            if self._names is None:
+                names = self._listed_names()
+                with timer.phase("read_latest_s"):
+                    rechecked = self._latest_for_release()
+                if rechecked is not None and (latest is None or rechecked.seq > latest.seq):
+                    latest = rechecked
+                if latest is not None and (latest.version, latest.policy_hash) == (version, policy_hash):
+                    self._written = latest
+                    return None
+            else:
+                names = self._names
+            self._names = None
+        self.last_orphans_removed = []
+        seq = 1 if latest is None else latest.seq + 1
+        name = f"r{seq}-v{version}"
+        if archive_mode == "sync" and name in names:
+            self.store.remove_tree(f"{self.release_dir}/{name}")
+
+        drop_writer_marker(staged)
+        encode = node_encoding(delta_base) if weights == FULL and (delta_base is not None or digest_full) else None
+        with timer.phase("direct_stream_s"):
+            stream_result = direct_stream.push(
+                seq, name, staged, encode=encode, delta_base=delta_base, digest_full=digest_full
+            )
+        sha256 = directory_digest(staged) if weights == LORA else None
+        files, delta, digests = self._node_upload(
+            stream_result, delta_base, encoded=encode is not None, digest_full=digest_full, timer=timer
+        )
+
+        if archive_mode == "sync":
+            upload = staged
+            try:
+                if uploader is not None:
+                    with timer.phase("upload_s"):
+                        if encode is None:
+                            uploader(f"{self.release_dir}/{name}")
+                        else:
+                            uploader(f"{self.release_dir}/{name}", encode=encode)
+                else:
+                    if delta_base is not None and weights == FULL:
+                        with timer.phase("delta_s"):
+                            upload, _sync_delta = self._stage_delta(staged, delta_base)
+                    with timer.phase("upload_s"):
+                        self.store.put_directory(upload, f"{self.release_dir}/{name}")
+                        self.store.evict_local(f"{self.release_dir}/{name}")
+            finally:
+                if upload != staged:
+                    shutil.rmtree(upload, ignore_errors=True)
+
+        buffer_selected, buffer_shards = position()
+        record = PolicyRelease(
+            seq=seq, version=version, policy_hash=str(policy_hash), path=name,
+            buffer_selected=None if buffer_selected is None else int(buffer_selected),
+            buffer_trained=None if buffer_trained is None else int(buffer_trained),
+            released_at=round(self.clock(), 3), weights=weights, sha256=sha256,
+            engine_checksum=engine_checksum or None, files=files,
+            buffer_shards=None if buffer_shards is None else
+            {str(k): int(v) for k, v in sorted(buffer_shards.items())},
+            origin=None if origin is None else dict(origin), delta=delta,
+            file_sha256=digests, manifest=None if manifest is None else dict(manifest),
+        )
+
+        with timer.phase("direct_manifest_s"):
+            stream_meta = direct_stream.commit_manifest(record)
+
+        if archive_mode == "sync":
+            text = json.dumps(asdict(record), sort_keys=True).encode("utf-8")
+            with timer.phase("latest_s"):
+                self.store.put_files({f"{self.release_dir}/{name}/{RECORD}": text,
+                                      f"{self.release_dir}/{LATEST}": text})
+            if delta is not None:
+                self._bases[name] = str(delta["base_path"])
+            recordless = {n for n in self._recordless if n != name}
+            released = [n for n in names if n != name and n not in recordless] + [name]
+            with timer.phase("prune_s"):
+                kept = self._kept_names(released)
+                for old in released:
+                    if old not in kept:
+                        self.store.remove_tree(f"{self.release_dir}/{old}")
+                        self._bases.pop(old, None)
+                orphans = self._orphans(sorted(recordless, key=_release_seq), seq, kept)
+                for old in orphans:
+                    self.store.remove_tree(f"{self.release_dir}/{old}")
+                self._report_orphans(orphans, seq)
+                self._recordless = recordless - set(orphans)
+                self._names = [n for n in released if n in kept] + sorted(self._recordless, key=_release_seq)
+        elif archive_mode == "async":
+            archive_async = getattr(direct_stream, "archive_async", None)
+            if callable(archive_async):
+                archive_async(record, staged)
+
+        self._written = record
+        self.last_timings = timer.as_dict()
+        self.last_visible_at = round(self.clock(), 3)
+        self.last_direct_stream = (
+            dict(stream_meta) if isinstance(stream_meta, Mapping)
+            else {"delivery_mode": "direct_stream", "archive_mode": archive_mode}
+        )
         return record
 
     def _node_upload(self, result: Any, delta_base: DeltaBase | None, *, encoded: bool, digest_full: bool,

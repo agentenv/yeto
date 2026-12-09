@@ -38,6 +38,8 @@ import logging
 import math
 import os
 import posixpath
+import queue
+import re
 import shutil
 import socket
 import ssl
@@ -49,14 +51,15 @@ import time
 import urllib.parse
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 from yeto.protocol import set_tcp_notsent_lowat
 
-from . import disk_space
-from .policy_release import PolicyRelease, PolicyReleaseError, RECORD
+from . import disk_space, release_baseline, release_delta
+from .policy_release import MAX_DELTA_RATIO, NodeUpload, PolicyRelease, PolicyReleaseError, RECORD
 
 _log = logging.getLogger(__name__)
 
@@ -77,6 +80,11 @@ MAX_PAYLOAD_BYTES = MAX_CHUNK_BYTES
 DEFAULT_ACK_WINDOW = 8
 MAX_ACK_WINDOW = 64
 MAX_CHUNK_RETRIES = 3
+DEFAULT_NODE_PUSHER_MAX_BUFFER_BYTES = 256 * 1024 * 1024  # 256 MiB hard per-node cap
+DEFAULT_NODE_PUSHER_ENCODE_WORKERS = 4
+MAX_NODE_PUSHER_ENCODE_WORKERS = 8
+DEFAULT_MAX_RECONNECTS = 3
+NO_BASELINE_REASON = "no_baseline"
 
 HASH_SHA256 = "sha256"
 HASH_BLAKE3 = "blake3"
@@ -1822,6 +1830,8 @@ class DirectStreamReceiverServer:
         allowed_sender_roles: frozenset[str] = DEFAULT_ALLOWED_SENDER_ROLES,
         blake3_hasher: Callable[[bytes | bytearray | memoryview], str] | None = None,
         delta_materializer: Callable[[PolicyRelease, Path], Path] | None = None,
+        on_file_verified: Callable[[str, Path], None] | None = None,
+        on_chunk_verified: Callable[[str, int, int, bytes | bytearray | memoryview], None] | None = None,
     ) -> None:
         self.transport = transport
         self.cache_dir = Path(cache_dir)
@@ -1830,6 +1840,8 @@ class DirectStreamReceiverServer:
         self.allowed_sender_roles = allowed_sender_roles
         self._blake3_hasher = blake3_hasher
         self._delta_materializer = delta_materializer
+        self._on_file_verified = on_file_verified
+        self._on_chunk_verified = on_chunk_verified
 
         self._lock = threading.Lock()
         self._sessions: dict[ReleaseKey, DirectReleaseSession] = {}
@@ -1855,6 +1867,8 @@ class DirectStreamReceiverServer:
                     allowed_sender_roles=self.allowed_sender_roles,
                     blake3_hasher=self._blake3_hasher,
                     delta_materializer=self._delta_materializer,
+                    on_file_verified=self._on_file_verified,
+                    on_chunk_verified=self._on_chunk_verified,
                 )
                 self._sessions[release_key] = sess
             return sess
@@ -2609,3 +2623,873 @@ class LoopbackMtlsTransport(WeightStreamTransport):
             self._listeners.clear()
         for listener in listeners:
             listener.close()
+
+
+# ------------------------------------------------------------------ per-node streaming pusher
+
+
+@dataclass
+class _PreparedPushItem:
+    """Single file ready for chunked streaming by :class:`NodeStreamPusher`."""
+
+    spec: SendFileSpec
+    wire_size: int
+    wire_sha256: str
+    target_sha256: str
+    num_chunks: int
+    entry: release_delta.FileEntry | None = None
+    reason: str | None = None
+    cleanup_wire_path: bool = False
+
+
+@dataclass
+class NodePushReport:
+    """Summary returned by :meth:`NodeStreamPusher.finish` for one trainer node."""
+
+    node_id: str
+    sizes: dict[str, int] = field(default_factory=dict)
+    errors: dict[str, str] = field(default_factory=dict)
+    entries: dict[str, release_delta.FileEntry] | None = None
+    reasons: dict[str, int] = field(default_factory=dict)
+    encode_s: float = 0.0
+    push_s: float = 0.0
+    stats: SenderStats = field(default_factory=SenderStats)
+    manifest_acked: bool = False
+    first_chunk_sent_at: dict[str, float] = field(default_factory=dict)
+
+    def to_node_result(self, *, flips: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Convert to the dict shape consumed by ``release_nodes.publish_direct_node_shares``."""
+        out: dict[str, Any] = {
+            "sizes": dict(self.sizes),
+            "errors": dict(self.errors),
+            "flips": flips,
+            "upload_s": round(self.push_s, 3),
+            "push_s": round(self.push_s, 3),
+            "stream_stats": asdict(self.stats),
+        }
+        if self.entries is not None:
+            out["entries"] = {name: entry.to_dict() for name, entry in sorted(self.entries.items())}
+            out["reasons"] = dict(sorted(self.reasons.items()))
+            out["encode_s"] = round(self.encode_s, 3)
+        return out
+
+
+def _drain_stream_eof(stream: ByteStream) -> None:
+    """Wait for the remote peer to finish reading frames and close its write side."""
+    try:
+        stream.close_write()
+    except OSError:
+        return
+    try:
+        while True:
+            stream.read_exact(1)
+    except (EOFError, OSError):
+        pass
+
+
+def push_release_manifest(
+    transport: WeightStreamTransport,
+    *,
+    peer_id: str,
+    service: str,
+    run_id: str,
+    release_key: ReleaseKey,
+    record: Mapping[str, Any],
+    sender_node_id: str,
+    sender_role: str = "trainer",
+    chunk_bytes: int = DEFAULT_CHUNK_BYTES,
+    hash_alg: str = HASH_SHA256,
+    total_senders: int = 1,
+    timeout_s: float = 30.0,
+) -> dict[str, Any]:
+    """Open a control stream to ``peer_id``, send ``RELEASE_MANIFEST``, and await ``READY_ACK``."""
+    with transport.open_stream(peer_id, service, run_id=run_id, timeout_s=timeout_s) as stream:
+        write_frame(
+            stream,
+            FrameType.HELLO,
+            hello_header(
+                run_id=run_id,
+                release_key=release_key,
+                sender_node_id=sender_node_id,
+                sender_role=sender_role,
+                hash_alg=hash_alg,
+                chunk_bytes=chunk_bytes,
+                total_senders=total_senders,
+                expected_files={},
+            ),
+        )
+        resp = read_frame(stream)
+        if resp.frame_type == FrameType.ABORT:
+            raise StreamAbortedError(
+                f"peer aborted during manifest HELLO: {resp.header.get('reason')}",
+                reason=str(resp.header.get("reason") or "aborted"),
+            )
+        if resp.frame_type != FrameType.RESUME:
+            raise ProtocolError(f"expected RESUME after HELLO, got {resp.frame_type.name}")
+        if resp.header.get("reject_reason"):
+            raise StreamAbortedError(
+                f"peer rejected manifest HELLO: {resp.header['reject_reason']}",
+                reason=str(resp.header["reject_reason"]),
+            )
+        write_frame(
+            stream,
+            FrameType.RELEASE_MANIFEST,
+            release_manifest_header(release_key=release_key, record=record),
+        )
+        ack = read_frame(stream)
+        if ack.frame_type == FrameType.ABORT:
+            raise StreamAbortedError(
+                f"peer aborted during RELEASE_MANIFEST: {ack.header.get('reason')}",
+                reason=str(ack.header.get("reason") or "aborted"),
+            )
+        if ack.frame_type != FrameType.READY_ACK or ack.header.get("state") != "ready":
+            raise ProtocolError(f"unexpected response to RELEASE_MANIFEST: {ack.frame_type.name} {ack.header}")
+        stream.close_write()
+        return dict(ack.header)
+
+
+class NodeStreamPusher:
+    """Per-node pipelined streamer with bounded host-memory buffering (<= 256 MiB).
+
+    Each trainer node instantiates its own ``NodeStreamPusher`` and attaches
+    :meth:`on_shard_written` to ``release_nodes.write_hf_shards_by_node``. As soon
+    as a single shard is saved locally, it enters an optional bounded
+    ``release_delta.encode_one`` worker pool (v1/v2, preserving
+    ``MAX_DELTA_RATIO``, ``NO_BASE``, ``BASE_DIGEST`` and ``no_baseline``
+    per-file fallbacks) and is immediately streamed chunk-by-chunk over an
+    authenticated mTLS stream without waiting for remaining shards or aggregating
+    weights across nodes.
+    """
+
+    _SENTINEL: Any = object()
+
+    def __init__(
+        self,
+        transport: WeightStreamTransport,
+        *,
+        peer_id: str,
+        service: str,
+        run_id: str,
+        release_key: ReleaseKey,
+        staged_dir: str | os.PathLike[str],
+        sender_node_id: str,
+        sender_role: str = "trainer",
+        total_senders: int = 1,
+        chunk_bytes: int = DEFAULT_CHUNK_BYTES,
+        hash_alg: str = HASH_SHA256,
+        ack_window: int = DEFAULT_ACK_WINDOW,
+        max_chunk_retries: int = MAX_CHUNK_RETRIES,
+        max_reconnects: int = DEFAULT_MAX_RECONNECTS,
+        max_buffer_bytes: int = DEFAULT_NODE_PUSHER_MAX_BUFFER_BYTES,
+        encode: Mapping[str, Any] | None = None,
+        encode_workers: int = DEFAULT_NODE_PUSHER_ENCODE_WORKERS,
+        timeout_s: float = 30.0,
+        blake3_hasher: Callable[[bytes | bytearray | memoryview], str] | None = None,
+        on_chunk_sent: Callable[[str, int], None] | None = None,
+    ) -> None:
+        chunk_bytes_i = int(chunk_bytes)
+        if not MIN_CHUNK_BYTES <= chunk_bytes_i <= MAX_CHUNK_BYTES:
+            raise ValueError(f"chunk_bytes {chunk_bytes_i} outside [{MIN_CHUNK_BYTES}, {MAX_CHUNK_BYTES}]")
+        max_buf_i = int(max_buffer_bytes)
+        if max_buf_i < chunk_bytes_i or max_buf_i > DEFAULT_NODE_PUSHER_MAX_BUFFER_BYTES:
+            raise ValueError(
+                f"max_buffer_bytes {max_buf_i} must be in [{chunk_bytes_i}, {DEFAULT_NODE_PUSHER_MAX_BUFFER_BYTES}]"
+            )
+        workers_cap = max(1, min(int(encode_workers), MAX_NODE_PUSHER_ENCODE_WORKERS))
+        max_slots = max(1, max_buf_i // chunk_bytes_i)
+        workers_bounded = min(workers_cap, max_slots)
+
+        self.transport = transport
+        self.peer_id = peer_id
+        self.service = service
+        self.run_id = run_id
+        self.release_key = release_key
+        self.staged_dir = Path(staged_dir)
+        self.sender_node_id = sender_node_id
+        self.sender_role = sender_role
+        self.total_senders = max(1, int(total_senders))
+        self.chunk_bytes = chunk_bytes_i
+        self.hash_alg = hash_alg
+        self.ack_window = max(1, min(int(ack_window), MAX_ACK_WINDOW))
+        self.max_chunk_retries = max(0, int(max_chunk_retries))
+        self.max_reconnects = max(0, int(max_reconnects))
+        self.max_buffer_bytes = max_buf_i
+        self.encode: dict[str, Any] | None = None if encode is None else dict(encode)
+        self.encode_workers = workers_bounded
+        self.timeout_s = float(timeout_s)
+        self._blake3_hasher = blake3_hasher
+        self._on_chunk_sent = on_chunk_sent
+
+        # Resolve per-node baseline once if encoding is requested (same rules as release_nodes.encode_share).
+        self._base_stamp: release_baseline.BaselineStamp | None = None
+        self._base_dir: Path | None = None
+        self._base_digests: Mapping[str, str] | None = None
+        self._delta_fmt: int = 1
+        self._delta_out: Path | None = None
+        if self.encode is not None:
+            self._base_stamp = release_baseline.BaselineStamp.coerce(self.encode.get("base"))
+            found = None if self._base_stamp is None else release_baseline.current(self.staged_dir.parent)
+            self._base_dir = found[0] if found is not None and found[1] == self._base_stamp else None
+            self._base_digests = self.encode.get("base_sha256")
+            if self._base_digests is None:
+                self._base_dir = None
+            self._delta_fmt = int(self.encode.get("fmt") or release_delta.delta_format())
+            tag = re.sub(r"[^\w-]", "_", f"{self.sender_node_id}-{os.getpid()}-{uuid.uuid4().hex[:8]}")
+            self._delta_out = self.staged_dir.parent / f".{self.staged_dir.name}.{tag}.stream-delta"
+            shutil.rmtree(self._delta_out, ignore_errors=True)
+            self._delta_out.mkdir(parents=True, exist_ok=True)
+
+        # Fixed reusable single-chunk read/send buffer (strictly <= max_buffer_bytes).
+        self._send_buf = bytearray(self.chunk_bytes)
+        self.buffer_bytes_allocated = len(self._send_buf)
+
+        queue_cap = max(2, min(32, max_slots))
+        self._send_queue: queue.Queue[Any] = queue.Queue(maxsize=queue_cap)
+        self._encode_sem = threading.BoundedSemaphore(max(2, min(16, max_slots)))
+        self._encode_pool: ThreadPoolExecutor | None = (
+            ThreadPoolExecutor(
+                max_workers=self.encode_workers,
+                thread_name_prefix=f"yeto-stream-enc-{self.sender_node_id[:8]}",
+            )
+            if self.encode is not None
+            else None
+        )
+
+        self._lock = threading.Lock()
+        self._submitted: set[str] = set()
+        self._encode_futures: list[Future[None]] = []
+        self._closed = False
+        self._aborted = threading.Event()
+        self._failed = threading.Event()
+        self._first_error: BaseException | None = None
+        self._errors: dict[str, str] = {}
+        self._sizes: dict[str, int] = {}
+        self._entries: dict[str, release_delta.FileEntry] | None = {} if self.encode is not None else None
+        self._reasons: dict[str, int] = {}
+        self._encode_s_total: float = 0.0
+        self._push_started: float | None = None
+        self._push_ended: float | None = None
+        self._stats = SenderStats()
+        self._first_chunk_sent_at: dict[str, float] = {}
+        self._manifest_record: dict[str, Any] | None = None
+        self._manifest_acked = False
+
+        self._sender_thread = threading.Thread(
+            target=self._sender_loop,
+            name=f"yeto-stream-push-{self.sender_node_id[:12]}",
+            daemon=True,
+        )
+        self._sender_thread.start()
+
+    def _record_error(self, file_name: str, exc: BaseException) -> None:
+        with self._lock:
+            self._errors.setdefault(file_name, f"{type(exc).__name__}: {exc}")
+            if self._first_error is None:
+                self._first_error = exc
+        self._failed.set()
+
+    def _put_send_item(self, item: Any) -> bool:
+        while not self._failed.is_set() and not self._aborted.is_set():
+            try:
+                self._send_queue.put(item, timeout=0.05)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def on_shard_written(self, file_name: str, file_path: Path, file_size: int) -> None:
+        """Callback invoked by ``release_nodes.write_hf_shards_by_node`` per shard."""
+        _ = file_size
+        self.submit_file(file_name, file_path)
+
+    def submit_file(self, file_name: str, file_path: str | os.PathLike[str]) -> bool:
+        """Enqueue a local file for immediate encode (if configured) and streaming.
+
+        Idempotent per ``file_name`` so callers may submit shards via
+        :meth:`on_shard_written` during export and then submit any remaining
+        metadata files (such as ``model.safetensors.index.json``) afterwards.
+        Returns True if the file was newly enqueued, False if already submitted.
+        """
+        clean_name = validate_relative_path(file_name)
+        path = Path(file_path)
+        with self._lock:
+            if self._closed:
+                raise WeightStreamError(f"cannot submit {clean_name!r}: NodeStreamPusher is already finished")
+            if clean_name in self._submitted:
+                return False
+            self._submitted.add(clean_name)
+        if self._failed.is_set() or self._aborted.is_set():
+            return True
+
+        if self._encode_pool is not None:
+            while not self._encode_sem.acquire(timeout=0.05):
+                if self._failed.is_set() or self._aborted.is_set():
+                    return True
+            if self._failed.is_set() or self._aborted.is_set():
+                self._encode_sem.release()
+                return True
+            fut = self._encode_pool.submit(self._encode_and_enqueue, clean_name, path)
+            with self._lock:
+                self._encode_futures.append(fut)
+        else:
+            if not self._put_send_item((clean_name, path)):
+                return True
+        return True
+
+    def _encode_and_enqueue(self, file_name: str, path: Path) -> None:
+        try:
+            if self._failed.is_set() or self._aborted.is_set():
+                return
+            item = self._prepare_encoded_item(file_name, path)
+            if not self._put_send_item(item) and item.cleanup_wire_path:
+                item.spec.local_path.unlink(missing_ok=True)
+        except BaseException as exc:
+            self._record_error(file_name, exc)
+        finally:
+            self._encode_sem.release()
+
+    def _prepare_encoded_item(self, file_name: str, path: Path) -> _PreparedPushItem:
+        assert self._delta_out is not None
+        started = time.perf_counter()
+        if self._base_dir is None:
+            entry, out_path, _why = release_delta.encode_one(
+                file_name, path, None, self._delta_out, fmt=self._delta_fmt, copy=False
+            )
+            why: str | None = NO_BASELINE_REASON if self._base_stamp is not None else None
+        else:
+            expected = None if self._base_digests is None else self._base_digests.get(file_name)
+            if expected is None:
+                entry, out_path, _why = release_delta.encode_one(
+                    file_name, path, None, self._delta_out, fmt=self._delta_fmt, copy=False
+                )
+                why = release_delta.NO_BASE
+            else:
+                entry, out_path, why = release_delta.encode_one(
+                    file_name,
+                    path,
+                    self._base_dir / file_name,
+                    self._delta_out,
+                    fmt=self._delta_fmt,
+                    max_ratio=MAX_DELTA_RATIO,
+                    base_sha256=expected,
+                    copy=False,
+                )
+        elapsed = time.perf_counter() - started
+        with self._lock:
+            self._encode_s_total += elapsed
+            assert self._entries is not None
+            self._entries[file_name] = entry
+            if why is not None:
+                self._reasons[why] = self._reasons.get(why, 0) + 1
+
+        is_delta = entry.mode == release_delta.DELTA
+        wire_name = file_name + release_delta.DELTA_SUFFIX if is_delta else file_name
+        wire_size = out_path.stat().st_size
+        wire_sha = compute_file_sha256(out_path) if is_delta else entry.sha256
+        num_chunks = 0 if wire_size == 0 else math.ceil(wire_size / self.chunk_bytes)
+        delta_base = None
+        if is_delta and self.encode is not None and isinstance(self.encode.get("base"), Mapping):
+            delta_base = dict(self.encode["base"])
+        spec = SendFileSpec(
+            file_name=file_name,
+            local_path=out_path,
+            wire_name=wire_name,
+            mode=MODE_DELTA if is_delta else MODE_FULL,
+            target_size=entry.size,
+            target_sha256=entry.sha256,
+            wire_sha256=wire_sha,
+            delta_base=delta_base,
+        )
+        return _PreparedPushItem(
+            spec=spec,
+            wire_size=wire_size,
+            wire_sha256=wire_sha,
+            target_sha256=entry.sha256,
+            num_chunks=num_chunks,
+            entry=entry,
+            reason=why,
+            cleanup_wire_path=is_delta,
+        )
+
+    def _prepare_full_item(self, file_name: str, path: Path) -> _PreparedPushItem:
+        wire_size = path.stat().st_size
+        wire_sha = compute_file_sha256(path)
+        num_chunks = 0 if wire_size == 0 else math.ceil(wire_size / self.chunk_bytes)
+        spec = SendFileSpec(
+            file_name=file_name,
+            local_path=path,
+            wire_name=file_name,
+            mode=MODE_FULL,
+            target_size=wire_size,
+            target_sha256=wire_sha,
+            wire_sha256=wire_sha,
+        )
+        return _PreparedPushItem(
+            spec=spec,
+            wire_size=wire_size,
+            wire_sha256=wire_sha,
+            target_sha256=wire_sha,
+            num_chunks=num_chunks,
+        )
+
+    def _open_and_handshake(self) -> tuple[ByteStream, str, dict[str, str]]:
+        stream = self.transport.open_stream(
+            self.peer_id,
+            self.service,
+            run_id=self.run_id,
+            timeout_s=self.timeout_s,
+        )
+        try:
+            write_frame(
+                stream,
+                FrameType.HELLO,
+                hello_header(
+                    run_id=self.run_id,
+                    release_key=self.release_key,
+                    sender_node_id=self.sender_node_id,
+                    sender_role=self.sender_role,
+                    hash_alg=self.hash_alg,
+                    chunk_bytes=self.chunk_bytes,
+                    total_senders=self.total_senders,
+                    expected_files={},
+                ),
+            )
+            resp = read_frame(stream)
+            if resp.frame_type == FrameType.ABORT:
+                raise StreamAbortedError(
+                    f"peer aborted during HELLO: {resp.header.get('reason')}",
+                    reason=str(resp.header.get("reason") or "aborted"),
+                )
+            if resp.frame_type != FrameType.RESUME:
+                raise ProtocolError(f"expected RESUME after HELLO, got {resp.frame_type.name}")
+            if resp.header.get("reject_reason"):
+                raise StreamAbortedError(
+                    f"peer rejected HELLO: {resp.header['reject_reason']}",
+                    reason=str(resp.header["reject_reason"]),
+                )
+            accepted_alg = str(resp.header.get("accepted_hash_alg", HASH_SHA256))
+            bitmaps = {str(k): str(v) for k, v in (resp.header.get("file_bitmaps") or {}).items()}
+            with self._lock:
+                self._stats.accepted_hash_alg = accepted_alg
+            return stream, accepted_alg, bitmaps
+        except BaseException:
+            stream.close()
+            raise
+
+    def _stream_prepared_item(
+        self,
+        stream: ByteStream,
+        accepted_alg: str,
+        raw_bitmaps: dict[str, str],
+        item: _PreparedPushItem,
+    ) -> None:
+        spec = item.spec
+        wire_name = spec.wire_name or spec.file_name
+        target_size = item.wire_size if spec.target_size is None else int(spec.target_size)
+        write_frame(
+            stream,
+            FrameType.FILE_META,
+            file_meta_header(
+                file_name=spec.file_name,
+                wire_name=wire_name,
+                mode=spec.mode,
+                wire_size=item.wire_size,
+                target_size=target_size,
+                target_sha256=item.target_sha256,
+                wire_sha256=item.wire_sha256,
+                num_chunks=item.num_chunks,
+                delta_base=spec.delta_base,
+            ),
+        )
+        if item.num_chunks == 0:
+            return
+
+        if spec.file_name in raw_bitmaps:
+            bm = ChunkBitmap.from_b64(raw_bitmaps[spec.file_name], expected_num_chunks=item.num_chunks)
+        else:
+            bm = ChunkBitmap(item.num_chunks)
+        pending = bm.missing_indices()
+        skipped = item.num_chunks - len(pending)
+        with self._lock:
+            self._stats.chunks_skipped_resume += skipped
+
+        retries: dict[int, int] = {}
+        queue_idx = list(pending)
+        with open(spec.local_path, "rb") as fh:
+            while queue_idx:
+                if self._aborted.is_set():
+                    raise StreamAbortedError("pusher aborted locally", reason="local_abort")
+                batch = queue_idx[: self.ack_window]
+                del queue_idx[: self.ack_window]
+                for idx in batch:
+                    offset = idx * self.chunk_bytes
+                    length = _expected_chunk_length(item.wire_size, self.chunk_bytes, idx, item.num_chunks)
+                    fh.seek(offset)
+                    view = memoryview(self._send_buf)[:length]
+                    read_n = fh.readinto(view)
+                    if read_n != length:
+                        raise OSError(f"short read on {spec.local_path} at offset {offset}: {read_n} != {length}")
+                    digest = compute_chunk_digest(view, accepted_alg, blake3_hasher=self._blake3_hasher)
+                    write_frame(
+                        stream,
+                        FrameType.CHUNK_DATA,
+                        chunk_data_header(
+                            release_key=self.release_key,
+                            file_name=spec.file_name,
+                            chunk_index=idx,
+                            offset=offset,
+                            length=length,
+                            encoding=spec.mode,
+                            chunk_digest=digest,
+                        ),
+                        view,
+                    )
+                    now = time.perf_counter()
+                    with self._lock:
+                        self._stats.chunks_sent += 1
+                        self._stats.bytes_sent += length
+                        self._first_chunk_sent_at.setdefault(spec.file_name, now)
+                    if self._on_chunk_sent is not None:
+                        self._on_chunk_sent(spec.file_name, idx)
+
+                for _ in range(len(batch)):
+                    reply = read_frame(stream)
+                    if reply.frame_type == FrameType.CHUNK_ACK:
+                        continue
+                    if reply.frame_type == FrameType.CHUNK_NACK:
+                        bad_idx = int(reply.header["chunk_index"])
+                        count = retries.get(bad_idx, 0) + 1
+                        if count > self.max_chunk_retries:
+                            raise IntegrityError(
+                                f"chunk {spec.file_name}[{bad_idx}] exceeded max retries ({self.max_chunk_retries})"
+                            )
+                        retries[bad_idx] = count
+                        with self._lock:
+                            self._stats.chunks_retransmitted += 1
+                        queue_idx.insert(0, bad_idx)
+                        continue
+                    if reply.frame_type == FrameType.ABORT:
+                        raise StreamAbortedError(
+                            f"peer aborted during chunk transfer: {reply.header.get('reason')}",
+                            reason=str(reply.header.get("reason") or "aborted"),
+                        )
+                    raise ProtocolError(f"unexpected frame while awaiting chunk ACK: {reply.frame_type.name}")
+
+    def _sender_loop(self) -> None:
+        stream: ByteStream | None = None
+        accepted_alg = self.hash_alg
+        raw_bitmaps: dict[str, str] = {}
+        try:
+            while True:
+                raw_item = self._send_queue.get()
+                if raw_item is self._SENTINEL:
+                    break
+                if self._aborted.is_set() or self._failed.is_set():
+                    if isinstance(raw_item, _PreparedPushItem) and raw_item.cleanup_wire_path:
+                        raw_item.spec.local_path.unlink(missing_ok=True)
+                    continue
+
+                if isinstance(raw_item, _PreparedPushItem):
+                    item = raw_item
+                else:
+                    fname, fpath = raw_item
+                    try:
+                        item = self._prepare_full_item(fname, fpath)
+                    except BaseException as exc:
+                        self._record_error(fname, exc)
+                        continue
+
+                if self._push_started is None:
+                    self._push_started = time.perf_counter()
+                with self._lock:
+                    self._stats.chunks_total += item.num_chunks
+
+                attempts = 0
+                try:
+                    while True:
+                        try:
+                            if stream is None:
+                                stream, accepted_alg, raw_bitmaps = self._open_and_handshake()
+                            self._stream_prepared_item(stream, accepted_alg, raw_bitmaps, item)
+                            wire_name = item.spec.wire_name or item.spec.file_name
+                            with self._lock:
+                                self._sizes[wire_name] = item.wire_size
+                            break
+                        except (OSError, EOFError, ConnectionError) as exc:
+                            if stream is not None:
+                                stream.close()
+                                stream = None
+                            attempts += 1
+                            if attempts > self.max_reconnects or self._aborted.is_set():
+                                self._record_error(item.spec.file_name, exc)
+                                break
+                        except BaseException as exc:
+                            self._record_error(item.spec.file_name, exc)
+                            if stream is not None:
+                                stream.close()
+                                stream = None
+                            break
+                finally:
+                    if item.cleanup_wire_path:
+                        item.spec.local_path.unlink(missing_ok=True)
+
+            # Optionally send RELEASE_MANIFEST on the active stream if requested by finish().
+            if (
+                self._manifest_record is not None
+                and not self._failed.is_set()
+                and not self._aborted.is_set()
+            ):
+                try:
+                    if stream is None:
+                        stream, accepted_alg, raw_bitmaps = self._open_and_handshake()
+                    write_frame(
+                        stream,
+                        FrameType.RELEASE_MANIFEST,
+                        release_manifest_header(release_key=self.release_key, record=self._manifest_record),
+                    )
+                    ack = read_frame(stream)
+                    if ack.frame_type == FrameType.ABORT:
+                        raise StreamAbortedError(
+                            f"peer aborted during RELEASE_MANIFEST: {ack.header.get('reason')}",
+                            reason=str(ack.header.get("reason") or "aborted"),
+                        )
+                    if ack.frame_type != FrameType.READY_ACK or ack.header.get("state") != "ready":
+                        raise ProtocolError(
+                            f"unexpected response to RELEASE_MANIFEST: {ack.frame_type.name} {ack.header}"
+                        )
+                    self._manifest_acked = True
+                except BaseException as exc:
+                    self._record_error("__manifest__", exc)
+            if stream is not None:
+                if not self._failed.is_set() and not self._aborted.is_set():
+                    _drain_stream_eof(stream)
+                stream.close()
+                stream = None
+        finally:
+            if stream is not None:
+                stream.close()
+            if self._push_started is not None:
+                self._push_ended = time.perf_counter()
+
+    def abort(self, *, reason: str = "aborted") -> None:
+        """Cancel pending work and clean up temporary delta files."""
+        _ = reason
+        self._aborted.set()
+        with self._lock:
+            self._closed = True
+        if self._encode_pool is not None:
+            self._encode_pool.shutdown(wait=True, cancel_futures=True)
+            self._encode_pool = None
+        # Drain any queued items so the sender thread can see the sentinel promptly.
+        while True:
+            try:
+                leftover = self._send_queue.get_nowait()
+                if isinstance(leftover, _PreparedPushItem) and leftover.cleanup_wire_path:
+                    leftover.spec.local_path.unlink(missing_ok=True)
+            except queue.Empty:
+                break
+        try:
+            self._send_queue.put_nowait(self._SENTINEL)
+        except queue.Full:
+            pass
+        if self._sender_thread.is_alive():
+            self._sender_thread.join(timeout=max(5.0, self.timeout_s))
+        if self._delta_out is not None:
+            shutil.rmtree(self._delta_out, ignore_errors=True)
+
+    def finish(
+        self,
+        *,
+        manifest_record: Mapping[str, Any] | None = None,
+        raise_on_error: bool = False,
+    ) -> NodePushReport:
+        """Wait for all submitted files to encode and stream, optionally commit manifest."""
+        with self._lock:
+            self._closed = True
+            futures = list(self._encode_futures)
+            if manifest_record is not None:
+                self._manifest_record = dict(manifest_record)
+
+        try:
+            for fut in futures:
+                try:
+                    fut.result()
+                except BaseException as exc:
+                    self._record_error("__encode__", exc)
+            if self._encode_pool is not None:
+                self._encode_pool.shutdown(wait=True)
+                self._encode_pool = None
+
+            self._send_queue.put(self._SENTINEL)
+            self._sender_thread.join()
+        finally:
+            if self._delta_out is not None:
+                shutil.rmtree(self._delta_out, ignore_errors=True)
+
+        push_s = 0.0
+        if self._push_started is not None and self._push_ended is not None:
+            push_s = max(0.0, self._push_ended - self._push_started)
+
+        with self._lock:
+            report = NodePushReport(
+                node_id=self.sender_node_id,
+                sizes=dict(sorted(self._sizes.items())),
+                errors=dict(sorted(self._errors.items())),
+                entries=None if self._entries is None else dict(sorted(self._entries.items())),
+                reasons=dict(sorted(self._reasons.items())),
+                encode_s=self._encode_s_total,
+                push_s=push_s,
+                stats=SenderStats(**asdict(self._stats)),
+                manifest_acked=self._manifest_acked,
+                first_chunk_sent_at=dict(self._first_chunk_sent_at),
+            )
+            first_error = self._first_error
+
+        if raise_on_error and first_error is not None:
+            raise first_error
+        return report
+
+
+class SingleWriterDirectStream:
+    """Direct-stream adapter for a single-writer trainer feeding ``PolicyReleaseStore.release_staged``.
+
+    Streams all files in ``staged`` via :class:`NodeStreamPusher` (supporting full
+    and delta mixed encoding) and commits the final ``RELEASE_MANIFEST`` to the
+    target peer before returning ``READY``.
+    """
+
+    def __init__(
+        self,
+        transport: WeightStreamTransport,
+        *,
+        peer_id: str,
+        service: str,
+        run_id: str,
+        sender_node_id: str = "trainer-0",
+        sender_role: str = "trainer",
+        chunk_bytes: int = DEFAULT_CHUNK_BYTES,
+        hash_alg: str = HASH_SHA256,
+        ack_window: int = DEFAULT_ACK_WINDOW,
+        max_buffer_bytes: int = DEFAULT_NODE_PUSHER_MAX_BUFFER_BYTES,
+        archive_mode: str = "off",
+        timeout_s: float = 30.0,
+        blake3_hasher: Callable[[bytes | bytearray | memoryview], str] | None = None,
+    ) -> None:
+        self.transport = transport
+        self.peer_id = peer_id
+        self.service = service
+        self.run_id = run_id
+        self.sender_node_id = sender_node_id
+        self.sender_role = sender_role
+        self.chunk_bytes = int(chunk_bytes)
+        self.hash_alg = hash_alg
+        self.ack_window = int(ack_window)
+        self.max_buffer_bytes = int(max_buffer_bytes)
+        self.archive_mode = str(archive_mode)
+        self.timeout_s = float(timeout_s)
+        self._blake3_hasher = blake3_hasher
+
+    def prepare(
+        self,
+        *,
+        seq: int,
+        version: int,
+        path: str,
+        policy_hash: str,
+        staged: Path,
+        encode: Mapping[str, Any] | None = None,
+        baseline: Mapping[str, Any] | None = None,
+    ) -> "_SingleWriterDirectSession":
+        _ = (staged, encode, baseline)
+        rk = ReleaseKey(seq=int(seq), version=int(version), path=str(path), policy_hash=str(policy_hash))
+        return _SingleWriterDirectSession(self, rk)
+
+
+class _SingleWriterDirectSession:
+    def __init__(self, parent: SingleWriterDirectStream, release_key: ReleaseKey) -> None:
+        self._parent = parent
+        self.release_key = release_key
+        self.archive_mode = parent.archive_mode
+        self._pusher: NodeStreamPusher | None = None
+        self._report: NodePushReport | None = None
+
+    def push(
+        self,
+        seq: int,
+        path: str,
+        staged: Path,
+        *,
+        encode: Mapping[str, Any] | None,
+        delta_base: Any,
+        digest_full: bool,
+    ) -> NodeUpload:
+        _ = (seq, path, delta_base, digest_full)
+        pusher = NodeStreamPusher(
+            self._parent.transport,
+            peer_id=self._parent.peer_id,
+            service=self._parent.service,
+            run_id=self._parent.run_id,
+            release_key=self.release_key,
+            staged_dir=staged,
+            sender_node_id=self._parent.sender_node_id,
+            sender_role=self._parent.sender_role,
+            total_senders=1,
+            chunk_bytes=self._parent.chunk_bytes,
+            hash_alg=self._parent.hash_alg,
+            ack_window=self._parent.ack_window,
+            max_buffer_bytes=self._parent.max_buffer_bytes,
+            encode=encode,
+            timeout_s=self._parent.timeout_s,
+            blake3_hasher=self._parent._blake3_hasher,
+        )
+        self._pusher = pusher
+        for p in sorted(staged.rglob("*")):
+            if p.is_file() and p.relative_to(staged) != Path(RECORD):
+                rel = p.relative_to(staged).as_posix()
+                if not rel.startswith("."):
+                    pusher.submit_file(rel, p)
+        report = pusher.finish(raise_on_error=True)
+        self._report = report
+        nodes = {
+            self._parent.sender_node_id: {
+                "files": len(report.sizes),
+                "upload_s": round(report.push_s, 3),
+                "bytes": sum(report.sizes.values()),
+                **({"encode_s": round(report.encode_s, 3), "reasons": dict(report.reasons)}
+                   if report.entries is not None else {}),
+            }
+        }
+        return NodeUpload(files=report.sizes, entries=report.entries, nodes=nodes)
+
+    def commit_manifest(self, record: PolicyRelease) -> dict[str, Any]:
+        push_release_manifest(
+            self._parent.transport,
+            peer_id=self._parent.peer_id,
+            service=self._parent.service,
+            run_id=self._parent.run_id,
+            release_key=self.release_key,
+            record=asdict(record),
+            sender_node_id=self._parent.sender_node_id,
+            sender_role=self._parent.sender_role,
+            chunk_bytes=self._parent.chunk_bytes,
+            hash_alg=self._parent.hash_alg,
+            total_senders=1,
+            timeout_s=self._parent.timeout_s,
+        )
+        bytes_sent = 0 if self._report is None else int(self._report.stats.bytes_sent)
+        push_s = 0.0 if self._report is None else round(self._report.push_s, 3)
+        return {
+            "delivery_mode": "direct_stream",
+            "direct_stream_bytes": bytes_sent,
+            "direct_stream_s": push_s,
+            "direct_ready_nodes": 1,
+            "archive_mode": self.archive_mode,
+            "archive_state": "synced" if self.archive_mode == "sync" else (
+                "pending" if self.archive_mode == "async" else "off"
+            ),
+        }
+
+    def abort(self, *, reason: str = "aborted") -> None:
+        if self._pusher is not None:
+            self._pusher.abort(reason=reason)
+

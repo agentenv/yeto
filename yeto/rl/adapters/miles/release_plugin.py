@@ -39,6 +39,7 @@ def full_checkpoint_writer(actor_model: Any, runner: Any, *, all_ranks: bool,
                            base_dir: str | Path | None = None,
                            by_node: bool = False,
                            baseline: Callable[[], dict[str, Any] | None] | None = None,
+                           on_shard_written: Callable[[str, Path, int], None] | None = None,
                            ) -> Callable[[int, Path], list[Any] | None]:
     """Driver side: ``write(rollout_id, directory)`` puts the actor's full weights
     into ``directory`` as an HF checkpoint. ``all_ranks``: every rank writes a
@@ -49,7 +50,9 @@ def full_checkpoint_writer(actor_model: Any, runner: Any, *, all_ranks: bool,
     (``release_nodes.write_hf_shards_by_node``) and ``write`` returns the ranks'
     reports for the per-node upload; ``baseline()`` is then the release each node's
     baseline must hold (``release_baseline``; the writers count the MXFP4 flips
-    against it). ``base_dir``: the base HF checkpoint;
+    against it). ``on_shard_written``: optional per-shard callback forwarded to
+    ``write_by_node`` (None by default, keeping existing plugin kwargs identical).
+    ``base_dir``: the base HF checkpoint;
     :func:`restore_base_metadata` then runs on the export (on the driver's node:
     rank 0's metadata files are there)."""
 
@@ -61,6 +64,8 @@ def full_checkpoint_writer(actor_model: Any, runner: Any, *, all_ranks: bool,
                 kwargs.update(by_node=True, base_dir=None if base_dir is None else str(base_dir))
                 if baseline is not None:
                     kwargs["baseline"] = baseline()
+                if on_shard_written is not None:
+                    kwargs["on_shard_written"] = on_shard_written
             results = runner.run(actor_model.run_plugin(WRITE_FULL_CHECKPOINT, kwargs))
         else:
             runner.run(actor_model.export_hf(rollout_id=int(rollout_id), path=str(directory)))
@@ -116,7 +121,8 @@ def restore_base_metadata(directory: Path, base_dir: Path) -> dict[str, Any]:
 
 
 def write_full_checkpoint(actor: Any, *, path: str, rollout_id: int, by_node: bool = False,
-                          base_dir: str | None = None, baseline: dict[str, Any] | None = None) -> dict[str, Any]:
+                          base_dir: str | None = None, baseline: dict[str, Any] | None = None,
+                          on_shard_written: Callable[[str, Path, int], None] | None = None) -> dict[str, Any]:
     """Write the actor's full weights into ``path`` as an HF checkpoint, every rank
     writing a share of the files (collective; module doc). Returns who wrote.
     ``by_node`` (``--megatron-to-hf-mode raw``, several nodes): :func:`write_by_node`."""
@@ -124,7 +130,8 @@ def write_full_checkpoint(actor: Any, *, path: str, rollout_id: int, by_node: bo
 
     args, model = actor.args, actor.model
     if by_node and getattr(args, "megatron_to_hf_mode", None) == "raw" and not is_lora_model(model):
-        return write_by_node(actor, path=path, base_dir=base_dir, baseline=baseline)
+        return write_by_node(actor, path=path, base_dir=base_dir, baseline=baseline,
+                             on_shard_written=on_shard_written)
     if getattr(args, "megatron_to_hf_mode", None) != "bridge" or is_lora_model(model):
         actor.export_hf(rollout_id=int(rollout_id), path=str(path))
         return {"path": str(path), "writers": "rank0"}
@@ -153,13 +160,15 @@ def write_full_checkpoint(actor: Any, *, path: str, rollout_id: int, by_node: bo
 
 
 def write_by_node(actor: Any, *, path: str, base_dir: str | None = None,
-                  baseline: dict[str, Any] | None = None) -> dict[str, Any]:
+                  baseline: dict[str, Any] | None = None,
+                  on_shard_written: Callable[[str, Path, int], None] | None = None) -> dict[str, Any]:
     """``--megatron-to-hf-mode raw`` on several nodes: the gathers and conversions of
     Miles' ``export_hf`` (its snapshot publisher's HF weight iterator over
     ``named_params_and_buffers``), but each node's first rank writes a share of the
     files into ``path`` on its own disk (``release_nodes.write_hf_shards_by_node``:
     the same files, index and bytes as the publisher's rank-0 write; ``baseline``: the
-    release each node's baseline must hold). Rank 0 then
+    release each node's baseline must hold; ``on_shard_written``: optional per-shard
+    pipeline callback). Rank 0 then
     copies the base metadata (:func:`restore_base_metadata` against ``base_dir``).
     Returns this rank's report plus its Ray node id (the per-node upload's target)."""
     import socket
@@ -189,7 +198,7 @@ def write_by_node(actor: Any, *, path: str, base_dir: str | None = None,
         buckets = publisher._iterator.iter_hf_weights(weights)  # noqa: SLF001
         report = write_hf_shards_by_node(path, buckets, base_checkpoint=getattr(args, "hf_checkpoint", None),
                                          host=socket.gethostname(), group=get_gloo_group(), finish=finish,
-                                         baseline=baseline)
+                                         baseline=baseline, on_shard_written=on_shard_written)
     return {**report, "node": _ray_node_id()}
 
 
