@@ -235,6 +235,12 @@ MILES_K31_FULL_E_COMMIT = "aa6b6ff5f7e4195e85a370724e3ba2b85725dc9a"
 # features. Pre-rewrite: the fork's author-metadata normalization postdates the next9
 # commits; the rewritten counterpart and its image follow the trainer image rebuild.
 MILES_K31_NEXT9_COMMIT = "f61eb35dd2d9e63323aea2f5bac7ef6ee5c3e912"
+# k31/mxfp4-sr 0001c88f = MILES_K31_NEXT9_COMMIT + opt-in unbiased MXFP4 stochastic
+# rounding (--mxfp4-rounding sr --mxfp4-sr-scope {qat_and_export,export_only}) directly
+# from FP32 master weights with BF16-amax E8M0 hysteresis and -0.0 -> +0.0 canonicalization.
+# Default --mxfp4-rounding rtn is bit-identical to NEXT9. Shipped in overlay-safe image
+# MILES_K31_SR_IMAGE (tag k31-0001c88-35708f7-sr-overlayfix).
+MILES_K31_SR_COMMIT = "0001c88f65b00aa7af3191372f88822a2d75855f"
 # sgl-project/sglang ``sglang-miles`` head when radixark/miles@9e4260d was
 # committed (upstream's Dockerfile follows that branch unpinned).
 SGLANG_PORTS_V1_UPSTREAM_COMMIT = "571212b636baca45e10fa3b4da11a289123f3235"
@@ -586,12 +592,12 @@ K31_FEATURES: Mapping[str, str] = {
 }
 
 # Feature tag for Miles fork commits supporting --mxfp4-rounding sr / --mxfp4-sr-scope
-# (in miles/utils/mxfp4.py, miles/utils/mxfp4_fake_qat.py, and
+# (in miles/utils/mxfp4.py, miles/utils/mxfp4_sr.py, and
 # miles/backends/megatron_utils/megatron_to_hf/processors/quantizer_compressed_tensors.py).
-# Neither MILES_K31_FULL_D_COMMIT nor MILES_K31_NEXT9_COMMIT implements these CLI flags yet;
-# once a k31 fork commit adds them and its image is pinned, register MXFP4_SR_FEATURE in
-# K31_FEATURES so launch checks permit --rl-mxfp4-rounding sr on that commit and later.
+# Landed in MILES_K31_SR_COMMIT (shipped in MILES_K31_SR_IMAGE); earlier pins (FULL_D, NEXT9)
+# remain refused cleanly before launch when --rl-mxfp4-rounding sr is requested.
 MXFP4_SR_FEATURE = "mxfp4_sr"
+K31_FEATURES = {**K31_FEATURES, MXFP4_SR_FEATURE: MILES_K31_SR_COMMIT}
 
 MILES_LINEAGES: Mapping[str, MilesLineage] = {
     "ports-v1": MilesLineage("ports-v1", MILES_PORTS_V1_UPSTREAM_COMMIT, MILES_FORK_LINEAGE, PORTS_V1_FEATURES),
@@ -601,7 +607,7 @@ MILES_LINEAGES: Mapping[str, MilesLineage] = {
                          MILES_K31_FULL_COMMIT, MILES_K31_FULL_STUB_COMMIT,
                          MILES_K31_FULL_B_COMMIT, MILES_K31_FULL_C_COMMIT,
                          MILES_K31_FULL_D_COMMIT, MILES_K31_FULL_E_COMMIT,
-                         MILES_K31_NEXT9_COMMIT),
+                         MILES_K31_NEXT9_COMMIT, MILES_K31_SR_COMMIT),
                         K31_FEATURES),
 }
 CURRENT_LINEAGE = "k31"
@@ -767,6 +773,13 @@ MILES_K31_FULL_OVERLAYFIX_IMAGE = pinned_image(
 # switches are not injected by yeto: docs/KIMI_K31_ASYNC_RL_GUIDE.md lists them.
 MILES_K31_NEXT9_IMAGE = pinned_image(
     "yeto-miles-k31", "3a0c544558b67c587f460d1ab87c0c19fa1d578d5d77a9346a1729113a3b0225", registry=PINS_REGISTRY)
+# Overlay-safe Kimi-K3.1 trainer image with Miles k31/mxfp4-sr (MILES_K31_SR_COMMIT):
+# identical base layers to MILES_K31_NEXT9_IMAGE (2abbbb00) plus opt-in MXFP4 stochastic
+# rounding (--mxfp4-rounding sr / --mxfp4-sr-scope). Selected automatically by
+# default_rl_image when recipe="kimi_k31", tuning="full", mxfp4_rounding="sr".
+# Tag k31-0001c88-35708f7-sr-overlayfix.
+MILES_K31_SR_IMAGE = pinned_image(
+    "yeto-miles-k31", "71f619d0c16bf2eb92ee0a7a1ec48e522f40cbe779456492d27c11d7fd3a8c3b", registry=PINS_REGISTRY)
 # MILES_K31_IMAGE (028e505d) with only its yeto overlay layer (layer 115, the FULL_D layer
 # a2110bdf it shares with 63ad0d2a) repacked for overlay appliers: that layer whites out the
 # sglang dist-info directory (and the editable .pth / finder) and writes them again, which
@@ -794,6 +807,8 @@ IMAGE_MILES_COMMITS: dict[str, str] = {
         "1f29e43043e4c9aace8287a445eca3851e8b52c7",
     # next9 on the overlay-safe base (tag k31-f61eb35-35708f7-a1-overlayfix)
     "3a0c544558b67c587f460d1ab87c0c19fa1d578d5d77a9346a1729113a3b0225": MILES_K31_NEXT9_COMMIT,
+    # mxfp4-sr on the overlay-safe base (tag k31-0001c88-35708f7-sr-overlayfix)
+    "71f619d0c16bf2eb92ee0a7a1ec48e522f40cbe779456492d27c11d7fd3a8c3b": MILES_K31_SR_COMMIT,
 }
 # digest of an image an overlay applier rejects -> the digest of the same image with the
 # offending layer repacked (same files, same Miles commit): the legacy pair of the former
@@ -882,7 +897,12 @@ NEBIUS_BAKED_IMAGES: dict[str, dict[str, str]] = {
 MILES_NEXT_IMAGE_SGLANG_ROOT = "/sgl-workspace/sglang"
 
 
-def default_rl_image(*, recipe: str | None = None, tuning: str | None = None) -> str:
+def default_rl_image(
+    *,
+    recipe: str | None = None,
+    tuning: str | None = None,
+    mxfp4_rounding: str | None = None,
+) -> str:
     """The digest-pinned ``--rl-image`` default.
 
     MILES_NEXT_IMAGE: upstream Miles' image with the pinned Miles/SGLang
@@ -892,12 +912,15 @@ def default_rl_image(*, recipe: str | None = None, tuning: str | None = None) ->
     --rl-image-private; see yeto.launcher.registry_login_for. The packages
     are private until they are opened: pass credentials as docs/CLOUDS.md
     ("Default container images") describes. ``recipe="kimi_k31"`` with
-    ``tuning="full"`` selects :data:`MILES_K31_NEXT9_IMAGE`.
+    ``tuning="full"`` selects :data:`MILES_K31_SR_IMAGE` when
+    ``mxfp4_rounding="sr"``, else :data:`MILES_K31_NEXT9_IMAGE`.
     """
 
     from yeto.rl.image_registry import current_registry  # noqa: PLC0415
 
     # the registry named when the default is taken (unchanged since import in a launch process)
     if recipe == "kimi_k31" and tuning == "full":
+        if mxfp4_rounding == "sr":
+            return current_registry(MILES_K31_SR_IMAGE, PINS_REGISTRY)
         return current_registry(MILES_K31_NEXT9_IMAGE, PINS_REGISTRY)
     return current_registry(MILES_NEXT_IMAGE, PINS_REGISTRY)

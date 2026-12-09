@@ -293,12 +293,22 @@ def test_default_rounding_emits_no_new_flag_and_leaves_argv_unchanged():
     assert "--rl-mxfp4-sr-scope" not in _k31_island_flags(SimpleNamespace(rl_expert_selection="/run/s.json"))
 
 
-def test_current_miles_pins_refuse_sr_before_launch():
-    # Neither FULL_D nor NEXT9 currently ships --mxfp4-rounding; both must be refused cleanly.
+def test_legacy_miles_pins_refuse_sr_and_sr_pin_unlocks():
+    # Neither FULL_D nor NEXT9 ships --mxfp4-rounding; both must be refused cleanly.
     for commit in (pins.MILES_K31_FULL_D_COMMIT, pins.MILES_K31_NEXT9_COMMIT):
         assert not pins.pin_has(pins.MXFP4_SR_FEATURE, commit)
         err = pins.mxfp4_sr_pin_error(commit)
         assert err is not None and pins.MXFP4_SR_FEATURE in err and commit[:9] in err
+
+    # MILES_K31_SR_COMMIT / MILES_K31_SR_IMAGE carries mxfp4_sr and is overlay-safe.
+    assert pins.pin_has(pins.MXFP4_SR_FEATURE, pins.MILES_K31_SR_COMMIT)
+    assert pins.mxfp4_sr_pin_error(pins.MILES_K31_SR_COMMIT) is None
+    assert pins.mxfp4_sr_pin_error(image_ref=pins.MILES_K31_SR_IMAGE) is None
+    assert pins.miles_commit_for_image(pins.MILES_K31_SR_IMAGE) == pins.MILES_K31_SR_COMMIT
+    assert not pins.overlay_unsafe_image(pins.MILES_K31_SR_IMAGE)
+    assert pins.default_rl_image(recipe="kimi_k31", tuning="full") == pins.MILES_K31_NEXT9_IMAGE
+    assert pins.default_rl_image(recipe="kimi_k31", tuning="full", mxfp4_rounding="rtn") == pins.MILES_K31_NEXT9_IMAGE
+    assert pins.default_rl_image(recipe="kimi_k31", tuning="full", mxfp4_rounding="sr") == pins.MILES_K31_SR_IMAGE
 
     cfg = _with_recipe(_k31_config("/run/expert_selection.json"),
                        routed_expert_qat="mxfp4", mxfp4_rounding="sr", mxfp4_sr_scope="qat_and_export")
@@ -306,20 +316,20 @@ def test_current_miles_pins_refuse_sr_before_launch():
         _k31_argv(cfg, sc.score_centering_spec())
 
 
-def test_sr_emits_flags_once_miles_pin_carries_mxfp4_sr_feature(monkeypatch):
-    monkeypatch.setitem(pins.K31_FEATURES, pins.MXFP4_SR_FEATURE, pins.MILES_K31_FULL_D_COMMIT)
-    assert pins.pin_has(pins.MXFP4_SR_FEATURE, pins.MILES_K31_FULL_D_COMMIT)
-    assert pins.mxfp4_sr_pin_error(pins.MILES_K31_FULL_D_COMMIT) is None
-
+def test_sr_emits_flags_with_sr_miles_pin():
     cfg_sync = _with_recipe(_k31_config("/run/expert_selection.json"),
                             routed_expert_qat="mxfp4", mxfp4_rounding="sr")
-    argv_sync = _k31_argv(cfg_sync, sc.score_centering_spec())
+    argv_sync = mc.translate_run_config(
+        cfg_sync, sc.score_centering_spec(), miles_commit=pins.MILES_K31_SR_COMMIT
+    ).argv
     assert _value(argv_sync, "--mxfp4-rounding") == "sr"
     assert _value(argv_sync, "--mxfp4-sr-scope") == "qat_and_export"
 
     cfg_export_only = _with_recipe(_k31_config("/run/expert_selection.json"),
                                    routed_expert_qat=None, mxfp4_rounding="sr", mxfp4_sr_scope="export_only")
-    argv_export_only = _k31_argv(cfg_export_only, sc.score_centering_spec())
+    argv_export_only = mc.translate_run_config(
+        cfg_export_only, sc.score_centering_spec(), miles_commit=pins.MILES_K31_SR_COMMIT
+    ).argv
     assert _value(argv_export_only, "--mxfp4-rounding") == "sr"
     assert _value(argv_export_only, "--mxfp4-sr-scope") == "export_only"
     assert "--routed-expert-qat" not in argv_export_only
@@ -382,12 +392,14 @@ def test_cli_flags_parse_forward_and_launcher_validates(monkeypatch):
     # qat_and_export without --rl-routed-expert-qat mxfp4 refused.
     with pytest.raises(ValueError, match="--rl-routed-expert-qat mxfp4"):
         check_mxfp4_rounding(SimpleNamespace(rl_model_recipe="kimi_k31", tuning="full", rl_mxfp4_rounding="sr"))
-    # Unpatched Miles pin refused cleanly before launch (both NEXT9 default and explicit FULL_D).
+    # Explicit unpatched Miles pin (NEXT9 or FULL_D) is refused cleanly before launch.
     with pytest.raises(ValueError, match="mxfp4_sr"):
-        check_mxfp4_rounding(base_ns)
-    # Once the Miles pin carries mxfp4_sr, check_mxfp4_rounding succeeds.
-    monkeypatch.setitem(pins.K31_FEATURES, pins.MXFP4_SR_FEATURE, pins.MILES_K31_FULL_D_COMMIT)
+        check_mxfp4_rounding(SimpleNamespace(**{**vars(base_ns), "rl_image": pins.MILES_K31_NEXT9_IMAGE}))
+    with pytest.raises(ValueError, match="mxfp4_sr"):
+        check_mxfp4_rounding(SimpleNamespace(**{**vars(base_ns), "miles_commit": pins.MILES_K31_FULL_D_COMMIT}))
+    # Default SR image (MILES_K31_SR_IMAGE) and explicit SR image/commit pass cleanly.
     check_mxfp4_rounding(base_ns)
+    check_mxfp4_rounding(SimpleNamespace(**{**vars(base_ns), "rl_image": pins.MILES_K31_SR_IMAGE}))
 
     # qat_lr_advisory suppresses the RTN-freeze advisory when SR is active, keeps it for default/rtn.
     assert k31_checks.qat_lr_advisory(base_ns) is None

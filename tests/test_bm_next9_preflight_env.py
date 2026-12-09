@@ -19,9 +19,15 @@ def test_next9_image_runs_its_own_miles_commit():
     assert pins.image_miles_commit(ref) == pins.MILES_K31_NEXT9_COMMIT
     k31 = pins.MILES_LINEAGES["k31"]
     assert pins.lineage_of(pins.MILES_K31_NEXT9_COMMIT) is k31
-    assert k31.commits[-2:] == (pins.MILES_K31_FULL_E_COMMIT, pins.MILES_K31_NEXT9_COMMIT)
-    for feature in pins.K31_FEATURES:  # no new features: every k31 feature carries forward
-        assert k31.has(feature, pins.MILES_K31_NEXT9_COMMIT), feature
+    assert k31.commits[-3:] == (
+        pins.MILES_K31_FULL_E_COMMIT,
+        pins.MILES_K31_NEXT9_COMMIT,
+        pins.MILES_K31_SR_COMMIT,
+    )
+    for feature, first_commit in pins.K31_FEATURES.items():
+        if first_commit != pins.MILES_K31_SR_COMMIT:
+            assert k31.has(feature, pins.MILES_K31_NEXT9_COMMIT), feature
+        assert k31.has(feature, pins.MILES_K31_SR_COMMIT), feature
     # already overlay-safe: nothing to repack
     assert pins.overlay_safe_image(ref) is None
 
