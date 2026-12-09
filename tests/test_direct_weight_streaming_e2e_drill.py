@@ -522,6 +522,7 @@ def test_e2e_16x8_full_direct_stream_p2p_fanout_and_throttled_r2_archive(tmp_pat
             reports: list[ws.NodePushReport | None] = [None] * NUM_TRAINERS
             errors: list[BaseException] = []
 
+            rss_before_mib = _rss_peak_mib()
             tracemalloc.start()
             t_stream_start = time.perf_counter()
 
@@ -691,9 +692,10 @@ def test_e2e_16x8_full_direct_stream_p2p_fanout_and_throttled_r2_archive(tmp_pat
 
             heap_peak_mib = heap_peak_bytes / (1024.0 * 1024.0)
             rss_peak_mib = _rss_peak_mib()
-            # Bounded heap across all 24 in-process simulated nodes (16 trainers + 8 MI355X).
+            rss_delta_mib = max(0.0, rss_peak_mib - rss_before_mib)
+            # Bounded heap and incremental RSS across all 24 in-process simulated nodes (16 trainers + 8 MI355X).
             assert heap_peak_mib < 256.0
-            assert rss_peak_mib < 2048.0
+            assert rss_delta_mib < 512.0
 
             print(
                 f"\n[DRILL-1 FULL 16x8] release_bytes={total_release_bytes} "
