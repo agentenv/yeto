@@ -41,7 +41,7 @@ import re
 import socket
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 SCHEMA = "yeto.fleet.store-lock/v1"
@@ -100,9 +100,11 @@ class StoreLock:
     """One claim on ``prefix`` (module doc). Build it with :meth:`acquire`."""
 
     def __init__(self, objects: Any, prefix: str, token: int, holder: str, *, ttl_s: float = DEFAULT_TTL_S,
-                 clock: Callable[[], float] = time.time, check_cache_s: float = DEFAULT_CHECK_CACHE_S) -> None:
+                 clock: Callable[[], float] = time.time, check_cache_s: float = DEFAULT_CHECK_CACHE_S,
+                 metadata: Mapping[str, Any] | None = None) -> None:
         self.objects, self.prefix, self.token, self.holder = objects, prefix.rstrip("/"), int(token), holder
         self.ttl_s, self.clock, self.check_cache_s = float(ttl_s), clock, float(check_cache_s)
+        self.metadata: dict[str, Any] | None = dict(metadata) if metadata else None
         self.lost: LockLost | None = None
         self.released = False
         self._checked_at: float | None = None
@@ -187,7 +189,8 @@ class StoreLock:
 
     @classmethod
     def claim(cls, objects: Any, prefix: str, token: int, *, holder: str, ttl_s: float = DEFAULT_TTL_S,
-              clock: Callable[[], float] = time.time) -> StoreLock | None:
+              clock: Callable[[], float] = time.time,
+              metadata: Mapping[str, Any] | None = None) -> StoreLock | None:
         """Create token ``token`` (one past the highest the caller listed) and hold it: the
         :class:`StoreLock`, or None when another claimer created it first. A store found
         to have no atomic create by this very create (an endpoint refusing If-None-Match:
@@ -196,8 +199,10 @@ class StoreLock:
 
         require_atomic_create(objects)
         nonce = uuid.uuid4().hex
-        record = {"schema": SCHEMA, "token": int(token), "holder": holder, "nonce": nonce, "claimed_at": clock(),
-                  "ttl_s": float(ttl_s)}
+        record: dict[str, Any] = {"schema": SCHEMA, "token": int(token), "holder": holder, "nonce": nonce,
+                                  "claimed_at": clock(), "ttl_s": float(ttl_s)}
+        if metadata:
+            record["metadata"] = dict(metadata)
         created = objects.create(cls.record_key(prefix, token), json.dumps(record).encode())
         if not atomic_create(objects):  # this create learnt the endpoint has no If-None-Match
             raise StoreLockError("the object store has no atomic exclusive create (it refused If-None-Match on "
@@ -206,7 +211,7 @@ class StoreLock:
             mine = cls._doc(objects, cls.record_key(prefix, token)) or {}
             if mine.get("nonce") != nonce:  # a lost race (a lost answer of our own create reads back our nonce)
                 return None
-        lock = cls(objects, prefix, int(token), holder, ttl_s=ttl_s, clock=clock)
+        lock = cls(objects, prefix, int(token), holder, ttl_s=ttl_s, clock=clock, metadata=metadata)
         lock.renew()
         return lock
 
@@ -235,9 +240,11 @@ class StoreLock:
         """Move the lease end ``ttl_s`` past now (the holder's heartbeat). Raises :class:`LockLost`."""
         self.check(force=True)
         now = self.clock()
-        self.objects.write(self.lease_key(self.prefix, self.token), json.dumps(
-            {"token": self.token, "holder": self.holder, "until": now + self.ttl_s,
-             "released": False}).encode())
+        doc: dict[str, Any] = {"token": self.token, "holder": self.holder, "until": now + self.ttl_s,
+                               "released": False}
+        if self.metadata:
+            doc["metadata"] = dict(self.metadata)
+        self.objects.write(self.lease_key(self.prefix, self.token), json.dumps(doc).encode())
         self.renewed_at = now
 
     def lease_left(self) -> float:

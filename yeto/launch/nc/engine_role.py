@@ -79,7 +79,8 @@ host); its ``authorized_keys`` line restricts the key to the forwards
 The tunnel probes no port on the session host (no shell there): a port still held
 fails the forward (``ExitOnForwardFailure``) and the helper retries.
 
-Supported on the National Compute SSH + docker route (:class:`NcEngineOps`); other
+Supported on the National Compute SSH + docker route (:class:`NcEngineOps`) and own
+SSH container node pools (:class:`yeto.launch.ssh_sampler_pool.SshEngineOps`); other
 providers and routes are refused for now.
 """
 
@@ -92,12 +93,13 @@ import shlex
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+SUPPORTED_PROVIDERS = ("nc", "ssh")
 ROLE_KEY = "role"
 SAMPLER_ROLE = "sampler"
 ENGINE_ROLE = "engine"
@@ -520,8 +522,11 @@ def tunnel_ssh_argv(shard: EngineShard, kind: TunnelKind) -> list[str]:
 
 
 def tunnel_run_argv(t: EngineTunnel, shard: EngineShard, *, kind: TunnelKind, nvme: str, yeto_dir: str,
-                    image: str, python: str) -> list[str]:
-    """``docker run`` of one tunnel helper container (:mod:`yeto.launch.agentic_node_agent`
+                    image: str, python: str, engine: str = "docker", sudo: bool = True,
+                    sudo_noninteractive: bool = False, security_opt: Sequence[str] = (),
+                    labels: Mapping[str, str] | None = None,
+                    tunnel_dir: str | None = None, events_dir: str | None = None) -> list[str]:
+    """``<engine> run`` of one tunnel helper container (:mod:`yeto.launch.agentic_node_agent`
     ``tunnel``) for either the vLLM data plane (``kind="vllm"``) or the engine agent
     control plane (``kind="agent"``): host network, the tunnel key directory and the
     events directory only; no remote port probe (the tunnel key runs no command on the
@@ -529,16 +534,24 @@ def tunnel_run_argv(t: EngineTunnel, shard: EngineShard, *, kind: TunnelKind, nv
     :data:`TUNNEL_LABEL` holds an independent digest of this tunnel's command: a
     container with another digest is replaced without touching its sibling."""
     container, events, _plane, _fwd, _hp, _np, ssh_argv = _tunnel_meta(shard, kind)
-    rest = ["-v", f"{yeto_dir}:/yeto:ro", "-v", f"{nvme}/engine-tunnel:/tunnel",
-            "-v", f"{nvme}{NODE_DIR}/events:/events", "-e", "PYTHONPATH=/yeto", "--entrypoint", python, image,
+    tdir = tunnel_dir if tunnel_dir is not None else f"{nvme}/engine-tunnel"
+    edir = events_dir if events_dir is not None else f"{nvme}{NODE_DIR}/events"
+    rest = ["-v", f"{yeto_dir}:/yeto:ro", "-v", f"{tdir}:/tunnel",
+            "-v", f"{edir}:/events", "-e", "PYTHONPATH=/yeto", "--entrypoint", python, image,
             "-m", "yeto.launch.agentic_node_agent", "tunnel", "--events", events,
             "--settle-s", f"{t.settle_s:g}", "--retry-s", f"{t.retry_s:g}", "--max-backoff-s",
             f"{t.max_backoff_s:g}", "--remote-port-probe", "off", "--", *ssh_argv]
     digest = hashlib.sha256(shlex.join([shard.engine_id, kind, *rest]).encode()).hexdigest()[:16]
-    return ["sudo", "docker", "run", "-d", "--name", container, "--restart", "unless-stopped",
+    prefix = (["sudo", "-n", engine] if sudo_noninteractive else ["sudo", engine]) if sudo else [engine]
+    extra: list[str] = []
+    for opt in security_opt:
+        extra += ["--security-opt", opt]
+    for key, value in sorted((labels or {}).items()):
+        extra += ["--label", f"{key}={value}"]
+    return [*prefix, "run", "-d", "--name", container, "--restart", "unless-stopped",
             "--network", "host", "--label", f"yeto.engine={shard.engine_id}",
             "--label", f"{TUNNEL_ROLE_LABEL}={kind}", "--label", f"{TUNNEL_LABEL}={digest}",
-            *rest]
+            *extra, *rest]
 
 
 def tunnel_digest(argv: list[str]) -> str:
@@ -552,16 +565,23 @@ def tunnel_role(argv: list[str]) -> str:
 
 
 def tunnel_specs(t: EngineTunnel, shard: EngineShard, *, nvme: str, yeto_dir: str, image: str,
-                 python: str) -> tuple[TunnelSpec, TunnelSpec]:
+                 python: str, engine: str = "docker", sudo: bool = True,
+                 sudo_noninteractive: bool = False, security_opt: Sequence[str] = (),
+                 labels: Mapping[str, str] | None = None,
+                 tunnel_dir: str | None = None, events_dir: str | None = None) -> tuple[TunnelSpec, TunnelSpec]:
     """Both isolated tunnel specs for ``shard``: ``(vllm_spec, agent_spec)``."""
+    edir = events_dir if events_dir is not None else f"{nvme}{NODE_DIR}/events"
     out: list[TunnelSpec] = []
     for kind in (TUNNEL_ROLE_VLLM, TUNNEL_ROLE_AGENT):
         container, events, plane, forward, host_port, node_port, ssh_argv = _tunnel_meta(shard, kind)
-        run_argv = tunnel_run_argv(t, shard, kind=kind, nvme=nvme, yeto_dir=yeto_dir, image=image, python=python)
+        run_argv = tunnel_run_argv(t, shard, kind=kind, nvme=nvme, yeto_dir=yeto_dir, image=image, python=python,
+                                   engine=engine, sudo=sudo, sudo_noninteractive=sudo_noninteractive,
+                                   security_opt=security_opt, labels=labels, tunnel_dir=tunnel_dir,
+                                   events_dir=events_dir)
         rel_events = events.removeprefix("/events/")
         out.append(TunnelSpec(
             role=kind, plane=plane, container=container, events=events,
-            host_events=f"{nvme}{NODE_DIR}/events/{rel_events}", forward=forward,
+            host_events=f"{edir}/{rel_events}", forward=forward,
             host_port=host_port, node_port=node_port, ssh_argv=ssh_argv, run_argv=run_argv,
             digest=tunnel_digest(run_argv),
         ))
@@ -572,28 +592,55 @@ def container_name(shard: str) -> str:
     return f"{ENGINE_CONTAINER_PREFIX}{shard}"
 
 
-def tape_path(shard: str) -> str:
-    return f"{NODE_DIR}/events-{shard}.jsonl"
+def tape_path(shard: str, *, node_dir: str = NODE_DIR) -> str:
+    return f"{node_dir.rstrip('/')}/events-{shard}.jsonl"
 
 
-def agent_spec(spec: Mapping[str, Any], shard: EngineShard, agent: EngineAgentConfig) -> dict[str, Any]:
+def agent_exec_line(python: str, spec_path: str, *, store_uri: bool = True) -> str:
+    """The container shell command that runs :mod:`yeto.rl.engine.engine_agent_entry`
+    as PID 1 (cloud-agnostic; ``store_uri`` prepends ``STORE_URI_SHELL``)."""
+    line = f"exec {shlex.quote(python)} -m yeto.rl.engine.engine_agent_entry --spec {shlex.quote(spec_path)}"
+    if not store_uri:
+        return line
+    from yeto.node.store import STORE_URI_SHELL  # noqa: PLC0415
+
+    return f"{STORE_URI_SHELL}; {line}"
+
+
+def stop_engine_command(shard: str, *, container_cmd: str = "sudo docker", logs_dir: str,
+                        grace_s: int = 30) -> str:
+    """Deterministic shell command stopping ``yeto-engine-<shard>`` and both isolated
+    tunnel containers (plus any legacy single-tunnel container). Never uses fuzzy
+    process matching."""
+    name = container_name(shard)
+    tunnels = " ".join((*TUNNEL_CONTAINERS, TUNNEL_CONTAINER))
+    q_logs = shlex.quote(logs_dir.rstrip("/"))
+    return (f"mkdir -p {q_logs} >/dev/null 2>&1; "
+            f"{container_cmd} stop -t {int(grace_s)} {name} >/dev/null 2>&1; "
+            f"{container_cmd} logs --tail 500 {name} > {q_logs}/{name}.last.log 2>&1; "
+            f"{container_cmd} rm -f {name} {tunnels} >/dev/null 2>&1; echo stopped")
+
+
+def agent_spec(spec: Mapping[str, Any], shard: EngineShard, agent: EngineAgentConfig,
+               *, node_dir: str = NODE_DIR) -> dict[str, Any]:
     """The engine agent's spec on the node: the member's sampler spec without
     ``session_host`` and ``agentic.setup`` (local paths stay on the launcher), its
     own tape, and ``engine_agent`` (id, port, the secret file on the node, the
     registration with the host ends of its forwards)."""
     from yeto.launch.agentic_setup import strip  # noqa: PLC0415
 
+    base = node_dir.rstrip("/")
     out = strip(spec)
     out.pop("session_host", None)
     out.pop("continues_shard", None)  # an engine continues no shard (module doc)
     out.pop("handoff_wait_s", None)
     out.pop("predecessor_retired", None)
-    out["event_tape"] = tape_path(shard.engine_id)
+    out["event_tape"] = tape_path(shard.engine_id, node_dir=base)
     agent_section: dict[str, Any] = {
         **dict(agent.settings),
         "engine_id": shard.engine_id,
         "port": shard.node_agent_port,
-        "secret": {"path": f"{NODE_DIR}/{shard.engine_id}.secret"},
+        "secret": {"path": f"{base}/{shard.engine_id}.secret"},
         "register": {"vllm": shard.vllm_url, "agent": shard.agent_url,
                      "heartbeat_s": agent.heartbeat_s},
     }
@@ -625,11 +672,24 @@ def check_route(cfg: Mapping[str, Any]) -> None:
     from yeto.launch.nc.provider import provider_kind  # noqa: PLC0415
 
     kind = provider_kind(cfg)
-    if kind != "nc" or cfg.get("route", "ssh") != "ssh" or cfg.get("sampler_route") not in (None, "docker") \
-            or cfg.get("node_runtime"):
-        raise EngineRoleError(f"an engine pool runs on the National Compute SSH + docker route only (provider "
-                              f"{kind!r}, route {cfg.get('route', 'ssh')!r}, sampler_route "
-                              f"{cfg.get('sampler_route')!r}); other providers are not supported yet")
+    provider = cfg.get("provider") if isinstance(cfg.get("provider"), Mapping) else {}
+    explicit_node_runtime = cfg.get("node_runtime") is True or provider.get("node_runtime") is True
+    if kind not in SUPPORTED_PROVIDERS or cfg.get("route", "ssh") != "ssh" \
+            or cfg.get("sampler_route") not in (None, "docker") or explicit_node_runtime:
+        raise EngineRoleError(f"an engine pool runs on the National Compute SSH + docker route or the own SSH "
+                              f"container route only (provider {kind!r}, route {cfg.get('route', 'ssh')!r}, "
+                              f"sampler_route {cfg.get('sampler_route')!r}); other providers are not supported yet")
+    if kind == "ssh":
+        runtime = str(provider.get("runtime") or "")
+        if runtime != "container":
+            raise EngineRoleError(f"an SSH engine pool requires provider.runtime 'container' (for the engine and "
+                                  f"dual tunnel containers), got {runtime!r}")
+        if provider.get("store"):
+            raise EngineRoleError("an SSH engine pool cannot use a node-local provider.store: engine registrations "
+                                  "must go to the shared run store (data_path 'r2' with r2_env_file)")
+        if cfg.get("data_path", "r2") != "r2":
+            raise EngineRoleError(f"an SSH engine pool requires data_path 'r2' (got {cfg.get('data_path')!r}): "
+                                  "engine registrations and run end records live in the run store")
 
 
 def check_engine_pool_spec(cfg: Mapping[str, Any], pc: Any) -> dict[str, Any]:
@@ -639,6 +699,7 @@ def check_engine_pool_spec(cfg: Mapping[str, Any], pc: Any) -> dict[str, Any]:
     (the agent's own static check) and the engine it builds (no process). Returns
     member 0's spec."""
     from yeto.launch.nc import cli  # noqa: PLC0415
+    from yeto.launch.nc.provider import provider_kind  # noqa: PLC0415
     from yeto.rl.engine.engine_agent_entry import check_agent_spec  # noqa: PLC0415
     from yeto.rl.engine.engine_sampler_entry import apply_rollout_quant, build_engine  # noqa: PLC0415
     from yeto.rl.engine.session_host import check_session_host_static  # noqa: PLC0415
@@ -648,6 +709,15 @@ def check_engine_pool_spec(cfg: Mapping[str, Any], pc: Any) -> dict[str, Any]:
     slots = port_slots(cfg, pc.target)
     slot_cooldown_s(cfg)
     check_engine_ids(pc.shard_base)
+    node_dir = NODE_DIR
+    if provider_kind(cfg) == "ssh":
+        from yeto.launch.ssh_sampler_pool import parse_config  # noqa: PLC0415
+
+        try:
+            conf = parse_config(dict(cfg))
+        except ValueError as error:
+            raise EngineRoleError(str(error)) from None
+        node_dir = f"{conf.workdir}/engine"
     shards = [f"{pc.shard_base}-{i}" for i in range(pc.target)]
     first = None
     for i in range(max(1, pc.target)):
@@ -660,12 +730,12 @@ def check_engine_pool_spec(cfg: Mapping[str, Any], pc: Any) -> dict[str, Any]:
             tunnel_config(cfg, spec, host)
             check_port_slots(spec, host, slots, pc.target)
             shard = engine_shard(spec, host, member.shard, agent, i)
-            node = apply_rollout_quant(agent_spec(spec, shard, agent))
+            node = apply_rollout_quant(agent_spec(spec, shard, agent, node_dir=node_dir))
             check_agent_spec(node)
             if first is None:
                 build_engine(node)  # engine section, server + options (no process)
                 first = spec
-        except ValueError as error:
+        except (ValueError, RuntimeError) as error:
             raise EngineRoleError(f"member {i} (shard {member.shard}): {error}") from None
     host_sampler_id(json.loads(Path(str(cfg["spec"])).expanduser().read_text()))
     return first
@@ -1143,17 +1213,14 @@ def _nc_ops_class() -> type:
     return NcEngineOps
 
 
-def nc_engine_ops(cfg: Mapping[str, Any], **kw: Any) -> EngineRoleOps:
-    """The pool ops of an engine pool on the National Compute route: the port slots
-    (kept in the pool's state), the run end read from the run store on its own thread,
-    both with events in the pool's event file. A spec that cannot be read (moved or
-    broken after the start) leaves the run end off (``engine_run_end_off``): the ops
-    still drain and release the pool's nodes."""
+def wrap_engine_ops(cfg: Mapping[str, Any], inner: Any, *,
+                    store: Callable[[], Any] | None = None) -> EngineRoleOps:
+    """Wrap any provider's engine ops (:class:`NcEngineOps`, :class:`SshEngineOps`) in
+    :class:`EngineRoleOps` with shared port slots (:class:`EngineSlots`) and run-end
+    watching (:class:`RunEndWatch`), emitting events to the pool's event log."""
     from yeto.launch.nc import cli  # noqa: PLC0415
     from yeto.launch.pool import status as island_status  # noqa: PLC0415
 
-    check_route(cfg)
-    inner = _nc_ops_class()(dict(cfg), **kw)
     events = island_status.EventLog(path=cli.pool_events_path(dict(cfg)), run=cli.run_id(dict(cfg)),
                                     log=lambda line: None)
 
@@ -1164,9 +1231,10 @@ def nc_engine_ops(cfg: Mapping[str, Any], **kw: Any) -> EngineRoleOps:
     target = target if isinstance(target, int) and not isinstance(target, bool) else 1
     slots = EngineSlots(port_slots(cfg, target), cooldown_s=slot_cooldown_s(cfg), emit=emit)
     run_end = None
+    store_fn = store if store is not None else inner._fence_store  # noqa: SLF001
     try:
         raw = json.loads(Path(str(cfg["spec"])).expanduser().read_text())
-        run_end = RunEndWatch(inner._fence_store, host_sampler=host_sampler_id(raw),  # noqa: SLF001
+        run_end = RunEndWatch(store_fn, host_sampler=host_sampler_id(raw),
                               trainers=run_end_trainers(raw), emit=emit, background=True)
     except (OSError, ValueError, TypeError, KeyError) as error:
         # the start checked the spec (check_sampler_spec); pool-stop of a pool whose spec moved
@@ -1174,6 +1242,17 @@ def nc_engine_ops(cfg: Mapping[str, Any], **kw: Any) -> EngineRoleOps:
         emit("engine_run_end_off", spec=str(cfg.get("spec")),
              error=f"{type(error).__name__}: {error}"[:300])
     return EngineRoleOps(inner, slots=slots, run_end=run_end, slot_wait_s=SLOT_WAIT_S)
+
+
+def nc_engine_ops(cfg: Mapping[str, Any], **kw: Any) -> EngineRoleOps:
+    """The pool ops of an engine pool on the National Compute route: the port slots
+    (kept in the pool's state), the run end read from the run store on its own thread,
+    both with events in the pool's event file. A spec that cannot be read (moved or
+    broken after the start) leaves the run end off (``engine_run_end_off``): the ops
+    still drain and release the pool's nodes."""
+    check_route(cfg)
+    inner = _nc_ops_class()(dict(cfg), **kw)
+    return wrap_engine_ops(cfg, inner)
 
 
 # -- the node ----------------------------------------------------------------------------------
@@ -1189,7 +1268,7 @@ def start_engine_node(cfg: Mapping[str, Any], lease: Any, member: Any, shards: l
 
     from yeto.launch import agentic_setup  # noqa: PLC0415
     from yeto.launch.nc import cli, ssh_sampler  # noqa: PLC0415
-    from yeto.node.store import RELEASE_SPREAD_KEY_ENV, STORE_URI_SHELL  # noqa: PLC0415
+    from yeto.node.store import RELEASE_SPREAD_KEY_ENV  # noqa: PLC0415
 
     prefix = str(cfg["run_prefix"]).strip("/")
     if prefix in frozenset(cfg.get("protected_prefixes", ())):
@@ -1208,14 +1287,13 @@ def start_engine_node(cfg: Mapping[str, Any], lease: Any, member: Any, shards: l
     nvme_dir = f"{ssh_sampler.NVME}{NODE_DIR}"
     node.put(agent.secret.read(os.environ), f"{nvme_dir}/{shard.engine_id}.secret")
     node.put(json.dumps(node_spec, indent=1, sort_keys=True), f"{nvme_dir}/{shard.engine_id}.json", mode="644")
-    _start_tunnel(node, tunnel, shard, image=image, python=python, clock=clock, sleep=sleep)
+    start_engine_tunnels(node, tunnel, shard, image=image, python=python, clock=clock, sleep=sleep)
     env_on_node = f"/home/{lease.user}/.yeto-nc-r2.env"
     ssh_sampler.upload_file(alias, cfg["r2_env_file"], env_on_node, run=run)
     env = ssh_sampler.sampler_env(prefix)
     env[RELEASE_SPREAD_KEY_ENV] = f"{prefix}/{shard.engine_id}"
     name = container_name(shard.engine_id)
-    command = ["bash", "-c", f"{STORE_URI_SHELL}; exec {python} -m yeto.rl.engine.engine_agent_entry --spec "
-                             f"{shlex.quote(f'{NODE_DIR}/{shard.engine_id}.json')}"]
+    command = ["bash", "-c", agent_exec_line(python, f"{NODE_DIR}/{shard.engine_id}.json")]
     argv = ssh_sampler.docker_run_argv(ssh_sampler.node_of(lease, image=image), name=name, command=command, env=env,
                                        yeto_dir=yeto_dir, env_file=env_on_node, detach=True)
     out = ssh_sampler.ssh(alias, f"sudo docker rm -f {name} >/dev/null 2>&1; {shlex.join(argv)}", run=run,
@@ -1225,40 +1303,49 @@ def start_engine_node(cfg: Mapping[str, Any], lease: Any, member: Any, shards: l
     return name
 
 
-def _start_tunnel(node: Any, t: EngineTunnel, shard: EngineShard, *, image: str, python: str,
-                  clock: Callable[[], float], sleep: Callable[[float], None]) -> None:
+def start_engine_tunnels(node: Any, t: EngineTunnel, shard: EngineShard, *, image: str, python: str,
+                         clock: Callable[[], float], sleep: Callable[[float], None],
+                         container_cmd: str = "sudo docker", mkdir_cmd: str = "sudo mkdir -p",
+                         read_cmd: str = "sudo cat", engine: str = "docker", sudo: bool = True,
+                         sudo_noninteractive: bool = False, security_opt: Sequence[str] = (),
+                         labels: Mapping[str, str] | None = None,
+                         tunnel_dir: str | None = None, events_dir: str | None = None) -> None:
+    """Cloud-agnostic startup and readiness check for an engine node's two physically
+    isolated reverse-tunnel containers (vLLM data plane and engine agent control plane)."""
     import os  # noqa: PLC0415
 
-    tdir = f"{node.nvme}/engine-tunnel"
+    tdir = tunnel_dir if tunnel_dir is not None else f"{node.nvme}/engine-tunnel"
+    edir = events_dir if events_dir is not None else f"{node.nvme}{NODE_DIR}/events"
     changed = node.put(t.key.read(os.environ), f"{tdir}/key")
     changed |= node.put(tunnel_ssh_config(t), f"{tdir}/config")
     if t.known_hosts is not None:
         changed |= node.put(t.known_hosts.read(os.environ), f"{tdir}/known_hosts", mode="644")
     # remove any legacy single-tunnel container from before the data/control plane split so it cannot hold
     # the reverse-forward ports on the session host
-    node.sh(f"sudo docker rm -f {TUNNEL_CONTAINER} >/dev/null 2>&1 || true", timeout=120)
-    events_dir = f"{node.nvme}{NODE_DIR}/events"
-    node.sh(f"sudo mkdir -p {shlex.quote(events_dir)}", timeout=120)
-    specs = tunnel_specs(t, shard, nvme=node.nvme, yeto_dir=node.yeto_dir, image=image, python=python)
+    node.sh(f"{container_cmd} rm -f {TUNNEL_CONTAINER} >/dev/null 2>&1 || true", timeout=120)
+    node.sh(f"{mkdir_cmd} {shlex.quote(edir)}", timeout=120)
+    specs = tunnel_specs(t, shard, nvme=node.nvme, yeto_dir=node.yeto_dir, image=image, python=python,
+                         engine=engine, sudo=sudo, sudo_noninteractive=sudo_noninteractive,
+                         security_opt=security_opt, labels=labels, tunnel_dir=tdir, events_dir=edir)
     pending: dict[str, tuple[TunnelSpec, int]] = {}
     for spec in specs:
         # each tunnel's forward and settings ride in its own digest label: a change to one plane replaces
         # only that plane's container without disturbing its sibling
         out = node.sh(
-            f"sudo docker inspect -f '{{{{.State.Running}}}} {{{{index .Config.Labels \"yeto.engine\"}}}} "
+            f"{container_cmd} inspect -f '{{{{.State.Running}}}} {{{{index .Config.Labels \"yeto.engine\"}}}} "
             f"{{{{index .Config.Labels \"{TUNNEL_ROLE_LABEL}\"}}}} "
             f"{{{{index .Config.Labels \"{TUNNEL_LABEL}\"}}}}' {spec.container} 2>/dev/null",
             timeout=120,
         )
         running = (out.stdout or "").split() == ["true", shard.engine_id, spec.role, spec.digest]
-        known = _tunnel_events(node, spec.host_events)
+        known = _tunnel_events(node, spec.host_events, read_cmd=read_cmd)
         seen = len(known)
         if running and not changed:
             # kept: ready only while its forward is up (the helper's last event), else wait for the next up
             if [e.get("state") for e in known][-1:] == ["up"]:
                 continue
         else:
-            out = node.sh(f"sudo docker rm -f {spec.container} >/dev/null 2>&1; {shlex.join(spec.run_argv)}",
+            out = node.sh(f"{container_cmd} rm -f {spec.container} >/dev/null 2>&1; {shlex.join(spec.run_argv)}",
                           timeout=300)
             if out.returncode != 0:
                 raise RuntimeError(f"starting {spec.container} ({spec.plane}): {(out.stderr or '').strip()[-300:]}")
@@ -1270,7 +1357,7 @@ def _start_tunnel(node: Any, t: EngineTunnel, shard: EngineShard, *, image: str,
     while pending:
         for role in list(pending):
             spec, seen = pending[role]
-            fresh = _tunnel_events(node, spec.host_events)[seen:]
+            fresh = _tunnel_events(node, spec.host_events, read_cmd=read_cmd)[seen:]
             states = [e.get("state") for e in fresh]
             if states and states[-1] == "up":
                 del pending[role]
@@ -1302,9 +1389,14 @@ def _start_tunnel(node: Any, t: EngineTunnel, shard: EngineShard, *, image: str,
         sleep(2.0)
 
 
-def _tunnel_events(node: Any, events: str) -> list[dict[str, Any]]:
+def _start_tunnel(node: Any, t: EngineTunnel, shard: EngineShard, *, image: str, python: str,
+                  clock: Callable[[], float], sleep: Callable[[float], None]) -> None:
+    start_engine_tunnels(node, t, shard, image=image, python=python, clock=clock, sleep=sleep)
+
+
+def _tunnel_events(node: Any, events: str, *, read_cmd: str = "sudo cat") -> list[dict[str, Any]]:
     """The tunnel helper's ``rl_agentic_tunnel`` events (a torn line is skipped)."""
-    text = node.sh(f"sudo cat {shlex.quote(events)} 2>/dev/null", timeout=120).stdout or ""
+    text = node.sh(f"{read_cmd} {shlex.quote(events)} 2>/dev/null", timeout=120).stdout or ""
     out = []
     for line in text.splitlines():
         if not line.startswith("{"):
@@ -1326,11 +1418,8 @@ def stop_engine_node(cfg: Mapping[str, Any], member: Any, *, run: Callable[..., 
 
     if not member.shard:
         return
-    name = container_name(member.shard)
-    tunnels = " ".join((*TUNNEL_CONTAINERS, TUNNEL_CONTAINER))
-    command = (f"sudo docker stop -t 30 {name} >/dev/null 2>&1; sudo docker logs --tail 500 {name} "
-               f"> {ssh_sampler.NVME}/logs/{name}.last.log 2>&1; sudo docker rm -f {name} {tunnels} "
-               ">/dev/null 2>&1; echo stopped")
+    command = stop_engine_command(member.shard, container_cmd="sudo docker",
+                                  logs_dir=f"{ssh_sampler.NVME}/logs", grace_s=30)
     try:
         run(["ssh", "-n", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", node_pool.host_alias(member.ticket),
              command], capture_output=True, text=True, timeout=120, check=False)

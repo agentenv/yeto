@@ -53,6 +53,9 @@ class OwnPool:
     named: bool
     store: str | None
     inventory: str | None
+    role: str = "sampler"
+    allow_trainer_spares: bool = False
+    spare_reclaim_mode: str = "turn_cut"
 
 
 @dataclass
@@ -116,13 +119,14 @@ def same_machine(a: Node, a_inventory: str | None, b: Node, b_inventory: str | N
     return a.name == b.name and a_inventory is not None and a_inventory == b_inventory
 
 
-def own_pools(pools: Sequence[tuple[str, Mapping[str, Any]]]) -> list[OwnPool]:
-    """The run's ssh pools (``(name, pool config)``; another kind, or a config its own
-    checks refuse, is skipped: its pool dry run says why)."""
+def _own_pools_with_errors(pools: Sequence[tuple[str, Mapping[str, Any]]]) -> tuple[list[OwnPool], list[Finding]]:
+    """The run's ssh pools (``(name, pool config)``) plus static errors for pools that
+    enable ``allow_trainer_spares`` without a ``lease_store``."""
     from .nc.cli import slot_list  # noqa: PLC0415
     from .ssh_sampler_pool import parse_config  # noqa: PLC0415
 
-    out = []
+    out: list[OwnPool] = []
+    errors: list[Finding] = []
     for name, cfg in pools:
         provider = cfg.get("provider") if isinstance(cfg.get("provider"), Mapping) else {}
         if provider.get("kind") != "ssh":
@@ -131,12 +135,25 @@ def own_pools(pools: Sequence[tuple[str, Mapping[str, Any]]]) -> list[OwnPool]:
             conf = parse_config(dict(cfg))
             slots = slot_list(dict(cfg)) if ("slots" in cfg or "accounts" in cfg) else list(range(len(conf.nodes)))
             target = int(cfg.get("target", 1))
-        except (ValueError, TypeError, KeyError, OSError):
+        except ValueError as error:
+            if provider.get("allow_trainer_spares") is True and "lease_store" in str(error):
+                errors.append(Finding(ERROR, f"pool {name}: {error}"))
+            continue
+        except (TypeError, KeyError, OSError):
             continue
         nodes = tuple(conf.nodes[s] for s in dict.fromkeys(slots) if 0 <= int(s) < len(conf.nodes))
+        role = str(cfg.get("role", "sampler"))
         out.append(OwnPool(name, nodes, target, provider.get("nodes") is not None, store_key(conf.lease_store),
-                           _path(provider.get("inventory"))))
-    return out
+                           _path(provider.get("inventory")), role=role,
+                           allow_trainer_spares=conf.allow_trainer_spares,
+                           spare_reclaim_mode=conf.spare_reclaim_mode))
+    return out, errors
+
+
+def own_pools(pools: Sequence[tuple[str, Mapping[str, Any]]]) -> list[OwnPool]:
+    """The run's ssh pools (``(name, pool config)``; another kind, or a config its own
+    checks refuse, is skipped: its pool dry run says why)."""
+    return _own_pools_with_errors(pools)[0]
 
 
 def _pool_pair(a: OwnPool, b: OwnPool) -> Finding | None:
@@ -184,6 +201,11 @@ def _trainer_findings(pools: Sequence[OwnPool], side: TrainerSide,
                                               f"of this run's trainer island {entries} ({t.name}): the trainer takes "
                                               "every card of its nodes. Put the pool on nodes with the sampler role "
                                               "only (inventory roles), or name them in provider.nodes"))
+                elif spare and pool.role == "engine" and pool.allow_trainer_spares:
+                    out.append(Finding(NOTE, f"pool {pool.name} (role engine, allow_trainer_spares) may borrow "
+                                             f"trainer-spare node {node.name} of this run's trainer island {entries} "
+                                             f"while idle (lease_store {side.store}); the trainer reclaims it via "
+                                             f"{pool.spare_reclaim_mode} if a trainer node is lost"))
                 elif spare:
                     out.append(Finding(WARN, f"pool {pool.name} may take node {node.name}, a trainer-spare node of "
                                              f"this run's trainer island {entries}: while the pool holds its lease "
@@ -219,8 +241,7 @@ def findings(pools: Sequence[tuple[str, Mapping[str, Any]]], sides: Sequence[Tra
     its trainer side ``sides`` (:func:`trainer_sides`). ``quarantined``: the quarantined
     nodes of a leased side (default :func:`lease_quarantines`; read only when a pool
     may share its nodes)."""
-    own = own_pools(pools)
-    out = []
+    own, out = _own_pools_with_errors(pools)
     for i, a in enumerate(own):
         for b in own[i + 1:]:
             found = _pool_pair(a, b)

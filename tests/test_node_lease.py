@@ -1194,6 +1194,120 @@ def test_the_trainer_wait_has_a_limit_and_honours_the_runs_stop_flag():
                                 name="isl")
 
 
+# -- lease metadata & same-run preemptible checks --------------------------------------
+
+def test_lease_metadata_persists_across_renew_and_keep_and_clears_on_release():
+    objects, clock = _objects(), Clock()
+    pool_leases = _leases("run-a/pool", objects, clock, identity="id1")
+    reader = _leases("run-a/trainer", objects, clock, identity="id2")
+
+    assert reader.lease_meta("b300-0") is None
+    meta = {"preemptible": True, "purpose": "spare-engine", "engine_id": "eng-0", "run_id": "run-a"}
+    assert pool_leases.acquire("b300-0", metadata=meta).ok
+
+    info = reader.lease_meta("b300-0")
+    assert info is not None
+    assert info.holder == "run-a/pool@id1"
+    assert info.preemptible is True
+    assert info.purpose == "spare-engine"
+    assert info.engine_id == "eng-0"
+    assert info.run_id == "run-a"
+    assert dict(info.metadata) == meta
+
+    # survives renewal and metadata update
+    clock.t += 200
+    assert pool_leases.update_metadata("b300-0", {"engine_id": "eng-1"})
+    updated = reader.lease_meta("b300-0")
+    assert updated is not None and updated.engine_id == "eng-1" and updated.preemptible is True
+    assert updated.purpose == "spare-engine" and updated.run_id == "run-a"
+
+    # survives keep_all
+    assert pool_leases.keep_all(["b300-0"]) == ["b300-0"]
+    clock.t += 10 ** 5
+    kept = reader.lease_meta("b300-0")
+    assert kept is not None and kept.preemptible is True and kept.engine_id == "eng-1"
+
+    # cleared once released
+    assert reader.force_release("b300-0", holder="run-a/pool@id1")
+    assert reader.lease_meta("b300-0") is None
+    assert pool_leases.update_metadata("b300-0", {"engine_id": "eng-2"}) is False
+
+
+def test_lease_without_metadata_omits_metadata_key_and_reads_non_preemptible():
+    objects, clock = _objects(), Clock()
+    a = _leases("run-a/pool", objects, clock, identity="id1")
+    assert a.acquire("b300-0").ok
+    rec = json.loads(objects.read("nodes/b300-0/lease/00000001.json"))
+    lease = json.loads(objects.read("nodes/b300-0/lease/00000001.lease"))
+    assert "metadata" not in rec and "metadata" not in lease
+    info = a.lease_meta("b300-0")
+    assert info is not None and info.preemptible is False and info.purpose is None and info.engine_id is None
+    assert not a.is_preemptible("b300-0")
+
+
+def test_same_run_preemptible_check_rejects_cross_run_and_non_preemptible():
+    objects, clock = _objects(), Clock()
+    pool_a = _leases("run-a/pool", objects, clock, identity="p1")
+    trainer_a = _leases("run-a/trainer", objects, clock, identity="t1")
+    trainer_b = _leases("run-b/trainer", objects, clock, identity="t2")
+
+    assert pool_a.acquire("b300-0", metadata={
+        "preemptible": True, "purpose": "spare-engine", "engine_id": "eng-0", "run_id": "run-a",
+    }).ok
+    assert pool_a.acquire("b300-1", metadata={
+        "preemptible": False, "purpose": "sampler", "run_id": "run-a",
+    }).ok
+    # mismatched run_id in metadata vs holder must never be preemptible
+    assert pool_a.acquire("b300-2", metadata={
+        "preemptible": True, "purpose": "spare-engine", "run_id": "run-other",
+    }).ok
+
+    assert trainer_a.is_preemptible("b300-0") is True
+    assert node_lease.is_same_run_preemptible(trainer_a.lease_meta("b300-0"), "run-a") is True
+    assert node_lease.is_same_run_preemptible(trainer_a.lease_meta("b300-0"), "run-a/trainer@t1") is True
+
+    # another run can NEVER preempt run-a's spare lease
+    assert trainer_b.is_preemptible("b300-0") is False
+    assert node_lease.is_same_run_preemptible(trainer_b.lease_meta("b300-0"), "run-b") is False
+
+    # non-preemptible or mismatched run_id can NEVER be preempted
+    assert trainer_a.is_preemptible("b300-1") is False
+    assert trainer_a.is_preemptible("b300-2") is False
+
+    # expired lease returns None / False
+    clock.t += 601
+    assert trainer_a.lease_meta("b300-0") is None
+    assert trainer_a.is_preemptible("b300-0") is False
+
+
+@pytest.mark.parametrize("bad", [
+    "not-a-mapping",
+    {"preemptible": "true"},
+    {"preemptible": 1},
+    {"purpose": ""},
+    {"engine_id": 123},
+    {"run_id": "   "},
+    {"": "x"},
+])
+def test_invalid_lease_metadata_is_refused(bad):
+    objects, clock = _objects(), Clock()
+    a = _leases("run-a/pool", objects, clock)
+    with pytest.raises(NodeLeaseError, match="metadata"):
+        a.acquire("b300-0", metadata=bad)  # type: ignore[arg-type]
+
+
+def test_still_runs_script_recognizes_unlabelled_and_labelled_engine_containers(tmp_path):
+    env = _node_bin(tmp_path, sudo=False)
+    (tmp_path / "docker.json").write_text(json.dumps([
+        {"name": "yeto-engine-e0", "labels": {}},
+        {"name": "yeto-engine-e1", "labels": {node_lease.RUN_LABEL: "run-a"}},
+        {"name": "yeto-engine-e2", "labels": {node_lease.RUN_LABEL: "run-b"}},
+    ]))
+    assert _probe("run-a", env) == (True, ["container:yeto-engine-e1", "unconfirmed:container:yeto-engine-e0"])
+    assert _probe("run-b", env) == (True, ["container:yeto-engine-e2", "unconfirmed:container:yeto-engine-e0"])
+
+
+
 def test_the_launch_flag_has_the_documented_default():
     from yeto.launch.ssh_trainer_island import DEFAULT_NODE_LEASE_WAIT_S
     from yeto.rl.engine import run_flags
