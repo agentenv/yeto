@@ -91,7 +91,9 @@ adapter (``yeto.rl.adapters.sampler_engines.vllm_agent``).
 
 from __future__ import annotations
 
+import json
 import os
+import shutil
 import signal
 import threading
 import time
@@ -101,14 +103,17 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from .engine_registry import RegistrationError, mtls_fanout_endpoint, validate_pool_zone
 from .object_store import is_fatal_store_error
 from .policy_release import (
+    RECORD,
     PolicyRelease,
     PolicyReleaseError,
     ReleaseDigestMismatch,
     ReleaseIncomplete,
     ReleaseNotLoaded,
     _Fetch,
+    check_complete,
     check_release_files,
     checkpoint_fingerprint,
 )
@@ -117,6 +122,7 @@ from .sampler_breakers import trip
 from .sampler_checks import LOAD_CHECK_FAILED_EVENT, PortReleaseLoader, PostLoadChecks, SamplerLoadFatal
 from .sampler_engine import EngineUnavailable, SamplerEngineError, SamplingParams
 from .weight_fast_cache import TIER_NVME, TIER_SHM, TIER_STORE, WeightFastCache
+from .weight_stream import DeltaBaseMissingError, DirectReleaseSession, IntegrityError, ReleaseKey, SessionState
 
 SECRET_HEADER = "X-Yeto-Agent-Secret"  # every request carries the shared secret in this header
 DEBUG_ENV = "YETO_ENGINE_AGENT_DEBUG"  # "1": the debug endpoints are served
@@ -162,6 +168,267 @@ MARK_SERVED_EVENT = "rl_engine_agent_mark_served"
 FATAL_EVENT = "rl_engine_agent_fatal"
 START_ON_LATEST_EVENT = "rl_engine_agent_start_on_latest"
 DEBUG_KILL_EVENT = "rl_engine_agent_debug_kill"
+
+# Direct weight streaming delivery sources and standardized fallback reasons
+# (emitted only when direct_stream is enabled; disabled mode is byte-identical).
+DELIVERY_DIRECT_WAN = "direct_wan"
+DELIVERY_P2P_FANOUT = "p2p_fanout"
+DELIVERY_STORE_FALLBACK = "object_store_fallback"
+DELIVERY_SOURCES = (DELIVERY_DIRECT_WAN, DELIVERY_P2P_FANOUT, DELIVERY_STORE_FALLBACK)
+
+FALLBACK_CHANNEL_DOWN = "channel_down"
+FALLBACK_CHUNK_CORRUPT = "chunk_corrupt"
+FALLBACK_SEED_LOST = "seed_lost"
+FALLBACK_LATE_JOINER = "late_joiner"
+FALLBACK_DELTA_BASE_MISSING = "delta_base_missing"
+FALLBACK_TIMEOUT = "timeout"
+FALLBACK_REASONS = (
+    FALLBACK_CHANNEL_DOWN,
+    FALLBACK_CHUNK_CORRUPT,
+    FALLBACK_SEED_LOST,
+    FALLBACK_LATE_JOINER,
+    FALLBACK_DELTA_BASE_MISSING,
+    FALLBACK_TIMEOUT,
+)
+
+DEFAULT_STREAM_CHUNK_TIMEOUT_S = 30.0
+DEFAULT_STREAM_TIMEOUT_S = 120.0
+DEFAULT_STREAM_MAX_SEED_REELECTIONS = 2
+DEFAULT_STREAM_MAX_BUFFER_MIB = 256
+DEFAULT_INCOMPLETE_RETRY_BASE_S = 0.5
+DEFAULT_INCOMPLETE_RETRY_MAX_S = 5.0
+DEFAULT_INCOMPLETE_RETRY_TIMEOUT_S = 60.0
+DEFAULT_STREAM_POLL_INTERVAL_S = 0.02
+
+DIRECT_STREAM_SPEC_KEYS = frozenset({
+    "enabled",
+    "pool_zone",
+    "fanout_endpoint",
+    "run_id",
+    "chunk_timeout_s",
+    "stream_timeout_s",
+    "max_seed_reelections",
+    "max_buffer_mib",
+    "late_joiner_grace_s",
+    "incomplete_retry_base_s",
+    "incomplete_retry_max_s",
+    "incomplete_retry_timeout_s",
+})
+
+
+def normalize_fallback_reason(reason: str | None) -> str:
+    """Map an internal stream failure reason to one of the 6 standard fallback reasons."""
+    if not reason:
+        return FALLBACK_CHANNEL_DOWN
+    lower = str(reason).strip().lower()
+    if lower in FALLBACK_REASONS:
+        return lower
+    if "delta_base" in lower or "missing_base" in lower or "no_local_mirror" in lower:
+        return FALLBACK_DELTA_BASE_MISSING
+    if "seed" in lower or lower == "fallback_store":
+        return FALLBACK_SEED_LOST
+    if any(tok in lower for tok in ("corrupt", "sha256", "digest", "integrity", "size_mismatch", "manifest",
+                                    "incomplete_release", "relay_corrupt")):
+        return FALLBACK_CHUNK_CORRUPT
+    if "timeout" in lower or "stall" in lower:
+        return FALLBACK_TIMEOUT
+    if "late" in lower:
+        return FALLBACK_LATE_JOINER
+    return FALLBACK_CHANNEL_DOWN
+
+
+@dataclass(frozen=True)
+class DirectStreamConfig:
+    """Validated ``engine_agent.direct_stream`` configuration (opt-in, default off)."""
+
+    enabled: bool = False
+    pool_zone: str | None = None
+    fanout_endpoint: str | None = None
+    run_id: str | None = None
+    chunk_timeout_s: float = DEFAULT_STREAM_CHUNK_TIMEOUT_S
+    stream_timeout_s: float = DEFAULT_STREAM_TIMEOUT_S
+    max_seed_reelections: int = DEFAULT_STREAM_MAX_SEED_REELECTIONS
+    max_buffer_mib: int = DEFAULT_STREAM_MAX_BUFFER_MIB
+    late_joiner_grace_s: float = 0.0
+    incomplete_retry_base_s: float = DEFAULT_INCOMPLETE_RETRY_BASE_S
+    incomplete_retry_max_s: float = DEFAULT_INCOMPLETE_RETRY_MAX_S
+    incomplete_retry_timeout_s: float = DEFAULT_INCOMPLETE_RETRY_TIMEOUT_S
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "pool_zone": self.pool_zone,
+            "fanout_endpoint": self.fanout_endpoint,
+            "run_id": self.run_id,
+            "chunk_timeout_s": self.chunk_timeout_s,
+            "stream_timeout_s": self.stream_timeout_s,
+            "max_seed_reelections": self.max_seed_reelections,
+            "max_buffer_mib": self.max_buffer_mib,
+            "late_joiner_grace_s": self.late_joiner_grace_s,
+            "incomplete_retry_base_s": self.incomplete_retry_base_s,
+            "incomplete_retry_max_s": self.incomplete_retry_max_s,
+            "incomplete_retry_timeout_s": self.incomplete_retry_timeout_s,
+        }
+
+
+def parse_direct_stream_config(
+    raw: Any,
+    *,
+    where: str = "engine_agent.direct_stream",
+) -> DirectStreamConfig | None:
+    """Parse and validate ``engine_agent.direct_stream`` (None when unset)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"{where} must be a mapping, got {type(raw).__name__}")
+    unknown = sorted(set(raw) - DIRECT_STREAM_SPEC_KEYS)
+    if unknown:
+        raise ValueError(f"{where}: unknown keys {unknown} (known: {sorted(DIRECT_STREAM_SPEC_KEYS)})")
+    enabled = raw.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ValueError(f"{where}.enabled must be a boolean, got {enabled!r}")
+    try:
+        pool_zone = validate_pool_zone(raw.get("pool_zone"), f"{where}.pool_zone")
+        fanout_endpoint = mtls_fanout_endpoint(raw.get("fanout_endpoint"), f"{where}.fanout_endpoint")
+    except RegistrationError as error:
+        raise ValueError(str(error)) from None
+    run_id_raw = raw.get("run_id")
+    run_id: str | None = None
+    if run_id_raw is not None:
+        if not isinstance(run_id_raw, str) or not run_id_raw.strip() or "/" in run_id_raw:
+            raise ValueError(f"{where}.run_id must be a non-empty string without '/', got {run_id_raw!r}")
+        run_id = run_id_raw.strip()
+
+    def _pos_float(key: str, default: float, *, allow_zero: bool = False) -> float:
+        val = raw.get(key, default)
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ValueError(f"{where}.{key} must be a number, got {val!r}")
+        if (val < 0) if allow_zero else (val <= 0):
+            op = ">=" if allow_zero else ">"
+            raise ValueError(f"{where}.{key} must be {op} 0, got {val!r}")
+        return float(val)
+
+    def _int_min(key: str, default: int, minimum: int) -> int:
+        val = raw.get(key, default)
+        if isinstance(val, bool) or not isinstance(val, int) or val < minimum:
+            raise ValueError(f"{where}.{key} must be an integer >= {minimum}, got {val!r}")
+        return int(val)
+
+    chunk_timeout_s = _pos_float("chunk_timeout_s", DEFAULT_STREAM_CHUNK_TIMEOUT_S)
+    stream_timeout_s = _pos_float("stream_timeout_s", DEFAULT_STREAM_TIMEOUT_S)
+    max_seed_reelections = _int_min("max_seed_reelections", DEFAULT_STREAM_MAX_SEED_REELECTIONS, 0)
+    max_buffer_mib = _int_min("max_buffer_mib", DEFAULT_STREAM_MAX_BUFFER_MIB, 1)
+    if max_buffer_mib > 4096:
+        raise ValueError(f"{where}.max_buffer_mib must be <= 4096, got {max_buffer_mib!r}")
+    late_joiner_grace_s = _pos_float("late_joiner_grace_s", 0.0, allow_zero=True)
+    incomplete_retry_base_s = _pos_float("incomplete_retry_base_s", DEFAULT_INCOMPLETE_RETRY_BASE_S)
+    incomplete_retry_max_s = _pos_float("incomplete_retry_max_s", DEFAULT_INCOMPLETE_RETRY_MAX_S)
+    if incomplete_retry_max_s < incomplete_retry_base_s:
+        raise ValueError(f"{where}.incomplete_retry_max_s must be >= incomplete_retry_base_s")
+    incomplete_retry_timeout_s = _pos_float(
+        "incomplete_retry_timeout_s", DEFAULT_INCOMPLETE_RETRY_TIMEOUT_S, allow_zero=True
+    )
+    return DirectStreamConfig(
+        enabled=enabled,
+        pool_zone=pool_zone,
+        fanout_endpoint=fanout_endpoint,
+        run_id=run_id,
+        chunk_timeout_s=chunk_timeout_s,
+        stream_timeout_s=stream_timeout_s,
+        max_seed_reelections=max_seed_reelections,
+        max_buffer_mib=max_buffer_mib,
+        late_joiner_grace_s=late_joiner_grace_s,
+        incomplete_retry_base_s=incomplete_retry_base_s,
+        incomplete_retry_max_s=incomplete_retry_max_s,
+        incomplete_retry_timeout_s=incomplete_retry_timeout_s,
+    )
+
+
+@dataclass
+class AgentDirectStream:
+    """Runtime direct-stream receiver binding for :class:`EngineAgent`."""
+
+    receiver: Any = None
+    enabled: bool = True
+    pool_zone: str | None = None
+    fanout_endpoint: str | None = None
+    chunk_timeout_s: float = DEFAULT_STREAM_CHUNK_TIMEOUT_S
+    stream_timeout_s: float = DEFAULT_STREAM_TIMEOUT_S
+    late_joiner_grace_s: float = 0.0
+    incomplete_retry_base_s: float = DEFAULT_INCOMPLETE_RETRY_BASE_S
+    incomplete_retry_max_s: float = DEFAULT_INCOMPLETE_RETRY_MAX_S
+    incomplete_retry_timeout_s: float = DEFAULT_INCOMPLETE_RETRY_TIMEOUT_S
+    poll_interval_s: float = DEFAULT_STREAM_POLL_INTERVAL_S
+    close_on_stop: bool = False
+
+    def __post_init__(self) -> None:
+        if self.pool_zone is None and self.receiver is not None:
+            self.pool_zone = getattr(self.receiver, "pool_zone", None)
+        if self.fanout_endpoint is None and self.receiver is not None:
+            try:
+                ep = getattr(self.receiver, "fanout_endpoint", None)
+            except Exception:  # noqa: BLE001 - listener may not be started yet
+                ep = None
+            if isinstance(ep, str) and ep:
+                self.fanout_endpoint = ep
+
+    @classmethod
+    def from_config(
+        cls,
+        config: DirectStreamConfig,
+        *,
+        receiver: Any = None,
+        close_on_stop: bool = False,
+    ) -> "AgentDirectStream | None":
+        if not config.enabled:
+            return None
+        return cls(
+            receiver=receiver,
+            enabled=True,
+            pool_zone=config.pool_zone,
+            fanout_endpoint=config.fanout_endpoint,
+            chunk_timeout_s=config.chunk_timeout_s,
+            stream_timeout_s=config.stream_timeout_s,
+            late_joiner_grace_s=config.late_joiner_grace_s,
+            incomplete_retry_base_s=config.incomplete_retry_base_s,
+            incomplete_retry_max_s=config.incomplete_retry_max_s,
+            incomplete_retry_timeout_s=config.incomplete_retry_timeout_s,
+            close_on_stop=close_on_stop,
+        )
+
+    @classmethod
+    def coerce(cls, value: Any) -> "AgentDirectStream | None":
+        if value is None:
+            return None
+        if isinstance(value, cls):
+            return value if value.enabled else None
+        if isinstance(value, DirectStreamConfig):
+            return cls.from_config(value)
+        return cls(receiver=value, enabled=True)
+
+
+def _dir_regular_bytes(directory: Path) -> int:
+    if not directory.is_dir():
+        return 0
+    total = 0
+    for root, _dirs, files in os.walk(directory, followlinks=False):
+        root_path = Path(root)
+        for name in files:
+            if name == RECORD:
+                continue
+            entry = root_path / name
+            try:
+                if entry.is_file() and not entry.is_symlink():
+                    total += entry.stat().st_size
+            except OSError:
+                continue
+    return total
+
+
+def _effective_mbps(total_bytes: int, elapsed_s: float) -> float:
+    if total_bytes <= 0 or elapsed_s <= 0.0:
+        return 0.0
+    return round(float(total_bytes) / (1_000_000.0 * max(float(elapsed_s), 1e-6)), 3)
 
 
 class AgentError(Exception):
@@ -351,6 +618,36 @@ class AgentFetch:
         self.error_kind: str | None = None
         self.seconds = 0.0
         self.verify_s = 0.0
+        # Direct weight streaming telemetry (None when direct streaming is disabled).
+        self.delivery_source: str | None = None
+        self.fallback_reason: str | None = None
+        self.effective_mbps: float | None = None
+        self.chunks_total: int | None = None
+        self.chunks_resumed: int | None = None
+        self.wan_bytes: int | None = None
+        self.p2p_bytes: int | None = None
+        self.store_bytes: int | None = None
+
+    def set_telemetry(
+        self,
+        *,
+        delivery_source: str,
+        fallback_reason: str | None = None,
+        effective_mbps: float = 0.0,
+        chunks_total: int = 0,
+        chunks_resumed: int = 0,
+        wan_bytes: int = 0,
+        p2p_bytes: int = 0,
+        store_bytes: int = 0,
+    ) -> None:
+        self.delivery_source = str(delivery_source)
+        self.fallback_reason = fallback_reason
+        self.effective_mbps = round(float(effective_mbps), 3)
+        self.chunks_total = int(chunks_total)
+        self.chunks_resumed = int(chunks_resumed)
+        self.wan_bytes = int(wan_bytes)
+        self.p2p_bytes = int(p2p_bytes)
+        self.store_bytes = int(store_bytes)
 
     def start(self, releases: Any, *, timer: Callable[[], float],
               on_done: Callable[["AgentFetch"], None],
@@ -393,6 +690,15 @@ class AgentFetch:
         if self.done.is_set():
             out["download_s"] = self.seconds
             out["verify_s"] = self.verify_s
+        if self.delivery_source is not None:
+            out["delivery_source"] = self.delivery_source
+            out["fallback_reason"] = self.fallback_reason
+            out["effective_mbps"] = 0.0 if self.effective_mbps is None else round(float(self.effective_mbps), 3)
+            out["chunks_total"] = int(self.chunks_total or 0)
+            out["chunks_resumed"] = int(self.chunks_resumed or 0)
+            out["wan_bytes"] = int(self.wan_bytes or 0)
+            out["p2p_bytes"] = int(self.p2p_bytes or 0)
+            out["store_bytes"] = int(self.store_bytes or 0)
         return out
 
 
@@ -464,6 +770,7 @@ class EngineAgent:
                  stop_wait_s: float = DEFAULT_STOP_WAIT_S,
                  expected_selection_sha256: str | None = None, expected_trainable_sha256: str | None = None,
                  poll_s: float = DEFAULT_POLL_S, fast_cache: WeightFastCache | None = None,
+                 direct_stream: Any = None,
                  on_fatal: Callable[[str], None] | None = None,
                  exited: Callable[[Any], str | None] = engine_exit,
                  health: Callable[[Any, float], None] = engine_health,
@@ -504,6 +811,7 @@ class EngineAgent:
         self.stop_wait_s = float(stop_wait_s)
         self.poll_s = float(poll_s)
         self.fast_cache: WeightFastCache | None = fast_cache if (fast_cache is not None and fast_cache.enabled) else None
+        self.direct_stream: AgentDirectStream | None = AgentDirectStream.coerce(direct_stream)
         self.on_fatal = on_fatal
         self._exited_of = exited
         self._health = health
@@ -522,6 +830,8 @@ class EngineAgent:
         self._fetches: dict[int, AgentFetch] = {}
         self._running: AgentFetch | None = None  # the download that runs (one at a time: they prune the cache)
         self._queued: tuple[PolicyRelease, bool] | None = None  # the next one, newest wins
+        self._direct_records: dict[str, PolicyRelease] = {}
+        self._direct_emitted_seqs: set[tuple[int, str]] = set()
         self.served: Target | None = None  # what the engine serves, checked (None: nothing checked)
         self._ordered: Target | None = None  # what the agent was last told to serve (self-healing restarts it)
         self._good: Target | None = None  # the last target served checked (a rollback loads it again)
@@ -540,6 +850,8 @@ class EngineAgent:
         self.restarts = 0
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
+        if self.direct_stream is not None:
+            self._wire_direct_stream_receiver()
 
     # ------------------------------------------------------------------ state
     @property
@@ -572,7 +884,418 @@ class EngineAgent:
             }
         if self.fast_cache is not None:
             out["fast_cache"] = self.fast_cache.status()
+        if self.direct_stream is not None:
+            out["direct_stream"] = self._direct_stream_summary()
         return out
+
+    # ------------------------------------------------------------------ direct stream
+    def _wire_direct_stream_receiver(self) -> None:
+        ds = self.direct_stream
+        if ds is None or ds.receiver is None:
+            return
+        receiver = ds.receiver
+        if getattr(receiver, "_delta_materializer", None) is None:
+            setter = getattr(receiver, "set_delta_materializer", None)
+            if callable(setter):
+                setter(self._materialize_direct_delta)
+        prev_ready = getattr(receiver, "_on_release_ready", None)
+        set_ready = getattr(receiver, "set_on_release_ready", None)
+        if callable(set_ready):
+            def _chained_ready(session: DirectReleaseSession) -> None:
+                if callable(prev_ready):
+                    prev_ready(session)
+                self._on_direct_stream_ready(session)
+
+            set_ready(_chained_ready)
+
+    def _direct_stream_summary(self) -> dict[str, Any]:
+        ds = self.direct_stream
+        if ds is None:
+            return {"enabled": False}
+        receiver = ds.receiver
+        endpoint = ds.fanout_endpoint
+        if endpoint is None and receiver is not None:
+            try:
+                ep = getattr(receiver, "fanout_endpoint", None)
+                if isinstance(ep, str) and ep:
+                    endpoint = ep
+            except Exception:  # noqa: BLE001
+                endpoint = None
+        sessions_count = 0
+        ready_seqs: list[int] = []
+        if receiver is not None:
+            snap = getattr(receiver, "sessions_snapshot", None)
+            sessions = snap() if callable(snap) else {}
+            sessions_count = len(sessions)
+            ready_seqs = sorted(
+                int(rk.seq) for rk, sess in sessions.items() if sess.state == SessionState.READY
+            )
+        return {
+            "enabled": True,
+            "pool_zone": ds.pool_zone,
+            "fanout_endpoint": endpoint,
+            "sessions": sessions_count,
+            "ready_seqs": ready_seqs,
+        }
+
+    def _find_direct_session(self, seq: int, *, path: str | None = None) -> DirectReleaseSession | None:
+        ds = self.direct_stream
+        if ds is None or ds.receiver is None:
+            return None
+        finder = getattr(ds.receiver, "session_for_seq", None)
+        if callable(finder):
+            return finder(int(seq), path=path)
+        return None
+
+    def _receiver_fallback_reason(self, seq: int, *, path: str | None = None) -> str | None:
+        ds = self.direct_stream
+        if ds is None or ds.receiver is None:
+            return None
+        fn = getattr(ds.receiver, "fallback_reason_for_seq", None)
+        if callable(fn):
+            return fn(int(seq), path=path)
+        return None
+
+    def _session_failure_reason(self, session: DirectReleaseSession | None, *, seq: int, path: str | None = None) -> str | None:
+        fb = self._receiver_fallback_reason(seq, path=path)
+        if fb:
+            return fb
+        if session is not None:
+            if session.failure_reason:
+                return session.failure_reason
+            if session.last_disconnect_error:
+                return FALLBACK_CHANNEL_DOWN
+        return None
+
+    def stream_status(self, seq: int) -> dict[str, Any]:
+        """Return direct-stream status, chunk progress, received bytes, and fallback state for ``seq``."""
+        target_seq = int(seq)
+        with self._lock:
+            fetch = self._fetches.get(target_seq)
+        ds = self.direct_stream
+        if ds is None:
+            return {
+                "enabled": False,
+                "seq": target_seq,
+                "state": "disabled",
+                "on_disk": fetch.on_disk() if fetch is not None else False,
+                "verified_chunks": 0,
+                "total_chunks": 0,
+                "completion_ratio": 0.0,
+                "verified_bytes": 0,
+                "expected_bytes": 0,
+                "wan_bytes": 0,
+                "p2p_bytes": 0,
+                "store_bytes": 0,
+                "chunks_resumed": 0,
+                "effective_mbps": 0.0,
+                "delivery_source": None,
+                "fallback_reason": None,
+                "file_bitmaps": {},
+                "relay_corrupt_count": 0,
+                "pool_zone": None,
+                "fanout_endpoint": None,
+                "path": None if fetch is None else fetch.release.path,
+                "last_progress_at": None,
+            }
+
+        session = self._find_direct_session(target_seq)
+        receiver_fb = self._receiver_fallback_reason(target_seq)
+        endpoint = ds.fanout_endpoint
+        if endpoint is None and ds.receiver is not None:
+            try:
+                ep = getattr(ds.receiver, "fanout_endpoint", None)
+                if isinstance(ep, str) and ep:
+                    endpoint = ep
+            except Exception:  # noqa: BLE001
+                endpoint = None
+
+        verified_chunks = 0
+        total_chunks = 0
+        verified_bytes = 0
+        expected_bytes = 0
+        wan_bytes = 0
+        p2p_bytes = 0
+        chunks_resumed = 0
+        file_bitmaps: dict[str, str] = {}
+        relay_corrupt_count = 0
+        last_progress_at: float | None = None
+        path: str | None = None if fetch is None else fetch.release.path
+        state = SessionState.IDLE.value
+        delivery_source: str | None = None if fetch is None else fetch.delivery_source
+        fallback_reason: str | None = None if fetch is None else fetch.fallback_reason
+        store_bytes = 0 if fetch is None or fetch.store_bytes is None else int(fetch.store_bytes)
+        effective_mbps = 0.0 if fetch is None or fetch.effective_mbps is None else float(fetch.effective_mbps)
+
+        if session is not None:
+            path = session.release_key.path
+            verified_chunks, total_chunks = session.progress_counts()
+            verified_bytes = int(session.stats.bytes_received)
+            expected_bytes = sum(int(v) for v in session.expected_files.values())
+            wan_bytes = int(session.stats.wan_bytes)
+            p2p_bytes = int(session.stats.p2p_bytes)
+            chunks_resumed = int(session.stats.chunks_resumed)
+            file_bitmaps = session.file_bitmaps_b64()
+            last_progress_at = session.stats.last_progress_at
+            state = session.state.value
+            if delivery_source is None and session.state == SessionState.READY:
+                delivery_source = session.delivery_source()
+            if fallback_reason is None and (receiver_fb or session.failure_reason):
+                if session.state != SessionState.READY:
+                    fallback_reason = normalize_fallback_reason(receiver_fb or session.failure_reason)
+            if receiver_fb and session.state != SessionState.READY:
+                state = SessionState.FALLBACK_STORE.value
+            if effective_mbps == 0.0 and verified_bytes > 0 and session.stats.started_at is not None:
+                end_t = session.stats.ready_at or session.stats.last_progress_at or time.monotonic()
+                effective_mbps = _effective_mbps(verified_bytes, max(end_t - session.stats.started_at, 1e-6))
+            node_status_fn = getattr(ds.receiver, "stream_status", None)
+            if callable(node_status_fn):
+                try:
+                    ns = node_status_fn(session.release_key)
+                    relay_corrupt_count = int(getattr(ns, "relay_corrupt_count", 0))
+                    if last_progress_at is None:
+                        last_progress_at = getattr(ns, "last_progress_at", None)
+                except Exception:  # noqa: BLE001
+                    pass
+        elif receiver_fb:
+            state = SessionState.FALLBACK_STORE.value
+            fallback_reason = normalize_fallback_reason(receiver_fb)
+
+        if fetch is not None and fetch.delivery_source == DELIVERY_STORE_FALLBACK:
+            if state in (SessionState.IDLE.value, SessionState.PAUSED.value):
+                state = SessionState.FALLBACK_STORE.value
+            if fetch.wan_bytes is not None:
+                wan_bytes = max(wan_bytes, int(fetch.wan_bytes))
+            if fetch.p2p_bytes is not None:
+                p2p_bytes = max(p2p_bytes, int(fetch.p2p_bytes))
+            if fetch.chunks_resumed is not None:
+                chunks_resumed = max(chunks_resumed, int(fetch.chunks_resumed))
+
+        on_disk = bool(fetch is not None and fetch.on_disk()) or bool(
+            session is not None
+            and session.state == SessionState.READY
+            and session.ready_dir is not None
+            and session.ready_dir.is_dir()
+        )
+        completion_ratio = 1.0 if state == SessionState.READY.value else (
+            round(verified_chunks / total_chunks, 6) if total_chunks > 0 else 0.0
+        )
+        return {
+            "enabled": True,
+            "engine_id": self.engine_id,
+            "pool_zone": ds.pool_zone,
+            "fanout_endpoint": endpoint,
+            "seq": target_seq,
+            "path": path,
+            "state": state,
+            "on_disk": on_disk,
+            "verified_chunks": verified_chunks,
+            "total_chunks": total_chunks,
+            "completion_ratio": completion_ratio,
+            "verified_bytes": verified_bytes,
+            "expected_bytes": expected_bytes,
+            "wan_bytes": wan_bytes,
+            "p2p_bytes": p2p_bytes,
+            "store_bytes": store_bytes,
+            "chunks_resumed": chunks_resumed,
+            "effective_mbps": round(effective_mbps, 3),
+            "delivery_source": delivery_source,
+            "fallback_reason": fallback_reason,
+            "file_bitmaps": file_bitmaps,
+            "relay_corrupt_count": relay_corrupt_count,
+            "last_progress_at": last_progress_at,
+        }
+
+    def _local_release_dir_and_record(self, path: str) -> tuple[Path | None, PolicyRelease | None]:
+        """Look up a previously verified local copy of ``path`` without hitting the remote object store."""
+        with self._lock:
+            rec = self._direct_records.get(path)
+            for fetch in self._fetches.values():
+                if fetch.release.path == path and fetch.on_disk() and fetch.directory is not None:
+                    return fetch.directory, fetch.release
+        candidates: list[Path] = []
+        mirror = getattr(self.releases, "mirror", None)
+        if mirror is not None:
+            candidates.append(Path(mirror.root) / path)
+        if self.direct_stream is not None and self.direct_stream.receiver is not None:
+            recv_cache = getattr(self.direct_stream.receiver, "cache_dir", None)
+            if recv_cache is not None:
+                candidates.append(Path(recv_cache) / path)
+        store_cache = getattr(self.releases, "cache_dir", None)
+        if store_cache is not None:
+            candidates.append(Path(store_cache) / path)
+        for directory in candidates:
+            if not directory.is_dir():
+                continue
+            record_file = directory / RECORD
+            found_rec = rec
+            if found_rec is None and record_file.is_file():
+                try:
+                    found_rec = PolicyRelease.from_record(json.loads(record_file.read_text(encoding="utf-8")))
+                except (OSError, ValueError, PolicyReleaseError):
+                    found_rec = None
+            if found_rec is not None:
+                return directory, found_rec
+        return None, rec
+
+    def _materialize_direct_delta(self, release: PolicyRelease, partial_dir: Path) -> Path:
+        """Rebuild a direct-streamed delta release locally via ``DeltaMirror.materialize``.
+
+        Never contacts the remote object store; raises :class:`DeltaBaseMissingError`
+        when the local mirror/cache lacks any required base release so the caller
+        cleanly falls back with ``fallback_reason="delta_base_missing"``.
+        """
+        mirror = getattr(self.releases, "mirror", None)
+        if mirror is None:
+            raise DeltaBaseMissingError(
+                f"no local DeltaMirror configured on {self.engine_id} for delta release {release.path}"
+            )
+
+        def _local_record_of(base_path: str) -> PolicyRelease:
+            if base_path == release.path:
+                return release
+            _dir, rec = self._local_release_dir_and_record(base_path)
+            if rec is None:
+                raise DeltaBaseMissingError(f"local DeltaMirror missing base record {base_path} for {release.path}")
+            return rec
+
+        def _local_weights_dir(link: PolicyRelease) -> Path:
+            if link.path == release.path:
+                return partial_dir
+            if mirror.holds(link.path, link):
+                return Path(mirror.root) / link.path
+            directory, _rec = self._local_release_dir_and_record(link.path)
+            if directory is None or not directory.is_dir():
+                raise DeltaBaseMissingError(f"local DeltaMirror missing base weights {link.path} for {release.path}")
+            try:
+                check_complete(link, directory)
+            except Exception as exc:  # noqa: BLE001 - incomplete local base triggers store fallback
+                raise DeltaBaseMissingError(
+                    f"local base {link.path} incomplete for delta {release.path}: {exc}"
+                ) from exc
+            return directory
+
+        try:
+            materialized = mirror.materialize(
+                release,
+                record_of=_local_record_of,
+                weights_dir=_local_weights_dir,
+                from_store=False,
+            )
+            check_release_files(release, materialized)
+        except DeltaBaseMissingError:
+            raise
+        except (ReleaseDeltaError, ReleaseDigestMismatch) as exc:
+            raise IntegrityError(f"materialized delta verification failed for {release.path}: {exc}") from exc
+        except ReleaseIncomplete as exc:
+            raise DeltaBaseMissingError(f"delta base missing for {release.path}: {exc}") from exc
+        return materialized
+
+    def _on_direct_stream_ready(self, session: DirectReleaseSession) -> None:
+        """Register a push-first READY direct-stream release without redundant store downloads."""
+        release = session.committed_release
+        ready_dir = session.ready_dir
+        if release is None or ready_dir is None or not ready_dir.is_dir():
+            return
+        seq = int(release.seq)
+        with self._lock:
+            self._direct_records[release.path] = release
+            existing = self._fetches.get(seq)
+            if existing is not None and existing.release.path == release.path:
+                if not existing.done.is_set():
+                    # An active prefetch watcher is waiting on this session and will finalize it.
+                    return
+                if existing.on_disk():
+                    return
+
+        began = self.timer()
+        try:
+            with self._pins(Target(release, ready_dir, int(release.version))):
+                check_release_files(release, ready_dir)
+        except BaseException as failed:  # noqa: BLE001 - corrupt commit forces clean store fallback
+            self._cleanup_corrupt_direct(session, release)
+            session.state = SessionState.FALLBACK_STORE
+            session.failure_reason = FALLBACK_CHUNK_CORRUPT
+            self._note_error(DIGEST, f"direct-stream verification failed for {release.path}: {failed}", seq=seq)
+            return
+        verify_s = round(self.timer() - began, 3)
+
+        fetch = AgentFetch(release, from_store=False)
+        self._populate_direct_ready_fetch(fetch, session, ready_dir, verify_s=verify_s)
+        if self.fast_cache is not None:
+            try:
+                self._stage_fast_cache(fetch)
+            except Exception:  # noqa: BLE001
+                pass
+        fetch.done.set()
+
+        emit_now = False
+        with self._lock:
+            existing = self._fetches.get(seq)
+            if existing is None or (existing.done.is_set() and not existing.on_disk()):
+                self._fetches[seq] = fetch
+                emit_key = (seq, release.path)
+                if emit_key not in self._direct_emitted_seqs:
+                    self._direct_emitted_seqs.add(emit_key)
+                    emit_now = True
+        if emit_now:
+            self.emit(FETCHED_EVENT, engine_id=self.engine_id, **fetch.describe())
+
+    def _populate_direct_ready_fetch(
+        self,
+        fetch: AgentFetch,
+        session: DirectReleaseSession,
+        ready_dir: Path,
+        *,
+        verify_s: float,
+    ) -> None:
+        source = session.delivery_source()
+        verified_chunks, total_chunks = session.progress_counts()
+        wan_bytes = int(session.stats.wan_bytes)
+        p2p_bytes = int(session.stats.p2p_bytes)
+        if wan_bytes == 0 and p2p_bytes == 0 and session.stats.bytes_received > 0:
+            if source == DELIVERY_P2P_FANOUT:
+                p2p_bytes = int(session.stats.bytes_received)
+            else:
+                wan_bytes = int(session.stats.bytes_received)
+        if session.stats.started_at is not None and session.stats.ready_at is not None:
+            elapsed_s = max(0.0, session.stats.ready_at - session.stats.started_at)
+        else:
+            elapsed_s = 0.0
+        total_bytes = wan_bytes + p2p_bytes
+        if total_bytes == 0:
+            total_bytes = sum(int(v) for v in (fetch.release.files or {}).values()) or _dir_regular_bytes(ready_dir)
+            if source == DELIVERY_P2P_FANOUT:
+                p2p_bytes = total_bytes
+            else:
+                wan_bytes = total_bytes
+        fetch.directory = Path(ready_dir)
+        fetch.seconds = round(elapsed_s, 3)
+        fetch.verify_s = round(verify_s, 3)
+        fetch.set_telemetry(
+            delivery_source=source,
+            fallback_reason=None,
+            effective_mbps=_effective_mbps(total_bytes, max(elapsed_s, 1e-6)),
+            chunks_total=max(total_chunks, verified_chunks),
+            chunks_resumed=int(session.stats.chunks_resumed),
+            wan_bytes=wan_bytes,
+            p2p_bytes=p2p_bytes,
+            store_bytes=0,
+        )
+
+    def _cleanup_corrupt_direct(self, session: DirectReleaseSession | None, release: PolicyRelease) -> None:
+        if session is not None:
+            session.close()
+            shutil.rmtree(session.partial_dir, ignore_errors=True)
+            if session.ready_dir is not None and session.ready_dir.is_dir():
+                shutil.rmtree(session.ready_dir, ignore_errors=True)
+            if session.target_dir.is_dir():
+                shutil.rmtree(session.target_dir, ignore_errors=True)
+        store_cache = getattr(self.releases, "cache_dir", None)
+        if store_cache is not None:
+            target = Path(store_cache) / release.path
+            if target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
 
     def _r3_layers(self) -> dict[str, int] | None:
         """The engine's R3 layer counts (module doc), once its start checks set them."""
@@ -610,15 +1333,17 @@ class EngineAgent:
             raise AgentError(503, FATAL, f"the agent is going down: {self.fatal}")
 
     # ------------------------------------------------------------------ fetch
-    def prefetch(self, record: Any, *, from_store: bool = False) -> dict[str, Any]:
+    def prefetch(self, record: Any, *, from_store: bool = False,
+                 direct_stream_hint: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """Start the background download of ``record`` (nothing when it is on disk or
         downloading; a failed one starts again); returns :meth:`ready` of it."""
         self._check_not_fatal()
         release = release_of(record)
-        self._prefetch(release, from_store=bool(from_store))
+        self._prefetch(release, from_store=bool(from_store), direct_stream_hint=direct_stream_hint)
         return self.ready(int(release.seq))
 
-    def _prefetch(self, release: PolicyRelease, *, from_store: bool = False) -> AgentFetch | None:
+    def _prefetch(self, release: PolicyRelease, *, from_store: bool = False,
+                  direct_stream_hint: Mapping[str, Any] | None = None) -> AgentFetch | None:
         """The fetch of ``release`` once it started (None while another download runs:
         it is queued and starts when that one ends)."""
         seq = int(release.seq)
@@ -636,9 +1361,259 @@ class EngineAgent:
             self._running = fetch
         self.emit(PREFETCH_EVENT, engine_id=self.engine_id, seq=seq, release_version=int(release.version),
                   from_store=bool(from_store))
+        if self.direct_stream is not None:
+            threading.Thread(
+                target=self._run_direct_or_fallback_fetch,
+                args=(fetch,),
+                kwargs={"direct_stream_hint": direct_stream_hint},
+                name=f"engine-agent-stream-r{seq}",
+                daemon=True,
+            ).start()
+            return fetch
         fetch.start(self.releases, timer=self.timer, on_done=self._fetched,
                     on_verified=None if self.fast_cache is None else self._stage_fast_cache)
         return fetch
+
+    def _finalize_direct_fetch(self, fetch: AgentFetch) -> None:
+        if fetch.error is None and self.fast_cache is not None:
+            try:
+                self._stage_fast_cache(fetch)
+            except Exception:  # noqa: BLE001 - optional fast-cache staging never breaks fetch
+                pass
+        with self._lock:
+            if fetch.error is None:
+                self._direct_records[fetch.release.path] = fetch.release
+            self._direct_emitted_seqs.add((int(fetch.release.seq), fetch.release.path))
+        fetch.done.set()
+        self._fetched(fetch)
+
+    def _run_direct_or_fallback_fetch(
+        self,
+        fetch: AgentFetch,
+        *,
+        direct_stream_hint: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Direct-stream-first fetch with automatic 6-reason fallback to PolicyReleaseStore."""
+        ds = self.direct_stream
+        assert ds is not None
+        release = fetch.release
+        seq = int(release.seq)
+        hint = dict(direct_stream_hint) if isinstance(direct_stream_hint, Mapping) else {}
+        force_from_store = bool(fetch.from_store)
+        fallback_reason: str | None = None
+        session: DirectReleaseSession | None = self._find_direct_session(seq, path=release.path)
+        receiver_fb = self._receiver_fallback_reason(seq, path=release.path)
+
+        # Phase 1: adopt READY direct-stream release or wait for an in-flight stream.
+        if not force_from_store:
+            grace_s = float(hint.get("late_joiner_grace_s", ds.late_joiner_grace_s))
+            stream_timeout_s = float(hint.get("stream_timeout_s", ds.stream_timeout_s))
+            chunk_timeout_s = float(hint.get("chunk_timeout_s", ds.chunk_timeout_s))
+            poll_s = max(0.005, float(ds.poll_interval_s))
+
+            if session is None and receiver_fb is None and grace_s > 0.0:
+                grace_deadline = self.clock() + grace_s
+                while session is None and receiver_fb is None and self.clock() < grace_deadline:
+                    if self._stop.wait(min(poll_s, max(0.0, grace_deadline - self.clock()))):
+                        break
+                    session = self._find_direct_session(seq, path=release.path)
+                    receiver_fb = self._receiver_fallback_reason(seq, path=release.path)
+
+            if receiver_fb is not None and (session is None or session.state != SessionState.READY):
+                fallback_reason = normalize_fallback_reason(receiver_fb)
+            elif session is None:
+                fallback_reason = FALLBACK_LATE_JOINER
+            else:
+                wait_started = self.clock()
+                last_progress_clock = wait_started
+                last_progress_chunks = session.progress_counts()[0]
+                while True:
+                    if self._stop.is_set():
+                        fetch.error = AgentStartError("the agent was stopped during direct-stream wait")
+                        fetch.error_kind = FATAL
+                        fetch.set_telemetry(
+                            delivery_source=DELIVERY_STORE_FALLBACK,
+                            fallback_reason=FALLBACK_CHANNEL_DOWN,
+                            wan_bytes=int(session.stats.wan_bytes),
+                            p2p_bytes=int(session.stats.p2p_bytes),
+                            chunks_resumed=int(session.stats.chunks_resumed),
+                            chunks_total=session.progress_counts()[1],
+                        )
+                        self._finalize_direct_fetch(fetch)
+                        return
+
+                    receiver_fb = self._receiver_fallback_reason(seq, path=release.path)
+                    if receiver_fb is not None and session.state != SessionState.READY:
+                        fallback_reason = normalize_fallback_reason(receiver_fb)
+                        break
+
+                    state = session.state
+                    if state == SessionState.READY and session.ready_dir is not None and session.ready_dir.is_dir():
+                        verify_began = self.timer()
+                        try:
+                            with self._pins(Target(release, session.ready_dir, int(release.version))):
+                                check_release_files(release, session.ready_dir)
+                        except BaseException:  # noqa: BLE001 - corrupt commit -> clean object-store fallback
+                            self._cleanup_corrupt_direct(session, release)
+                            session.state = SessionState.FALLBACK_STORE
+                            session.failure_reason = FALLBACK_CHUNK_CORRUPT
+                            fallback_reason = FALLBACK_CHUNK_CORRUPT
+                            force_from_store = True
+                            break
+                        verify_s = round(self.timer() - verify_began, 3)
+                        self._populate_direct_ready_fetch(fetch, session, session.ready_dir, verify_s=verify_s)
+                        self._finalize_direct_fetch(fetch)
+                        return
+
+                    if state in (SessionState.FAILED, SessionState.FALLBACK_STORE, SessionState.ABORTED):
+                        raw_reason = self._session_failure_reason(session, seq=seq, path=release.path)
+                        fallback_reason = normalize_fallback_reason(raw_reason)
+                        if fallback_reason == FALLBACK_CHUNK_CORRUPT:
+                            self._cleanup_corrupt_direct(session, release)
+                            force_from_store = True
+                        break
+
+                    cur_chunks = session.progress_counts()[0]
+                    now = self.clock()
+                    if cur_chunks != last_progress_chunks:
+                        last_progress_chunks = cur_chunks
+                        last_progress_clock = now
+
+                    if (
+                        state == SessionState.PAUSED
+                        and session._active_streams == 0
+                        and session.last_disconnect_error is not None
+                        and (now - last_progress_clock) >= chunk_timeout_s
+                    ):
+                        fallback_reason = FALLBACK_CHANNEL_DOWN
+                        self._mark_session_fallback(session, FALLBACK_CHANNEL_DOWN)
+                        break
+
+                    if (now - wait_started) >= stream_timeout_s or (
+                        state in (SessionState.RECEIVING, SessionState.PAUSED)
+                        and (now - last_progress_clock) >= chunk_timeout_s
+                    ):
+                        fallback_reason = FALLBACK_TIMEOUT
+                        self._mark_session_fallback(session, FALLBACK_TIMEOUT)
+                        break
+
+                    remaining = min(
+                        poll_s,
+                        max(0.0, stream_timeout_s - (now - wait_started)),
+                        max(0.0, chunk_timeout_s - (now - last_progress_clock)),
+                    )
+                    self._stop.wait(max(0.002, remaining))
+        else:
+            raw_reason = self._session_failure_reason(session, seq=seq, path=release.path)
+            fallback_reason = normalize_fallback_reason(raw_reason) if raw_reason else FALLBACK_CHANNEL_DOWN
+
+        assert fallback_reason is not None
+        if fallback_reason == FALLBACK_CHUNK_CORRUPT:
+            self._cleanup_corrupt_direct(session, release)
+            force_from_store = True
+
+        # Phase 2: automatic fallback to PolicyReleaseStore with ReleaseIncomplete backoff.
+        prior_wan = 0 if session is None else int(session.stats.wan_bytes)
+        prior_p2p = 0 if session is None else int(session.stats.p2p_bytes)
+        prior_resumed = 0 if session is None else int(session.stats.chunks_resumed)
+        prior_total_chunks = 0 if session is None else int(session.progress_counts()[1])
+
+        began_wall = self.timer()
+        retry_deadline = self.clock() + float(ds.incomplete_retry_timeout_s)
+        attempt = 0
+        error: BaseException | None = None
+        directory: Path | None = None
+        verify_s = 0.0
+
+        while True:
+            if self._stop.is_set():
+                error = AgentStartError("the agent was stopped during object-store fallback")
+                break
+            try:
+                resolved = Path(self.releases.resolve(release, from_store=force_from_store))
+                verify_began = self.timer()
+                with self._pins(Target(release, resolved, int(release.version))):
+                    check_release_files(release, resolved)
+                verify_s = round(self.timer() - verify_began, 3)
+                directory = resolved
+                error = None
+                break
+            except ReleaseIncomplete as exc:
+                error = exc
+                now = self.clock()
+                if now >= retry_deadline or self._stop.is_set():
+                    break
+                # If a direct stream delivered this release while waiting on async archive, adopt it.
+                live_session = self._find_direct_session(seq, path=release.path)
+                if (
+                    live_session is not None
+                    and live_session.state == SessionState.READY
+                    and live_session.ready_dir is not None
+                    and live_session.ready_dir.is_dir()
+                ):
+                    verify_began = self.timer()
+                    try:
+                        with self._pins(Target(release, live_session.ready_dir, int(release.version))):
+                            check_release_files(release, live_session.ready_dir)
+                    except BaseException:  # noqa: BLE001
+                        self._cleanup_corrupt_direct(live_session, release)
+                    else:
+                        self._populate_direct_ready_fetch(
+                            fetch, live_session, live_session.ready_dir,
+                            verify_s=round(self.timer() - verify_began, 3),
+                        )
+                        self._finalize_direct_fetch(fetch)
+                        return
+                delay = min(
+                    float(ds.incomplete_retry_max_s),
+                    float(ds.incomplete_retry_base_s) * (2.0 ** attempt),
+                )
+                delay = min(delay, max(0.0, retry_deadline - now))
+                attempt += 1
+                if delay > 0.0:
+                    self._stop.wait(delay)
+            except BaseException as failed:  # noqa: BLE001 - reported via ready()
+                error = failed
+                break
+
+        elapsed_s = max(0.0, self.timer() - began_wall)
+        fetch.seconds = round(elapsed_s, 3)
+        fetch.verify_s = verify_s
+        store_bytes = 0
+        if error is None and directory is not None:
+            fetch.directory = directory
+            store_bytes = sum(int(v) for v in (release.files or {}).values()) or _dir_regular_bytes(directory)
+        else:
+            fetch.error = error
+            fetch.error_kind = fetch_error_kind(error) if error is not None else DOWNLOAD
+
+        total_bytes = prior_wan + prior_p2p + store_bytes
+        fetch.set_telemetry(
+            delivery_source=DELIVERY_STORE_FALLBACK,
+            fallback_reason=fallback_reason,
+            effective_mbps=_effective_mbps(total_bytes, max(elapsed_s, 1e-6)) if error is None else 0.0,
+            chunks_total=prior_total_chunks,
+            chunks_resumed=prior_resumed,
+            wan_bytes=prior_wan,
+            p2p_bytes=prior_p2p,
+            store_bytes=store_bytes,
+        )
+        self._finalize_direct_fetch(fetch)
+
+    def _mark_session_fallback(self, session: DirectReleaseSession, reason: str) -> None:
+        ds = self.direct_stream
+        if ds is not None and ds.receiver is not None:
+            trigger = getattr(ds.receiver, "trigger_fallback", None)
+            if callable(trigger):
+                try:
+                    trigger(session.release_key, reason=reason)
+                    return
+                except Exception:  # noqa: BLE001
+                    pass
+        session.close()
+        if session.state != SessionState.READY:
+            session.state = SessionState.FALLBACK_STORE
+            session.failure_reason = reason
 
     def _serving_path(self) -> str | None:
         with self._lock:
@@ -692,9 +1667,22 @@ class EngineAgent:
     def _on_disk(self, release: PolicyRelease) -> AgentFetch | None:
         with self._lock:
             fetch = self._fetches.get(int(release.seq))
-        if fetch is None or fetch.release.path != release.path or not fetch.on_disk():
-            return None
-        return fetch
+        if fetch is not None and fetch.release.path == release.path and fetch.on_disk():
+            return fetch
+        if self.direct_stream is not None:
+            session = self._find_direct_session(int(release.seq), path=release.path)
+            if (
+                session is not None
+                and session.state == SessionState.READY
+                and session.ready_dir is not None
+                and session.ready_dir.is_dir()
+            ):
+                self._on_direct_stream_ready(session)
+                with self._lock:
+                    fetch = self._fetches.get(int(release.seq))
+                if fetch is not None and fetch.release.path == release.path and fetch.on_disk():
+                    return fetch
+        return None
 
     # ------------------------------------------------------------------ bad releases
     def _refuse_known_bad(self, release: PolicyRelease) -> None:
@@ -1367,6 +2355,13 @@ class EngineAgent:
                 self.fast_cache.cleanup()
             except Exception as error:  # noqa: BLE001 - stopping
                 print(f"[engine-agent] fast cache cleanup failed: {error}", flush=True)
+        if self.direct_stream is not None and self.direct_stream.close_on_stop and self.direct_stream.receiver is not None:
+            close_fn = getattr(self.direct_stream.receiver, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception as error:  # noqa: BLE001 - stopping
+                    print(f"[engine-agent] direct stream receiver close failed: {error}", flush=True)
 
     def _stop_engine(self) -> None:
         try:

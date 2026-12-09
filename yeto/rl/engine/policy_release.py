@@ -1023,7 +1023,8 @@ class PolicyReleaseStore:
                        manifest: dict[str, Any] | None = None,
                        uploader: Callable[[str], dict[str, int]] | None = None,
                        direct_stream: Any = None,
-                       archive_mode: str = "sync") -> PolicyRelease | None:
+                       archive_mode: str = "sync",
+                       archive_queue: Any = None) -> PolicyRelease | None:
         """Publish the weights already written into the local directory ``staged``
         (module doc, staged releases): the weight files go into the store first;
         then the record, in the release directory and as LATEST, in one put.
@@ -1066,6 +1067,7 @@ class PolicyReleaseStore:
                 weights=weights, engine_checksum=engine_checksum, origin=origin,
                 delta_base=delta_base, digest_full=digest_full, manifest=manifest,
                 uploader=uploader, direct_stream=direct_stream, archive_mode=archive_mode,
+                archive_queue=archive_queue,
             )
         self.last_direct_stream = None
         version = int(version)
@@ -1173,7 +1175,8 @@ class PolicyReleaseStore:
                                delta_base: DeltaBase | None, digest_full: bool,
                                manifest: dict[str, Any] | None,
                                uploader: Callable[..., Any] | None,
-                               direct_stream: Any, archive_mode: str) -> PolicyRelease | None:
+                               direct_stream: Any, archive_mode: str,
+                               archive_queue: Any = None) -> PolicyRelease | None:
         """Direct-stream path for :meth:`release_staged` (opt-in only)."""
         version = int(version)
         if not policy_hash:
@@ -1263,6 +1266,9 @@ class PolicyReleaseStore:
         with timer.phase("direct_manifest_s"):
             stream_meta = direct_stream.commit_manifest(record)
 
+        queue = archive_queue if archive_queue is not None else getattr(direct_stream, "archive_queue", None)
+        archive_state = "off"
+        store_bytes = 0
         if archive_mode == "sync":
             text = json.dumps(asdict(record), sort_keys=True).encode("utf-8")
             with timer.phase("latest_s"):
@@ -1284,18 +1290,58 @@ class PolicyReleaseStore:
                 self._report_orphans(orphans, seq)
                 self._recordless = recordless - set(orphans)
                 self._names = [n for n in released if n in kept] + sorted(self._recordless, key=_release_seq)
+            archive_state = "archived"
+            store_bytes = sum(int(v) for v in (files or {}).values())
         elif archive_mode == "async":
             archive_async = getattr(direct_stream, "archive_async", None)
             if callable(archive_async):
-                archive_async(record, staged)
+                result_job = archive_async(record, staged)
+                state_attr = getattr(result_job, "state", None)
+                if state_attr is not None:
+                    archive_state = str(getattr(state_attr, "value", state_attr))
+                elif isinstance(result_job, str) and result_job:
+                    archive_state = result_job
+                else:
+                    archive_state = "pending"
+            elif queue is not None:
+                archive_src = staged
+                temp_delta: Path | None = None
+                if (delta is not None and delta_base is not None and weights == FULL
+                        and any(not (staged / rel_name).is_file() for rel_name in (files or {}))):
+                    temp_delta, _ = self._stage_delta(staged, delta_base)
+                    archive_src = temp_delta
+                try:
+                    is_base = bool(delta is None and digest_full)
+                    job = queue.enqueue(record, archive_src, is_delta_base=is_base)
+                finally:
+                    if temp_delta is not None and temp_delta != staged:
+                        shutil.rmtree(temp_delta, ignore_errors=True)
+                state_attr = getattr(job, "state", None)
+                archive_state = str(getattr(state_attr, "value", state_attr)) if state_attr is not None else "pending"
+                if archive_state == "archived":
+                    store_bytes = int(getattr(job, "store_bytes", 0) or 0)
+            else:
+                archive_state = "pending"
+        elif archive_mode == "off":
+            if queue is not None and str(getattr(getattr(queue, "mode", None), "value", "")) == "off":
+                queue.enqueue(record, None)
+            archive_state = "off"
 
         self._written = record
         self.last_timings = timer.as_dict()
         self.last_visible_at = round(self.clock(), 3)
-        self.last_direct_stream = (
-            dict(stream_meta) if isinstance(stream_meta, Mapping)
-            else {"delivery_mode": "direct_stream", "archive_mode": archive_mode}
-        )
+        base_bytes = sum(int(v) for v in (files or {}).values())
+        meta = dict(stream_meta) if isinstance(stream_meta, Mapping) else {}
+        meta.setdefault("delivery_mode", "direct_stream")
+        meta.setdefault("direct_stream_bytes", base_bytes)
+        meta.setdefault("direct_stream_s", round(float(self.last_timings.get("direct_stream_s", 0.0)), 3))
+        meta.setdefault("direct_ready_nodes", int(meta.get("direct_ready_nodes", 0)))
+        meta.setdefault("wan_bytes", int(meta.get("direct_stream_bytes", base_bytes)))
+        meta.setdefault("p2p_bytes", int(meta.get("p2p_bytes", 0)))
+        meta.setdefault("store_bytes", int(store_bytes))
+        meta["archive_mode"] = archive_mode
+        meta.setdefault("archive_state", archive_state)
+        self.last_direct_stream = meta
         return record
 
     def _node_upload(self, result: Any, delta_base: DeltaBase | None, *, encoded: bool, digest_full: bool,
