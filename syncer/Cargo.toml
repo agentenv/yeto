@@ -1,3 +1,8 @@
+[workspace]
+members = [".", "crates/yeto-net-common"]
+default-members = [".", "crates/yeto-net-common"]
+resolver = "2"
+
 [package]
 name = "yeto-syncer"
 version = "0.1.0"
@@ -8,11 +13,18 @@ anyhow = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 half = "2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
 sha2 = "0.10"
 socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+yeto-net-common = { path = "crates/yeto-net-common" }
+
+[dev-dependencies]
+libc = "0.2"
+rcgen = "0.13"
 
 [profile.release]
 lto = true
