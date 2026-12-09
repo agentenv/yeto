@@ -162,6 +162,29 @@ def reap_stale_server(engine: str, port: int, *, kill: Callable[[int, int], None
     return pgid
 
 
+NON_DELIVERY_HEADER = "x-yeto-non-delivery"
+
+
+def _is_non_delivery_header(headers: Any) -> bool:
+    """True when a reverse proxy / gateway explicitly marked a 502/503 as
+    rejected before forwarding to the inference engine."""
+    if headers is None or not hasattr(headers, "get"):
+        return False
+    value = headers.get(NON_DELIVERY_HEADER)
+    if value is None and hasattr(headers, "items"):
+        for key, candidate in headers.items():
+            if str(key).lower() == NON_DELIVERY_HEADER:
+                value = candidate
+                break
+    return value is not None and str(value).strip().lower() in ("1", "true")
+
+
+def is_non_delivery_data(data: Any) -> bool:
+    """Whether an ``Http`` response payload carries the explicit Pre-Dispatch
+    ``non_delivery`` marker (False when absent or not True)."""
+    return isinstance(data, Mapping) and data.get("non_delivery") is True
+
+
 def httpx_call(method: str, url: str, body: Any, timeout_s: float,
                headers: Mapping[str, str] | None = None) -> tuple[int, Any]:
     import httpx  # noqa: PLC0415 - optional on hosts that only run tests
@@ -171,11 +194,26 @@ def httpx_call(method: str, url: str, body: Any, timeout_s: float,
         response = httpx.request(method, url, json=body, timeout=timeout_s, trust_env=False,
                                  headers=dict(headers) if headers else None)
     except httpx.HTTPError as exc:
-        return 0, {"error": f"{type(exc).__name__}: {exc}"}
+        non_delivery = isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout,
+                                        httpx.PoolTimeout, httpx.ProxyError))
+        return 0, {"error": f"{type(exc).__name__}: {exc}", "non_delivery": non_delivery}
     try:
-        return response.status_code, response.json() if response.content else None
+        data: Any = response.json() if response.content else None
     except ValueError:
-        return response.status_code, {"error": response.text[:300]}
+        data = {"error": response.text[:300]}
+    if response.status_code >= 500:
+        header_non_delivery = (response.status_code in (502, 503)
+                               and _is_non_delivery_header(getattr(response, "headers", None)))
+        if header_non_delivery:
+            if isinstance(data, Mapping):
+                data = {**data, "non_delivery": True}
+            elif data is None:
+                data = {"non_delivery": True}
+            else:
+                data = {"error": str(data)[:300], "non_delivery": True}
+        elif isinstance(data, Mapping) and data.get("non_delivery"):
+            data = {**data, "non_delivery": False}
+    return response.status_code, data
 
 
 def httpx_get_text(url: str, timeout_s: float, headers: Mapping[str, str] | None = None) -> tuple[int, str]:
@@ -554,9 +592,10 @@ class AttachedServer:
             self._weights_touched = True  # set before sending: an unanswered write may have landed
         status, data = self.send(method, f"{self.config.url}{path}", body, timeout, headers)
         if status == 0 or status >= 500:
+            non_delivery = is_non_delivery_data(data) and (status == 0 or status in (502, 503))
             raise EngineUnavailable(f"{self.ENGINE} at {self.config.url} {method} {path}: "
                                     f"{'no answer' if status == 0 else f'HTTP {status}'}: {str(data)[:300]}",
-                                    status=status)
+                                    status=status, non_delivery=non_delivery)
         if status != 200:
             raise SamplerEngineError(f"{self.ENGINE} {method} {path}: HTTP {status}: {str(data)[:300]}")
         return data
@@ -570,7 +609,8 @@ class AttachedServer:
     def _check_alive(self) -> None:
         if self._process is None:
             why = f" ({self.detached['reason']})" if self.detached else ""
-            raise EngineUnavailable(f"{self.ENGINE} at {self.config.url} is not attached{why}")
+            raise EngineUnavailable(f"{self.ENGINE} at {self.config.url} is not attached{why}",
+                                    non_delivery=True)
 
     def check_health(self, timeout_s: float | None = None) -> None:
         """One ``GET /health``; raises :class:`EngineUnavailable` unless it answers 200.
@@ -578,9 +618,10 @@ class AttachedServer:
         adapter and fails the check."""
         status, data = self.send("GET", f"{self.config.url}/health", None, float(timeout_s or self.HEALTH_TIMEOUT_S))
         if status != 200:
+            non_delivery = is_non_delivery_data(data) and (status == 0 or status in (502, 503))
             raise EngineUnavailable(f"{self.ENGINE} at {self.config.url} /health: "
                                     f"{'no answer' if status == 0 else f'HTTP {status}'}: {str(data)[:200]}",
-                                    status=status)
+                                    status=status, non_delivery=non_delivery)
         if self._process is None:
             return
         known = self._server_identity
@@ -768,7 +809,7 @@ class AttachedServer:
                 if self._clock() >= deadline:
                     raise EngineUnavailable(f"{self.ENGINE} at {self.config.url} not ready after "
                                             f"{self.config.start_timeout_s:g} s: {error}",
-                                            status=error.status) from None
+                                            status=error.status, non_delivery=error.non_delivery) from None
             self._sleep(self.READY_POLL_S)
 
     def _end_group(self, process: Process) -> None:

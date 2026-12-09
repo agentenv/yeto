@@ -785,3 +785,47 @@ def test_a_real_agent_reports_the_r3_counts_its_engine_started_with(tmp_path, mo
     finally:
         server.shutdown()
         server.server_close()
+
+
+# ------------------------------------------------------------------ non-delivery propagation (PR-3)
+def test_agent_call_and_release_error_propagate_non_delivery():
+    engine, vllm, agent = _engine()
+    engine.start(None, 0)
+
+    def reply(answer):
+        def stub(method, url, body, timeout, headers):
+            return answer
+
+        stub.url = AGENT
+        engine._http.agent = stub
+
+    reply((0, {"error": "ConnectError: refused", "non_delivery": True}))
+    with pytest.raises(EngineUnavailable) as caught:
+        engine.agent_call("GET", "/agent/state")
+    assert caught.value.status == 0 and caught.value.non_delivery is True
+
+    reply((0, {"error": "ReadTimeout: timed out", "non_delivery": False}))
+    with pytest.raises(EngineUnavailable) as caught:
+        engine.agent_call("GET", "/agent/state")
+    assert caught.value.status == 0 and caught.value.non_delivery is False
+
+    # Legacy fake http stub without non_delivery key -> conservative False
+    reply((0, {"error": "down"}))
+    with pytest.raises(EngineUnavailable) as caught:
+        engine.agent_call("GET", "/agent/state")
+    assert caught.value.status == 0 and caught.value.non_delivery is False
+
+    # release_error preserves Pre-Dispatch on 502/503 but never on fatal or 500
+    nd_503 = release_error({"error": "proxy rejected", "non_delivery": True}, status=503)
+    assert isinstance(nd_503, EngineUnavailable) and nd_503.status == 503 and nd_503.non_delivery is True
+    fatal_nd = release_error({"error_kind": "fatal", "non_delivery": True}, status=503)
+    assert isinstance(fatal_nd, EngineUnavailable) and fatal_nd.status == 503 and fatal_nd.non_delivery is False
+    plain_500 = release_error({"error": "boom"}, status=500)
+    assert isinstance(plain_500, EngineUnavailable) and plain_500.status == 500 and plain_500.non_delivery is False
+
+    # Data-plane detached check on AgentEngine is Pre-Dispatch
+    engine.stop()
+    with pytest.raises(EngineUnavailable, match="not attached") as caught:
+        engine.generate_tokens([[1]], SamplingParams(max_tokens=2))
+    assert caught.value.non_delivery is True
+

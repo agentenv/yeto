@@ -15,12 +15,16 @@ same call again elsewhere:
 * a failed call: when a call gets no answer, a timeout or an HTTP 5xx
   (:class:`~.sampler_engine.EngineUnavailable`), the pool checks the engine's health
   at once. A healthy engine means the request failed, not the engine: nothing is
-  taken out and the call goes to another engine up to ``request_retries`` times,
-  then its error is raised (one request that a server keeps failing cannot take
-  the whole pool down). An engine that also fails the health check is at fault:
-  without any answer it is taken out at once, after an HTTP 5xx it counts one
-  failure, and the call is sent again elsewhere (up to ``max_resends`` times). A
-  request the engine refuses (4xx, a malformed answer: a plain
+  taken out; only a Pre-Dispatch failure (``error.non_delivery`` is True: the
+  request never reached the remote engine) goes to another engine up to
+  ``request_retries`` times, while a Post-Dispatch failure (``non_delivery`` is
+  False: read/write timeout, mid-stream reset, or an engine 5xx) is raised at
+  once (counted in ``post_dispatch_failures``) so long prefills are never
+  replayed across healthy engines. An engine that also fails the health check is
+  at fault: without any answer it is taken out at once, after an HTTP 5xx it
+  counts one failure, and the call is sent again elsewhere (up to
+  ``max_resends`` times) regardless of ``non_delivery``. A request the engine
+  refuses (4xx, a malformed answer: a plain
   :class:`~.sampler_engine.SamplerEngineError`) is raised as is;
 * taking an engine out ("down"): see above, ``health_failures`` failed health
   checks in a row, a start / load on it failed, the engine says it no longer
@@ -67,6 +71,7 @@ Each finished call says which engine served it (:class:`Route`: engine id, its
 :meth:`EnginePool.generate_tokens_routed` returns it with the completions and
 :meth:`EnginePool.last_route` keeps the last one per affinity key. Counters
 (:meth:`EnginePool.stats`): affinity hits, migrations, resends, request failures,
+post-dispatch failures (``post_dispatch_failures``),
 waits and wait seconds, the longest wait of one call (``wait_max_s``), the calls
 waiting for an engine now and the oldest one's wait (``held_calls``,
 ``held_max_s``), engines taken out / back. With ``on_event(event, **fields)``
@@ -336,8 +341,8 @@ class EnginePool:
         # Read without the lock on every wait poll: keep it cheap
         self.stop_waiting: Callable[[], bool] = lambda: False
         self._stats = {"calls": 0, "affinity_hits": 0, "migrations": 0, "resends": 0, "request_failures": 0,
-                       "aborted": 0, "waits": 0, "wait_s": 0.0, "wait_max_s": 0.0, "marked_down": 0,
-                       "readmitted": 0}
+                       "post_dispatch_failures": 0, "aborted": 0, "waits": 0, "wait_s": 0.0, "wait_max_s": 0.0,
+                       "marked_down": 0, "readmitted": 0}
         # the calls waiting for an engine now: their token -> when the wait began (clock())
         self._held: dict[_HeldCall, float] = {}
         for engine_id, engine in pairs:
@@ -1167,6 +1172,11 @@ class EnginePool:
                 if self._engine_at_fault(engine_id, entry, epoch, error, key):
                     last = error
                 else:  # the engine is healthy: this request failed, not the engine
+                    if not getattr(error, "non_delivery", False):
+                        with self._cond:
+                            self._stats["request_failures"] += 1
+                            self._stats["post_dispatch_failures"] += 1
+                        self._raise_unless_aborted(abort_epoch, error)
                     request_failures += 1
                     with self._cond:
                         self._stats["request_failures"] += 1

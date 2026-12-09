@@ -121,14 +121,19 @@ class SamplerEngineError(RuntimeError):
 
 class EngineUnavailable(SamplerEngineError):
     """The engine did not serve the call: no connection, a timeout or an HTTP 5xx
-    (``status``: the HTTP status, 0 when nothing answered). The request itself is
-    not at fault, so the same call may be sent to another engine; a request the
-    engine refused (HTTP 4xx, a malformed answer) stays a plain
-    :class:`SamplerEngineError`."""
+    (``status``: the HTTP status, 0 when nothing answered). ``non_delivery`` is
+    True only when the request was definitively not delivered to the remote
+    engine (Pre-Dispatch: connect failure / timeout, pool or proxy failure before
+    dispatch, detached adapter, or explicit pre-dispatch proxy rejection); it
+    defaults to False (Post-Dispatch: request may have reached the engine) so
+    healthy-engine ``request_retries`` never replay expensive prefills on
+    ambiguous failures. A request the engine refused (HTTP 4xx, a malformed
+    answer) stays a plain :class:`SamplerEngineError`."""
 
-    def __init__(self, message: str, *, status: int = 0) -> None:
+    def __init__(self, message: str, *, status: int = 0, non_delivery: bool = False) -> None:
         super().__init__(message)
         self.status = int(status)
+        self.non_delivery = bool(non_delivery)
 
 
 class SamplingConfigError(ValueError):
