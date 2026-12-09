@@ -760,6 +760,14 @@ def _add_launch_args(p: argparse.ArgumentParser) -> None:
         "entries in --gpu under --controller local",
     )
     infra.add_argument(
+        "--syncer-tls",
+        choices=("plain", "mtls"),
+        default=None,
+        help="syncer transport security mode: 'plain' (default, TCP + HMAC) or "
+        "'mtls' (TLS 1.3 mutual authentication with per-run ephemeral CA and "
+        "role-bound leaf certificates); also configurable via YETO_SYNCER_TLS",
+    )
+    infra.add_argument(
         "--controller",
         choices=["head", "local"],
         default="head",

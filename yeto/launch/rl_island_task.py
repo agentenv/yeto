@@ -28,7 +28,7 @@ from .topology import (
 from .syncer import (
     critic_syncer_address, elastic_debug_delay_env, elastic_debug_pause_env, island_hmac_secret,
     rl_dense_sweep, rl_full_parameter_async, rl_full_parameter_final_cut, rl_needs_critic,
-    rl_sao_streaming, rl_syncer_profile,
+    rl_sao_streaming, rl_syncer_profile, syncer_tls_client_envs, syncer_tls_client_secrets,
 )
 from .credentials import registry_login_for, split_secret_envs
 from .storage import (
@@ -807,7 +807,9 @@ def make_miles_island_task(
             "fi"
     )
     envs.update(store_envs)
+    envs.update(syncer_tls_client_envs(args))
     envs, env_secrets = split_secret_envs(envs)
+    tls_secrets = syncer_tls_client_secrets(args, role="learner", member_id=learner_id)
     in_vm_docker = spec.cloud in IN_VM_DOCKER_CLOUDS
     if in_vm_docker and code_workdir(args) is None:
         # the in-VM `docker run` bind-mounts the host ~/sky_workdir over the image's link
@@ -820,10 +822,16 @@ def make_miles_island_task(
         setup_script, run_script = (
             in_vm_docker_setup(pulled, login=bool(registry_login)),
             in_vm_docker_run(pulled, setup_script, run_script,
-                             [*envs.keys(), *env_secrets.keys(), *island_hmac_secret(args).keys()],
+                             [*envs.keys(), *env_secrets.keys(), *island_hmac_secret(args).keys(),
+                              *tls_secrets.keys()],
                              learner_id),
         )
-    island_secrets = {**dict(registry_login or {}), **env_secrets, **island_hmac_secret(args)}
+    island_secrets = {
+        **dict(registry_login or {}),
+        **env_secrets,
+        **island_hmac_secret(args),
+        **tls_secrets,
+    }
     task = sky.Task(
         name=f"yeto-rl-island-{learner_id}",
         setup=setup_script,

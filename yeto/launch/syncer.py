@@ -6,15 +6,27 @@ from __future__ import annotations
 
 import sys
 
+import base64
 import json
 import math
 import os
+import re
 import shlex
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..protocol import (
+    SYNCER_TLS_CA_PEM_B64_ENV,
+    SYNCER_TLS_CERT_PEM_B64_ENV,
+    SYNCER_TLS_KEY_PEM_B64_ENV,
+    SYNCER_TLS_SERVER_NAME_ENV,
+    SyncerTlsConfig,
+    connect_syncer_socket,
+    syncer_tls_config_from_env,
+)
 from ..rl.engine.run_flags import CLI, rl_option_pairs
 from ..rl.engine.selection import FULL_PARAMETER_SYNC_PRESET, SAO_STREAMING_SYNC_PRESET
 from . import REPO_ROOT, cargo_toolchain
@@ -501,6 +513,299 @@ def island_pool(args) -> bool:
 ISLAND_HMAC_KEY_ENV = "YETO_ISLAND_HMAC_KEY"
 
 
+# Per-run mTLS transport settings (--syncer-tls plain|mtls, default plain).
+SYNCER_TLS_ENV = "YETO_SYNCER_TLS"
+SYNCER_TLS_MODES = ("plain", "mtls")
+SYNCER_TLS_DIR = "~/yeto-tls"
+
+_TLS_RUN_ID_SANITIZE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_RUN_TLS_BUNDLES_LOCK = threading.Lock()
+_RUN_TLS_BUNDLES: dict[str, "SyncerTlsBundle"] = {}
+
+
+def syncer_tls_mode(args) -> str:
+    """Resolve ``--syncer-tls plain|mtls`` (or ``YETO_SYNCER_TLS``); defaults to ``'plain'``."""
+    raw = getattr(args, "syncer_tls", None)
+    if raw is None:
+        raw = os.environ.get(SYNCER_TLS_ENV, "plain")
+    mode = str(raw).strip().lower() or "plain"
+    if mode not in SYNCER_TLS_MODES:
+        raise ValueError(f"--syncer-tls must be one of {SYNCER_TLS_MODES}, got {raw!r}")
+    return mode
+
+
+def syncer_tls_enabled(args) -> bool:
+    """True when the syncer and clients use TLS 1.3 mutual authentication."""
+    return syncer_tls_mode(args) == "mtls"
+
+
+def syncer_tls_run_id(args) -> str:
+    """Canonical per-run identifier bound into mTLS URI SANs."""
+    raw = getattr(args, "syncer_tls_run_id", None) or getattr(args, "cluster_prefix", None) or "yeto"
+    clean = _TLS_RUN_ID_SANITIZE_RE.sub("-", str(raw).strip()).strip("-")
+    return (clean or "yeto")[:128]
+
+
+def syncer_tls_dir(args) -> str:
+    """Private directory (mode 0700) where syncer mTLS PEM files are materialized."""
+    custom = getattr(args, "syncer_tls_dir", None)
+    return str(custom) if custom else SYNCER_TLS_DIR
+
+
+def encode_tls_material_secret_envs(material) -> dict[str, str]:
+    """Encode a ``TlsMaterial`` leaf bundle as single-line base64 secret env vars.
+
+    Never includes the CA private key; callers must route this mapping through
+    secret channels (SkyPilot ``secrets=`` or Modal ``modal.Secret``).
+    """
+    return {
+        SYNCER_TLS_CA_PEM_B64_ENV: base64.b64encode(material.ca_cert_pem).decode("ascii"),
+        SYNCER_TLS_CERT_PEM_B64_ENV: base64.b64encode(material.cert_pem).decode("ascii"),
+        SYNCER_TLS_KEY_PEM_B64_ENV: base64.b64encode(material.key_pem).decode("ascii"),
+    }
+
+
+class SyncerTlsBundle:
+    """Controller-held ephemeral per-run PKI bundle for ``--syncer-tls mtls``.
+
+    The root CA private key stays strictly in controller memory; only short-lived
+    leaf certificates (plus the public CA certificate) are issued to syncers,
+    learners, subscribers, and controller probes.
+    """
+
+    def __init__(self, run_id: str) -> None:
+        from ..tls_pki import RunCa, default_syncer_server_name
+
+        self.run_id = run_id
+        self.server_name = default_syncer_server_name(run_id)
+        self._ca = RunCa.create(run_id)
+        self._lock = threading.Lock()
+        self._leaves: dict[tuple[str, str], object] = {}
+
+    def __repr__(self) -> str:
+        return (
+            f"SyncerTlsBundle(run_id={self.run_id!r}, server_name={self.server_name!r}, "
+            f"ca_sha256={self._ca.ca_sha256[:16]!r}, key_redacted=True)"
+        )
+
+    def to_redacted_dict(self) -> dict[str, object]:
+        return {
+            "run_id": self.run_id,
+            "server_name": self.server_name,
+            "ca_sha256": self._ca.ca_sha256,
+            "key_redacted": True,
+        }
+
+    def leaf(
+        self,
+        role: str,
+        member_id: str | int,
+        *,
+        dns_names: tuple[str, ...] = (),
+        ip_addresses: tuple[str, ...] = (),
+    ):
+        key = (str(role), str(member_id))
+        with self._lock:
+            existing = self._leaves.get(key)
+            if existing is not None and not dns_names and not ip_addresses:
+                return existing
+            material = self._ca.issue_leaf(
+                role,
+                member_id,
+                dns_names=dns_names,
+                ip_addresses=ip_addresses,
+            )
+            self._leaves[key] = material
+            return material
+
+    def syncer_material(
+        self,
+        role: str = "actor",
+        *,
+        dns_names: tuple[str, ...] = (),
+        ip_addresses: tuple[str, ...] = (),
+    ):
+        return self.leaf("syncer", role, dns_names=dns_names, ip_addresses=ip_addresses)
+
+    def controller_material(self, member_id: str = "launcher"):
+        return self.leaf("controller", member_id)
+
+    def learner_material(self, learner_id: int):
+        return self.leaf("learner", int(learner_id))
+
+    def subscriber_material(self, subscriber_id: int):
+        return self.leaf("subscriber", int(subscriber_id))
+
+    def controller_tls_config(self, member_id: str = "launcher") -> SyncerTlsConfig:
+        return SyncerTlsConfig.from_material(
+            self.controller_material(member_id),
+            server_name=self.server_name,
+        )
+
+
+def get_or_create_syncer_tls_bundle(args) -> SyncerTlsBundle:
+    """Return the controller's in-memory per-run mTLS bundle for ``args``."""
+    run_id = syncer_tls_run_id(args)
+    with _RUN_TLS_BUNDLES_LOCK:
+        bundle = _RUN_TLS_BUNDLES.get(run_id)
+        if bundle is None:
+            bundle = SyncerTlsBundle(run_id)
+            _RUN_TLS_BUNDLES[run_id] = bundle
+        return bundle
+
+
+def clear_syncer_tls_bundles(run_id: str | None = None) -> None:
+    """Drop cached per-run mTLS bundles (all, or one ``run_id``); used by tests."""
+    with _RUN_TLS_BUNDLES_LOCK:
+        if run_id is None:
+            _RUN_TLS_BUNDLES.clear()
+        else:
+            _RUN_TLS_BUNDLES.pop(run_id, None)
+
+
+def syncer_tls_secrets(args, *, role: str = "actor") -> dict[str, str]:
+    """Secret env dict carrying the syncer's leaf cert/key and CA cert (``{}`` in plain mode)."""
+    if not syncer_tls_enabled(args):
+        return {}
+    bundle = get_or_create_syncer_tls_bundle(args)
+    return encode_tls_material_secret_envs(bundle.syncer_material(role=role))
+
+
+def syncer_tls_client_secrets(
+    args,
+    *,
+    role: str = "learner",
+    member_id: str | int = 0,
+) -> dict[str, str]:
+    """Secret env dict carrying a client leaf cert/key and CA cert (``{}`` in plain mode)."""
+    if not syncer_tls_enabled(args):
+        return {}
+    bundle = get_or_create_syncer_tls_bundle(args)
+    return encode_tls_material_secret_envs(bundle.leaf(role, member_id))
+
+
+def syncer_tls_client_envs(args) -> dict[str, str]:
+    """Non-secret mTLS routing env vars for syncer clients (``{}`` in plain mode)."""
+    if not syncer_tls_enabled(args):
+        return {}
+    from ..tls_pki import default_syncer_server_name
+
+    return {
+        SYNCER_TLS_ENV: "mtls",
+        SYNCER_TLS_SERVER_NAME_ENV: default_syncer_server_name(syncer_tls_run_id(args)),
+    }
+
+
+def syncer_tls_probe_config(args) -> SyncerTlsConfig | None:
+    """Build the controller's mTLS ``SyncerTlsConfig`` for readiness probing, or None in plain mode."""
+    if not syncer_tls_enabled(args):
+        return None
+    env_cfg = syncer_tls_config_from_env()
+    if env_cfg is not None:
+        return env_cfg
+    bundle = get_or_create_syncer_tls_bundle(args)
+    return bundle.controller_tls_config()
+
+
+def materialize_syncer_tls_files(
+    args,
+    directory: str | os.PathLike[str],
+    *,
+    env: dict[str, str] | None = None,
+    role: str = "actor",
+):
+    """Write ``ca.crt``, ``syncer.crt``, and ``syncer.key`` atomically with mode 0600.
+
+    Returns ``None`` in plain mode. When ``env`` (or ``os.environ``) carries
+    ``YETO_SYNCER_TLS_*_PEM_B64`` secret envs, those PEMs are written directly;
+    otherwise the leaf material is issued from the controller's per-run bundle.
+    """
+    if not syncer_tls_enabled(args):
+        return None
+    from ..tls_pki import PeerIdentity, WrittenTlsFiles, write_secret_file
+
+    target_dir = Path(os.path.expanduser(str(directory)))
+    source_env = os.environ if env is None else env
+    ca_b64 = (source_env.get(SYNCER_TLS_CA_PEM_B64_ENV) or "").strip()
+    cert_b64 = (source_env.get(SYNCER_TLS_CERT_PEM_B64_ENV) or "").strip()
+    key_b64 = (source_env.get(SYNCER_TLS_KEY_PEM_B64_ENV) or "").strip()
+    if ca_b64 and cert_b64 and key_b64:
+        ca_pem = base64.b64decode(ca_b64.encode("ascii"), validate=True)
+        cert_pem = base64.b64decode(cert_b64.encode("ascii"), validate=True)
+        key_pem = base64.b64decode(key_b64.encode("ascii"), validate=True)
+        ca_path = write_secret_file(target_dir / "ca.crt", ca_pem, mode=0o600)
+        cert_path = write_secret_file(target_dir / "syncer.crt", cert_pem, mode=0o600)
+        key_path = write_secret_file(target_dir / "syncer.key", key_pem, mode=0o600)
+        return WrittenTlsFiles(
+            ca_path=ca_path,
+            cert_path=cert_path,
+            key_path=key_path,
+            identity=PeerIdentity(run_id=syncer_tls_run_id(args), role="syncer", member_id=role),
+        )
+    bundle = get_or_create_syncer_tls_bundle(args)
+    material = bundle.syncer_material(role=role)
+    return material.write_files(
+        target_dir,
+        ca_filename="ca.crt",
+        cert_filename="syncer.crt",
+        key_filename="syncer.key",
+    )
+
+
+def _syncer_tls_flags(args) -> str:
+    """Syncer CLI mTLS flags (paths + run_id only, never secret material); '' in plain mode."""
+    if not syncer_tls_enabled(args):
+        return ""
+    tls_dir = syncer_tls_dir(args).rstrip("/")
+    run_id = syncer_tls_run_id(args)
+    return (
+        " --tls-mode mtls"
+        f" --tls-ca {tls_dir}/ca.crt"
+        f" --tls-cert {tls_dir}/syncer.crt"
+        f" --tls-key {tls_dir}/syncer.key"
+        f" --tls-run-id {shlex.quote(run_id)}"
+    )
+
+
+def _syncer_tls_materialize_prefix(args) -> str:
+    """Shell prefix that writes secret-env mTLS PEMs to 0600 files and unsets the secret envs.
+
+    If files are already materialized on disk (e.g. by ``LocalSyncer``) and the
+    secret env vars are absent, verifies the files exist without failing.
+    Returns '' when ``--syncer-tls plain``.
+    """
+    if not syncer_tls_enabled(args):
+        return ""
+    tls_dir = syncer_tls_dir(args).rstrip("/")
+    script = (
+        "import base64, os, pathlib\n"
+        f"d = pathlib.Path(os.path.expanduser({tls_dir!r}))\n"
+        f"envs = ({SYNCER_TLS_CA_PEM_B64_ENV!r}, {SYNCER_TLS_CERT_PEM_B64_ENV!r}, {SYNCER_TLS_KEY_PEM_B64_ENV!r})\n"
+        "files = ('ca.crt', 'syncer.crt', 'syncer.key')\n"
+        "present = [bool(os.environ.get(e)) for e in envs]\n"
+        "if any(present):\n"
+        "    assert all(present), 'incomplete syncer mTLS secret env vars'\n"
+        "    d.mkdir(parents=True, mode=0o700, exist_ok=True)\n"
+        "    os.chmod(d, 0o700)\n"
+        "    for f, e in zip(files, envs):\n"
+        "        tmp = d / ('.' + f + '.tmp')\n"
+        "        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
+        "        try:\n"
+        "            os.write(fd, base64.b64decode(os.environ[e].encode('ascii')))\n"
+        "        finally:\n"
+        "            os.close(fd)\n"
+        "        os.chmod(tmp, 0o600)\n"
+        "        os.replace(tmp, d / f)\n"
+        "else:\n"
+        "    missing = [str(d / f) for f in files if not (d / f).is_file()]\n"
+        "    assert not missing, 'missing syncer mTLS files: ' + ', '.join(missing)\n"
+    )
+    return (
+        f"python3 -c {shlex.quote(script)} && "
+        f"unset {SYNCER_TLS_CA_PEM_B64_ENV} {SYNCER_TLS_CERT_PEM_B64_ENV} {SYNCER_TLS_KEY_PEM_B64_ENV} && "
+    )
+
+
 def island_hmac_secret(args) -> dict[str, str]:
     """RL runs: ``{YETO_ISLAND_HMAC_KEY: key}``, to be shipped as a secret (sky
     ``secrets=``, Modal ``cfg.envs`` which becomes a ``modal.Secret``) -- never
@@ -767,6 +1072,7 @@ def _rl_role_syncer_command(args, num_learners: int, binary: str,
         f"{_syncer_dispense(args, syncer, shard_plan)}"
         f"{shard_flags}"
         f"{_syncer_spot_rollout(args, syncer)}"
+        f"{_syncer_tls_flags(args)}"
     )
 
 
@@ -900,15 +1206,17 @@ def syncer_command(args, num_learners: int, binary: str = "~/yeto-syncer") -> st
         return (
             "mkdir -p ~/yeto-output && "
             + _syncer_island_hmac_export(args)
+            + _syncer_tls_materialize_prefix(args)
             + "".join(f"{{ {command} & }} && " for command in commands.values())
             + actor
         )
     if island_pool(args):
         raise ValueError("island pool options only apply to --training-mode rl")
     ports = syncer_shard_ports(args)
+    tls_prefix = _syncer_tls_materialize_prefix(args)
     if len(ports) == 1:
-        return _sft_syncer_command(args, num_learners, binary)
-    return _sharded_supervisor([
+        return tls_prefix + _sft_syncer_command(args, num_learners, binary)
+    return tls_prefix + _sharded_supervisor([
         _sft_syncer_command(args, num_learners, binary, shard=(index, len(ports)))
         for index in range(len(ports))
     ])
@@ -946,6 +1254,7 @@ def _sft_syncer_command(args, num_learners: int, binary: str,
         # secret-handling-hardening: SFT islands do not get the HMAC key yet
         # (known gap in design.md); the opt-out is explicit, never implicit.
         " --allow-unauthenticated-islands"
+        f"{_syncer_tls_flags(args)}"
     )
 
 
@@ -1115,12 +1424,27 @@ def probe_listener_command(port: int = SYNCER_PORT, timeout_s: int = 300) -> str
 
 
 def tcp_probe(host: str, port: int = SYNCER_PORT, *, expect: bytes | None = None, attempts: int = 20,
-              delay: float = 3.0, timeout: float = 5.0, connect=None, sleep=time.sleep) -> tuple[bool, str]:
+              delay: float = 3.0, timeout: float = 5.0, connect=None, sleep=time.sleep,
+              tls_config: SyncerTlsConfig | None = None) -> tuple[bool, str]:
     """Connect from THIS machine (outside the cloud) to host:port.
-    With `expect`, the peer must send those bytes first. (ok, detail)."""
+    With `expect`, the peer must send those bytes first. With `tls_config`,
+    verifies a full TLS 1.3 mutual-TLS handshake. (ok, detail)."""
     import socket
+    import ssl
 
-    connect = connect or socket.create_connection
+    if connect is None:
+        if tls_config is not None:
+            def connect(addr, timeout=timeout):
+                return connect_syncer_socket(
+                    addr,
+                    timeout=timeout,
+                    tls_config=tls_config,
+                    resolve_env=False,
+                    keepalive=False,
+                )
+        else:
+            connect = socket.create_connection
+    mode_tag = " (mTLS)" if tls_config is not None else ""
     last = "not tried"
     for i in range(max(1, attempts)):
         try:
@@ -1130,12 +1454,14 @@ def tcp_probe(host: str, port: int = SYNCER_PORT, *, expect: bytes | None = None
                     got = conn.recv(len(expect))
                     if got != expect:
                         raise OSError(f"unexpected greeting {got!r}")
-            return True, f"{host}:{port} reachable (attempt {i + 1})"
+            return True, f"{host}:{port} reachable{mode_tag} (attempt {i + 1})"
+        except ssl.SSLCertVerificationError as e:
+            return False, f"{host}:{port} mTLS verification failed: {type(e).__name__}: {e}"
         except OSError as e:
             last = f"{type(e).__name__}: {e}"
         if i + 1 < attempts:
             sleep(delay)
-    return False, f"{host}:{port} unreachable after {attempts} attempt(s): {last}"
+    return False, f"{host}:{port} unreachable{mode_tag} after {attempts} attempt(s): {last}"
 
 
 def island_syncer_addrs(envs) -> str:
@@ -1144,20 +1470,24 @@ def island_syncer_addrs(envs) -> str:
     return " ".join(f"{k}={envs[k]}" for k in ("SYNCER_ADDR", "CRITIC_SYNCER_ADDR") if k in envs) or "no syncer"
 
 
-def probe_syncer_ports(args, host: str, *, probe=None) -> list[str]:
+def probe_syncer_ports(args, host: str, *, probe=None, tls_config: SyncerTlsConfig | None = None) -> list[str]:
     """Fail fast, before any island is started, unless every syncer port
     (actor 29400 and, for a critic algorithm, critic 29401) accepts a TCP
-    connection from this machine. On clouds where sky opens the ports
-    (security groups, e.g. Nebius) this is the only check that the rule
-    really took effect: one run spent the 900 s stall timeout
-    with both islands silently redialing a Nebius syncer that never saw a
-    connection. A pass here does not prove the islands' egress (Modal), only
-    that the head side is open."""
+    connection (or TLS 1.3 mTLS handshake when ``--syncer-tls mtls``) from this
+    machine. On clouds where sky opens the ports (security groups, e.g. Nebius)
+    this is the only check that the rule really took effect: one run spent the
+    900 s stall timeout with both islands silently redialing a Nebius syncer
+    that never saw a connection. A pass here does not prove the islands' egress
+    (Modal), only that the head side is open."""
     probe = probe or tcp_probe
+    effective_tls = tls_config if tls_config is not None else syncer_tls_probe_config(args)
     ports = _head_ports(args)
     details = []
     for port in ports:
-        ok, detail = probe(host, port)
+        if effective_tls is not None:
+            ok, detail = probe(host, port, tls_config=effective_tls)
+        else:
+            ok, detail = probe(host, port)
         if not ok:
             raise RuntimeError(
                 f"syncer port {port} not reachable from outside {syncer_cloud(args)} ({detail}); "
@@ -1169,10 +1499,12 @@ def probe_syncer_ports(args, host: str, *, probe=None) -> list[str]:
 
 
 def _syncer_envs_and_secrets(args, envs: dict) -> tuple[dict, dict | None]:
-    """(plain envs, sky secrets) of the syncer task: the tape forwarder's W&B key and the
-    island HMAC key go to ``secrets=`` (redacted in sky's records), never to plain ``envs=``."""
+    """(plain envs, sky secrets) of the syncer task: the tape forwarder's W&B key,
+    the island HMAC key, and per-run mTLS PEM bundles go to ``secrets=``
+    (redacted in sky's records), never to plain ``envs=``."""
     plain, secrets = split_secret_envs(envs)
     secrets.update(island_hmac_secret(args))
+    secrets.update(syncer_tls_secrets(args))
     return plain, secrets or None
 
 

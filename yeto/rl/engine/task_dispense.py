@@ -49,6 +49,7 @@ import hmac
 import logging
 import os
 import socket
+import ssl
 import struct
 import threading
 import time
@@ -57,7 +58,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from yeto.protocol import set_tcp_notsent_lowat
+from yeto.protocol import SyncerTlsConfig, connect_syncer_socket, set_tcp_notsent_lowat
 
 from .data_split import pass_order
 
@@ -631,7 +632,7 @@ def decode_member_retired(payload: bytes) -> dict[str, Any]:
 
 def retire_member(address: tuple[str, int], learner_id: int, incarnation: int | None = None, *,
                   reason: str = "scale_down", key: bytes | None = None, timeout_s: float = 10.0,
-                  mode: str = "retire") -> dict[str, Any]:
+                  mode: str = "retire", tls_config: SyncerTlsConfig | None = None) -> dict[str, Any]:
     """Retire syncer member ``learner_id`` (``incarnation=None``: its current
     one) now: the WorkContract's ``retire`` on the syncer data path. The
     dispenser puts its unreported positions back at the queue front (not
@@ -642,8 +643,9 @@ def retire_member(address: tuple[str, int], learner_id: int, incarnation: int | 
     retire); ``"undrain"``: claim again. Returns ``{"status", "incarnation",
     "reclaimed", "held"}``; idempotent."""
     payload = seal_member_retire(encode_member_retire(learner_id, incarnation, reason, mode=mode), key)
-    with socket.create_connection(address, timeout=timeout_s) as sock:
-        set_tcp_notsent_lowat(sock)
+    with connect_syncer_socket(
+        address, timeout=timeout_s, tls_config=tls_config, keepalive=False
+    ) as sock:
         sock.sendall(_HEADER.pack(MAGIC, MSG_MEMBER_RETIRE, len(payload)) + payload)
         head = b""
         while len(head) < _HEADER.size:
@@ -686,7 +688,8 @@ class DispenseConnection:
     def __init__(self, address: tuple[str, int], *, learner_id: int, incarnation: int, rows: int,
                  fingerprint: bytes, key: bytes | None, timeout_s: float = 30.0,
                  streams: Sequence[tuple[int, int, str]] | None = None,
-                 accept: Sequence[int] | None = None) -> None:
+                 accept: Sequence[int] | None = None,
+                 tls_config: SyncerTlsConfig | None = None) -> None:
         """``streams``/``accept``: the data's streams and this island's
         accepted stream ids; without them (or for the plain single stream that
         every island takes) the TASK_HELLO is the single-stream one (version 1)."""
@@ -697,10 +700,10 @@ class DispenseConnection:
             version = TASK_PROTOCOL_VERSION_STREAMS
             body = encode_task_hello_streams(learner_id, incarnation, fingerprint,
                                              streams or [(int(rows), 1, "")], accept)
-        self.sock = socket.create_connection(address, timeout=timeout_s)
+        self.sock = connect_syncer_socket(
+            address, timeout=timeout_s, tls_config=tls_config, keepalive=False
+        )
         try:
-            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            set_tcp_notsent_lowat(self.sock)
             self._send(MSG_TASK_HELLO, seal_task_hello(body, key))
             self.welcome = decode_welcome(self._answer(MSG_TASK_WELCOME), version)
         except BaseException:
@@ -1182,7 +1185,7 @@ class TaskSource:
                     return
                 self._reset_after_fence(error)
                 continue
-            except DispenseError as error:
+            except (DispenseError, ssl.SSLCertVerificationError) as error:
                 logger.error("task dispenser refused this island: %s", error)
                 self._note("rl_dispense_refused", error=str(error))
                 with self._cv:
@@ -1514,7 +1517,8 @@ class DispensedPrompts(DispensedRows):
 def open_task_source(path: str | os.PathLike[str], config: Mapping[str, Any], *, block: int,
                      key: bytes | None = None, connect: Callable[[int], DispenseConnection] | None = None,
                      incarnation: Callable[[], int] | None = None,
-                     emit: Callable[..., None] | None = None) -> tuple[TaskSource, PositionMap]:
+                     emit: Callable[..., None] | None = None,
+                     tls_config: SyncerTlsConfig | None = None) -> tuple[TaskSource, PositionMap]:
     """The started :class:`TaskSource` and the :class:`PositionMap` of one island
     process whose rows are the lines of the prompt file ``path`` (row count and
     fingerprint from the file). ``config``: ``address``, ``learner_id``, ``seed``,
@@ -1534,7 +1538,8 @@ def open_task_source(path: str | os.PathLike[str], config: Mapping[str, Any], *,
             table = None
     connect = connect or tcp_connector(
         str(config["address"]), learner_id=int(config["learner_id"]), rows=rows, fingerprint=digest,
-        key=key, streams=None if table is None else table.decl(), accept=accept)
+        key=key, streams=None if table is None else table.decl(), accept=accept,
+        tls_config=tls_config)
     tasks = TaskSource(connect=connect, block=int(block),
                        prefetch_blocks=int(config.get("prefetch_blocks", 2) or 2),
                        incarnation=incarnation, emit=emit)
@@ -1547,7 +1552,8 @@ def open_task_source(path: str | os.PathLike[str], config: Mapping[str, Any], *,
 def tcp_connector(address: str | tuple[str, int], *, learner_id: int, rows: int, fingerprint: bytes,
                   key: bytes | None, timeout_s: float = 30.0,
                   streams: Sequence[tuple[int, int, str]] | None = None,
-                  accept: Sequence[int] | None = None) -> Callable[[int], DispenseConnection]:
+                  accept: Sequence[int] | None = None,
+                  tls_config: SyncerTlsConfig | None = None) -> Callable[[int], DispenseConnection]:
     """``connect(incarnation)`` for :class:`TaskSource` over TCP (``host:port``);
     ``streams``/``accept`` as in :class:`DispenseConnection`."""
     if isinstance(address, str):
@@ -1557,6 +1563,6 @@ def tcp_connector(address: str | tuple[str, int], *, learner_id: int, rows: int,
     def connect(incarnation: int) -> DispenseConnection:
         return DispenseConnection(address, learner_id=learner_id, incarnation=incarnation, rows=rows,
                                   fingerprint=fingerprint, key=key, timeout_s=timeout_s,
-                                  streams=streams, accept=accept)
+                                  streams=streams, accept=accept, tls_config=tls_config)
 
     return connect

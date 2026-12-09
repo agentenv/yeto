@@ -39,6 +39,8 @@ SECRET_ENV_NAMES = frozenset({
     "BOAT_API_KEY",  # Harbor's boat sandboxes (yeto.rl.harness.harbor.boat_client)
     "AGENTENV_API_KEY",  # Harbor's AgentENV microVMs (yeto.rl.harness.harbor.agentenv_client)
     "YETO_SANDBOX_MODAL_TOKEN_ID", "YETO_SANDBOX_MODAL_TOKEN_SECRET", "YETO_ISLAND_HMAC_KEY",
+    # Per-run mTLS CA/leaf certificate PEM bundles (base64); never plain envs.
+    "YETO_SYNCER_TLS_CA_PEM_B64", "YETO_SYNCER_TLS_CERT_PEM_B64", "YETO_SYNCER_TLS_KEY_PEM_B64",
     # yeto.cloud.s3_store.SECRET_ENVS: the s3 store credential (a test keeps them equal)
     "YETO_RL_STORE_S3_SECRET_ACCESS_KEY", "YETO_RL_STORE_S3_SESSION_TOKEN",
     # yeto.cloud.oss_store.SECRET_ENVS: the oss store credential

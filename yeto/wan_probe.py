@@ -21,7 +21,15 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from .protocol import MAGIC, MSG_BW_PROBE, ProtocolError, seal_hello, write_frame
+from .protocol import (
+    MAGIC,
+    MSG_BW_PROBE,
+    ProtocolError,
+    SyncerTlsConfig,
+    connect_syncer_socket,
+    seal_hello,
+    write_frame,
+)
 
 # Exit code of an island that rejected its own link (the launcher may relaunch it).
 EXIT_SLOW_LINK = 75
@@ -69,10 +77,20 @@ def encode_probe(upload_bytes: int, download_bytes: int, key: bytes | None) -> b
     return seal_hello(struct.pack("<QQ", upload_bytes, download_bytes), key)
 
 
-def _one_stream(addr, upload: int, download: int, key, timeout: float, out: dict) -> None:
-    sock = socket.create_connection(addr, timeout=timeout)
+def _one_stream(
+    addr,
+    upload: int,
+    download: int,
+    key,
+    timeout: float,
+    out: dict,
+    *,
+    tls_config: SyncerTlsConfig | None = None,
+) -> None:
+    sock = connect_syncer_socket(
+        addr, timeout=timeout, tls_config=tls_config, keepalive=False
+    )
     try:
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         write_frame(sock, MSG_BW_PROBE, encode_probe(upload, download, key))
         start = time.monotonic()
         left = upload
@@ -114,6 +132,7 @@ def probe_link(
     key: bytes | None,
     timeout: float = 120.0,
     stream_fn: Callable = _one_stream,
+    tls_config: SyncerTlsConfig | None = None,
 ) -> ProbeResult:
     """Measure aggregate upload and download rates over ``streams`` parallel
     connections; ``bytes_per_direction`` is split evenly over the streams.
@@ -126,7 +145,10 @@ def probe_link(
 
     def run(index: int) -> None:
         try:
-            stream_fn(addr, per, per, key, timeout, results[index])
+            if tls_config is not None:
+                stream_fn(addr, per, per, key, timeout, results[index], tls_config=tls_config)
+            else:
+                stream_fn(addr, per, per, key, timeout, results[index])
         except (OSError, ProtocolError) as error:
             errors.append(f"{type(error).__name__}: {error}")
 

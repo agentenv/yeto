@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import secrets
 import socket
+import ssl
 import struct
 import time
 from dataclasses import dataclass
@@ -64,11 +65,14 @@ from dataclasses import dataclass
 from yeto.protocol import (
     MSG_ERROR,
     ProtocolError,
+    SyncerTlsConfig,
+    connect_syncer_socket,
     enable_tcp_keepalive,
     island_hmac_key_from_env,
     read_frame,
     seal_hello,
     set_tcp_notsent_lowat,
+    syncer_tls_config_from_env,
     write_frame,
 )
 
@@ -213,7 +217,8 @@ class RelayConnection:
 
     def __init__(self, addr: tuple[str, int], role: int, channel: int, client: int, *,
                  incarnation: int | None = None, key: bytes | None = None,
-                 timeout: float = 120.0, stream: int | None = None) -> None:
+                 timeout: float = 120.0, stream: int | None = None,
+                 tls_config: SyncerTlsConfig | None = None) -> None:
         self.addr = (str(addr[0]), int(addr[1]))
         self.role = int(role)
         self.channel = int(channel)
@@ -222,6 +227,7 @@ class RelayConnection:
         # one per connection object, kept across its reconnects (resend dedup)
         self.stream = secrets.randbits(63) | 1 if stream is None else int(stream)
         self.key = key if key is not None else island_hmac_key_from_env()
+        self.tls_config = tls_config if tls_config is not None else syncer_tls_config_from_env()
         self.timeout = float(timeout)
         self.sock: socket.socket | None = None
         self.welcome: Welcome | None = None
@@ -229,12 +235,18 @@ class RelayConnection:
     def connect(self) -> Welcome:
         self.close()
         try:
-            sock = socket.create_connection(self.addr, timeout=self.timeout)
+            sock = connect_syncer_socket(
+                self.addr,
+                timeout=self.timeout,
+                tls_config=self.tls_config,
+                resolve_env=False,
+            )
+        except ssl.SSLCertVerificationError as error:
+            raise RelayRefused(
+                f"relay refused: TLS verification failed for {self.addr}: {error}"
+            ) from error
         except OSError as error:
             raise RelayError(f"cannot reach the relay at {self.addr}: {error}") from error
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        enable_tcp_keepalive(sock)
-        set_tcp_notsent_lowat(sock)
         self.sock = sock
         try:
             write_frame(sock, MSG_RELAY_HELLO,
@@ -325,13 +337,13 @@ class RelayProducer:
                  max_attempts: int | None = None, sleep=time.sleep,
                  incarnation: int | None = None,
                  gone_s: float | None = DEFAULT_GONE_S, should_stop=lambda: False,
-                 clock=time.monotonic) -> None:
+                 clock=time.monotonic, tls_config: SyncerTlsConfig | None = None) -> None:
         if incarnation is None:
             from yeto.rl.engine.task_dispense import member_incarnation
 
             incarnation = member_incarnation()
         self.conn = RelayConnection(addr, ROLE_PRODUCER, channel, producer, key=key, timeout=timeout,
-                                    incarnation=incarnation)
+                                    incarnation=incarnation, tls_config=tls_config)
         self.seq = 0
         self.retry_s = float(retry_s)
         self.max_attempts = max_attempts
@@ -421,8 +433,10 @@ class RelayConsumer:
     def __init__(self, addr: tuple[str, int], channel: int, consumer: int = 0, *,
                  key: bytes | None = None, timeout: float = 120.0, retry_s: float = 2.0,
                  max_bytes: int = 256 << 20, sleep=time.sleep,
-                 gone_s: float | None = DEFAULT_GONE_S, clock=time.monotonic) -> None:
-        self.conn = RelayConnection(addr, ROLE_CONSUMER, channel, consumer, key=key, timeout=timeout)
+                 gone_s: float | None = DEFAULT_GONE_S, clock=time.monotonic,
+                 tls_config: SyncerTlsConfig | None = None) -> None:
+        self.conn = RelayConnection(addr, ROLE_CONSUMER, channel, consumer, key=key, timeout=timeout,
+                                    tls_config=tls_config)
         self.retry_s = float(retry_s)
         self.max_bytes = int(max_bytes)
         self.sleep = sleep
@@ -484,8 +498,10 @@ class RelayBoard:
     subscriber needs the tensor names) and small status records."""
 
     def __init__(self, addr: tuple[str, int], board: int, client: int = 0, *,
-                 key: bytes | None = None, timeout: float = 120.0) -> None:
-        self.conn = RelayConnection(addr, ROLE_BOARD, board, client, key=key, timeout=timeout)
+                 key: bytes | None = None, timeout: float = 120.0,
+                 tls_config: SyncerTlsConfig | None = None) -> None:
+        self.conn = RelayConnection(addr, ROLE_BOARD, board, client, key=key, timeout=timeout,
+                                    tls_config=tls_config)
         self.seq = 0
 
     def set(self, data: bytes) -> int:

@@ -50,6 +50,7 @@ from yeto.protocol import (
     SUBSCRIBER_ID_BIT,
     BcastFragment,
     SyncerClient,
+    SyncerTlsConfig,
     encode_subscribe_incarnation,
 )
 from yeto.rl.engine.external_policy import fragment_digest
@@ -83,7 +84,7 @@ class SubscriberClient(SyncerClient):
                  num_streams: int = 4, connect_timeout: float = 900.0,
                  hmac_key: bytes | None = None, syncer_profile_hash: bytes | None = None,
                  incarnation: int | None = None, heartbeat_s: float | None = DEFAULT_HEARTBEAT_S,
-                 **kwargs) -> None:
+                 tls_config: SyncerTlsConfig | None = None, **kwargs) -> None:
         """``subscriber_id``: the wire id, ``SUBSCRIBER_ID_BIT`` set
         (``release_store.subscriber_id_for(sampler_id)``). ``incarnation``: the
         process's member incarnation (default
@@ -100,7 +101,8 @@ class SubscriberClient(SyncerClient):
         self._trailer = encode_subscribe_incarnation(self.incarnation)
         super().__init__(addr, int(subscriber_id), layout, dtype=DTYPE_BF16,
                          num_streams=num_streams, connect_timeout=connect_timeout,
-                         hmac_key=hmac_key, syncer_profile_hash=syncer_profile_hash, **kwargs)
+                         hmac_key=hmac_key, syncer_profile_hash=syncer_profile_hash,
+                         tls_config=tls_config, **kwargs)
         self.subscriber_id = int(subscriber_id)
         self.heartbeat_s = None if heartbeat_s is None else float(heartbeat_s)
         self._beats = threading.Event()
