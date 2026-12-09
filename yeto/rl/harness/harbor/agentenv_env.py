@@ -1088,6 +1088,7 @@ class AgentenvEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                     self._pool = None
         self._sandbox: AgentenvSandbox | None = None
         self._failed_io = False
+        self._reattached = False
         self._compose_guest: Any = None  # a ComposeGuest while a compose project runs
         self._raw_plan: Any = None  # the planner's rendering (compose tasks)
         self._compose_plan: Any = None  # the plan the running project was started from
@@ -1196,6 +1197,8 @@ class AgentenvEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         return self._sandbox
 
     async def start(self, force_build: bool) -> None:
+        if self._reattached:
+            return
         if self._uses_compose:
             return await self._start_compose(force_build)
         spec = SandboxSpec(
@@ -1455,10 +1458,65 @@ class AgentenvEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         if self._compose_guest is not None:
             await self._stop_compose()
             return
-        if self._pool is not None:
+        if self._pool is not None and not self._reattached:
             await self._pool.release(self._sandbox, reusable=not self._failed_io)
         else:
             await self._sandbox.close()
+
+    def capture_handle(self, *, trajectory_id: str = "") -> Any:
+        """Export a serializable :class:`~yeto.sandbox.handle.SandboxHandle` for this microVM."""
+        if self._sandbox is None:
+            return None
+        handle = self._sandbox.capture_handle(trajectory_id=trajectory_id or self.session_id)
+        if handle is not None and self._compose_guest is not None and not handle.compose_project:
+            from yeto.sandbox.handle import SandboxHandle
+
+            project = getattr(self._compose_guest, "_project", None)
+            extra = {**dict(handle.extra), "mode": "compose"}
+            return SandboxHandle(
+                provider=handle.provider,
+                sandbox_id=handle.sandbox_id,
+                run_label=handle.run_label,
+                shard=handle.shard,
+                incarnation=handle.incarnation,
+                trajectory_id=handle.trajectory_id,
+                endpoint=handle.endpoint,
+                compose_project=project,
+                workdir=handle.workdir,
+                extra=extra,
+                created_at=handle.created_at,
+            )
+        return handle
+
+    @classmethod
+    async def probe(cls, handle: Any, *, timeout_s: float = 15.0, client: Any = None) -> Any:
+        """Probe an AgentENV sandbox handle for liveness and run/shard ownership."""
+        return await AgentenvSandbox.probe_handle(handle, timeout_s=timeout_s, client=client)
+
+    @classmethod
+    async def reattach(cls, handle: Any, *, client: Any = None, quota: AgentenvQuota | None = None,
+                       verify: bool = True, timeout_s: float = 15.0, **kwargs: Any) -> AgentenvEnvironment:
+        """Reattach to a live AgentENV microVM (single-image or compose) without recreating it."""
+        box = await AgentenvSandbox.reattach_handle(
+            handle, client=client, quota=quota, verify=verify, timeout_s=timeout_s)
+        kwargs.setdefault("pool", False)
+        kwargs["pool"] = False  # reattached microVMs are never returned to a reuse pool
+        kwargs["client"] = box._client
+        kwargs["quota"] = box._quota
+        env = cls(**kwargs)
+        env._sandbox = box
+        env._reattached = True
+        if handle.compose_project or handle.extra.get("mode") == "compose":
+            from .agentenv_guest import ComposeGuest
+
+            project = handle.compose_project or str(handle.extra.get("compose_project") or env.session_id)
+            env._compose_guest = ComposeGuest(env, box, project_name=project)
+        return env
+
+    @classmethod
+    async def teardown_handle(cls, handle: Any, *, client: Any = None) -> None:
+        """Idempotently delete an AgentENV microVM by handle."""
+        await AgentenvSandbox.teardown_handle(handle, client=client)
 
     async def _apply_network_policy(self, network_policy: NetworkPolicy) -> None:
         """Map a Harbor policy onto the AgentENV egress fields (``PUT /network``).

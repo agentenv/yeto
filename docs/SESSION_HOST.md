@@ -239,9 +239,11 @@ from it.
 
 | Field | Meaning | Default |
 |---|---|---|
-| `session_host.host` | The sandbox host the session host runs on: an `agentic.envs.hosts` entry by `name`, or `"setup"` for the host of `agentic.setup.sandbox.docker_host`. Required. | - |
-| `session_host.docker_host` | The host's own docker socket, `unix:///<path>`; the gate counts and sweeps the trial containers through it. | `unix:///var/run/docker.sock` |
-| `session_host.proxy_listen` | `<address>:<port>` the records proxy listens on: the docker bridge address (the gateway of the trial containers' network). It is also the agents' base URL unless `YETO_RECORDS_PROXY_PUBLIC_BASE` names another. Required. | - |
+| `session_host.host` | The machine the session host runs on: an `agentic.envs.hosts` entry by `name`, `"setup"` for the host of `agentic.setup.sandbox.docker_host`, or `"local"` for a dedicated non-preemptible CPU host driving `agentenv` or `boat` sandboxes. Required. | - |
+| `session_host.docker_host` | The host's own docker socket, `unix:///<path>`; the gate counts and sweeps the trial containers through it. Required on `remote-docker`; optional (omitted) on `agentenv` and `boat`. | `unix:///var/run/docker.sock` (`remote-docker`), unset (`agentenv`/`boat`) |
+| `session_host.proxy_listen` | `<address>:<port>` the records proxy listens on: the docker bridge address on `remote-docker`, or the host interface / loopback port fronted by `proxy_public_base` on `agentenv` / `boat`. Required. | - |
+| `session_host.proxy_public_base` | Optional `http(s)://<host>[:<port>][/<path>]` URL remote sandboxes (`agentenv`, `boat`) use to reach the records proxy when it differs from `proxy_listen`. Overridden by `YETO_RECORDS_PROXY_PUBLIC_BASE`. | unset |
+| `session_host.proxy_secret` | Optional path secret for authenticating sandbox traffic to the records proxy: `{"path": "<file>"}` or `{"env": "<VAR>"}`. Required (or `YETO_RECORDS_PROXY_SECRET_FILE`) whenever `agentenv` or `boat` exposes a non-loopback `public_base`. | unset |
 | `session_host.tokenizer` | Absolute path of the tokenizer directory on the host. Required. | - |
 | `session_host.engines.static` | A fixed list of engines: `id` (a label of `[A-Za-z0-9_.-]`), `vllm` (the vLLM server as the host reaches it, `http://`) and `agent` (its engine agent). Exactly one of `static` and `pool`. | - |
 | `session_host.engines.pool` | Engines an engine pool registers ([section 3.2](#32-engines-from-an-engine-pool)): `vllm_ports` and `agent_ports`, two ranges `<lo>-<hi>` of one size on the host's loopback, one port of each per engine. | - |
@@ -277,20 +279,27 @@ Also required, and refused at the spec check (`pool --dry-run` and the
 sampler's start) when missing:
 
 - `engine.adapter` `vllm-server` and `engine.server.in_place_reload: true`;
-- the sandbox provider `remote-docker` (`agentic.setup.provider` or
-  `agentic.task_defaults.provider`);
-- no `agentic.setup.tunnel` (the sandboxes reach the proxy on the host);
-- a host entry that resolves and is not `preemptible`; when
+- a supported sandbox provider: `remote-docker`, `agentenv`, or `boat`
+  (`agentic.setup.provider` or `agentic.task_defaults.provider`);
+- on `remote-docker`, no `agentic.setup.tunnel` (the sandboxes reach the proxy
+  on the host);
+- a host entry that resolves and is not `preemptible`; on `remote-docker`, when
   `agentic.setup.sandbox.docker_host` is set, `session_host.host` must be that
-  same host;
+  same host; on `agentenv` / `boat`, `session_host.host` may be `"local"` or an
+  `agentic.envs.hosts` entry (still refused if marked `preemptible: true`);
+- on `agentenv` / `boat`, a path secret (`session_host.proxy_secret` or
+  `YETO_RECORDS_PROXY_SECRET_FILE`) whenever the records proxy is exposed on a
+  non-loopback `public_base`;
 - an ordinary sampler pool (every provider) never starts a spec with
   `session_host`: the host would land on a pool node that the pool replaces.
   Only an engine pool takes such a spec, and it starts only the engines.
 
 At the host's start (`check_session_host_runtime`): no spot reclaim marker in
-the environment, and the docker socket, the tokenizer directory and the agent
-secret exist on this machine. The vLLM endpoints of `engines.static` must be
-`http://`.
+the environment, the local docker socket (for `remote-docker`, or whenever
+`docker_host` is explicitly set), the tokenizer directory, the agent secret, and
+(when configured or required by an external `public_base`) the records proxy
+path secret exist on this machine. The vLLM endpoints of `engines.static` must
+be `http://`.
 
 `agentic.weight_switch: turn` is the recommended switch on a session host: a
 release loads between two model calls instead of draining the trials (see
@@ -508,6 +517,54 @@ check), `store` / `release_dir`, `base_dir`, `base_version`,
 `start_on_latest`, `checks`, `expert_selection_sha256`,
 `expert_trainable_sha256`, and the `vram_guard` limits. The agent refuses an
 engine without `in_place_reload`.
+
+### 3.4 Multi-provider sandbox topology (`remote-docker`, `agentenv`, `boat`)
+
+A session host supports three sandbox providers behind one unified handle and
+reattach contract (`yeto/sandbox/handle.py`: `SandboxHandle`, `ProbeResult`,
+`ReattachableSandbox`):
+
+| Provider | Host placement | Local Docker socket | Proxy exposure & path secret | Reattach & sweep rules |
+|---|---|---|---|---|
+| `remote-docker` | The sandbox host itself (`agentic.envs.hosts` entry or `"setup"`) | Required (`unix:///...`, default `/var/run/docker.sock`) | Docker bridge (`proxy_listen`), `agentic.setup.tunnel` refused | Container + compose project verified by `ai.yeto.run` / `ai.yeto.shard`; `sweep_stale` supports `exclude_ids` / `exclude_projects` |
+| `agentenv` | Dedicated non-preemptible CPU host (`"local"` or `agentic.envs.hosts` entry) | Not required | Non-loopback `proxy_public_base` / `proxy_listen` requires `proxy_secret` or `YETO_RECORDS_PROXY_SECRET_FILE` | Single-image and compose microVMs verified via `yeto_run` / `yeto_shard`; reattach restores `_TRACKER.add_live` and `ComposeGuest`; `sweep_stale` supports `exclude_ids` |
+| `boat` | Dedicated non-preemptible CPU host (`"local"` or `agentic.envs.hosts` entry) | Not required | Non-loopback `proxy_public_base` / `proxy_listen` requires `proxy_secret` or `YETO_RECORDS_PROXY_SECRET_FILE` | VM state, `ytl1.<run>.<island>.<inc>` name labels, and `main` container verified; reattached VMs are always destroyed on stop and never returned to `BoatSandboxPool`; `sweep` supports `exclude_ids` |
+
+Example `session_host` section for a remote `agentenv` or `boat` cluster on a
+dedicated non-preemptible CPU node (no local Docker daemon needed):
+
+```json
+{
+  "agentic": {
+    "task_defaults": {"provider": "agentenv"},
+    "...": "..."
+  },
+  "session_host": {
+    "host": "local",
+    "proxy_listen": "0.0.0.0:18080",
+    "proxy_public_base": "https://<session-host-public-endpoint>",
+    "proxy_secret": {"path": "~/.yeto/records-proxy.secret"},
+    "tokenizer": "/<absolute path>/tokenizer",
+    "engines": {
+      "pool": {"vllm_ports": "31000-31015", "agent_ports": "32000-32015"},
+      "agent_secret": {"path": "~/.yeto/engine-agent.secret"}
+    }
+  }
+}
+```
+
+Security guardrails preserved across all three providers:
+
+- A host entry marked `preemptible: true`, a sampler pool (spot or non-spot),
+  and any process carrying `YETO_SPOT_RECLAIM_MARKER` are always refused.
+- Whenever `agentenv` or `boat` exposes a non-loopback `proxy_public_base` (or
+  `YETO_RECORDS_PROXY_PUBLIC_BASE`, or a non-loopback `proxy_listen`), the
+  records proxy must have a path secret (`session_host.proxy_secret` or
+  `YETO_RECORDS_PROXY_SECRET_FILE`) so remote sandboxes cannot reach an
+  unauthenticated endpoint.
+- Detached agent execution (`DetachedAgentSentinel`: `.yeto_agent.pid` and
+  atomic `.yeto_agent.exit` under `/logs/agent`) is opt-in for durable mode
+  only; non-durable trials keep direct `exec` unchanged.
 
 ## 4. Start order and commands
 

@@ -2283,7 +2283,7 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
     from yeto.rl.harness.harbor.agentenv_client import check_in_flight_cap as check_agentenv_cap
     from yeto.rl.harness.harbor.boat_client import check_in_flight_cap
 
-    from .session_host import parse_session_host
+    from .session_host import parse_session_host, resolve_proxy_secret
 
     section = dict(spec["agentic"])
     host = parse_session_host(spec)  # None without session_host: every line below as before
@@ -2309,11 +2309,13 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
         raise HarnessConfigError(f"spec agentic section: bad or missing {exc}") from exc
     proxy_cfg = dict(section.get("proxy") or {})
     render_workers = _render_workers_setting(proxy_cfg, session_host=host is not None)
-    secret_file = str(environ.get(records_env.PROXY_SECRET_FILE_ENV, "") or "").strip()
+    path_secret = resolve_proxy_secret(host, environ)
     public_base = str(environ.get(records_env.PROXY_PUBLIC_BASE_ENV, "") or "").strip() or None
-    if public_base and not secret_file:
+    if host is not None and public_base is None and host.proxy_public_base:
+        public_base = host.proxy_public_base
+    if public_base and not path_secret:
         raise HarnessConfigError("a public records-proxy base needs a path secret (the tunnel is public)")
-    if host is not None:  # the sandboxes on this host reach the proxy on its docker bridge address
+    if host is not None:  # the sandboxes reach the proxy on its configured listen/public address
         proxy_cfg = {**proxy_cfg, "host": host.proxy_host, "port": host.proxy_port}
         bridge = f"[{host.proxy_host}]" if ":" in host.proxy_host else host.proxy_host
         public_base = public_base or f"http://{bridge}:{host.proxy_port}"
@@ -2358,7 +2360,7 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
                              **proxy_executors)
         recorder = ProxyTokenRecorder(proxy, host=str(proxy_cfg.get("host", "127.0.0.1")),
                                       port=int(proxy_cfg.get("port", 0)), public_base=public_base,
-                                      path_secret=Path(secret_file).read_text().strip() if secret_file else None,
+                                      path_secret=path_secret,
                                       allow_compaction=True)  # one buffer sample per compaction segment
         settings = dataclasses.replace(HarborSettings.from_env(), turn_max_tokens=signed["max_tokens"])
         build = partial(build_trial_config, settings=settings)

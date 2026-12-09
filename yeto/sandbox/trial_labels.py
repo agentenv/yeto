@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -133,14 +133,39 @@ def sweep_run(docker: Any, run: str, *, dry_run: bool = False) -> dict[str, Any]
     return {"containers": [r["id"] for r in rows], "networks": projects}
 
 
-def sweep_stale(docker: Any, owner: Owner | None) -> int:
+def _id_excluded(container_id: str, excluded_ids: set[str]) -> bool:
+    if not excluded_ids or not container_id:
+        return False
+    if container_id in excluded_ids:
+        return True
+    for eid in excluded_ids:
+        if len(eid) >= 12 and (container_id.startswith(eid) or eid.startswith(container_id)):
+            return True
+    return False
+
+
+def sweep_stale(docker: Any, owner: Owner | None, *,
+                exclude_ids: Collection[str] = (),
+                exclude_projects: Collection[str] = ()) -> int:
     """Remove ``owner``'s shard's containers of other incarnations and their
-    compose networks; the number of containers removed."""
+    compose networks; the number of containers removed.
+
+    Containers whose id is in ``exclude_ids`` or whose compose project is in
+    ``exclude_projects`` are preserved (used during durable restart recovery to
+    protect live sandboxes before reattach).
+    """
     if owner is None or not owner.inc:
         return 0
     rows = docker.labelled_containers(OWNER_KEYS, f"label={RUN_KEY}={owner.run}",
                                       f"label={SHARD_KEY}={owner.shard}", all_=True)
-    stale = [r for r in rows if owner.is_stale(r["labels"])]
+    excluded_ids = {str(x).strip() for x in exclude_ids if str(x).strip()}
+    excluded_projects = {str(x).strip() for x in exclude_projects if str(x).strip()}
+    stale = [
+        r for r in rows
+        if owner.is_stale(r["labels"])
+        and not _id_excluded(str(r.get("id") or ""), excluded_ids)
+        and str(r["labels"].get(PROJECT_KEY) or "") not in excluded_projects
+    ]
     if not stale:
         return 0
     _remove(docker, stale)

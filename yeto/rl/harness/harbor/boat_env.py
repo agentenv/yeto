@@ -89,6 +89,7 @@ class BoatEnvironment(BaseEnvironment):
         self._pool: BoatSandboxPool | None = process_pool() if pool is True else (pool or None)
         self._sandbox: BoatSandbox | None = None
         self._failed_io = False
+        self._reattached = False
         if self._pool is None:
             self._sandbox = BoatSandbox(
                 client if client is not None else process_client(),
@@ -131,6 +132,8 @@ class BoatEnvironment(BaseEnvironment):
         return self._sandbox
 
     async def start(self, force_build: bool) -> None:
+        if self._reattached:
+            return
         spec = ContainerSpec(
             image=self.task_env_config.docker_image,
             workdir=self.task_env_config.workdir,
@@ -153,10 +156,49 @@ class BoatEnvironment(BaseEnvironment):
     async def stop(self, delete: bool) -> None:
         if self._sandbox is None:
             return
-        if self._pool is not None:
+        if self._pool is not None and not self._reattached:
             await self._pool.release(self._sandbox, reusable=not self._failed_io)
         else:
+            # Reattached Boat VMs are always destroyed directly and never returned to a reuse pool.
             await self._sandbox.close()
+
+    def capture_handle(self, *, trajectory_id: str = "") -> Any:
+        """Export a serializable :class:`~yeto.sandbox.handle.SandboxHandle` for this VM."""
+        if self._sandbox is None:
+            return None
+        return self._sandbox.capture_handle(
+            trajectory_id=trajectory_id or self.session_id,
+            pooled=self._pool is not None,
+        )
+
+    @classmethod
+    async def probe(cls, handle: Any, *, timeout_s: float = 15.0, client: Any = None,
+                    check_container: bool = True) -> Any:
+        """Probe a Boat handle for VM liveness, ownership labels, and container status."""
+        return await BoatSandbox.probe_handle(
+            handle, timeout_s=timeout_s, client=client, check_container=check_container)
+
+    @classmethod
+    async def reattach(cls, handle: Any, *, client: Any = None, quota: BoatQuota | None = None,
+                       verify: bool = True, timeout_s: float = 15.0, check_container: bool = True,
+                       **kwargs: Any) -> BoatEnvironment:
+        """Reattach to a live Boat VM; the returned environment never recycles the VM into a pool."""
+        box = await BoatSandbox.reattach_handle(
+            handle, client=client, quota=quota, verify=verify, timeout_s=timeout_s,
+            check_container=check_container)
+        kwargs["pool"] = False  # reattached VMs must be destroyed on stop, never pooled
+        kwargs["client"] = box._client
+        kwargs["quota"] = box._quota
+        kwargs.setdefault("machine_type", box.machine_type)
+        env = cls(**kwargs)
+        env._sandbox = box
+        env._reattached = True
+        return env
+
+    @classmethod
+    async def teardown_handle(cls, handle: Any, *, client: Any = None) -> None:
+        """Idempotently delete a Boat VM by handle."""
+        await BoatSandbox.teardown_handle(handle, client=client)
 
     async def _io(self, work: Awaitable[T]) -> T:
         # A failed exec/transfer may leave the VM in an unknown state: never reuse it.

@@ -43,6 +43,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeVar
 
+from yeto.sandbox.handle import ProbeResult, SandboxHandle, is_not_found_error
+
 from .agentenv_client import (
     DEFAULT_TTL_S,
     MAX_EXTRA_DRIVES,
@@ -354,6 +356,7 @@ class AgentenvSandbox:
         self.timings: dict[str, float] = {}
         self.reuse_count = 0
         self.forked = False  # a pristine snapshot clone; the pool kills it rather than recycling
+        self._reattached = False
 
     @property
     def name(self) -> str:
@@ -432,6 +435,155 @@ class AgentenvSandbox:
         from .agentenv_labels import owner_metadata
 
         return {"yeto_name": self._name, **owner_metadata()}
+
+    def capture_handle(self, *, trajectory_id: str = "", endpoint: str | None = None,
+                       environ: Mapping[str, str] | None = None) -> SandboxHandle | None:
+        """Export a serializable :class:`SandboxHandle` for this live microVM (None if not started)."""
+        if self.sandbox_id is None:
+            return None
+        from .agentenv_labels import owner_from_env
+
+        env = os.environ if environ is None else environ
+        owner = owner_from_env(env)
+        ep = (endpoint or getattr(self._client, "_api_url", None)
+              or str(env.get("AGENTENV_API_URL") or env.get("E2B_API_URL") or "").strip() or None)
+        mode = "compose" if self._compose_project else "single"
+        extra: dict[str, Any] = {
+            "mode": mode,
+            "template": self.template or "",
+            "name": self._name,
+        }
+        if self._command_shell:
+            extra["command_shell"] = list(self._command_shell)
+        return SandboxHandle(
+            provider="agentenv",
+            sandbox_id=self.sandbox_id,
+            run_label=owner.run if owner is not None else "",
+            shard=owner.shard if owner is not None else "",
+            incarnation=owner.inc if owner is not None else "",
+            trajectory_id=trajectory_id or self._name,
+            endpoint=ep,
+            compose_project=self._compose_project,
+            workdir=self._workdir,
+            extra=extra,
+            created_at=time.time(),
+        )
+
+    @classmethod
+    async def probe_handle(cls, handle: SandboxHandle, *, timeout_s: float = 15.0,
+                           client: Any = None) -> ProbeResult:
+        """Query the AgentENV gateway to confirm ``handle`` is running and matches run/shard ownership."""
+        if handle.provider != "agentenv":
+            return ProbeResult(alive=False, reason="provider_mismatch", state="invalid",
+                               owner_matched=False, detail=f"expected agentenv, got {handle.provider!r}")
+        from .agentenv_client import process_client
+        from .agentenv_labels import RUN_KEY, SHARD_KEY
+
+        active_client = client if client is not None else process_client()
+
+        def _lookup() -> Any:
+            getter = getattr(active_client, "get_sandbox", None)
+            if callable(getter):
+                return getter(handle.sandbox_id)
+            lister = getattr(active_client, "list_sandboxes", None)
+            if callable(lister):
+                rows = lister({})
+                for row in rows:
+                    if getattr(row, "sandbox_id", None) == handle.sandbox_id:
+                        return row
+                if handle.run_label or handle.shard:
+                    query = {k: v for k, v in ((RUN_KEY, handle.run_label), (SHARD_KEY, handle.shard)) if v}
+                    for row in lister(query):
+                        if getattr(row, "sandbox_id", None) == handle.sandbox_id:
+                            return row
+                return None
+            raise AgentenvError("agentenv client supports neither get_sandbox nor list_sandboxes")
+
+        try:
+            row = await asyncio.wait_for(asyncio.to_thread(_lookup), timeout=timeout_s)
+        except asyncio.TimeoutError:
+            return ProbeResult(alive=False, reason="timeout", state="unknown", owner_matched=False)
+        except Exception as exc:  # noqa: BLE001
+            if is_not_found_error(exc):
+                return ProbeResult(alive=False, reason="not_found", state="missing", owner_matched=False)
+            return ProbeResult(alive=False, reason="error", state="unknown", owner_matched=False,
+                               detail=f"{type(exc).__name__}: {exc}")
+        if row is None:
+            return ProbeResult(alive=False, reason="not_found", state="missing", owner_matched=False)
+        meta = getattr(row, "metadata", None)
+        meta_map = meta if isinstance(meta, Mapping) else {}
+        state = str(getattr(row, "state", "") or "").strip().lower()
+        if handle.run_label and str(meta_map.get(RUN_KEY) or "") != handle.run_label:
+            return ProbeResult(
+                alive=False, reason="owner_mismatch", state=state or "unknown", owner_matched=False,
+                detail=f"yeto_run mismatch: got {meta_map.get(RUN_KEY)!r}, want {handle.run_label!r}",
+            )
+        if handle.shard and str(meta_map.get(SHARD_KEY) or "") != handle.shard:
+            return ProbeResult(
+                alive=False, reason="owner_mismatch", state=state or "unknown", owner_matched=False,
+                detail=f"yeto_shard mismatch: got {meta_map.get(SHARD_KEY)!r}, want {handle.shard!r}",
+            )
+        if state and state not in ("running", "ready", "idle"):
+            return ProbeResult(alive=False, reason="stopped", state=state, owner_matched=True)
+        return ProbeResult(alive=True, reason="running", state=state or "running", owner_matched=True)
+
+    @classmethod
+    async def reattach_handle(cls, handle: SandboxHandle, *, client: Any = None,
+                              quota: AgentenvQuota | None = None, verify: bool = True,
+                              timeout_s: float = 15.0, **kwargs: Any) -> AgentenvSandbox:
+        """Reattach to a live AgentENV microVM (single-image or compose) and re-register it
+        with :data:`_TRACKER` so ``held_count()`` and orphan sweeps stay accurate."""
+        if handle.provider != "agentenv":
+            raise ValueError(f"AgentenvSandbox.reattach expects agentenv, got {handle.provider!r}")
+        from .agentenv_client import process_client, process_quota
+
+        active_client = client if client is not None else process_client()
+        active_quota = quota if quota is not None else process_quota()
+        if verify:
+            result = await cls.probe_handle(handle, timeout_s=timeout_s, client=active_client)
+            if not result.alive:
+                raise AgentenvError(f"cannot reattach agentenv sandbox {handle.sandbox_id}: {result.reason}")
+        await active_quota.acquire()
+        try:
+            name = str(handle.extra.get("name") or handle.trajectory_id or handle.sandbox_id)
+            template = str(handle.extra.get("template") or "") or None
+            box = cls(active_client, active_quota, name=name, template=template, **kwargs)
+            box._holds_slot = True
+            box.sandbox_id = handle.sandbox_id
+            box._workdir = handle.workdir or DEFAULT_WORKDIR
+            box._compose_project = handle.compose_project
+            box.forked = True
+            box._reattached = True
+            shell = handle.extra.get("command_shell")
+            if isinstance(shell, (list, tuple)) and shell:
+                box._command_shell = [str(part) for part in shell]
+            elif handle.compose_project or handle.extra.get("mode") == "compose":
+                box._command_shell = ["/bin/sh", "-c"]
+            _TRACKER.add_live(handle.sandbox_id)
+            if callable(getattr(active_client, "list_sandboxes", None)):
+                _ensure_sweeper(active_client)
+            return box
+        except BaseException:
+            active_quota.release()
+            raise
+
+    @classmethod
+    async def teardown_handle(cls, handle: SandboxHandle, *, client: Any = None) -> None:
+        """Idempotently delete ``handle``'s microVM; HTTP 404 / not-found is treated as success."""
+        if handle.provider != "agentenv":
+            raise ValueError(f"AgentenvSandbox.teardown_handle expects agentenv, got {handle.provider!r}")
+        from .agentenv_client import process_client
+
+        active_client = client if client is not None else process_client()
+        try:
+            await asyncio.to_thread(active_client.delete, handle.sandbox_id)
+        except Exception as exc:  # noqa: BLE001
+            if not is_not_found_error(exc):
+                raise
+        _TRACKER.deleted(handle.sandbox_id)
+
+    probe = probe_handle
+    reattach = reattach_handle
 
     async def adopt(self, sandbox_id: str, spec: SandboxSpec, *, name: str) -> None:
         """Take over an already-created microVM (a snapshot ``/fork`` clone) for ``name``.

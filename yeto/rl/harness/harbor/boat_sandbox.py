@@ -31,6 +31,7 @@ import asyncio
 import contextlib
 import io
 import logging
+import os
 import shlex
 import time
 import tarfile
@@ -38,9 +39,11 @@ import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypeVar
+from typing import Any, TypeVar
 
-from .boat_client import FAILED_STATES, READY_STATES, BoatClient, BoatError, BoatQuota
+from yeto.sandbox.handle import ProbeResult, SandboxHandle, is_not_found_error
+
+from .boat_client import API_HOST, FAILED_STATES, READY_STATES, BoatClient, BoatError, BoatQuota
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -221,10 +224,178 @@ class BoatSandbox:
         self.image: str | None = None  # image of the current (or last) task container
         self.timings: dict[str, float] = {}
         self.reuse_count = 0
+        self._reattached = False
 
     @property
     def name(self) -> str:
         return self._name
+
+    def capture_handle(self, *, trajectory_id: str = "", endpoint: str | None = None,
+                       environ: Mapping[str, str] | None = None, pooled: bool = False) -> SandboxHandle | None:
+        """Export a serializable :class:`SandboxHandle` for this live boat VM (None if not started)."""
+        if self.sandbox_id is None:
+            return None
+        from .boat_labels import labels_from_env
+
+        env = os.environ if environ is None else environ
+        labels = labels_from_env(env)
+        run_label = labels.run if labels is not None else str(env.get("YETO_SANDBOX_RUN_LABEL") or "").strip()
+        shard = labels.island if labels is not None else str(env.get("YETO_SANDBOX_SHARD") or "").strip()
+        inc = labels.inc if labels is not None else str(env.get("YETO_SAMPLER_INCARNATION") or "").strip()
+        extra: dict[str, Any] = {
+            "machine_type": self.machine_type,
+            "container_name": CONTAINER,
+            "pooled": bool(pooled),
+            "name": self._name,
+        }
+        if self.image:
+            extra["image"] = self.image
+        return SandboxHandle(
+            provider="boat",
+            sandbox_id=self.sandbox_id,
+            run_label=run_label,
+            shard=shard,
+            incarnation=inc,
+            trajectory_id=trajectory_id or self._name,
+            endpoint=endpoint or API_HOST,
+            compose_project=None,
+            workdir=None,
+            extra=extra,
+            created_at=time.time(),
+        )
+
+    @classmethod
+    async def probe_handle(cls, handle: SandboxHandle, *, timeout_s: float = 15.0,
+                           client: Any = None, check_container: bool = True,
+                           poll_interval_s: float = 0.2) -> ProbeResult:
+        """Query the Boat API to verify VM state, ownership name labels, and main container liveness."""
+        if handle.provider != "boat":
+            return ProbeResult(alive=False, reason="provider_mismatch", state="invalid",
+                               owner_matched=False, detail=f"expected boat, got {handle.provider!r}")
+        from .boat_client import process_client
+        from .boat_labels import clean, parse_labels
+
+        active_client = client if client is not None else process_client()
+
+        def _inspect_vm() -> tuple[str | None, str | None]:
+            lister = getattr(active_client, "list_sandboxes", None)
+            if callable(lister):
+                for box in lister():
+                    if getattr(box, "sandbox_id", None) == handle.sandbox_id:
+                        return str(getattr(box, "state", "") or "").lower(), str(getattr(box, "name", "") or "")
+                return None, None
+            return str(active_client.state(handle.sandbox_id) or "").lower(), None
+
+        try:
+            state, box_name = await asyncio.wait_for(asyncio.to_thread(_inspect_vm), timeout=timeout_s)
+        except asyncio.TimeoutError:
+            return ProbeResult(alive=False, reason="timeout", state="unknown", owner_matched=False)
+        except Exception as exc:  # noqa: BLE001
+            if is_not_found_error(exc):
+                return ProbeResult(alive=False, reason="not_found", state="missing", owner_matched=False)
+            return ProbeResult(alive=False, reason="error", state="unknown", owner_matched=False,
+                               detail=f"{type(exc).__name__}: {exc}")
+        if state is None:
+            return ProbeResult(alive=False, reason="not_found", state="missing", owner_matched=False)
+        if box_name is not None and (handle.run_label or handle.shard):
+            parsed = parse_labels(box_name)
+            if parsed is None:
+                return ProbeResult(
+                    alive=False, reason="owner_mismatch", state=state, owner_matched=False,
+                    detail=f"boat sandbox name {box_name!r} carries no yeto owner labels",
+                )
+            if handle.run_label and parsed.run != clean(handle.run_label):
+                return ProbeResult(
+                    alive=False, reason="owner_mismatch", state=state, owner_matched=False,
+                    detail=f"boat run mismatch: got {parsed.run!r}, want {clean(handle.run_label)!r}",
+                )
+            if handle.shard and parsed.island != clean(handle.shard):
+                return ProbeResult(
+                    alive=False, reason="owner_mismatch", state=state, owner_matched=False,
+                    detail=f"boat shard mismatch: got {parsed.island!r}, want {clean(handle.shard)!r}",
+                )
+        if state not in READY_STATES:
+            return ProbeResult(alive=False, reason="stopped", state=state, owner_matched=True)
+        if check_container:
+            container = str(handle.extra.get("container_name") or CONTAINER)
+            cmd = f"{DOCKER} inspect -f '{{{{.State.Running}}}}' {shlex.quote(container)}"
+            try:
+                pid = await asyncio.wait_for(
+                    asyncio.to_thread(active_client.start_command, handle.sandbox_id, cmd), timeout=timeout_s)
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + timeout_s
+                while True:
+                    left = max(0.05, deadline - loop.time())
+                    status = await asyncio.wait_for(
+                        asyncio.to_thread(active_client.command_status, handle.sandbox_id, pid), timeout=left)
+                    if not status.running:
+                        if status.exit_code != 0 or (status.stdout or "").strip().lower() != "true":
+                            return ProbeResult(
+                                alive=False, reason="container_stopped", state=state, owner_matched=True,
+                                detail=f"container {container!r} not running (rc={status.exit_code}, "
+                                       f"out={(status.stdout or '').strip()!r})",
+                            )
+                        break
+                    if loop.time() >= deadline:
+                        return ProbeResult(alive=False, reason="timeout", state=state, owner_matched=True)
+                    await asyncio.sleep(poll_interval_s)
+            except asyncio.TimeoutError:
+                return ProbeResult(alive=False, reason="timeout", state=state, owner_matched=True)
+            except Exception as exc:  # noqa: BLE001
+                if is_not_found_error(exc):
+                    return ProbeResult(alive=False, reason="not_found", state="missing", owner_matched=False)
+                return ProbeResult(alive=False, reason="error", state=state, owner_matched=True,
+                                   detail=f"{type(exc).__name__}: {exc}")
+        return ProbeResult(alive=True, reason="running", state=state, owner_matched=True)
+
+    @classmethod
+    async def reattach_handle(cls, handle: SandboxHandle, *, client: Any = None,
+                              quota: BoatQuota | None = None, verify: bool = True,
+                              timeout_s: float = 15.0, check_container: bool = True,
+                              **kwargs: Any) -> BoatSandbox:
+        """Reattach to a live Boat VM. Reattached VMs are marked ``_reattached=True`` and
+        must always be destroyed on stop rather than recycled into :class:`BoatSandboxPool`."""
+        if handle.provider != "boat":
+            raise ValueError(f"BoatSandbox.reattach expects boat, got {handle.provider!r}")
+        from .boat_client import process_client, process_quota
+
+        active_client = client if client is not None else process_client()
+        active_quota = quota if quota is not None else process_quota()
+        if verify:
+            result = await cls.probe_handle(
+                handle, timeout_s=timeout_s, client=active_client, check_container=check_container)
+            if not result.alive:
+                raise BoatError(f"cannot reattach boat sandbox {handle.sandbox_id}: {result.reason}")
+        await active_quota.acquire()
+        try:
+            name = str(handle.extra.get("name") or handle.trajectory_id or handle.sandbox_id)
+            machine_type = str(handle.extra.get("machine_type") or "small")
+            box = cls(active_client, active_quota, name=name, machine_type=machine_type, **kwargs)
+            box._holds_slot = True
+            box.sandbox_id = handle.sandbox_id
+            box.image = str(handle.extra.get("image") or "") or None
+            box._reattached = True
+            return box
+        except BaseException:
+            active_quota.release()
+            raise
+
+    @classmethod
+    async def teardown_handle(cls, handle: SandboxHandle, *, client: Any = None) -> None:
+        """Idempotently delete a Boat VM by handle; 404 / not-found is treated as success."""
+        if handle.provider != "boat":
+            raise ValueError(f"BoatSandbox.teardown_handle expects boat, got {handle.provider!r}")
+        from .boat_client import process_client
+
+        active_client = client if client is not None else process_client()
+        try:
+            await asyncio.to_thread(active_client.delete, handle.sandbox_id)
+        except Exception as exc:  # noqa: BLE001
+            if not is_not_found_error(exc):
+                raise
+
+    probe = probe_handle
+    reattach = reattach_handle
 
     # -- lifecycle -----------------------------------------------------------
 

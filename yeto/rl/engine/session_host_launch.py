@@ -138,7 +138,9 @@ def prepare(spec: Mapping[str, Any], *, environ: Mapping[str, str], run_prefix: 
     engines = ([f"{e.id} {e.vllm} / {e.agent}" for e in parsed.static] if parsed.static else
                [f"pool: vllm ports {parsed.pool.vllm_ports[0]}-{parsed.pool.vllm_ports[1]}, agent ports "
                 f"{parsed.pool.agent_ports[0]}-{parsed.pool.agent_ports[1]}"])
-    notes.append(f"session host {parsed.host!r}: records proxy {parsed.proxy_listen}, docker {parsed.docker_host}, "
+    docker_note = f", docker {parsed.docker_host}" if parsed.docker_host else f", provider {parsed.provider}"
+    public_note = f", public_base {parsed.proxy_public_base}" if parsed.proxy_public_base else ""
+    notes.append(f"session host {parsed.host!r}: records proxy {parsed.proxy_listen}{public_note}{docker_note}, "
                  f"engines {'; '.join(engines)}")
     return strip(spec), notes
 
