@@ -492,8 +492,10 @@ def _default_protected_sweep(
         try:
             from yeto.rl.harness.harbor.boat_labels import sweep_stale_incarnations
 
-            removed_boat = sweep_stale_incarnations(env, emit=emit, exclude_ids=exclude_ids)
-            swept += len(removed_boat)
+            removed_boat = sweep_stale_incarnations(env, exclude_ids=exclude_ids)
+            if removed_boat:
+                swept += len(removed_boat)
+                emit("rl_sandbox_orphans_removed", provider="boat", removed=len(removed_boat))
         except Exception as exc:  # noqa: BLE001
             logger.warning("durable recovery: boat stale sweep failed: %r", exc)
     return swept
