@@ -281,6 +281,17 @@ class AgentEngine(VllmRemoteEngine):
             self.last_agent_state = state
         return state
 
+    def agent_stream_status(self, seq: int) -> dict[str, Any]:
+        """The agent's ``GET /agent/stream_status?seq=N`` (direct-stream progress and fallback state)."""
+        status, data = self.agent_call(
+            "GET",
+            f"/agent/stream_status?seq={int(seq)}",
+            timeout_s=float(self.options.agent_state_timeout_s),
+        )
+        if status != 200 or not isinstance(data, Mapping):
+            raise release_error(data, status=status, what=f"engine agent at {self.agent_url} /agent/stream_status")
+        return dict(data)
+
     def _forget_state(self) -> None:
         with self._state_lock:
             self._state, self._state_at = None, None

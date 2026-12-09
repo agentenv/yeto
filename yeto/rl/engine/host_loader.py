@@ -102,7 +102,14 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from .engine_agent import DELTA, DIGEST, INCOMPLETE
+from .engine_agent import (
+    DELIVERY_DIRECT_WAN,
+    DELIVERY_P2P_FANOUT,
+    DELIVERY_STORE_FALLBACK,
+    DELTA,
+    DIGEST,
+    INCOMPLETE,
+)
 from .engine_pool import EnginePool, PoolStopped, RollingConfig
 from .policy_release import (
     PolicyRelease,
@@ -327,6 +334,23 @@ class HostEngine:
             return state(fresh=True)
         except SamplerEngineError:
             return None
+
+    def agent_stream_status(self, seq: int) -> Mapping[str, Any] | None:
+        """Query the node agent's ``GET /agent/stream_status?seq=N`` when available."""
+        getter = getattr(self.engine, "agent_stream_status", None)
+        if callable(getter):
+            try:
+                return getter(int(seq))
+            except SamplerEngineError:
+                return None
+        call = getattr(self.engine, "agent_call", None)
+        if not callable(call):
+            return None
+        try:
+            status, data = call("GET", f"/agent/stream_status?seq={int(seq)}")
+        except SamplerEngineError:
+            return None
+        return data if status == 200 and isinstance(data, Mapping) else None
 
 
 class HostEnginePool(EnginePool):
@@ -683,6 +707,7 @@ class AgentResolvingReleases:
 
     def __init__(self, store: Any, pool: HostEnginePool, *, quorum_s: float,
                  poll_s: float = DEFAULT_PREFETCH_POLL_S, emit: Callable[..., None] | None = None,
+                 direct_stream_enabled: bool = False,
                  clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep) -> None:
         if float(quorum_s) <= 0 or float(poll_s) <= 0:
             raise ValueError("quorum_s and poll_s must be > 0")
@@ -690,7 +715,8 @@ class AgentResolvingReleases:
         self.pool = pool
         self.quorum_s = float(quorum_s)
         self.poll_s = float(poll_s)
-        self.emit = emit or (lambda *_a, **_k: None)
+        self.emit = (lambda *_a, **_k: None) if emit is None else emit
+        self.direct_stream_enabled = bool(direct_stream_enabled)
         self.clock = clock
         self.sleep = sleep
 
@@ -705,21 +731,45 @@ class AgentResolvingReleases:
     def records(self) -> list[PolicyRelease]:
         return self.store.records()
 
-    def resolve(self, release: PolicyRelease, *, from_store: bool = False) -> AgentFetched:
+    def resolve(self, release: PolicyRelease, *, from_store: bool = False,
+                direct_stream_hint: Mapping[str, Any] | None = None) -> AgentFetched:
         """Have every engine up fetch ``release`` and wait for the files on their disks
-        (module doc); this host's disk is never touched."""
+        (module doc); this host's disk is never touched.
+
+        When direct weight streaming is active, engines whose ``GET /agent/stream_status``
+        already reports a verified ``ready`` copy on disk are adopted directly without
+        triggering a redundant object-store download.
+        """
         seq = int(release.seq)
         record = _record(release)
         members = self.pool.members()
         asked: dict[str, Any] = {}
         errors: dict[str, Mapping[str, Any]] = {}
+        on_disk: list[str] = []
+        telemetry_by_engine: dict[str, Mapping[str, Any]] = {}
+        use_direct = self.direct_stream_enabled or direct_stream_hint is not None
+
         for engine_id in self.pool.up_ids():
             member = members.get(engine_id)
             if member is None:
                 continue
+            if use_direct and not from_store:
+                stream_info = member.agent_stream_status(seq)
+                if (
+                    isinstance(stream_info, Mapping)
+                    and stream_info.get("enabled")
+                    and stream_info.get("state") == "ready"
+                    and stream_info.get("on_disk")
+                    and (stream_info.get("path") in (None, release.path))
+                ):
+                    on_disk.append(engine_id)
+                    telemetry_by_engine[engine_id] = dict(stream_info)
+                    continue
+            payload: dict[str, Any] = {"record": record, "from_store": bool(from_store)}
+            if direct_stream_hint is not None:
+                payload["direct_stream_hint"] = dict(direct_stream_hint)
             try:
-                status, ready = member.agent_call("POST", "/agent/prefetch",
-                                                  {"record": record, "from_store": bool(from_store)})
+                status, ready = member.agent_call("POST", "/agent/prefetch", payload)
             except SamplerEngineError as error:  # no answer: the pool's own calls take it out
                 errors[engine_id] = {"error_kind": "unavailable", "error": str(error)[:300]}
                 continue
@@ -728,15 +778,18 @@ class AgentResolvingReleases:
                 continue
             asked[engine_id] = ready
         began = self.clock()
-        on_disk: list[str] = []
         late: list[str] = []
         while asked:
             for engine_id, ready in list(asked.items()):
                 if ready.get("on_disk"):
                     on_disk.append(engine_id)
+                    if ready.get("delivery_source") is not None:
+                        telemetry_by_engine[engine_id] = dict(ready)
                     del asked[engine_id]
                 elif ready.get("error_kind"):
                     errors[engine_id] = dict(ready)
+                    if ready.get("delivery_source") is not None:
+                        telemetry_by_engine[engine_id] = dict(ready)
                     del asked[engine_id]
             if not asked:
                 break
@@ -754,12 +807,79 @@ class AgentResolvingReleases:
                 asked[engine_id] = ready if status == 200 and isinstance(ready, Mapping) else \
                     {"error_kind": "refused", "error": f"HTTP {status}: {str(ready)[:300]}"}
         # recorded only (module doc): the load takes out an engine without the files
+        extra_fields = self._direct_stream_event_fields(telemetry_by_engine, waited_s=self.clock() - began)
         self.emit(PREFETCH_EVENT, seq=seq, release_version=int(release.version), on_disk=sorted(on_disk),
                   late=late, failed={k: v.get("error_kind") for k, v in errors.items()},
-                  waited_s=round(self.clock() - began, 3), from_store=bool(from_store))
+                  waited_s=round(self.clock() - began, 3), from_store=bool(from_store), **extra_fields)
         if on_disk:
             return AgentFetched(release=release, engines=tuple(sorted(on_disk)))
         raise self._error(release, errors, late)
+
+    @staticmethod
+    def _direct_stream_event_fields(
+        telemetry: Mapping[str, Mapping[str, Any]],
+        *,
+        waited_s: float,
+    ) -> dict[str, Any]:
+        """Aggregate direct-stream/fallback observability fields; empty dict when disabled."""
+        if not telemetry:
+            return {}
+        delivery_sources: dict[str, str] = {}
+        fallback_reasons: dict[str, str] = {}
+        wan_bytes = 0
+        p2p_bytes = 0
+        store_bytes = 0
+        chunks_resumed = 0
+        mbps_values: list[float] = []
+        direct_hits = 0
+        for eid in sorted(telemetry):
+            info = telemetry[eid]
+            src = info.get("delivery_source")
+            if isinstance(src, str) and src:
+                delivery_sources[eid] = src
+                if src in (DELIVERY_DIRECT_WAN, DELIVERY_P2P_FANOUT):
+                    direct_hits += 1
+            reason = info.get("fallback_reason")
+            if isinstance(reason, str) and reason:
+                fallback_reasons[eid] = reason
+            wan_bytes += int(info.get("wan_bytes") or 0)
+            p2p_bytes += int(info.get("p2p_bytes") or 0)
+            store_bytes += int(info.get("store_bytes") or 0)
+            chunks_resumed += int(info.get("chunks_resumed") or 0)
+            val = info.get("effective_mbps")
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+                mbps_values.append(float(val))
+        if not delivery_sources:
+            return {}
+        unique_sources = set(delivery_sources.values())
+        if DELIVERY_STORE_FALLBACK in unique_sources:
+            summary_source = DELIVERY_STORE_FALLBACK
+        elif DELIVERY_P2P_FANOUT in unique_sources:
+            summary_source = DELIVERY_P2P_FANOUT
+        else:
+            summary_source = DELIVERY_DIRECT_WAN
+        summary_fallback: str | None = None
+        if fallback_reasons:
+            summary_fallback = next(iter(fallback_reasons.values()))
+        total_bytes = wan_bytes + p2p_bytes + store_bytes
+        if mbps_values:
+            effective_mbps = round(sum(mbps_values) / len(mbps_values), 3)
+        elif total_bytes > 0 and waited_s > 0:
+            effective_mbps = round(total_bytes / (1_000_000.0 * max(waited_s, 1e-6)), 3)
+        else:
+            effective_mbps = 0.0
+        return {
+            "delivery_source": summary_source,
+            "fallback_reason": summary_fallback,
+            "delivery_sources": delivery_sources,
+            "fallback_reasons": fallback_reasons,
+            "direct_hit_rate": round(direct_hits / len(delivery_sources), 4),
+            "effective_mbps": effective_mbps,
+            "chunks_resumed": chunks_resumed,
+            "wan_bytes": wan_bytes,
+            "p2p_bytes": p2p_bytes,
+            "store_bytes": store_bytes,
+        }
 
     @staticmethod
     def _error(release: PolicyRelease, errors: Mapping[str, Mapping[str, Any]], late: list[str]) -> Exception:

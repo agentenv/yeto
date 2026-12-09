@@ -47,6 +47,7 @@ from .weight_stream import (
     DEFAULT_ACK_WINDOW,
     DEFAULT_ALLOWED_SENDER_ROLES,
     DEFAULT_CHUNK_BYTES,
+    DeltaBaseMissingError,
     DirectReleaseSession,
     DirectStreamSender,
     FrameType,
@@ -1354,6 +1355,7 @@ class FanoutNode:
         on_chunk_forwarded: Callable[[str, str, str, int, bool], None] | None = None,
         on_relay_corrupt: Callable[[RelayCorruptReport], None] | None = None,
         on_fallback: Callable[[str, ReleaseKey, str], None] | None = None,
+        on_release_ready: Callable[[DirectReleaseSession], None] | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.engine_id = engine_id
@@ -1376,6 +1378,7 @@ class FanoutNode:
         self._on_chunk_forwarded = on_chunk_forwarded
         self._on_relay_corrupt = on_relay_corrupt
         self._on_fallback = on_fallback
+        self._on_release_ready = on_release_ready
         self._clock = clock
 
         self._lock = threading.RLock()
@@ -1438,6 +1441,44 @@ class FanoutNode:
     def get_session(self, release_key: ReleaseKey) -> DirectReleaseSession | None:
         with self._lock:
             return self._sessions.get(release_key)
+
+    def session_for_seq(self, seq: int, *, path: str | None = None) -> DirectReleaseSession | None:
+        target_seq = int(seq)
+        with self._lock:
+            matches = [sess for rk, sess in self._sessions.items() if rk.seq == target_seq]
+        if path is not None:
+            for sess in reversed(matches):
+                if sess.release_key.path == path:
+                    return sess
+        return matches[-1] if matches else None
+
+    def fallback_reason_for_seq(self, seq: int, *, path: str | None = None) -> str | None:
+        target_seq = int(seq)
+        with self._lock:
+            items = [(rk, reason) for rk, reason in self._fallbacks.items() if rk.seq == target_seq]
+        if path is not None:
+            for rk, reason in reversed(items):
+                if rk.path == path:
+                    return reason
+        return items[-1][1] if items else None
+
+    def sessions_snapshot(self) -> dict[ReleaseKey, DirectReleaseSession]:
+        with self._lock:
+            return dict(self._sessions)
+
+    def set_delta_materializer(self, fn: Callable[[PolicyRelease, Path], Path] | None) -> None:
+        with self._lock:
+            self._delta_materializer = fn
+            for sess in self._sessions.values():
+                sess._delta_materializer = fn
+
+    def set_on_release_ready(self, fn: Callable[[DirectReleaseSession], None] | None) -> None:
+        with self._lock:
+            self._on_release_ready = fn
+
+    def set_on_fallback(self, fn: Callable[[str, ReleaseKey, str], None] | None) -> None:
+        with self._lock:
+            self._on_fallback = fn
 
     def get_ring_buffer_stats(self, release_key: ReleaseKey) -> RingBufferStats | None:
         with self._lock:
@@ -1761,12 +1802,14 @@ class FanoutNode:
                 try:
                     ftype, _flags, hdr, payload_view = read_frame_into(stream, recv_buf)
                 except EOFError:
+                    if not completed and any(not st.verified for st in session.files.values()):
+                        session.last_disconnect_error = "EOFError: stream closed before file completion"
                     break
                 if ftype == FrameType.FILE_META:
                     session.handle_file_meta(hdr)
                     pipeline.announce_file(hdr)
                 elif ftype == FrameType.CHUNK_DATA:
-                    ok, reply_hdr = session.handle_chunk_data(hdr, payload_view)
+                    ok, reply_hdr = session.handle_chunk_data(hdr, payload_view, sender_role=peer.role)
                     if ok:
                         with self._lock:
                             self._last_progress[rk] = self._clock()
@@ -1799,6 +1842,12 @@ class FanoutNode:
                     with self._file_cond:
                         self._last_progress[rk] = self._clock()
                         self._file_cond.notify_all()
+                    cb = self._on_release_ready
+                    if cb is not None:
+                        try:
+                            cb(session)
+                        except Exception as cb_exc:  # noqa: BLE001 - observer failure never breaks wire ACK
+                            _log.warning("fanout on_release_ready failed on %s: %s", self.engine_id, cb_exc)
                     break
                 elif ftype == FrameType.ABORT:
                     reason = str(hdr.get("reason") or "peer_abort")
@@ -1815,16 +1864,25 @@ class FanoutNode:
                 self.security_rejections.append(str(exc))
             _log.warning("fanout stream auth rejected on %s: %s", self.engine_id, exc)
             self._safe_send_abort(stream, rk, reason="auth_rejected")
+        except DeltaBaseMissingError as exc:
+            _log.warning("fanout delta base missing on %s: %s", self.engine_id, exc)
+            completed = True
+            if rk is not None:
+                self.trigger_fallback(rk, reason="delta_base_missing")
+            self._safe_send_abort(stream, rk, reason="delta_base_missing")
         except disk_space.InsufficientDiskSpace as exc:
             _log.warning("fanout disk preflight rejected on %s: %s", self.engine_id, exc)
             self._safe_send_abort(stream, rk, reason="insufficient_disk_space")
         except (InvalidPathError, ProtocolError, IntegrityError) as exc:
             _log.warning("fanout protocol/integrity error on %s: %s", self.engine_id, exc)
+            wire_reason = type(exc).__name__
             if session is not None and isinstance(exc, (InvalidPathError, IntegrityError)):
-                session.abort(reason=type(exc).__name__, cleanup=True)
-            self._safe_send_abort(stream, rk, reason=type(exc).__name__)
-        except (OSError, EOFError):
-            pass
+                prev_reason = session.failure_reason
+                session.abort(reason=prev_reason or wire_reason, cleanup=True)
+            self._safe_send_abort(stream, rk, reason=wire_reason)
+        except (OSError, EOFError) as exc:
+            if session is not None and not completed:
+                session.last_disconnect_error = f"{type(exc).__name__}: {exc}"
         finally:
             with self._lock:
                 self._active_sockets.discard(stream)

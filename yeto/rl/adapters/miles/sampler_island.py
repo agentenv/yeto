@@ -812,6 +812,7 @@ class ReleasingPublisher:
                  baselines: ReleaseBaselines | None = None,
                  loaded_release: Callable[[Any], None] | None = None,
                  direct_stream: Any = None,
+                 archive_queue: Any = None,
                  ) -> None:
         """``read_positions()``: ``(read position, per shard)`` in one read, callable
         from any thread without the rollout executor (module doc, staged full releases;
@@ -893,6 +894,7 @@ class ReleasingPublisher:
         self.baselines = baselines
         self.loaded_release = loaded_release
         self.direct_stream = direct_stream
+        self.archive_queue = archive_queue
 
     def _engine_checksum(self) -> str | None:
         checksums = getattr(self.inner, "last_engine_checksums", None)
@@ -1027,9 +1029,13 @@ class ReleasingPublisher:
                 # The full releases of a delta chain carry each file's sha256
                 extra_release_kwargs: dict[str, Any] = {}
                 if stream_session is not None:
-                    archive_mode = str(getattr(stream_session, "archive_mode", "off"))
+                    queue = self.archive_queue if self.archive_queue is not None else getattr(stream_session, "archive_queue", None)
+                    default_mode = str(getattr(getattr(queue, "mode", None), "value", "off")) if queue is not None else "off"
+                    archive_mode = str(getattr(stream_session, "archive_mode", default_mode) or default_mode)
                     extra_release_kwargs["direct_stream"] = stream_session
                     extra_release_kwargs["archive_mode"] = archive_mode
+                    if queue is not None:
+                        extra_release_kwargs["archive_queue"] = queue
                     if by_node is not None and archive_mode == "sync":
                         extra_release_kwargs["uploader"] = by_node
                 elif by_node is not None:
@@ -1183,7 +1189,8 @@ def trainer_probe_s(environ: Any = None) -> float | None:
 
 
 def wire_policy_releases(driver: Any, *, miles_args: Any, actor_model: Any, runner: Any,
-                         environ: Any = None, direct_stream: Any = None) -> ReleasingPublisher | None:
+                         environ: Any = None, direct_stream: Any = None,
+                         archive_queue: Any = None) -> ReleasingPublisher | None:
     """A trainer island (``--rl-sample-role trainer``) releases every publish; so does
     the trainer of a convertible node (the other nodes follow the releases).
 
@@ -1391,6 +1398,7 @@ def wire_policy_releases(driver: Any, *, miles_args: Any, actor_model: Any, runn
                                    uploader=node_uploader if by_node else None,
                                    baselines=baselines,
                                    direct_stream=direct_stream,
+                                   archive_queue=archive_queue,
                                    **synced)
     driver.publisher = publisher
     if _quant_tier(miles_args) == TIER_TRAINER_FP8:

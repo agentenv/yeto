@@ -114,8 +114,11 @@ from .engine_agent import (
     DEFAULT_WATCHDOG_TIMEOUT_S,
     ERROR,
     SECRET_HEADER,
+    AgentDirectStream,
     AgentError,
+    DirectStreamConfig,
     EngineAgent,
+    parse_direct_stream_config,
 )
 from .weight_fast_cache import FastCacheConfig, WeightFastCache, parse_fast_cache_config
 
@@ -167,16 +170,7 @@ class AgentSpecError(ValueError):
     """The agent spec is incomplete or contradicts itself."""
 
 
-@dataclass(frozen=True)
-class DirectStreamSettings:
-    """Validated ``engine_agent.direct_stream`` (or ``session_host.engines.direct_stream``) block."""
-
-    enabled: bool = False
-    pool_zone: str | None = None
-    fanout_endpoint: str | None = None
-    chunk_timeout_s: float = DEFAULT_DIRECT_STREAM_CHUNK_TIMEOUT_S
-    max_seed_reelections: int = DEFAULT_DIRECT_STREAM_MAX_SEED_REELECTIONS
-    max_buffer_mib: int = DEFAULT_DIRECT_STREAM_MAX_BUFFER_MIB
+DirectStreamSettings = DirectStreamConfig
 
 
 def validate_pool_zone(value: Any, *, where: str) -> str:
@@ -410,7 +404,7 @@ class AgentSettings:
     poll_s: float = DEFAULT_POLL_S
     tuning: Mapping[str, Any] = field(default_factory=dict)  # TUNING keys the spec set
     fast_cache: FastCacheConfig | None = None
-    direct_stream: DirectStreamSettings | None = None
+    direct_stream: DirectStreamConfig | None = None
 
 
 def agent_settings(spec: Mapping[str, Any]) -> AgentSettings:
@@ -454,6 +448,14 @@ def agent_settings(spec: Mapping[str, Any]) -> AgentSettings:
             fast_cache = parse_fast_cache_config(section["fast_cache"], where=f"spec.{AGENT_SECTION}.fast_cache")
         except ValueError as error:
             raise AgentSpecError(str(error)) from None
+    direct_stream: DirectStreamConfig | None = None
+    if section.get("direct_stream") is not None:
+        try:
+            direct_stream = parse_direct_stream_config(
+                section["direct_stream"], where=f"spec.{AGENT_SECTION}.direct_stream"
+            )
+        except ValueError as error:
+            raise AgentSpecError(str(error)) from None
     if section.get("register") is not None:
         from .engine_registry import RegistrationError, register_settings  # noqa: PLC0415
 
@@ -461,12 +463,10 @@ def agent_settings(spec: Mapping[str, Any]) -> AgentSettings:
             register_settings(section["register"])
         except RegistrationError as error:
             raise AgentSpecError(f"spec.{AGENT_SECTION}: {error}") from None
-    direct_stream = parse_direct_stream(section.get("direct_stream"))
     if section.get("reclaim") is not None:
         reclaim_settings(spec)
     return AgentSettings(engine_id=engine_id, port=int(port), secret_path=Path(str(secret["path"])).expanduser(),
-                         poll_s=float(poll_s), tuning=tuning, fast_cache=fast_cache,
-                         direct_stream=direct_stream)
+                         poll_s=float(poll_s), tuning=tuning, fast_cache=fast_cache, direct_stream=direct_stream)
 
 
 def read_secret(path: str | os.PathLike[str]) -> str:
@@ -614,7 +614,15 @@ def route(agent: EngineAgent, method: str, path: str, query: Mapping[str, Any], 
         return 200, state
     if method == "GET" and path == "/agent/ready":
         return 200, agent.ready(_seq(query.get("seq")))
+    if method == "GET" and path == "/agent/stream_status":
+        return 200, agent.stream_status(_seq(query.get("seq")))
     if method == "POST" and path == "/agent/prefetch":
+        hint = body.get("direct_stream_hint")
+        if hint is not None and not isinstance(hint, Mapping):
+            raise AgentError(400, ERROR, f"direct_stream_hint must be a JSON object, got {type(hint).__name__}")
+        if hint is not None:
+            return 202, agent.prefetch(body.get("record"), from_store=bool(body.get("from_store", False)),
+                                       direct_stream_hint=hint)
         return 202, agent.prefetch(body.get("record"), from_store=bool(body.get("from_store", False)))
     if method == "POST" and path == "/agent/load":
         return 200, agent.load(body.get("record"))
@@ -679,6 +687,7 @@ def debug_enabled(environ: Mapping[str, str]) -> bool:
 
 def build_agent(spec: Mapping[str, Any], *, environ: Mapping[str, str], incarnation: str,
                 emit: Callable[..., None], engine: Any = None, releases: Any = None,
+                direct_stream: Any = None,
                 on_fatal: Callable[[str], None] | None = None) -> EngineAgent:
     """The agent of ``spec``: its engine (``build_engine``, then the score_centering
     check against the environment the engine server inherits), store and loader."""
@@ -714,6 +723,10 @@ def build_agent(spec: Mapping[str, Any], *, environ: Mapping[str, str], incarnat
             store_key = hashlib.sha256(str(spec.get("store", "default")).encode("utf-8")).hexdigest()[:16]
         fast_cache = WeightFastCache(settings.fast_cache, engine_id=settings.engine_id, store_key=store_key, emit=emit)
 
+    direct_stream_obj: Any = direct_stream
+    if direct_stream_obj is None and settings.direct_stream is not None and settings.direct_stream.enabled:
+        direct_stream_obj = AgentDirectStream.from_config(settings.direct_stream)
+
     return EngineAgent(
         engine, releases_obj,
         engine_id=settings.engine_id, incarnation=incarnation, emit=emit,
@@ -725,7 +738,8 @@ def build_agent(spec: Mapping[str, Any], *, environ: Mapping[str, str], incarnat
         else str(spec["expert_selection_sha256"]),
         expected_trainable_sha256=None if spec.get("expert_trainable_sha256") is None
         else str(spec["expert_trainable_sha256"]),
-        poll_s=settings.poll_s, fast_cache=fast_cache, on_fatal=on_fatal, **settings.tuning)
+        poll_s=settings.poll_s, fast_cache=fast_cache, direct_stream=direct_stream_obj,
+        on_fatal=on_fatal, **settings.tuning)
 
 
 def hide_store_credentials(engine: Any, environ: Mapping[str, str]) -> list[str]:
@@ -766,7 +780,7 @@ def default_resource_sampler(spec: Mapping[str, Any]) -> Callable[[Callable[...,
 
 
 def run(spec: Mapping[str, Any], *, environ: Mapping[str, str] | None = None, incarnation: str | None = None,
-        engine: Any = None, releases: Any = None, stop: threading.Event | None = None,
+        engine: Any = None, releases: Any = None, direct_stream: Any = None, stop: threading.Event | None = None,
         resource_sampler: Callable[[Callable[..., None]], Any] | None = None,
         on_server: Callable[[ThreadingHTTPServer, EngineAgent], None] | None = None,
         on_reclaim: Callable[[Mapping[str, Any]], None] | None = None) -> int:
@@ -806,7 +820,7 @@ def run(spec: Mapping[str, Any], *, environ: Mapping[str, str] | None = None, in
             registration=registration, stop=stop, on_reclaim=on_reclaim,
         )
     agent = build_agent(spec, environ=env, incarnation=incarnation, emit=emit, engine=engine, releases=releases,
-                        on_fatal=lambda reason: stop.set())
+                        direct_stream=direct_stream, on_fatal=lambda reason: stop.set())
     server = make_server(agent, port=settings.port, secret=secret, debug=debug_enabled(env),
                          reclaim_hook=reclaim_hook)
     serving = threading.Thread(target=server.serve_forever, name="engine-agent-http", daemon=True)

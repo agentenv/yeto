@@ -142,6 +142,10 @@ class IntegrityError(WeightStreamError):
     """Chunk digest, whole-file SHA-256, size, or manifest verification failure."""
 
 
+class DeltaBaseMissingError(WeightStreamError):
+    """Local ``DeltaMirror`` lacks the base chain needed to materialize a streamed delta."""
+
+
 class StreamAbortedError(WeightStreamError):
     """Stream aborted by peer or local cancellation."""
 
@@ -1006,9 +1010,15 @@ class ReceiverStats:
     chunks_received: int = 0
     chunks_duplicate: int = 0
     chunks_rejected_nack: int = 0
+    chunks_resumed: int = 0
     bytes_received: int = 0
+    wan_bytes: int = 0
+    p2p_bytes: int = 0
     files_verified: int = 0
     resumes: int = 0
+    started_at: float | None = None
+    ready_at: float | None = None
+    last_progress_at: float | None = None
 
 
 class DirectReleaseSession:
@@ -1061,6 +1071,9 @@ class DirectReleaseSession:
         self.committed_release: PolicyRelease | None = None
         self.ready_dir: Path | None = None
         self.stats = ReceiverStats()
+        self._sender_roles: set[str] = set()
+        self._last_peer_role: str | None = None
+        self.last_disconnect_error: str | None = None
 
         # Reload existing bitmap checkpoint if resuming from an earlier session.
         self._load_bitmap_if_present()
@@ -1230,7 +1243,16 @@ class DirectReleaseSession:
                 self.files.clear()
             elif self.state == SessionState.PAUSED or any(st.bitmap.count_set() > 0 for st in self.files.values()):
                 self.stats.resumes += 1
+                resumed_now = sum(st.bitmap.count_set() for st in self.files.values())
+                if resumed_now > self.stats.chunks_resumed:
+                    self.stats.chunks_resumed = resumed_now
 
+            now = time.monotonic()
+            if self.stats.started_at is None:
+                self.stats.started_at = now
+            self.stats.last_progress_at = now
+            self._sender_roles.add(peer.role)
+            self._last_peer_role = peer.role
             self.hash_alg = accepted_alg
             self.chunk_bytes = chunk_bytes
             self.expected_files.update(validated_expected)
@@ -1325,6 +1347,8 @@ class DirectReleaseSession:
         self,
         header: Mapping[str, Any],
         payload: bytes | bytearray | memoryview,
+        *,
+        sender_role: str | None = None,
     ) -> tuple[bool, dict[str, Any]]:
         """Verify chunk digest, write out-of-order via ``os.pwrite``, and return ACK/NACK."""
         with self._lock:
@@ -1368,6 +1392,12 @@ class DirectReleaseSession:
             st.bitmap.set(chunk_index)
             self.stats.chunks_received += 1
             self.stats.bytes_received += length
+            self.stats.last_progress_at = time.monotonic()
+            role = sender_role or self._last_peer_role
+            if role == "trainer":
+                self.stats.wan_bytes += length
+            elif role in ("seed", "relay"):
+                self.stats.p2p_bytes += length
 
             if self._on_chunk_verified is not None:
                 self._on_chunk_verified(file_name, chunk_index, offset, payload)
@@ -1514,7 +1544,13 @@ class DirectReleaseSession:
             if release.delta is not None and self._delta_materializer is not None:
                 try:
                     ready_path = self._delta_materializer(release, self.partial_dir)
+                except IntegrityError:
+                    shutil.rmtree(self.partial_dir, ignore_errors=True)
+                    self.state = SessionState.FAILED
+                    self.failure_reason = "chunk_corrupt"
+                    raise
                 except BaseException:
+                    shutil.rmtree(self.partial_dir, ignore_errors=True)
                     self.state = SessionState.FALLBACK_STORE
                     self.failure_reason = "delta_base_missing"
                     raise
@@ -1525,8 +1561,28 @@ class DirectReleaseSession:
                 self.ready_dir = self.target_dir
 
             self.committed_release = release
+            self.stats.ready_at = time.monotonic()
+            self.stats.last_progress_at = self.stats.ready_at
             self.state = SessionState.READY
             return ready_ack_header(release_key=self.release_key, state="ready")
+
+    def delivery_source(self) -> str:
+        """Infer ``direct_wan`` vs ``p2p_fanout`` from authenticated sender roles."""
+        with self._lock:
+            if self.stats.p2p_bytes > 0 and self.stats.wan_bytes == 0:
+                return "p2p_fanout"
+            if self.stats.wan_bytes > 0 or "trainer" in self._sender_roles:
+                return "direct_wan"
+            if "seed" in self._sender_roles or "relay" in self._sender_roles:
+                return "p2p_fanout"
+            return "direct_wan"
+
+    def progress_counts(self) -> tuple[int, int]:
+        """Return ``(verified_chunks, total_chunks)`` across staged files."""
+        with self._lock:
+            verified = sum(st.bitmap.count_set() for st in self.files.values())
+            total = sum(st.num_chunks for st in self.files.values())
+            return verified, total
 
     def _find_staged_file(self, name: str) -> _StagedFileState | None:
         if name in self.files:
@@ -1832,6 +1888,8 @@ class DirectStreamReceiverServer:
         delta_materializer: Callable[[PolicyRelease, Path], Path] | None = None,
         on_file_verified: Callable[[str, Path], None] | None = None,
         on_chunk_verified: Callable[[str, int, int, bytes | bytearray | memoryview], None] | None = None,
+        on_release_ready: Callable[[DirectReleaseSession], None] | None = None,
+        on_session_failed: Callable[[ReleaseKey, str], None] | None = None,
     ) -> None:
         self.transport = transport
         self.cache_dir = Path(cache_dir)
@@ -1842,6 +1900,8 @@ class DirectStreamReceiverServer:
         self._delta_materializer = delta_materializer
         self._on_file_verified = on_file_verified
         self._on_chunk_verified = on_chunk_verified
+        self._on_release_ready = on_release_ready
+        self._on_session_failed = on_session_failed
 
         self._lock = threading.Lock()
         self._sessions: dict[ReleaseKey, DirectReleaseSession] = {}
@@ -1855,6 +1915,46 @@ class DirectStreamReceiverServer:
     def get_session(self, release_key: ReleaseKey) -> DirectReleaseSession | None:
         with self._lock:
             return self._sessions.get(release_key)
+
+    def session_for_seq(self, seq: int, *, path: str | None = None) -> DirectReleaseSession | None:
+        target_seq = int(seq)
+        with self._lock:
+            matches = [sess for rk, sess in self._sessions.items() if rk.seq == target_seq]
+        if path is not None:
+            for sess in reversed(matches):
+                if sess.release_key.path == path:
+                    return sess
+        return matches[-1] if matches else None
+
+    def sessions_snapshot(self) -> dict[ReleaseKey, DirectReleaseSession]:
+        with self._lock:
+            return dict(self._sessions)
+
+    def set_delta_materializer(self, fn: Callable[[PolicyRelease, Path], Path] | None) -> None:
+        with self._lock:
+            self._delta_materializer = fn
+            for sess in self._sessions.values():
+                sess._delta_materializer = fn
+
+    def set_on_release_ready(self, fn: Callable[[DirectReleaseSession], None] | None) -> None:
+        with self._lock:
+            self._on_release_ready = fn
+
+    def set_on_session_failed(self, fn: Callable[[ReleaseKey, str], None] | None) -> None:
+        with self._lock:
+            self._on_session_failed = fn
+
+    def trigger_fallback(self, release_key: ReleaseKey, *, reason: str = "channel_down") -> bool:
+        with self._lock:
+            sess = self._sessions.get(release_key)
+        if sess is None or sess.state == SessionState.READY:
+            return False
+        sess.close()
+        sess.state = SessionState.FALLBACK_STORE
+        sess.failure_reason = reason
+        if self._on_session_failed is not None:
+            self._on_session_failed(release_key, reason)
+        return True
 
     def _get_or_create_session(self, release_key: ReleaseKey) -> DirectReleaseSession:
         with self._lock:
@@ -1906,20 +2006,31 @@ class DirectStreamReceiverServer:
                 try:
                     ftype, _flags, hdr, payload_view = read_frame_into(stream, recv_buf)
                 except EOFError:
+                    if not completed and any(not st.verified for st in session.files.values()):
+                        session.last_disconnect_error = "EOFError: stream closed before file completion"
                     break
                 if ftype == FrameType.FILE_META:
                     session.handle_file_meta(hdr)
                 elif ftype == FrameType.CHUNK_DATA:
-                    ok, reply_hdr = session.handle_chunk_data(hdr, payload_view)
+                    ok, reply_hdr = session.handle_chunk_data(hdr, payload_view, sender_role=peer.role)
                     write_frame(stream, FrameType.CHUNK_ACK if ok else FrameType.CHUNK_NACK, reply_hdr)
                 elif ftype == FrameType.RELEASE_MANIFEST:
                     ack_hdr = session.handle_release_manifest(hdr)
                     write_frame(stream, FrameType.READY_ACK, ack_hdr)
                     completed = True
+                    cb = self._on_release_ready
+                    if cb is not None:
+                        try:
+                            cb(session)
+                        except Exception as cb_exc:  # noqa: BLE001 - observer failure never breaks wire ACK
+                            _log.warning("on_release_ready callback failed for %s: %s", rk.path, cb_exc)
                     break
                 elif ftype == FrameType.ABORT:
-                    session.abort(reason=str(hdr.get("reason") or "peer_abort"))
+                    reason = str(hdr.get("reason") or "peer_abort")
+                    session.abort(reason=reason)
                     completed = True
+                    if self._on_session_failed is not None:
+                        self._on_session_failed(rk, reason)
                     break
                 else:
                     raise ProtocolError(f"unexpected frame {ftype.name} during session")
@@ -1928,16 +2039,33 @@ class DirectStreamReceiverServer:
                 self.security_rejections.append(str(exc))
             _log.warning("weight stream auth rejected: %s", exc)
             self._safe_send_abort(stream, rk, reason="auth_rejected")
+        except DeltaBaseMissingError as exc:
+            _log.warning("weight stream delta base missing: %s", exc)
+            completed = True
+            if session is not None:
+                session.close()
+                session.state = SessionState.FALLBACK_STORE
+                session.failure_reason = "delta_base_missing"
+            self._safe_send_abort(stream, rk, reason="delta_base_missing")
+            if rk is not None and self._on_session_failed is not None:
+                self._on_session_failed(rk, "delta_base_missing")
         except disk_space.InsufficientDiskSpace as exc:
             _log.warning("weight stream disk preflight rejected: %s", exc)
             self._safe_send_abort(stream, rk, reason="insufficient_disk_space")
+            if rk is not None and self._on_session_failed is not None:
+                self._on_session_failed(rk, "insufficient_disk_space")
         except (InvalidPathError, ProtocolError, IntegrityError) as exc:
             _log.warning("weight stream protocol/integrity failure: %s", exc)
+            wire_reason = type(exc).__name__
             if session is not None and isinstance(exc, (InvalidPathError, IntegrityError)):
-                session.abort(reason=type(exc).__name__, cleanup=True)
-            self._safe_send_abort(stream, rk, reason=type(exc).__name__)
-        except (OSError, EOFError):
-            pass
+                prev_reason = session.failure_reason
+                session.abort(reason=prev_reason or wire_reason, cleanup=True)
+            self._safe_send_abort(stream, rk, reason=wire_reason)
+            if rk is not None and self._on_session_failed is not None:
+                self._on_session_failed(rk, wire_reason)
+        except (OSError, EOFError) as exc:
+            if session is not None and not completed:
+                session.last_disconnect_error = f"{type(exc).__name__}: {exc}"
         finally:
             if session is not None and tracked:
                 session.detach_stream(completed=completed)
