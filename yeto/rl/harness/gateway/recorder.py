@@ -140,7 +140,8 @@ def _sample_turns(sample: Mapping[str, Any]) -> list[TokenTurn]:
                                completion_top_ids=turn.get("top_ids"),
                                completion_top_logprobs=turn.get("top_logprobs"),
                                routed_experts=turn.get("routed_experts"),
-                               routed_experts_cut=bool(turn.get("routed_experts_cut", False))))
+                               routed_experts_cut=bool(turn.get("routed_experts_cut", False)),
+                               thinking_tokens=int(turn.get("thinking_tokens", 0) or 0)))
         cursor, pending_stop = end, len(turn.get("stop_added") or ())
     if cursor + pending_stop != len(ids):
         raise TokenAlignmentError(f"segment {sample['segment']} has {len(ids) - cursor - pending_stop} "

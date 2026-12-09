@@ -54,12 +54,16 @@
   },
   "plugins": [
     {
+      "path": "yeto.rl.algos.joint_penalty.joint_length_turn_penalty",
+      "sha256": "adf5c2dea01b0d6d8ef8f418f10d56b55e6fac36297e1cd5b3adc8ed29a8acbf"
+    },
+    {
       "path": "yeto.rl.algos.reward_pipeline.grpo_default",
       "sha256": "274dd0aede4b55285224db7103b9c122a2b1762f365ee334a2c144ef595b05b1"
     },
     {
       "path": "yeto.rl.algos.seq_adv.gdpo",
-      "sha256": "e6ae120404ee1b0f785fc724af65245097206507d98b06ea7bf97f7b7040ed8a"
+      "sha256": "03e6eaa9f2b51f0c2a413e96cf347a199e19dcf72cb66cb3c90a81eea5559b76"
     }
   ],
   "sampling": {

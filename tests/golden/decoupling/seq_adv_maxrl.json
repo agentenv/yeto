@@ -1,8 +1,8 @@
 {
- "algorithm_semantic_sha256": "2805c735311b8d920f0f9421b20a988c27a2107fd5fb6c810476700635fa3463",
- "algorithm_sha256": "a26163b57c159c4af1e92009d7d91528a3314e762108ba10cdcf9288550f5829",
- "algorithm_sha256_launcher_expected": "a26163b57c159c4af1e92009d7d91528a3314e762108ba10cdcf9288550f5829",
- "algorithm_sha256_learner_ports_spec": "a26163b57c159c4af1e92009d7d91528a3314e762108ba10cdcf9288550f5829",
+ "algorithm_semantic_sha256": "c78c69c56775c087696f6258cdb0b6d14edc351293447d2967906553ff89e217",
+ "algorithm_sha256": "eeccf1f011dd99402240245d1588e8433f69fe43e579b3338a34945cea2628d1",
+ "algorithm_sha256_launcher_expected": "eeccf1f011dd99402240245d1588e8433f69fe43e579b3338a34945cea2628d1",
+ "algorithm_sha256_learner_ports_spec": "eeccf1f011dd99402240245d1588e8433f69fe43e579b3338a34945cea2628d1",
  "algorithm_spec": {
   "advantage": {
    "estimator": "grpo",
@@ -52,6 +52,9 @@
   },
   "plugins": [
    {
+    "path": "yeto.rl.algos.joint_penalty.joint_length_turn_penalty"
+   },
+   {
     "path": "yeto.rl.algos.reward_pipeline.grpo_default"
    },
    {
@@ -74,10 +77,10 @@
   "schema": "yeto-backend-identity-v2"
  },
  "execution_profile": {
-  "contract_hash": "sha256:e96a5888e0064a258bad6dbb42de39a106e7147416eb899509824bf0319fac2b",
+  "contract_hash": "sha256:ab059d33ba14a713aef48e8cc9b97885b365c07c5e561d54351f0f1dad5df794",
   "profile": {
    "algorithm_contract": "on-policy",
-   "algorithm_spec_sha256": "a26163b57c159c4af1e92009d7d91528a3314e762108ba10cdcf9288550f5829",
+   "algorithm_spec_sha256": "eeccf1f011dd99402240245d1588e8433f69fe43e579b3338a34945cea2628d1",
    "allowed_overlap": [],
    "execution_mode": "partitioned-serial",
    "groups_per_batch": 4,
@@ -93,7 +96,7 @@
    "schema": "yeto-rl-execution-profile-v1"
   }
  },
- "launch_algorithm_sha256": "a26163b57c159c4af1e92009d7d91528a3314e762108ba10cdcf9288550f5829",
+ "launch_algorithm_sha256": "eeccf1f011dd99402240245d1588e8433f69fe43e579b3338a34945cea2628d1",
  "launch_cli": [
   "--rl-placement",
   "fixed-partition",
@@ -285,6 +288,10 @@
    "path": "yeto.rl.adapters.miles.rollout_meta_hook.record_trained_groups"
   },
   {
+   "module_file": "yeto/rl/algos/joint_penalty.py",
+   "path": "yeto.rl.algos.joint_penalty.joint_length_turn_penalty"
+  },
+  {
    "module_file": "yeto/rl/algos/reward_pipeline.py",
    "path": "yeto.rl.algos.reward_pipeline.grpo_default"
   },
@@ -300,7 +307,7 @@
  "runtime_attrs": {
   "yeto_algo_plugins": {
    "config": {
-    "algorithm_spec_sha256": "a26163b57c159c4af1e92009d7d91528a3314e762108ba10cdcf9288550f5829",
+    "algorithm_spec_sha256": "eeccf1f011dd99402240245d1588e8433f69fe43e579b3338a34945cea2628d1",
     "reward_pipeline": {
      "advantage_params": {},
      "advantage_transform": "maxrl",
@@ -308,7 +315,7 @@
     },
     "schema": "yeto-algo-plugins-v1"
    },
-   "sha256": "4cb0160ab062621ca62ef3516fb1ef6deec073db97a13c4e04484c4a60ca60a8"
+   "sha256": "70a5b9c1596d82eb2f96a9d6c523d68e173d435842aeab2983e578a8485c33ec"
   },
   "yeto_rl_dynamic_sampling_max_replacements": null
  },

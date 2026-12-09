@@ -198,7 +198,7 @@ def test_one_engine_records_and_samples_are_unchanged(qwen):
         assert sample["metadata"]["provenance"] == record and list(sample["metadata"]["provenance"]) == list(record)
         assert sorted(sample["metadata"]) == sorted(
             ["prompt_id", "task_id", "trajectory_id", "weight_version", "finish_reason", "prompt_tokens_known",
-             "provenance", "agent_turns", "agent"])
+             "provenance", "agent_turns", "thinking_tokens", "agent"])
         assert group_provenance(record, [sample]) == record
         assert xg.split_tokens(record, 10, "s") == {xg.source_key(record, "s"): 10}
         assert xg.group_sources(record) == [xg.source_key(record)] and xg.group_source(record) == xg.source_key(record)

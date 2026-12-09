@@ -354,6 +354,7 @@ def agentic_sample(item: PromptItem, finished: Any, *, version: int, provenance:
                      "finish_reason": FINISH_LENGTH if truncated else (last or FINISH_STOP),
                      "prompt_tokens_known": True, "provenance": sample_provenance(provenance, finished.turns),
                      "agent_turns": len(finished.turns),
+                     "thinking_tokens": sum(int(getattr(t, "thinking_tokens", 0) or 0) for t in finished.turns),
                      "agent": {k: meta[k] for k in ("yeto_agent_outcome", "outcome_reason", "eval_report",
                                                     "agent_metrics", "trial_dir")},
                      **({} if versions is None else

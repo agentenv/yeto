@@ -147,8 +147,12 @@ class TokenTurn:
     completion_top_logprobs: Any = field(default=None, compare=False)
     routed_experts: Any = field(default=None, compare=False)
     routed_experts_cut: bool = field(default=False, compare=False)
+    # generated (loss_mask == 1) tokens inside the template's reasoning block (0 for non-thinking models)
+    thinking_tokens: int = 0
 
     def __post_init__(self) -> None:
+        if isinstance(self.thinking_tokens, bool) or self.thinking_tokens < 0:
+            raise TokenAlignmentError(f"thinking_tokens must be a non-negative integer, got {self.thinking_tokens!r}")
         if (self.completion_top_ids is None) != (self.completion_top_logprobs is None):
             raise TokenAlignmentError("turn top-K ids and log-probs come together")
         if self.completion_top_ids is not None:

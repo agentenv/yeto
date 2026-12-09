@@ -55,6 +55,7 @@ REWARD_COMPONENTS_KEY = "yeto_reward_components"
 TRANSFORM_EVENT = "rl_advantage_transform"
 GROUP_TRANSFORMS = ("maxrl", "mapo", "gdpo")
 BINARY_TRANSFORMS = ("maxrl", "mapo")
+NON_BINARY_SHAPERS = ("overlong_penalty", "joint_length_turn_penalty")
 SUPPORTED_GAMMAS = (1.0,)
 # Fully clipped when the token-weighted clip fraction reaches 1 (float slack).
 FULL_CLIP_THRESHOLD = 1.0 - 1e-9
@@ -206,10 +207,12 @@ def _reject_transform_estimator(s) -> str | None:
 
 def _reject_binary_with_overlong(s) -> str | None:
     shapers = [dict(i)["name"] for i in s.advantage.reward_shapers]
-    if _transform(s) in BINARY_TRANSFORMS and "overlong_penalty" in shapers:
+    conflict = [name for name in shapers if name in NON_BINARY_SHAPERS]
+    if _transform(s) in BINARY_TRANSFORMS and conflict:
+        names = ", ".join(conflict)
         return (
             f"advantage.transform={_transform(s)!r} requires binary {{0,1}} rewards; the "
-            "overlong_penalty reward shaper makes them non-binary. Drop one of them "
+            f"{names} reward shaper makes them non-binary. Drop one of them "
             "(sampling.overlong_filter keeps rewards binary)"
         )
     return None
