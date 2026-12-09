@@ -107,6 +107,20 @@ attempt threads running gets a second abort at once. A request that reaches its
 server after that runs to its end (and a later ``/pause?mode=wait`` drains it); its
 answer is dropped.
 
+Optional rolling staggered reloads (:class:`RollingConfig`, passed to
+:meth:`EnginePool.load` or driven by :class:`~.turn_switch.TurnSwitch`): instead of
+gating the whole pool at once, healthy engines are partitioned in pool order into
+batches of at most ``max_concurrent_reloads`` engines. Each batch transitions to
+:data:`SWITCHING`, waits up to ``wait_s`` for its own in-flight calls (locally
+aborting only that batch via each engine's ``switch_epoch`` without touching other
+batches), loads the release, updates per-engine ``served_version``, returns to
+:data:`UP`, and optionally waits ``inter_batch_delay_s`` before the next batch.
+During a rolling window each call's :attr:`Route.version` records the actual
+serving engine's ``served_version``; new trajectories skip :data:`SWITCHING`
+engines without waiting, while calls with trajectory ``affinity`` bound to a
+:data:`SWITCHING` engine may wait up to ``affinity_wait_s`` for their engine to
+return before spilling over to another healthy engine.
+
 Only engines that declare ``pool_member = True`` are taken: an adapter whose
 failures the pool can tell apart (:class:`EngineUnavailable` for no answer / 5xx)
 and whose server the pool does not own (``vllm-remote``). Every engine must have
@@ -119,6 +133,7 @@ request ends on the engine's own timeout and its answer is dropped).
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
 from collections import Counter, OrderedDict
@@ -150,6 +165,10 @@ DEFAULT_AFFINITY_CAPACITY = 100_000
 DEFAULT_GROUP_AFFINITY = True
 DEFAULT_GROUP_OVERFLOW_SLACK = 8
 DEFAULT_ABORT_TIMEOUT_S = 30.0
+DEFAULT_ABORT_GRACE_S = 60.0
+DEFAULT_ROLLING_INTER_BATCH_DELAY_S = 0.0
+DEFAULT_ROLLING_AFFINITY_WAIT_S = 15.0
+_ROLLING_POLL_S = 0.05  # wake-up cadence while waiting on batch drain / affinity / inter-batch delay
 STOP_JOIN_S = 60.0
 DEFAULT_STATS_INTERVAL_S = 60.0  # the probe loop's rl_engine_pool_stats cadence (with on_event)
 VOIDED_KEYS_SHOWN = 20  # affinity keys listed in rl_engine_pool_down (the total is always given)
@@ -159,6 +178,7 @@ STATS_EVENT = "rl_engine_pool_stats"
 DEFAULT_STOP_WAIT_S = 300.0  # stop waits this long in all for the starts / loads in flight
 
 UP = "up"
+SWITCHING = "switching"
 DOWN = "down"
 # why an engine is down; all but "external" come back through the health probes
 BY_CALL, BY_HEALTH, BY_LOAD, BY_EXTERNAL, BY_STOP = "call", "health", "load", "external", "stopped"
@@ -181,9 +201,11 @@ class NoEngineToLoad(SamplerEngineError):
     back attaches to it; the load does not wait for one. ``targets``: the engines the
     load was sent to (none: no engine was up)."""
 
-    def __init__(self, message: str, *, targets: Sequence[str] = ()) -> None:
+    def __init__(self, message: str, *, targets: Sequence[str] = (),
+                 rolling: Mapping[str, Any] | None = None) -> None:
         super().__init__(message)
         self.targets = tuple(targets)
+        self.rolling = None if rolling is None else dict(rolling)
 
 
 class CallForgotten(SamplerEngineError):
@@ -195,16 +217,55 @@ class CallAborted(SamplerEngineError):
     """The pool's ``abort_generations`` ended the call while it ran or waited for
     an engine; nothing of it is returned and the pool does not send it again."""
 
+    def __init__(self, message: str, *, rolling: bool = False) -> None:
+        super().__init__(message)
+        self.rolling = bool(rolling)
+
 
 class PoolStopped(SamplerEngineError):
     """The pool was stopped while the call ran or waited for an engine."""
 
 
 @dataclass(frozen=True)
+class RollingConfig:
+    """Staggered multi-batch reload configuration for :meth:`EnginePool.load`."""
+
+    max_concurrent_reloads: int
+    inter_batch_delay_s: float = DEFAULT_ROLLING_INTER_BATCH_DELAY_S
+    affinity_wait_s: float = DEFAULT_ROLLING_AFFINITY_WAIT_S
+    wait_s: float | None = None
+    abort_grace_s: float = DEFAULT_ABORT_GRACE_S
+
+    def __post_init__(self) -> None:
+        if isinstance(self.max_concurrent_reloads, bool) or not isinstance(self.max_concurrent_reloads, int) \
+                or self.max_concurrent_reloads < 1:
+            raise ValueError(f"rolling: max_concurrent_reloads must be an integer >= 1, "
+                             f"got {self.max_concurrent_reloads!r}")
+        for name, value in (("inter_batch_delay_s", self.inter_batch_delay_s),
+                            ("affinity_wait_s", self.affinity_wait_s),
+                            ("abort_grace_s", self.abort_grace_s)):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0.0 <= float(value) < float("inf"):
+                raise ValueError(f"rolling: {name} must be a finite number >= 0, got {value!r}")
+        if self.wait_s is not None and (isinstance(self.wait_s, bool)
+                                        or not isinstance(self.wait_s, (int, float))
+                                        or not 0.0 <= float(self.wait_s) < float("inf")):
+            raise ValueError(f"rolling: wait_s must be a finite number >= 0 or None, got {self.wait_s!r}")
+
+
+@dataclass
+class _RollingContext:
+    """State shared between :class:`~.turn_switch.TurnSwitch` and :meth:`EnginePool.load`
+    for one delegated rolling switch."""
+
+    config: RollingConfig | None  # None: sync gate already closed (suppress rolling inside load)
+    summary: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
 class Route:
     """Which engine served one call: ``engine_id``, its ``identity``, the policy
-    ``version`` the pool served when the call was sent (an engine is up only on the
-    pool's release; one being loaded serves the new release once the load is done),
+    ``version`` that engine served when the call was sent (in a rolling switch,
+    engines in different batches may serve adjacent versions concurrently),
     ``attempts`` (1: no resend), whether the trajectory moved to another engine for this call (``migrated``) and
     the seconds the call waited for an engine (``waited_s``)."""
 
@@ -227,6 +288,7 @@ class _Entry:
     engine: Any
     order: int
     state: str = UP
+    served_version: int | None = None
     down_by: str | None = None
     down_reason: str | None = None
     failures: int = 0  # consecutive failed health checks
@@ -234,6 +296,7 @@ class _Entry:
     inflight_tokens: int = 0
     last_group_seq: int = 0  # monotonic sequence of the last prompt group bound here
     epoch: int = 0  # moves on every take-out: an attempt sent before it is void
+    switch_epoch: int = 0  # moves on a local rolling batch abort: voids only calls on this engine
     readmitting: bool = False
     workers: int = 0  # attempt threads still running on the engine (abandoned ones included)
     keys: Counter = field(default_factory=Counter)  # affinity keys of the calls in flight on it
@@ -297,6 +360,8 @@ class EnginePool:
 
     # sampler_engine.routes_calls: callers pass ``affinity`` and read each call's Route
     routes_calls = True
+    # TurnSwitch checks this before delegating a staggered rolling reload to the pool
+    supports_rolling_load = True
 
     def __init__(self, engines: Mapping[str, Any] | Iterable[tuple[str, Any]], *,
                  wait_limit_s: float = DEFAULT_WAIT_LIMIT_S, poll_s: float = DEFAULT_POLL_S,
@@ -357,6 +422,9 @@ class EnginePool:
         self._current: tuple[Any, int] | None = None
         self._generation = 0  # moves on every start / load: a start begun before it is stale
         self._abort_epoch = 0  # moves on every abort_generations
+        self._rolling_affinity_wait_s = 0.0  # active rolling switch's affinity wait cap
+        self._rolling_in_progress = False
+        self._active_rolling: _RollingContext | None = None
         self._prober: threading.Thread | None = None
         self._readmitters: set[threading.Thread] = set()
         # on_event(event, **fields): the membership events and the periodic stats (module doc);
@@ -368,6 +436,7 @@ class EnginePool:
         # Read without the lock on every wait poll: keep it cheap
         self.stop_waiting: Callable[[], bool] = lambda: False
         self._stats = {"calls": 0, "affinity_hits": 0, "group_affinity_hits": 0, "group_overflows": 0,
+                       "rolling_affinity_waits": 0, "rolling_affinity_overflows": 0,
                        "migrations": 0, "resends": 0, "request_failures": 0, "post_dispatch_failures": 0,
                        "aborted": 0, "waits": 0, "wait_s": 0.0, "wait_max_s": 0.0, "marked_down": 0,
                        "readmitted": 0}
@@ -396,14 +465,14 @@ class EnginePool:
             raise SamplerEngineError(f"engine pool: {engine_id!r} differs from the pool's engines in "
                                      f"{sorted(diff)}: {diff}")
 
-    def _insert(self, engine_id: str, engine: Any) -> None:
+    def _insert(self, engine_id: str, engine: Any, *, served_version: int | None = None) -> None:
         """Under the lock: admit an engine up (a replacement voids the old one's attempts)."""
         old = self._entries.get(engine_id)
         if old is not None:
             old.epoch += 1
             old.state = DOWN
         self._order += 1
-        self._entries[engine_id] = _Entry(engine=engine, order=self._order)
+        self._entries[engine_id] = _Entry(engine=engine, order=self._order, served_version=served_version)
         self._cond.notify_all()
 
     def add(self, engine_id: str, engine: Any, *, start: bool = True) -> LoadReport | None:
@@ -417,7 +486,8 @@ class EnginePool:
             with self._cond:
                 target, generation = self._current, self._generation
                 if not start or target is None:
-                    self._insert(engine_id, engine)
+                    self._insert(engine_id, engine,
+                                 served_version=None if target is None else int(target[1]))
                     return report
             report = engine.start(*target)
             with self._cond:
@@ -425,7 +495,7 @@ class EnginePool:
                 # a stopped pool writes nothing (a session host's pool takes the engine back out)
                 announce = inserted and not self._stopping.is_set()
                 if inserted:
-                    self._insert(engine_id, engine)
+                    self._insert(engine_id, engine, served_version=int(target[1]))
                     held = self._held_locked()
             if inserted:
                 if announce:
@@ -455,6 +525,8 @@ class EnginePool:
             came_up = entry.state != UP
             if came_up:
                 entry.state, entry.down_by, entry.down_reason, entry.failures = UP, None, None, 0
+                if self._current is not None:
+                    entry.served_version = int(self._current[1])
                 self._cond.notify_all()
             target, held = self._current, self._held_locked()
         if came_up:
@@ -472,7 +544,7 @@ class EnginePool:
             if current.state == DOWN and not (by == BY_EXTERNAL and current.down_by != BY_EXTERNAL) \
                     and not (current.down_by in (BY_STOP, BY_STARTING) and by != current.down_by):
                 return
-            if current.state == UP:
+            if current.state in (UP, SWITCHING):
                 self._stats["marked_down"] += 1
             current.state, current.down_by, current.down_reason = DOWN, by, str(reason)[:300]
             current.epoch += 1
@@ -626,7 +698,7 @@ class EnginePool:
                     out = entry.failures >= self.health_failures
                 if out:
                     self._down(engine_id, BY_HEALTH, f"{entry.failures} failed health checks in a row", entry=entry)
-            elif entry.down_by in AUTO_READMIT:
+            elif entry.state == DOWN and entry.down_by in AUTO_READMIT:  # SWITCHING engines are left alone
                 if background and self._threaded:
                     if not entry.readmitting:
                         thread = threading.Thread(target=self._readmit, args=(engine_id, entry), daemon=True,
@@ -676,6 +748,7 @@ class EnginePool:
                     else:
                         stale = False
                         entry.state, entry.down_by, entry.down_reason, entry.failures = UP, None, None, 0
+                        entry.served_version = None if target is None else int(target[1])
                         self._stats["readmitted"] += 1
                         held = self._held_locked()
                         self._cond.notify_all()
@@ -781,6 +854,11 @@ class EnginePool:
             self._cond.notify_all()
             targets = [(eid, e) for eid, e in sorted(self._entries.items(), key=lambda kv: kv[1].order)
                        if e.state == UP]
+        return self._abort_targets(targets)
+
+    def _abort_targets(self, targets: list[tuple[str, _Entry]]) -> dict[str, str]:
+        """Run the two-pass ``abort_generations()`` against ``targets`` only (never
+        touching other engines or the pool-wide ``_abort_epoch``)."""
         deadline = time.monotonic() + self.abort_timeout_s
         out = self._abort_pass(targets, deadline)
         with self._cond:
@@ -858,7 +936,28 @@ class EnginePool:
             self._prober.start()
         return report
 
-    def load(self, release: Any, version: int, *, fallback: Any = _NO_FALLBACK) -> LoadReport:
+    @contextlib.contextmanager
+    def rolling_context(self, config: RollingConfig | None):
+        """Scope a delegated switch from :class:`~.turn_switch.TurnSwitch`.
+
+        ``config`` is the effective :class:`RollingConfig` (a rolling switch runs
+        without closing the global gate), or ``None`` when the caller already closed
+        its global gate (suppresses batch splitting inside :meth:`load`). Yields the
+        :class:`_RollingContext` whose ``summary`` is populated by :meth:`load`."""
+        ctx = _RollingContext(config=config)
+        with self._cond:
+            previous = self._active_rolling
+            self._active_rolling = ctx
+        try:
+            yield ctx
+        finally:
+            with self._cond:
+                self._active_rolling = previous
+
+    def load(self, release: Any, version: int, *, fallback: Any = _NO_FALLBACK,
+             rolling: RollingConfig | None = None,
+             should_stop: Callable[[], bool] | None = None,
+             on_batch: Callable[[Mapping[str, Any]], None] | None = None) -> LoadReport:
         """Load the release on every engine up; an engine that fails is taken out
         (it comes back on the current release through the probes). The release is the
         pool's target from here on: an engine being brought back meanwhile attaches to
@@ -867,6 +966,12 @@ class EnginePool:
         target stays: engines brought back later attach to it, and a call waits for
         one in :meth:`generate_tokens` within ``wait_limit_s``). The load never waits
         for an engine itself: the ``turn`` switch holds every call while it runs.
+
+        With ``rolling`` (or an active :meth:`rolling_context` with a non-None
+        :class:`RollingConfig`), healthy engines are switched in staggered batches of
+        at most ``rolling.max_concurrent_reloads`` engines (when called directly
+        without an active rolling context and healthy engines <=
+        ``max_concurrent_reloads``, the standard full-pool load runs unchanged).
 
         ``fallback`` (a :meth:`target` read before the load): when no engine serves the
         release, the pool serves ``fallback`` again instead, decided under the pool's
@@ -877,16 +982,44 @@ class EnginePool:
         ``detail["targets"]`` (and :class:`NoEngineToLoad`'s ``targets``) are the engines
         the load was sent to."""
         with self._cond:
+            active_ctx = self._active_rolling
             targets = [(eid, e) for eid, e in sorted(self._entries.items(), key=lambda kv: kv[1].order)
                        if e.state == UP]
-            if targets or fallback is _NO_FALLBACK:
-                self._current, self._generation = (release, int(version)), self._generation + 1
-            # else nothing to load it on: the pool stays on the fallback it serves (no move)
-            generation = self._generation
+            effective: RollingConfig | None = None
+            delegated = False
+            if active_ctx is not None:
+                if active_ctx.config is not None:
+                    effective = active_ctx.config
+                    delegated = True
+                # else active_ctx.config is None: TurnSwitch already closed its sync gate
+            elif rolling is not None and len(targets) > rolling.max_concurrent_reloads:
+                effective = rolling
+            if effective is not None:
+                if not targets:
+                    if fallback is _NO_FALLBACK:
+                        self._current, self._generation = (release, int(version)), self._generation + 1
+                    # raise outside the lock below
+                else:
+                    self._current, self._generation = (release, int(version)), self._generation + 1
+                    generation = self._generation
+                    self._rolling_affinity_wait_s = float(effective.affinity_wait_s)
+                    self._rolling_in_progress = True
+                    waits_before = self._stats["rolling_affinity_waits"]
+                    overflows_before = self._stats["rolling_affinity_overflows"]
+            else:
+                if targets or fallback is _NO_FALLBACK:
+                    self._current, self._generation = (release, int(version)), self._generation + 1
+                # else nothing to load it on: the pool stays on the fallback it serves (no move)
+                generation = self._generation
         if not targets:
             back = "it" if fallback is _NO_FALLBACK else "the fallback"
             raise NoEngineToLoad(f"engine pool: no engine up for the load of v{int(version)}; engines brought "
                                  f"back attach to {back}: {self.engine_states()}")
+        if effective is not None:
+            return self._load_rolling(
+                release, int(version), targets, effective, generation=generation, fallback=fallback,
+                should_stop=should_stop, on_batch=on_batch, waits_before=waits_before,
+                overflows_before=overflows_before, ctx=active_ctx if delegated else None)
         began = self._clock()
         sent = [eid for eid, _ in targets]
         try:
@@ -904,6 +1037,201 @@ class EnginePool:
                                   detail={"engines": {eid: {"attached_on_return": True} for eid in up},
                                           "loaded_up": str(error)[:300], "targets": sent})
             raise NoEngineToLoad(str(error), targets=sent) from error
+
+    def _load_rolling(self, release: Any, version: int, targets: list[tuple[str, _Entry]],
+                      rolling: RollingConfig, *, generation: int, fallback: Any,
+                      should_stop: Callable[[], bool] | None,
+                      on_batch: Callable[[Mapping[str, Any]], None] | None,
+                      waits_before: int, overflows_before: int,
+                      ctx: _RollingContext | None) -> LoadReport:
+        """Execute a staggered multi-batch reload across ``targets`` (module doc)."""
+        began = self._clock()
+        batch_size = max(1, int(rolling.max_concurrent_reloads))
+        batches = [targets[i:i + batch_size] for i in range(0, len(targets), batch_size)]
+        detail: dict[str, Any] = {}
+        reports: list[LoadReport] = []
+        sent: list[str] = []
+        batch_details: list[dict[str, Any]] = []
+        seen_spans: list[tuple[int | None, int | None]] = []
+        total_resent_tokens = 0
+        stopped_early = False
+        try:
+            for batch_idx, batch in enumerate(batches):
+                if self._stopping.is_set() or (should_stop is not None and should_stop()):
+                    stopped_early = True
+                    break
+                with self._cond:
+                    if self._generation != generation:
+                        break
+                    active = [(eid, e) for eid, e in batch if self._entries.get(eid) is e and e.state == UP]
+                    if not active:
+                        continue
+                    batch_began = self._clock()
+                    for _, entry in active:
+                        entry.state = SWITCHING
+                    batch_in_flight = sum(e.inflight for _, e in active)
+                    self._cond.notify_all()
+                can_abort = any(callable(getattr(e.engine, "abort_generations", None)) for _, e in active)
+                limit = None if (rolling.wait_s is None or not can_abort) else batch_began + float(rolling.wait_s)
+                while True:
+                    with self._cond:
+                        if self._stopping.is_set() or not any(e.inflight > 0 for _, e in active):
+                            break
+                        now = self._clock()
+                        if limit is not None and now >= limit:
+                            break
+                        step = _ROLLING_POLL_S if limit is None else max(0.0, min(_ROLLING_POLL_S, limit - now))
+                        if self._sleep is None:
+                            self._cond.wait(step)
+                            continue
+                    self._sleep(step)
+                with self._cond:
+                    batch_wait_s = max(self._clock() - batch_began, 0.0)
+                    if self._stopping.is_set():
+                        stopped_early = True
+                        break
+                    victims = [(eid, e) for eid, e in active if e.inflight > 0]
+                    batch_aborted = sum(e.inflight for _, e in victims)
+                    batch_resent_tokens = sum(e.inflight_tokens for _, e in victims)
+                    total_resent_tokens += batch_resent_tokens
+                    for _, entry in victims:
+                        entry.switch_epoch += 1
+                    if victims:
+                        self._cond.notify_all()
+                if victims:
+                    self._abort_targets(victims)
+                    grace_limit = self._clock() + float(rolling.abort_grace_s)
+                    while True:
+                        with self._cond:
+                            if (self._stopping.is_set()
+                                    or not any(e.workers > 0 or e.inflight > 0 for _, e in victims)
+                                    or self._clock() >= grace_limit):
+                                break
+                            step = max(0.0, min(_ROLLING_POLL_S, grace_limit - self._clock()))
+                            if self._sleep is None:
+                                self._cond.wait(step)
+                                continue
+                        self._sleep(step)
+                with self._cond:
+                    load_targets = [(eid, e) for eid, e in active
+                                    if self._entries.get(eid) is e and e.state == SWITCHING]
+                sent.extend(eid for eid, _ in load_targets)
+                load_began = self._clock()
+                results: dict[str, Any] = {}
+
+                def run_load(engine_id: str, entry: _Entry) -> None:
+                    with entry.op_lock:
+                        try:
+                            results[engine_id] = entry.engine.load(release, version)
+                        except Exception as error:  # noqa: BLE001 - recorded per engine below
+                            results[engine_id] = error
+
+                self._each(load_targets, run_load, "load")
+                batch_loaded: list[str] = []
+                batch_failed: list[str] = []
+                for engine_id, entry in load_targets:
+                    result = results.get(engine_id)
+                    if isinstance(result, LoadReport):
+                        reports.append(result)
+                        batch_loaded.append(engine_id)
+                        detail[engine_id] = {"reload_mode": result.reload_mode, "pause_s": round(result.pause_s, 3)}
+                        with self._cond:
+                            if (self._entries.get(engine_id) is entry and entry.down_by != BY_EXTERNAL
+                                    and self._generation == generation and not self._stopping.is_set()):
+                                entry.served_version = version
+                                entry.state, entry.down_by, entry.down_reason, entry.failures = UP, None, None, 0
+                                self._cond.notify_all()
+                    else:
+                        batch_failed.append(engine_id)
+                        detail[engine_id] = {"error": f"{type(result).__name__}: {result}"[:300]}
+                        self._down(engine_id, BY_LOAD, f"load of v{version} failed: {result}", entry=entry)
+                batch_load_s = max(self._clock() - load_began, 0.0)
+                batch_total_s = max(self._clock() - batch_began, 0.0)
+                span = self.version_span()
+                seen_spans.append(span)
+                batch_info: dict[str, Any] = {
+                    "batch": batch_idx,
+                    "engines": [eid for eid, _ in active],
+                    "loaded": batch_loaded,
+                    "failed": batch_failed,
+                    "in_flight_at_close": batch_in_flight,
+                    "wait_s": round(batch_wait_s, 3),
+                    "aborted_calls": batch_aborted,
+                    "load_s": round(batch_load_s, 3),
+                    "total_s": round(batch_total_s, 3),
+                    "version_span": list(span) if span != (None, None) else None,
+                }
+                batch_details.append(batch_info)
+                if on_batch is not None:
+                    on_batch(batch_info)
+                if batch_idx + 1 < len(batches) and batch_loaded and rolling.inter_batch_delay_s > 0:
+                    delay_limit = self._clock() + float(rolling.inter_batch_delay_s)
+                    while True:
+                        if self._stopping.is_set() or (should_stop is not None and should_stop()):
+                            stopped_early = True
+                            break
+                        rem = delay_limit - self._clock()
+                        if rem <= 0:
+                            break
+                        step = (rem if (self._sleep is not None and should_stop is None)
+                                else min(_ROLLING_POLL_S, rem))
+                        if self._sleep is not None:
+                            self._sleep(step)
+                        else:
+                            self._stopping.wait(step)
+                    if stopped_early:
+                        break
+        finally:
+            with self._cond:
+                self._rolling_affinity_wait_s = 0.0
+                self._rolling_in_progress = False
+                for engine_id, entry in targets:
+                    if (self._entries.get(engine_id) is entry and entry.state == SWITCHING
+                            and not self._stopping.is_set()):
+                        entry.state = UP
+                self._cond.notify_all()
+                affinity_waits = self._stats["rolling_affinity_waits"] - waits_before
+                affinity_overflows = self._stats["rolling_affinity_overflows"] - overflows_before
+        span_values = [v for lo, hi in seen_spans for v in (lo, hi) if v is not None]
+        window_span = [min(span_values), max(span_values)] if span_values else None
+        rolling_summary: dict[str, Any] = {
+            "batches": len(batch_details),
+            "planned_batches": len(batches),
+            "max_concurrent_reloads": int(rolling.max_concurrent_reloads),
+            "inter_batch_delay_s": round(float(rolling.inter_batch_delay_s), 3),
+            "affinity_wait_s": round(float(rolling.affinity_wait_s), 3),
+            "per_batch_s": [b["total_s"] for b in batch_details],
+            "batch_details": batch_details,
+            "version_span": window_span,
+            "affinity_waits": affinity_waits,
+            "affinity_overflows": affinity_overflows,
+            "in_flight_at_close": sum(b["in_flight_at_close"] for b in batch_details),
+            "wait_s": round(sum(b["wait_s"] for b in batch_details), 3),
+            "aborted_calls": sum(b["aborted_calls"] for b in batch_details),
+            "resent_prompt_tokens": total_resent_tokens,
+            "load_s": round(sum(b["load_s"] for b in batch_details), 3),
+            "stopped_early": stopped_early,
+        }
+        if ctx is not None:
+            ctx.summary = rolling_summary
+        if reports:
+            mode = RELOAD_IN_PLACE if all(r.reload_mode == RELOAD_IN_PLACE for r in reports) else RELOAD_RESTART
+            return LoadReport(reload_mode=mode, pause_s=max(r.pause_s for r in reports),
+                              detail={"engines": detail, "pool_s": round(self._clock() - began, 3),
+                                      "targets": sent, "rolling": rolling_summary})
+        with self._cond:
+            up_on_new = [eid for eid, e in self._entries.items()
+                         if e.state == UP and e.served_version == version]
+            newer = self._generation != generation
+            if not up_on_new and not newer and fallback is not _NO_FALLBACK:
+                self._current, self._generation = fallback, self._generation + 1
+                self._cond.notify_all()
+        if up_on_new and not newer:
+            return LoadReport(reload_mode=RELOAD_IN_PLACE, pause_s=self._clock() - began,
+                              detail={"engines": {eid: {"attached_on_return": True} for eid in up_on_new},
+                                      "targets": sent, "rolling": rolling_summary})
+        raise NoEngineToLoad(f"engine pool: no engine served the load of v{version}: {detail}",
+                             targets=sent, rolling=rolling_summary)
 
     def _fan_out(self, op: str, release: Any, version: int, targets: list[tuple[str, _Entry]]) -> LoadReport:
         began = self._clock()
@@ -935,6 +1263,7 @@ class EnginePool:
                             self._cond.notify_all()
                         # a start attaches every engine (an engine admitted before it is up already)
                         came_up = op == "start" or entry.state != UP
+                        entry.served_version = int(version)
                         entry.state, entry.down_by, entry.down_reason, entry.failures = UP, None, None, 0
                         held = self._held_locked()
                 if came_up:
@@ -948,16 +1277,39 @@ class EnginePool:
         return LoadReport(reload_mode=mode, pause_s=max(r.pause_s for r in reports),
                           detail={"engines": detail, "pool_s": round(self._clock() - began, 3)})
 
-    def served_version(self) -> int | None:
-        """The version of the release the pool serves: the last start / load (None
-        before the first start). An engine serves calls only once it serves that
-        release (a readmission or an addition attaches it to the current release
-        first; an engine that fails a load is taken out), so it is the version of every
-        answer, also while every engine is out and the calls wait for one. While a load
-        runs, the engines still on the previous release answer at that version: the
-        ``turn`` switch holds the calls during a load."""
+    def version_span(self) -> tuple[int | None, int | None]:
+        """``(min_version, max_version)`` across all engines currently :data:`UP`
+        with a known ``served_version``, or ``(None, None)`` when none is up."""
         with self._cond:
-            return None if self._current is None else int(self._current[1])
+            versions = [e.served_version for e in self._entries.values()
+                        if e.state == UP and e.served_version is not None]
+            if not versions:
+                return None, None
+            return min(versions), max(versions)
+
+    def engine_versions(self) -> dict[str, int | None]:
+        """Per-engine ``served_version`` snapshot in pool order (no engine RPCs)."""
+        with self._cond:
+            return {eid: e.served_version
+                    for eid, e in sorted(self._entries.items(), key=lambda kv: kv[1].order)}
+
+    def served_version(self) -> int | None:
+        """The version of the release the pool serves (None before the first start).
+        While a rolling load is in progress and no :data:`UP` engine has finished
+        loading the new target yet, returns the version served by the remaining
+        :data:`UP` engines; once at least one :data:`UP` engine serves the target (or
+        when no engine is up, or outside a rolling load), returns the target version."""
+        with self._cond:
+            if self._current is None:
+                return None
+            target_v = int(self._current[1])
+            if not self._rolling_in_progress:
+                return target_v
+            up_versions = [e.served_version for e in self._entries.values()
+                           if e.state == UP and e.served_version is not None]
+            if not up_versions or target_v in up_versions:
+                return target_v
+            return up_versions[-1]
 
     def generate(self, prompts: Sequence[str], sampling: SamplingParams) -> list[list[Completion]]:
         return self._dispatch(lambda engine: engine.generate(prompts, sampling), None).completions
@@ -1132,7 +1484,8 @@ class EnginePool:
                 fresh,
                 key=lambda kv: (kv[1].inflight, kv[1].inflight_tokens, kv[1].last_group_seq, kv[1].order),
             )[0]
-            if not primary_up:
+            primary_entry = None if primary is None else self._entries.get(primary)
+            if not primary_up and (primary_entry is None or primary_entry.state == DOWN):
                 self._bind_group_locked(group_key, chosen)
             return chosen
         return min(fresh, key=lambda kv: (kv[1].inflight, kv[1].order))[0]
@@ -1144,11 +1497,16 @@ class EnginePool:
         with self._cond:
             self._cond.wait(seconds)
 
-    def _aborted(self, abort_epoch: int) -> SamplerEngineError | None:
+    def _aborted(self, abort_epoch: int, *, entry: _Entry | None = None,
+                 switch_epoch: int | None = None) -> SamplerEngineError | None:
         """Under the lock: the error of a call begun before an abort or a stop (None:
         neither since)."""
         if self._stopping.is_set():
             return PoolStopped("engine pool: stopped")
+        if entry is not None and switch_epoch is not None and entry.switch_epoch != switch_epoch:
+            self._stats["aborted"] += 1
+            return CallAborted("engine pool: rolling batch abort_generations ended the call "
+                               "(finish_reason abort); nothing of it is returned", rolling=True)
         if self._abort_epoch == abort_epoch:
             return None
         self._stats["aborted"] += 1
@@ -1171,32 +1529,89 @@ class EnginePool:
         gkey = str(group_key) if group_key else None
         tokens = max(0, int(prompt_tokens))
         avoid: set[str] = set()
+        affinity_waited: set[str] = set()
         attempts = resends = request_failures = 0
         waited = 0.0  # seconds this call waited for an engine, over all its waits
         waiting_since: float | None = None
+        affinity_wait_since: float | None = None
+        affinity_wait_engine: str | None = None
         with self._cond:
             self._stats["calls"] += 1
             abort_epoch = self._abort_epoch
             # a forget() of the key while the call runs: its routing is not written back
             forgotten = None if key is None else self._forgotten.get(key)
         while True:
+            affinity_sleep: float | None = None
             with self._cond:
                 aborted = self._aborted(abort_epoch)
                 if aborted is not None:
                     raise aborted
-                engine_id = self._pick(key, avoid, group_key=gkey, prompt_tokens=tokens)
-                if engine_id is not None:
-                    entry = self._entries[engine_id]
-                    entry.inflight += 1
-                    entry.inflight_tokens += tokens
-                    if key is not None:
-                        entry.keys[key] += 1
-                    epoch = entry.epoch
-                    if key is not None and self._forgotten.get(key) == forgotten:
-                        self._affinity[key] = engine_id
-                        self._affinity.move_to_end(key)
-                        while len(self._affinity) > self._affinity_capacity:
-                            self._affinity.popitem(last=False)
+                # Rolling affinity wait: a trajectory already bound to a SWITCHING engine may
+                # wait up to affinity_wait_s for its engine to come back UP before spilling over.
+                mapped = None if key is None else self._affinity.get(key)
+                mapped_entry = (None if mapped is None or mapped in avoid or mapped in affinity_waited
+                                else self._entries.get(mapped))
+                if affinity_wait_since is not None and (mapped != affinity_wait_engine
+                                                        or mapped_entry is None
+                                                        or mapped_entry.state != SWITCHING):
+                    waited += max(self._clock() - affinity_wait_since, 0.0)
+                    prev = None if affinity_wait_engine is None else self._entries.get(affinity_wait_engine)
+                    if prev is None or prev.state != UP:
+                        self._stats["rolling_affinity_overflows"] += 1
+                        if affinity_wait_engine is not None:
+                            affinity_waited.add(affinity_wait_engine)
+                    affinity_wait_since = None
+                    affinity_wait_engine = None
+                if mapped_entry is not None and mapped_entry.state == SWITCHING:
+                    assert mapped is not None
+                    wait_cap = self._rolling_affinity_wait_s
+                    gone = key is not None and key in self._forgotten
+                    if gone:
+                        affinity_waited.add(mapped)
+                    elif wait_cap <= 0.0:
+                        if any(e.state == UP for e in self._entries.values()):
+                            self._stats["rolling_affinity_overflows"] += 1
+                        affinity_waited.add(mapped)
+                    else:
+                        now = self._clock()
+                        if affinity_wait_since is None:
+                            affinity_wait_since = now
+                            affinity_wait_engine = mapped
+                            self._stats["rolling_affinity_waits"] += 1
+                        elapsed = max(now - affinity_wait_since, 0.0)
+                        if elapsed >= wait_cap or self.stop_waiting():
+                            waited += elapsed
+                            affinity_wait_since = None
+                            affinity_wait_engine = None
+                            affinity_waited.add(mapped)
+                            self._stats["rolling_affinity_overflows"] += 1
+                        else:
+                            step = max(min(self.poll_s, _ROLLING_POLL_S if self._sleep is None else self.poll_s,
+                                           wait_cap - elapsed), 0.0)
+                            if self._sleep is None:
+                                self._cond.wait(step)
+                                continue
+                            affinity_sleep = step
+                if affinity_sleep is None:
+                    engine_id = self._pick(key, avoid, group_key=gkey, prompt_tokens=tokens)
+                    if engine_id is not None:
+                        entry = self._entries[engine_id]
+                        entry.inflight += 1
+                        entry.inflight_tokens += tokens
+                        if key is not None:
+                            entry.keys[key] += 1
+                        epoch = entry.epoch
+                        switch_epoch = entry.switch_epoch
+                        version = (entry.served_version if entry.served_version is not None
+                                   else (None if self._current is None else int(self._current[1])))
+                        if key is not None and self._forgotten.get(key) == forgotten:
+                            self._affinity[key] = engine_id
+                            self._affinity.move_to_end(key)
+                            while len(self._affinity) > self._affinity_capacity:
+                                self._affinity.popitem(last=False)
+            if affinity_sleep is not None:
+                self._sleep(affinity_sleep)
+                continue
             if engine_id is None:
                 with self._cond:  # forgotten before or while it waits (a key is forgotten for good)
                     gone = key is not None and key in self._forgotten
@@ -1234,10 +1649,8 @@ class EnginePool:
                     self._stats["wait_max_s"] = max(self._stats["wait_max_s"], waited)
                     self._held.pop(held, None)
                     held.waiting = False
-            with self._cond:  # the pool's release: no per-call engine request (an RPC for some adapters)
-                version = None if self._current is None else int(self._current[1])
             try:
-                attempt = self._run(entry, epoch, abort_epoch, call, prompt_tokens=tokens)
+                attempt = self._run(entry, epoch, abort_epoch, switch_epoch, call, prompt_tokens=tokens)
             finally:
                 if key is not None:
                     with self._cond:
@@ -1246,7 +1659,7 @@ class EnginePool:
                             del entry.keys[key]
             attempts += 1
             with self._cond:
-                aborted = self._aborted(abort_epoch)
+                aborted = self._aborted(abort_epoch, entry=entry, switch_epoch=switch_epoch)
             if aborted is not None:
                 raise aborted from attempt.error
             if attempt.done and attempt.error is None:
@@ -1267,7 +1680,7 @@ class EnginePool:
                 return RoutedCompletions(completions=attempt.value, route=route)
             if attempt.done and not isinstance(attempt.error, EngineUnavailable):
                 assert attempt.error is not None
-                self._raise_unless_aborted(abort_epoch, attempt.error)  # the request: any engine would refuse it
+                self._raise_unless_aborted(abort_epoch, attempt.error, entry=entry, switch_epoch=switch_epoch)
             avoid.add(engine_id)
             if attempt.done:
                 error: BaseException = attempt.error  # type: ignore[assignment]
@@ -1278,12 +1691,12 @@ class EnginePool:
                         with self._cond:
                             self._stats["request_failures"] += 1
                             self._stats["post_dispatch_failures"] += 1
-                        self._raise_unless_aborted(abort_epoch, error)
+                        self._raise_unless_aborted(abort_epoch, error, entry=entry, switch_epoch=switch_epoch)
                     request_failures += 1
                     with self._cond:
                         self._stats["request_failures"] += 1
                     if request_failures > self.request_retries:
-                        self._raise_unless_aborted(abort_epoch, error)
+                        self._raise_unless_aborted(abort_epoch, error, entry=entry, switch_epoch=switch_epoch)
                     continue
             else:
                 last = EngineUnavailable(f"engine {engine_id} was taken out while the call ran")
@@ -1291,16 +1704,17 @@ class EnginePool:
             if resends > self.max_resends:
                 self._raise_unless_aborted(abort_epoch, EngineUnavailable(
                     f"engine pool: the call failed on {attempts} attempts (max_resends {self.max_resends}); "
-                    f"last: {last}"), cause=last)
+                    f"last: {last}"), cause=last, entry=entry, switch_epoch=switch_epoch)
             with self._cond:
                 self._stats["resends"] += 1
 
     def _raise_unless_aborted(self, abort_epoch: int, error: BaseException, *,
-                              cause: BaseException | None = None) -> None:
+                              cause: BaseException | None = None, entry: _Entry | None = None,
+                              switch_epoch: int | None = None) -> None:
         """Raise ``error`` (from ``cause``), or :class:`CallAborted` / :class:`PoolStopped`
         when the pool aborted / stopped meanwhile (e.g. during the health check)."""
         with self._cond:
-            aborted = self._aborted(abort_epoch)
+            aborted = self._aborted(abort_epoch, entry=entry, switch_epoch=switch_epoch)
         if aborted is not None:
             raise aborted from error
         if cause is not None:
@@ -1333,8 +1747,8 @@ class EnginePool:
                        entry=entry, call=key)
         return True
 
-    def _run(self, entry: _Entry, epoch: int, abort_epoch: int, call: Callable[[Any], Any], *,
-             prompt_tokens: int = 0) -> _Attempt:
+    def _run(self, entry: _Entry, epoch: int, abort_epoch: int, switch_epoch: int,
+             call: Callable[[Any], Any], *, prompt_tokens: int = 0) -> _Attempt:
         """One attempt; returns when it finished, its engine was taken out or the
         pool aborted (then ``done`` is False and its answer, whenever it comes, is
         dropped)."""
@@ -1361,10 +1775,14 @@ class EnginePool:
         else:
             work()
         with self._cond:
-            self._cond.wait_for(lambda: attempt.done or entry.epoch != epoch or self._abort_epoch != abort_epoch
+            self._cond.wait_for(lambda: attempt.done or entry.epoch != epoch
+                                or entry.switch_epoch != switch_epoch
+                                or self._abort_epoch != abort_epoch
                                 or self._stopping.is_set())
             entry.inflight -= 1
             entry.inflight_tokens = max(0, entry.inflight_tokens - prompt_tokens)
+            if entry.inflight == 0 or entry.state != UP:
+                self._cond.notify_all()
             if not attempt.done:
                 return _Attempt()  # a snapshot: the answer that may still come is not looked at
             error = attempt.error

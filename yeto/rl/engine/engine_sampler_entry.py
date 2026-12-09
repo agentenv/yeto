@@ -1035,6 +1035,16 @@ def check_prompts_static(spec: Mapping[str, Any]) -> None:
             raise SamplerSpecError("prompts.chat_template_kwargs must be an object")
     if (fmt == "agentic") != bool(spec.get("agentic")):
         raise SamplerSpecError("prompts.format agentic and the spec's agentic section go together")
+    agentic = spec.get("agentic")
+    if isinstance(agentic, Mapping) and agentic.get("turn_rolling") is not None:
+        from yeto.rl.agentic import HarnessConfigError  # noqa: PLC0415
+
+        from .agentic_round import turn_rolling_settings  # noqa: PLC0415
+
+        try:
+            turn_rolling_settings(spec)
+        except HarnessConfigError as error:
+            raise SamplerSpecError(str(error)) from None
     check_gateway_dispenser(spec)
     mode = str(prompts.get("missing_tasks") or "error")
     if mode not in MISSING_TASKS:
@@ -1904,9 +1914,14 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
         if host is not None:  # the engines' agents fetch and load the releases (host_loader)
             from .host_loader import AgentResolvingReleases, PoolReleaseLoader  # noqa: PLC0415
 
+            turn_rolling = None
+            if isinstance(spec.get("agentic"), Mapping):
+                from .agentic_round import turn_rolling_settings  # noqa: PLC0415
+
+                turn_rolling = turn_rolling_settings(spec)
             island_releases = AgentResolvingReleases(releases, engine, quorum_s=host.prefetch_quorum_s, emit=emit)
             loader = PoolReleaseLoader(engine, emit, max_consecutive_failures=config.max_consecutive_load_failures,
-                                       should_stop=island_stop)
+                                       should_stop=island_stop, rolling=turn_rolling)
         island_reclaimed = lambda: reclaimed() or fenced()  # noqa: E731
         if host_signals is not None:  # a second signal cuts the round as a reclaim would (no marker, no leave)
             island_reclaimed = lambda: reclaimed() or fenced() or host_signals.abandoning()  # noqa: E731

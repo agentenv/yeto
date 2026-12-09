@@ -26,12 +26,25 @@ Events (``emit``): :data:`SWITCH_EVENT` per switch, when the gate opens;
 resent) has returned: their seconds, i.e. the prefill of their whole stream on
 the cleared prefix cache plus their decode.
 
+When wrapping an :class:`~.engine_pool.EnginePool` (``supports_rolling_load``)
+with an explicit :class:`~.engine_pool.RollingConfig` and more healthy engines
+than ``max_concurrent_reloads``, :meth:`TurnSwitch.switch` delegates the reload
+to the pool's staggered multi-batch switch instead of closing a single pool-wide
+gate: healthy engines in other batches keep serving throughout, per-call version
+stamps come from the serving engine's :attr:`~.engine_pool.Route.version`, and
+:data:`SWITCH_EVENT` carries a ``rolling`` breakdown (batch count, per-batch
+durations, rolling-window ``version_span``, affinity waits and overflows). With
+``rolling=None`` (the default) or when healthy engines do not exceed
+``max_concurrent_reloads`` (including a single healthy engine), the full-pool
+synchronous gate runs unchanged.
+
 The engine calls run on worker threads (``asyncio.to_thread`` in the records
 proxy) and the switch on the follower's thread; one lock orders them.
 """
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import logging
 import statistics
@@ -40,7 +53,10 @@ import time
 from collections.abc import Callable, Sequence
 from typing import Any
 
+from .engine_pool import CallAborted, RollingConfig
 from .sampler_engine import updates_during_generation
+
+_UNSET = object()
 
 logger = logging.getLogger(__name__)
 
@@ -107,7 +123,7 @@ class TurnSwitch:
 
     def __init__(self, engine: Any, *, wait_s: float | None, emit: Callable[..., None] | None = None,
                  clock: Callable[[], float] = time.monotonic, wall: Callable[[], float] = time.time,
-                 abort_grace_s: float = ABORT_GRACE_S) -> None:
+                 abort_grace_s: float = ABORT_GRACE_S, rolling: RollingConfig | None = None) -> None:
         if wait_s is not None and not 0 <= float(wait_s) < float("inf"):
             raise ValueError(f"wait_s must be a number >= 0 or None, got {wait_s!r}")
         self.engine = engine
@@ -116,6 +132,7 @@ class TurnSwitch:
         self.clock = clock
         self.wall = wall
         self.abort_grace_s = float(abort_grace_s)
+        self.rolling = rolling
         self._cond = threading.Condition()
         self._closed = False
         self._epoch = 0  # incremented by every close
@@ -188,6 +205,9 @@ class TurnSwitch:
                         stop_token_ids: Sequence[int] = (), **routing: Any) -> list[list[Any]]:
         """The engine's ``generate_tokens`` behind the gate (module doc). Other
         keywords (an engine pool's ``affinity`` / ``group_key``) go to the engine unchanged."""
+        if self.rolling is not None and callable(getattr(self.engine, "generate_tokens_routed", None)):
+            return self.generate_tokens_routed(prompts, sampling, stop_token_ids=stop_token_ids,
+                                               **routing).completions
         out, version = self._gated(prompts, lambda: self.engine.generate_tokens(
             prompts, sampling, stop_token_ids=stop_token_ids, **routing))
         return self._stamp(out, version)
@@ -195,13 +215,18 @@ class TurnSwitch:
     def generate_tokens_routed(self, prompts: Sequence[Sequence[int]], sampling: Any, *,
                                stop_token_ids: Sequence[int] = (), **routing: Any) -> Any:
         """An engine pool's ``generate_tokens_routed`` behind the gate: its
-        completions stamped as :meth:`generate_tokens` stamps them, with the route
-        of the call that returned them (a call aborted at a switch and sent again
-        has the route of the last send). Routing keywords (``affinity``, ``group_key``)
-        are forwarded unchanged. Only for an engine that routes calls
+        completions stamped as :meth:`generate_tokens` stamps them (preferring the
+        serving engine's ``route.version`` when present), with the route of the call
+        that returned them (a call aborted at a switch and sent again has the route
+        of the last send). Routing keywords (``affinity``, ``group_key``) are
+        forwarded unchanged. Only for an engine that routes calls
         (``sampler_engine.routes_calls``)."""
         routed, version = self._gated(prompts, lambda: self.engine.generate_tokens_routed(
             prompts, sampling, stop_token_ids=stop_token_ids, **routing))
+        route_version = getattr(getattr(routed, "route", None), "version", None)
+        if route_version is not None:
+            return dataclasses.replace(routed, completions=self._stamp(
+                routed.completions, route_version, ended=route_version))
         return dataclasses.replace(routed, completions=self._stamp(routed.completions, version))
 
     def _gated(self, prompts: Sequence[Sequence[int]], send: Callable[[], Any]) -> tuple[Any, int | None]:
@@ -213,6 +238,11 @@ class TurnSwitch:
             call = self._enter(tokens, released)
             try:
                 out = send()
+            except CallAborted as error:
+                if self._leave(call, ok=False, pool_aborted=bool(getattr(error, "rolling", False))):
+                    released = True
+                    continue  # locally aborted by a rolling batch: nothing recorded, resend cleanly
+                raise
             except BaseException:
                 if self._leave(call, ok=False):
                     released = True
@@ -241,14 +271,15 @@ class TurnSwitch:
             self._running.add(call)
             return call
 
-    def _leave(self, call: _Call, *, ok: bool) -> bool:
+    def _leave(self, call: _Call, *, ok: bool, pool_aborted: bool = False) -> bool:
         """End ``call``; True when it must be sent again (aborted at a switch)."""
         with self._cond:
             self._running.discard(call)
             self._cond.notify_all()
+            aborted = call.aborted or pool_aborted
             if call.released:
-                self._note_released(call, ok=ok and not call.aborted)
-            if call.aborted:
+                self._note_released(call, ok=ok and not aborted)
+            if aborted:
                 self.resent_total += 1
                 return True
             return False
@@ -273,18 +304,31 @@ class TurnSwitch:
                   first_call_s_max=round(max(batch.seconds), 3),
                   prompt_tokens_max=max(batch.prompt_tokens))
 
-    def _stamp(self, out: list[list[Any]], started: int | None) -> list[list[Any]]:
+    def _stamp(self, out: list[list[Any]], started: int | None, *, ended: Any = _UNSET) -> list[list[Any]]:
         if updates_during_generation(self.engine):
             return out  # the engine's own per-completion versions
-        ended = self.engine.served_version()
+        final = self.engine.served_version() if ended is _UNSET else ended
         return [[c if c.weight_version is not None else dataclasses.replace(
-            c, weight_version=started, final_weight_version=ended) for c in group] for group in out]
+            c, weight_version=started, final_weight_version=final) for c in group] for group in out]
 
     # ------------------------------------------------------------------ the switch (follower thread)
+    def _should_roll(self) -> bool:
+        return (self.rolling is not None
+                and getattr(self.engine, "supports_rolling_load", False) is True
+                and callable(getattr(self.engine, "up_ids", None))
+                and callable(getattr(self.engine, "rolling_context", None))
+                and len(self.engine.up_ids()) > self.rolling.max_concurrent_reloads)
+
     def switch(self, load: Callable[[], Any], *, seq: int | None = None) -> Any:
         """Close the gate, let the running calls end (abort them past ``wait_s``),
         run ``load`` (the release's load into the engine), open the gate; returns
-        what ``load`` returned. The gate opens also when ``load`` raises."""
+        what ``load`` returned. The gate opens also when ``load`` raises.
+
+        When :attr:`rolling` is configured on a multi-engine pool whose healthy
+        engine count exceeds ``max_concurrent_reloads``, delegates staggered
+        per-batch switching to the pool without closing the pool-wide gate."""
+        if self._should_roll():
+            return self._switch_rolling(load, seq=seq)
         with self._cond:
             if self._released is not None:  # the previous switch's released calls: report what returned
                 batch, self._released = self._released, None
@@ -320,8 +364,11 @@ class TurnSwitch:
                     self._cond.wait(max(0.0, min(_POLL_S, grace - self.clock())))
         load_started = self.clock()
         ok = False
+        rolling_ctx = getattr(self.engine, "rolling_context", None)
+        guard = rolling_ctx(None) if callable(rolling_ctx) else contextlib.nullcontext()
         try:
-            result = load()
+            with guard:
+                result = load()
             ok = True
             return result
         finally:
@@ -343,3 +390,72 @@ class TurnSwitch:
                       aborted_calls=aborted, resent_calls=aborted,
                       resent_prompt_tokens=sum(c.prompt_tokens for c in victims),
                       load_s=round(load_s, 3), blocked_calls=blocked)
+
+    def _switch_rolling(self, load: Callable[[], Any], *, seq: int | None = None) -> Any:
+        assert self.rolling is not None
+        with self._cond:
+            if self._released is not None:
+                batch, self._released = self._released, None
+                self._emit_first_calls(batch)
+            self._epoch += 1
+            closed_wall, closed = self.wall(), self.clock()
+            from_version = self.engine.served_version()
+            in_flight = len(self._running)
+        effective = dataclasses.replace(
+            self.rolling,
+            wait_s=self.wait_s if self.rolling.wait_s is None else self.rolling.wait_s,
+            abort_grace_s=self.abort_grace_s,
+        )
+        ok = False
+        summary: dict[str, Any] | None = None
+        try:
+            with self.engine.rolling_context(effective) as ctx:
+                try:
+                    result = load()
+                    ok = True
+                    return result
+                finally:
+                    summary = ctx.summary
+        finally:
+            elapsed = max(self.clock() - closed, 0.0)
+            opened_wall = closed_wall + elapsed
+            to_version = self.engine.served_version()
+            aborted = int((summary or {}).get("aborted_calls", 0))
+            with self._cond:
+                self.aborted_total += aborted
+                self.switches += 1
+            if summary is None:
+                span = self.engine.version_span() if callable(getattr(self.engine, "version_span", None)) else (None, None)
+                summary = {
+                    "batches": 0,
+                    "planned_batches": 0,
+                    "max_concurrent_reloads": int(effective.max_concurrent_reloads),
+                    "inter_batch_delay_s": round(float(effective.inter_batch_delay_s), 3),
+                    "affinity_wait_s": round(float(effective.affinity_wait_s), 3),
+                    "per_batch_s": [],
+                    "batch_details": [],
+                    "version_span": list(span) if span != (None, None) else None,
+                    "affinity_waits": 0,
+                    "affinity_overflows": 0,
+                    "in_flight_at_close": in_flight,
+                    "wait_s": 0.0,
+                    "aborted_calls": 0,
+                    "resent_prompt_tokens": 0,
+                    "load_s": round(elapsed, 3),
+                    "stopped_early": False,
+                }
+            rolling_payload = {k: summary[k] for k in (
+                "batches", "planned_batches", "max_concurrent_reloads", "inter_batch_delay_s",
+                "affinity_wait_s", "per_batch_s", "batch_details", "version_span",
+                "affinity_waits", "affinity_overflows", "stopped_early",
+            )}
+            closed_at, opened_at = round(closed_wall, 3), round(opened_wall, 3)
+            self.emit(SWITCH_EVENT, seq=seq, from_version=from_version, to_version=to_version, loaded=ok,
+                      closed_at=closed_at, opened_at=opened_at,
+                      pause_s=round(opened_at - closed_at, 3),
+                      in_flight_at_close=int(summary["in_flight_at_close"]),
+                      wait_s=round(float(summary["wait_s"]), 3), wait_limit_s=effective.wait_s,
+                      aborted_calls=aborted, resent_calls=aborted,
+                      resent_prompt_tokens=int(summary["resent_prompt_tokens"]),
+                      load_s=round(float(summary["load_s"]), 3), blocked_calls=0,
+                      rolling=rolling_payload)

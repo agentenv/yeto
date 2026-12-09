@@ -72,8 +72,10 @@ engine with ``updates_during_generation``, else ``drain``):
   call is never served by two versions; a trial's turns may be, and it stays in
   its group with its versions counted as in ``live`` (no trial is lost for its
   version). ``holds_weights`` is False only while the gate is closed and no call
-  runs. Events: :data:`~.turn_switch.SWITCH_EVENT` per switch and
-  :data:`~.turn_switch.FIRST_CALLS_EVENT` after it.
+  runs. Optional ``agentic.turn_rolling`` (default off: absent, ``null``, or
+  ``false``) enables staggered multi-batch reloads on a multi-engine pool
+  (:func:`turn_rolling_settings`). Events: :data:`~.turn_switch.SWITCH_EVENT`
+  per switch and :data:`~.turn_switch.FIRST_CALLS_EVENT` after it.
 
 Events: ``rl_agentic_group`` per settled group (group seconds from its first
 trial's start, each trial's seconds, behavior version and lag, in-flight
@@ -1923,6 +1925,60 @@ def spec_drains(spec: Mapping[str, Any]) -> bool:
     return not (switch in ("live", "turn") or (switch == "auto" and spec_live_engine(spec)))
 
 
+TURN_ROLLING_KEYS = frozenset({"max_concurrent_reloads", "inter_batch_delay_s", "affinity_wait_s"})
+
+
+def turn_rolling_settings(spec: Mapping[str, Any]) -> Any:
+    """Parse and validate ``agentic.turn_rolling`` (None when absent, ``null``, or
+    ``false``). Rolling staggered turn switches require ``agentic.weight_switch:
+    "turn"`` and an object ``{"max_concurrent_reloads": int >= 1,
+    "inter_batch_delay_s": float >= 0 (default 0.0), "affinity_wait_s": float >= 0
+    (default 15.0)}``. Any unknown key, non-``turn`` weight switch, or invalid value
+    raises :class:`HarnessConfigError`."""
+    from yeto.rl.agentic import HarnessConfigError
+
+    from .engine_pool import (
+        DEFAULT_ROLLING_AFFINITY_WAIT_S,
+        DEFAULT_ROLLING_INTER_BATCH_DELAY_S,
+        RollingConfig,
+    )
+
+    section = spec.get("agentic") if isinstance(spec.get("agentic"), Mapping) else {}
+    raw = section.get("turn_rolling")
+    if raw is None or raw is False:
+        return None
+    switch = str(section.get("weight_switch", "auto"))
+    if switch != "turn":
+        raise HarnessConfigError(
+            f"spec agentic.turn_rolling requires agentic.weight_switch 'turn', got {switch!r}")
+    if not isinstance(raw, Mapping):
+        raise HarnessConfigError(
+            f"spec agentic.turn_rolling must be an object, false, or null, got {raw!r}")
+    extra = sorted(set(raw) - TURN_ROLLING_KEYS)
+    if extra:
+        raise HarnessConfigError(
+            f"spec agentic.turn_rolling: unknown keys {extra} (known: {sorted(TURN_ROLLING_KEYS)})")
+    max_reloads = raw.get("max_concurrent_reloads")
+    if isinstance(max_reloads, bool) or not isinstance(max_reloads, int) or max_reloads < 1:
+        raise HarnessConfigError(
+            f"spec agentic.turn_rolling.max_concurrent_reloads must be an integer >= 1, got {max_reloads!r}")
+    delay = raw.get("inter_batch_delay_s", DEFAULT_ROLLING_INTER_BATCH_DELAY_S)
+    if (isinstance(delay, bool) or not isinstance(delay, (int, float))
+            or not 0.0 <= float(delay) < float("inf")):
+        raise HarnessConfigError(
+            f"spec agentic.turn_rolling.inter_batch_delay_s must be a finite number >= 0, got {delay!r}")
+    affinity_wait = raw.get("affinity_wait_s", DEFAULT_ROLLING_AFFINITY_WAIT_S)
+    if (isinstance(affinity_wait, bool) or not isinstance(affinity_wait, (int, float))
+            or not 0.0 <= float(affinity_wait) < float("inf")):
+        raise HarnessConfigError(
+            f"spec agentic.turn_rolling.affinity_wait_s must be a finite number >= 0, got {affinity_wait!r}")
+    return RollingConfig(
+        max_concurrent_reloads=int(max_reloads),
+        inter_batch_delay_s=float(delay),
+        affinity_wait_s=float(affinity_wait),
+    )
+
+
 def turn_settings(spec: Mapping[str, Any]) -> float | None:
     """Check the spec's weight switch and return ``turn_wait_s`` (None: not ``turn``).
     ``agentic.weight_switch`` must be one of :data:`WEIGHT_SWITCHES`; ``turn`` needs
@@ -1930,7 +1986,8 @@ def turn_settings(spec: Mapping[str, Any]) -> float | None:
     ``agentic.turn_wait_s``: the longest a running model call is waited for after a
     switch closed the gate before it is aborted and sent again (a number >= 0;
     ``null``: never aborted); absent: ``turn_max_tokens`` x
-    :data:`~.turn_switch.DEFAULT_TURN_S_PER_TOKEN`. A bad value is a
+    :data:`~.turn_switch.DEFAULT_TURN_S_PER_TOKEN`. Also validates optional
+    ``agentic.turn_rolling`` (:func:`turn_rolling_settings`). A bad value is a
     :class:`HarnessConfigError`."""
     from yeto.rl.agentic import HarnessConfigError
 
@@ -1939,9 +1996,11 @@ def turn_settings(spec: Mapping[str, Any]) -> float | None:
     if switch not in WEIGHT_SWITCHES:
         raise HarnessConfigError(f"spec agentic.weight_switch must be one of {WEIGHT_SWITCHES}, got {switch!r}")
     if switch != "turn":
+        turn_rolling_settings(spec)
         return None
     if not spec_in_place_reload(spec):
         raise HarnessConfigError(f"spec agentic.{TURN_NEEDS_IN_PLACE}")
+    turn_rolling_settings(spec)
     if "turn_wait_s" not in section:
         try:
             return float(int(section["turn_max_tokens"]) * DEFAULT_TURN_S_PER_TOKEN)
@@ -2128,7 +2187,9 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
     * ``weight_switch``: ``auto`` (default: ``live`` on a live-update engine,
       else ``drain``), ``drain``, ``live`` or ``turn`` (an engine that reloads in
       place; ``turn_wait_s``, :func:`turn_settings`: the records proxy calls the
-      engine through a :class:`~.turn_switch.TurnSwitch`); ``drain_timeout_s``
+      engine through a :class:`~.turn_switch.TurnSwitch`; optional
+      ``turn_rolling``, default off, enables staggered multi-batch reloads via
+      :func:`turn_rolling_settings`); ``drain_timeout_s``
       (default None); in drain mode the drain is cut at
       min(``drain_timeout_s``, the spec's ``reload_max_defer_s``)
       (:func:`effective_drain_timeout`; a larger ``drain_timeout_s`` is logged
@@ -2233,12 +2294,13 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
                                           getattr(engine, "max_model_len", None))
         if length_note is not None:
             logger.info(length_note)
-    turn_wait_s = turn_settings(spec)  # a bad weight_switch / turn_wait_s: before anything starts
+    turn_wait_s = turn_settings(spec)  # a bad weight_switch / turn_wait_s / turn_rolling: before anything starts
+    turn_rolling = turn_rolling_settings(spec)
     turn_switch = None
     if switch == "turn":
         if not reloads_in_place(engine):
             raise HarnessConfigError(f"spec agentic.{TURN_NEEDS_IN_PLACE}")
-        turn_switch = TurnSwitch(engine, wait_s=turn_wait_s)
+        turn_switch = TurnSwitch(engine, wait_s=turn_wait_s, rolling=turn_rolling)
     engine_executor = None
     if host is not None:  # its own threads: calls waiting for an engine never take the loop's default ones
         engine_executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_in_flight + 4,
