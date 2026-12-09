@@ -22,10 +22,11 @@ imports).
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
 import json
 import shlex
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
@@ -38,6 +39,12 @@ DEFAULT_AGENT_LOG_DIR = "/logs/agent"
 SENTINEL_PID_FILE = ".yeto_agent.pid"
 SENTINEL_EXIT_FILE = ".yeto_agent.exit"
 SENTINEL_STDOUT_FILE = "stdout.log"
+
+# Durable SessionHost trial hooks (both default to inactive so non-durable runs are untouched).
+SANDBOX_HANDLE_CALLBACK: ContextVar[Callable[[Any, str | None], None] | None] = ContextVar(
+    "yeto_sandbox_handle_callback", default=None
+)
+DURABLE_AGENT_MODE: ContextVar[bool] = ContextVar("yeto_durable_agent_mode", default=False)
 
 
 @dataclass(frozen=True)
@@ -315,6 +322,53 @@ def maybe_wrap_agent_command(command: str, *, durable: bool,
     if not durable:
         return command
     return (sentinel or DetachedAgentSentinel()).wrap_command(command)
+
+
+def sentinel_from_exit_path(exit_path: str | None) -> DetachedAgentSentinel:
+    """Build a :class:`DetachedAgentSentinel` from a persisted ``agent_sentinel_path``."""
+    if not exit_path:
+        return DetachedAgentSentinel()
+    text = str(exit_path).rstrip("/")
+    suffix = f"/{SENTINEL_EXIT_FILE}"
+    if text.endswith(suffix):
+        return DetachedAgentSentinel(log_dir=text[:-len(suffix)] or "/")
+    return DetachedAgentSentinel(log_dir=text)
+
+
+async def poll_detached_agent(
+    exec_fn: Callable[[str], Any],
+    sentinel: DetachedAgentSentinel,
+    *,
+    poll_s: float = 1.0,
+    timeout_s: float | None = None,
+    missing_grace: int = 3,
+    clock: Callable[[], float] = time.monotonic,
+) -> SentinelStatus:
+    """Poll a detached agent inside a sandbox until it exits, is lost, or times out.
+
+    ``exec_fn(command)`` is an async callable returning an object with ``stdout``
+    (e.g. Harbor ``ExecResult``) or a raw ``str``.
+    """
+    deadline = None if timeout_s is None else clock() + float(timeout_s)
+    missing_seen = 0
+    while True:
+        res = await exec_fn(sentinel.probe_command())
+        stdout = res if isinstance(res, str) else str(getattr(res, "stdout", "") or "")
+        status = sentinel.parse_probe_output(stdout)
+        if status.is_finished:
+            return status
+        if status.state == "missing":
+            missing_seen += 1
+            if missing_seen >= max(1, int(missing_grace)):
+                return status
+        else:
+            missing_seen = 0
+        if deadline is not None and clock() >= deadline:
+            raise asyncio.TimeoutError(f"detached agent did not exit within {timeout_s}s")
+        sleep_s = float(poll_s)
+        if deadline is not None:
+            sleep_s = min(sleep_s, max(0.0, deadline - clock()))
+        await asyncio.sleep(sleep_s)
 
 
 def _maybe_int(value: str | None) -> int | None:

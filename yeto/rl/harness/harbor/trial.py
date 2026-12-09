@@ -675,15 +675,43 @@ class HarborHarness:
             self._trial_cls = Trial
         return self._trial_cls
 
-    async def _create_and_run(self, slots: Any, config: Any, flag: str | None) -> tuple[Any, Any]:
+    async def _create_and_run(self, slots: Any, config: Any, flag: str | None, *,
+                              trajectory_id: str = "") -> tuple[Any, Any]:
+        from yeto.sandbox.handle import DetachedAgentSentinel, SANDBOX_HANDLE_CALLBACK
+
         from .compose_flag import compose_flag
+
+        def _attach_handle_hook(trial: Any) -> None:
+            cb = SANDBOX_HANDLE_CALLBACK.get()
+            if cb is None:
+                return
+            env = getattr(trial, "environment", None)
+            if env is None or not callable(getattr(env, "capture_handle", None)):
+                return
+            orig_start = getattr(env, "start", None)
+            if not callable(orig_start):
+                return
+
+            async def _wrapped_start(*args: Any, **kwargs: Any) -> Any:
+                out = await orig_start(*args, **kwargs)
+                try:
+                    handle = env.capture_handle(trajectory_id=trajectory_id)
+                except TypeError:
+                    handle = env.capture_handle()
+                if handle is not None:
+                    cb(handle, DetachedAgentSentinel().exit_path)
+                return out
+
+            env.start = _wrapped_start
 
         with compose_flag(flag):
             if slots is None:
                 trial = await self._trial().create(config)
+                _attach_handle_hook(trial)
                 return trial, await trial.run()
             async with slots.slot():  # held from create to teardown (.capacity)
                 trial = await self._trial().create(config)
+                _attach_handle_hook(trial)
                 return trial, await trial.run()
 
     async def run(self, task: AgentTask, endpoint: str) -> TrialVerdict:
@@ -695,7 +723,8 @@ class HarborHarness:
             config = self._build_config(task, endpoint)  # config errors raise: they fail every sample
             flag = bind_trial_runtime(config, endpoint)
             # Trial.run stops its environment on cancellation (the outer wall-clock cap).
-            trial, result = await self._create_and_run(slots, config, flag)
+            trial, result = await self._create_and_run(
+                slots, config, flag, trajectory_id=str(getattr(task, "trajectory_id", "") or ""))
             failure = retryable_setup_failure(result)
             if failure is None or attempt >= self._setup_retries:
                 break
@@ -715,3 +744,99 @@ class HarborHarness:
         if retried:
             metrics["setup_retried"] = retried
         return replace(verdict, agent_metrics=metrics)
+
+    async def reattach(
+        self,
+        task: AgentTask,
+        endpoint: str,
+        handle: Any,
+        *,
+        sentinel_path: str | None = None,
+        poll_s: float = 1.5,
+        verifier_fn: Callable[[Any, AgentTask], Any] | None = None,
+    ) -> TrialVerdict:
+        """Reattach to a live sandbox after a durable SessionHost restart, poll its
+        detached agent sentinel to completion, run the verifier, and tear down."""
+        from yeto.sandbox.handle import poll_detached_agent, sentinel_from_exit_path
+
+        provider = str(getattr(handle, "provider", None) or getattr(task, "provider", ""))
+        slots = None if not provider else (self._limits or process_limits()).slots(provider)
+
+        async def _run_reattached() -> TrialVerdict:
+            env = await _reattach_environment(provider, handle, task, endpoint, self._build_config)
+            sentinel = sentinel_from_exit_path(sentinel_path)
+            try:
+                status = await poll_detached_agent(
+                    lambda cmd: env.exec(command=cmd),
+                    sentinel,
+                    poll_s=poll_s,
+                    timeout_s=task.budget.agent_timeout_s,
+                )
+                if status.state != "exited":
+                    return TrialVerdict(
+                        rewards=None,
+                        exception_type="DetachedAgentLost",
+                        exception_message=f"detached agent in sandbox {handle.sandbox_id} entered state {status.state}",
+                    )
+                if verifier_fn is not None:
+                    rewards = await verifier_fn(env, task)
+                    return TrialVerdict(rewards=dict(rewards) if rewards is not None else None)
+                return await _verify_reattached_environment(env, task, endpoint, self._build_config)
+            finally:
+                try:
+                    await env.stop(delete=True)
+                except Exception as exc:  # noqa: BLE001 - best-effort cleanup after reattach
+                    logger.warning("reattached sandbox %s teardown failed: %r", getattr(handle, "sandbox_id", "?"), exc)
+
+        if slots is None:
+            return await _run_reattached()
+        async with slots.slot():
+            return await _run_reattached()
+
+
+async def _reattach_environment(provider: str, handle: Any, task: AgentTask, endpoint: str,
+                                build_config: TrialConfigBuilder) -> Any:
+    """Instantiate a provider's :class:`ReattachableSandbox` bound to ``handle``."""
+    config = build_config(task, endpoint)
+    env_cfg = getattr(config, "environment", None)
+    kwargs = dict(getattr(env_cfg, "kwargs", None) or {})
+    if provider == "remote-docker":
+        from .remote_docker_env import RemoteDockerEnvironment
+
+        return await RemoteDockerEnvironment.reattach(handle, **kwargs)
+    if provider == "agentenv":
+        from .agentenv_env import AgentenvEnvironment
+
+        return await AgentenvEnvironment.reattach(handle, **kwargs)
+    if provider == "boat":
+        from .boat_env import BoatEnvironment
+
+        return await BoatEnvironment.reattach(handle, **kwargs)
+    raise HarnessConfigError(f"unsupported reattach sandbox provider {provider!r}")
+
+
+async def _verify_reattached_environment(env: Any, task: AgentTask, endpoint: str,
+                                         build_config: TrialConfigBuilder) -> TrialVerdict:
+    """Run Harbor's ``Verifier`` against a reattached live environment."""
+    from harbor.models.task.task import Task
+    from harbor.models.trial.paths import TrialPaths
+    from harbor.verifier.verifier import Verifier
+
+    config = build_config(task, endpoint)
+    bind_trial_runtime(config, endpoint)
+    harbor_task = Task(config.task.path)
+    trial_dir = Path(config.trials_dir) / f"reattach-{task.trajectory_id}"
+    trial_dir.mkdir(parents=True, exist_ok=True)
+    paths = TrialPaths(trial_dir=trial_dir)
+    verifier = Verifier(
+        task=harbor_task,
+        trial_paths=paths,
+        environment=env,
+        override_env=dict(getattr(getattr(config, "verifier", None), "env", None) or {}),
+    )
+    verifier_result = await verifier.verify()
+    rewards = getattr(verifier_result, "rewards", None)
+    return TrialVerdict(
+        rewards=dict(rewards) if rewards is not None else None,
+        trial_dir=str(trial_dir),
+    )

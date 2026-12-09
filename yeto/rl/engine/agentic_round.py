@@ -754,7 +754,7 @@ class AgenticRound(EngineRound):
                  infra_retry_backoff_s: float = 0.0, drop_zero_variance: bool = False,
                  clock: Callable[[], float] = time.monotonic,
                  warmup_max_in_flight: int | None = None, turn_switch: Any = None,
-                 engine_waits: bool = False, **kwargs: Any) -> None:
+                 engine_waits: bool = False, wal: Any = None, **kwargs: Any) -> None:
         kwargs.setdefault("reward", lambda item, completion: 0.0)  # the verifier's reward is used
         super().__init__(engine, writer, **kwargs)
         if int(min_samples) < 1 or int(min_samples) > int(self.sampling.n):
@@ -774,6 +774,8 @@ class AgenticRound(EngineRound):
         self.turn_switch = turn_switch if weight_switch == "turn" else None
         # a session host's engine pool: with no engine up the calls wait in the pool, a round is no error
         self.engine_waits = bool(engine_waits)
+        # optional SessionWAL for durable SessionHost persistence/recovery (None: pure in-memory)
+        self.wal = wal
         self.recorder = recorder
         self.harness = harness
         self.max_in_flight = int(max_in_flight)
@@ -1000,8 +1002,8 @@ class AgenticRound(EngineRound):
         return dataclasses.replace(task, trajectory_id=session)
 
     async def _trial(self, item: PromptItem, session: str, gate: Any, *,
-                     group_key: str | None = None) -> Any:
-        from yeto.rl.agentic import run_agent_task
+                     group_key: str | None = None, slot_index: int = 0, attempt: int = 0) -> Any:
+        from yeto.rl.agentic import Outcome, run_agent_task
         from yeto.rl.agentic.finish import finish_sample
 
         task = self._task(item, session)
@@ -1009,17 +1011,256 @@ class AgenticRound(EngineRound):
         if group_key is not None and _accepts_kwarg(self.recorder.open, "group_key"):
             open_kw["group_key"] = group_key
         endpoint = await self.recorder.open(session, self.sampling_params, **open_kw)
+        wal = self.wal
+        handle_tok = None
+        durable_tok = None
+        if wal is not None and group_key is not None:
+            from yeto.sandbox.handle import DURABLE_AGENT_MODE, SANDBOX_HANDLE_CALLBACK
+
+            from .session_wal import TRIAL_OPENING, TRIAL_RUNNING
+
+            token_fn = getattr(self.recorder, "token", None)
+            proxy_token = str(token_fn(session)) if callable(token_fn) else ""
+            wal.upsert_trial(
+                session,
+                group_key=group_key,
+                slot_index=int(slot_index),
+                attempt=int(attempt),
+                proxy_token=proxy_token,
+                status=TRIAL_OPENING,
+            )
+
+            def _on_sandbox_handle(handle: Any, sentinel_path: str | None) -> None:
+                h_dict = handle.to_dict() if hasattr(handle, "to_dict") else dict(handle)
+                wal.update_trial(
+                    session,
+                    sandbox_handle=h_dict,
+                    agent_sentinel_path=sentinel_path,
+                    status=TRIAL_RUNNING,
+                )
+
+            handle_tok = SANDBOX_HANDLE_CALLBACK.set(_on_sandbox_handle)
+            durable_tok = DURABLE_AGENT_MODE.set(True)
         try:
             trajectory = await run_agent_task(task, self.harness, endpoint, gate)
-        except BaseException:
+        except BaseException as exc:
+            if wal is not None and not isinstance(exc, asyncio.CancelledError):
+                from .session_wal import TRIAL_FAILED
+
+                wal.update_trial(session, status=TRIAL_FAILED)
             try:
                 await self.recorder.close(session)
             except Exception:  # noqa: BLE001 - the trial's error is the one to report
                 pass
             raise
+        finally:
+            if handle_tok is not None:
+                from yeto.sandbox.handle import DURABLE_AGENT_MODE, SANDBOX_HANDLE_CALLBACK
+
+                SANDBOX_HANDLE_CALLBACK.reset(handle_tok)
+                if durable_tok is not None:
+                    DURABLE_AGENT_MODE.reset(durable_tok)
+        if wal is not None:
+            from .session_recovery import serialize_verdict
+            from .session_wal import TRIAL_COMPLETED, TRIAL_FAILED
+
+            if trajectory.outcome is Outcome.ABORTED:
+                wal.update_trial(session, status=TRIAL_FAILED)
+            else:
+                wal.update_trial(session, status=TRIAL_COMPLETED, verdict=serialize_verdict(trajectory))
         return await finish_sample(trajectory, self.recorder, session, gate.metrics,
                                    max_response_len=self.max_response_len, max_prompt_len=self.max_prompt_len,
                                    segmented=True)  # one sample per compaction segment (module doc)
+
+    async def _reattach_trial(self, item: PromptItem, session: str, gate: Any, recovered: Any,
+                              endpoint: str) -> Any:
+        """Monitor a reattached live trial after durable SessionHost recovery and finish its sample."""
+        from yeto.rl.agentic import AgentTrajectory, Outcome
+        from yeto.rl.agentic.finish import finish_sample
+        from yeto.rl.agentic.outcome import classify
+
+        task = self._task(item, session)
+        reattach_fn = getattr(self.harness, "reattach", None)
+        wal = self.wal
+        try:
+            if not callable(reattach_fn):
+                raise RuntimeError(f"harness {type(self.harness).__name__} does not support durable reattach")
+            async with gate.admit() as admission:
+                verdict = await asyncio.wait_for(
+                    reattach_fn(task, endpoint, recovered.handle,
+                                sentinel_path=recovered.trial.agent_sentinel_path),
+                    timeout=task.budget.wall_clock_s,
+                )
+            outcome, reward, reason = classify(verdict)
+            trajectory = AgentTrajectory(
+                task=task, outcome=outcome, reward=reward, reason=reason,
+                verdict=verdict, policy_version=admission.policy_version,
+            )
+            gate.metrics.record_outcome(trajectory.outcome)
+            if wal is not None:
+                from .session_recovery import serialize_verdict
+                from .session_wal import TRIAL_COMPLETED, TRIAL_FAILED
+
+                if trajectory.outcome is Outcome.ABORTED:
+                    wal.update_trial(session, status=TRIAL_FAILED)
+                else:
+                    wal.update_trial(session, status=TRIAL_COMPLETED, verdict=serialize_verdict(trajectory))
+        except asyncio.CancelledError:
+            try:
+                await self.recorder.close(session)
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        except Exception as exc:  # noqa: BLE001 - reattach failure is infrastructure ABORTED
+            if wal is not None:
+                from .session_wal import TRIAL_FAILED
+
+                wal.update_trial(session, status=TRIAL_FAILED)
+            trajectory = AgentTrajectory(
+                task=task, outcome=Outcome.ABORTED, reward=0.0,
+                reason=f"reattach_failed:{type(exc).__name__}",
+                verdict=None,
+                policy_version=self.engine.served_version(),
+                error_detail=str(exc)[:2000],
+            )
+            gate.metrics.record_outcome(trajectory.outcome)
+        return await finish_sample(trajectory, self.recorder, session, gate.metrics,
+                                   max_response_len=self.max_response_len, max_prompt_len=self.max_prompt_len,
+                                   segmented=True)
+
+    async def _reattach_timed(self, group: _Group, j: int, recovered: Any, endpoint: str, started: float) -> Any:
+        try:
+            return await self._reattach_trial(group.item, group.sessions[j], self._gate, recovered, endpoint)
+        finally:
+            group.trial_s[j] = round(self.clock() - started, 3)
+
+    def recover_from_plan(self, plan: Any) -> int:
+        """Phase 4 of durable SessionHost recovery: restore trajectories in the records
+        proxy before starting its HTTP socket, reattach live sandboxes, replay completed
+        verdicts, retry failed slots, and emit ``rl_session_host_recovered``."""
+        from .session_recovery import (
+            LOST_HOST_CRASH_SANDBOX_LOST,
+            RECOVERED_EVENT,
+            deserialize_trajectory,
+        )
+
+        if not plan.recovered_groups:
+            self.emit(RECOVERED_EVENT, **plan.event_fields())
+            return 0
+
+        async def _apply() -> int:
+            from yeto.rl.agentic import AdmissionGate, AgentTrajectory, Outcome
+            from yeto.rl.agentic.finish import FinishedSample, finish_sample
+
+            if self._gate is None:
+                self._gate = AdmissionGate(self.max_in_flight, policy_version=self.engine.served_version)
+
+            # 4a: register every surviving/completed trajectory under its original URL token BEFORE listening.
+            restore_fn = getattr(self.recorder, "restore", None)
+            if not callable(restore_fn):
+                raise RuntimeError(f"recorder {type(self.recorder).__name__} does not support durable restore")
+            reattach_tids: set[str] = set()
+            for rg in plan.recovered_groups:
+                for rt in rg.trials_by_slot.values():
+                    if rt.state in ("reattach", "completed"):
+                        await restore_fn(
+                            rt.trial.trajectory_id,
+                            rt.trial.proxy_token,
+                            self.sampling_params,
+                            sessions=rt.sessions,
+                            group_key=rg.group.group_key,
+                            start_server=False,
+                        )
+                        if rt.state == "reattach":
+                            reattach_tids.add(rt.trial.trajectory_id)
+
+            # 4b: bind and start the records proxy HTTP server on its original proxy_listen.
+            base_url = await self.recorder.start()
+            endpoints = {
+                tid: f"{base_url}{self.recorder.proxy.path(tid)}/v1"
+                for tid in reattach_tids
+            }
+
+            # 4c: rebuild _Group state, reattach running trials, finish completed ones, queue retries/unstarted.
+            prefix = self.incarnation or "s"
+            now = self.clock()
+            ready, failed_loads = self.weights_state()
+            for rg in plan.recovered_groups:
+                rid = int(rg.group.rollout_id)
+                base_sessions = [
+                    session_id(prefix, f"r{rid}", rg.item.prompt_id, j)
+                    for j in range(self.sampling.n)
+                ]
+                group = _Group(rid, int(rg.group.position), rg.item, list(base_sessions))
+                group.version = (
+                    int(rg.group.group_version)
+                    if rg.group.group_version is not None
+                    else self.engine.served_version()
+                )
+                group.started_at = now
+                group.busy_at_start = self._busy_now()
+                group.drain_at_start = self._drain_now()
+                group.weights_mark = failed_loads if ready else None
+                group.started = len(group.sessions)
+                if rid in self._rounds:
+                    self._rounds[rid].open += 1
+                else:
+                    self._rounds[rid] = _RoundState(cursor=rg.group.round_cursor, open=1)
+                self._unsettled.append(group)
+                self._open_started += 1
+                self._last_rollout = rid if self._last_rollout is None else max(self._last_rollout, rid)
+
+                done_now = 0
+                for j in range(self.sampling.n):
+                    rt = rg.trials_by_slot.get(j)
+                    group.start_versions[j] = group.version
+                    if rt is None:
+                        group.retry_slots.append(j)
+                        if group not in self._queue:
+                            self._queue.append(group)
+                        continue
+                    group.sessions[j] = rt.trial.trajectory_id
+                    group.retries[j] = int(rt.trial.attempt)
+                    if rt.state == "completed":
+                        task = self._task(rg.item, rt.trial.trajectory_id)
+                        traj = deserialize_trajectory(task, rt.trial.verdict or {})
+                        finished = await finish_sample(
+                            traj, self.recorder, rt.trial.trajectory_id, self._gate.metrics,
+                            max_response_len=self.max_response_len, max_prompt_len=self.max_prompt_len,
+                            segmented=True,
+                        )
+                        group.results[j] = finished
+                        done_now += 1
+                    elif rt.state == "reattach":
+                        self._tick()
+                        ep = endpoints[rt.trial.trajectory_id]
+                        t = self.loop.loop.create_task(self._reattach_timed(group, j, rt, ep, now))
+                        self._running[t] = (group, j)
+                        t.add_done_callback(self._trial_done)
+                    else:
+                        reason = rt.failure_reason or LOST_HOST_CRASH_SANDBOX_LOST
+                        task = self._task(rg.item, rt.trial.trajectory_id)
+                        synthetic = FinishedSample(
+                            trajectory=AgentTrajectory(
+                                task=task, outcome=Outcome.ABORTED, reward=0.0, reason=reason,
+                                verdict=None,
+                                policy_version=group.version,
+                            ),
+                            segments=None,
+                            turns=(),
+                        )
+                        if not self._retry(group, j, synthetic):
+                            group.results[j] = _Lost(reason)
+                            done_now += 1
+                if done_now:
+                    self._ended(group, done_now)
+            self._fill()
+            self._wake.set()
+            return len(plan.recovered_groups)
+
+        count = int(self.loop.run(_apply()))
+        self.emit(RECOVERED_EVENT, **plan.event_fields())
+        return count
 
     # ------------------------------------------------------------------ the stream (loop thread)
     def _on_loop(self, fn: Callable[..., Any], *args: Any, timeout: float | None = None) -> Any:
@@ -1092,6 +1333,11 @@ class AgenticRound(EngineRound):
         group.start_versions[j] = version
         if group.version is None:
             group.version = version
+        if self.wal is not None and group.started_at == now:
+            from .session_wal import GROUP_ACTIVE
+
+            self.wal.update_group_status(
+                group.group_key, GROUP_ACTIVE, group_version=group.version, started_at=time.time())
         self._tick()
         task = self.loop.loop.create_task(self._timed(group, j, now))
         self._running[task] = (group, j)
@@ -1103,7 +1349,8 @@ class AgenticRound(EngineRound):
             await asyncio.sleep(wait)
             started = self.clock()
         try:
-            return await self._trial(group.item, group.sessions[j], self._gate, group_key=group.group_key)
+            return await self._trial(group.item, group.sessions[j], self._gate, group_key=group.group_key,
+                                     slot_index=j, attempt=group.retries[j])
         finally:
             group.trial_s[j] = round(self.clock() - started, 3)
 
@@ -1645,6 +1892,14 @@ class AgenticRound(EngineRound):
         self._written(rid, [spot] if written else [],
                       keep=[g.spot for g in self._unsettled if g.spot is not None],
                       requeue=requeue, outcome=outcome, dropped=dropped, unreachable=no_gateway)
+        if self.wal is not None:
+            from .session_wal import GROUP_ABANDONED, GROUP_SETTLED
+
+            self.wal.settle_group(
+                group.group_key,
+                status=GROUP_SETTLED if reason is None else GROUP_ABANDONED,
+                purge_blobs=True,
+            )
         if self.infra_streak is not None:  # a zero-variance group ran its trials: it ends the streak
             self.infra_streak.group(None if reason == "zero_variance" else reason, lost)
         served = self.engine.served_version()
@@ -1775,6 +2030,22 @@ class AgenticRound(EngineRound):
             cursor = None if self.data_cursor is None else self.data_cursor(rollout_id)
             self._rounds[rollout_id] = _RoundState(cursor=cursor, open=len(groups))
             self._unsettled.extend(groups)
+            if self.wal is not None:
+                from .session_recovery import serialize_prompt_item
+                from .session_wal import GROUP_QUEUED
+
+                for group in groups:
+                    self.wal.upsert_group(
+                        group.group_key,
+                        rollout_id=group.rollout_id,
+                        position=group.position,
+                        dispense_position=group.spot,
+                        item=serialize_prompt_item(group.item),
+                        round_cursor=None if cursor is None else dict(cursor),
+                        group_version=group.version,
+                        started_at=None,
+                        status=GROUP_QUEUED,
+                    )
         self._paused = False  # a drain ended at the previous call; the loop loaded what it could
         seq = None if self.loads_in_round else self._release_due()
         if seq is not None:  # before any of this round's groups start
@@ -1812,6 +2083,10 @@ class AgenticRound(EngineRound):
         for group in unstarted:
             self._queue.remove(group)
             self._unsettled.remove(group)
+            if self.wal is not None:
+                from .session_wal import GROUP_ABANDONED
+
+                self.wal.settle_group(group.group_key, status=GROUP_ABANDONED, purge_blobs=True)
         return len(unstarted)
 
     def flush(self) -> None:
@@ -2208,7 +2483,8 @@ def _streaming_mode_setting(proxy_cfg: Mapping[str, Any]) -> str:
     return raw
 
 
-def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, str]) -> Callable[..., AgenticRound]:
+def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, str], *,
+                  wal: Any = None) -> Callable[..., AgenticRound]:
     """``make_round`` of :func:`~.engine_sampler.build_engine_sampler` from the
     spec's ``agentic`` section (``engine_sampler_entry``):
 
@@ -2391,6 +2667,8 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
             proxy_executors["render_executor"] = render_executor
         if streaming_mode == STREAMING_PASSTHROUGH:
             proxy_executors["streaming_mode"] = streaming_mode
+        if wal is not None:
+            proxy_executors["wal"] = wal
         proxy = RecordsProxy(proxy_engine, template, model=model, signed_sampling=signed,
                              sampler_id=str(spec.get("sampler_id", "records-proxy")),
                              compaction=compaction,  # None (no agentic.compaction): as before
@@ -2471,6 +2749,7 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
                             infra_retries=infra_retries, infra_streak=InfraStreak.of(limits),
                             infra_retry_backoff_s=float(backoff), warmup_max_in_flight=warmup,
                             **({"turn_switch": turn_switch} if turn_switch is not None else {}),
-                            **({"engine_waits": True} if host is not None else {}), **kwargs)
+                            **({"engine_waits": True} if host is not None else {}),
+                            **({"wal": wal} if wal is not None else {}), **kwargs)
 
     return make

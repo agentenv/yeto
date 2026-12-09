@@ -255,6 +255,7 @@ from it.
 | `session_host.engines.group_overflow_inflight` | Explicit in-flight call watermark for prompt-group routing: when a group's primary engine reaches this many calls in flight and a lighter healthy peer is available, new trials spill over without changing the group's primary binding. | `null` (adaptive) |
 | `session_host.engines.group_overflow_slack` | Adaptive overflow slack used when `group_overflow_inflight` is unset: overflow when the primary engine's in-flight calls reach `max(min_inflight + group_overflow_slack, 1)`. | `8` |
 | `session_host.engines.group_overflow_tokens` | Optional in-flight prompt-token watermark for prompt-group routing: when a group's primary engine already has calls in flight and adding a new trial's prompt tokens would exceed this limit (or its in-flight prompt tokens already reach it), the new trial spills over to a lighter healthy peer. | `null` (off) |
+| `session_host.durable` | Optional local NVMe SQLite WAL + binary sidecar persistence for crash recovery ([section 3.5](#35-durable-sessionhost-local-nvme-wal-and-crash-recovery)): `enabled` (default `false`), `wal_dir` (absolute path, required when `enabled` is true), `reattach_timeout_s` (`30`), `max_recovery_age_s` (`900`), `checkpoint_interval_s` (`60`). | unset (off) |
 | `agentic.proxy.render_workers` | Thread count of the records proxy's isolated CPU worker pool (`records-cpu`) for template rendering, tokenization/drift checks, parsing, compaction rebuilds, > 256 KiB JSON body decoding, and `/records` JSON serialization. `0` disables offloading (inline on the event loop). Optional on both session hosts and plain agentic samplers. | `min(cpu_count, 8)` on a session host (inline without `session_host`) |
 | `agentic.proxy.streaming_mode` | SSE streaming mode for model routes when the client requests `stream: true`: `buffered` (whole-turn completion assembled after generation ends, with keep-alive/ping beats) or `passthrough` (incremental token SSE deltas as the engine streams). | `buffered` |
 | `agentic.envs.hosts[].preemptible` | `true`: the cloud may reclaim this host; no session host may run on it. | `false` |
@@ -602,6 +603,110 @@ Security guardrails preserved across all three providers:
   atomic `.yeto_agent.exit` under `/logs/agent`) is opt-in for durable mode
   only; non-durable trials keep direct `exec` unchanged.
 
+### 3.5 Durable SessionHost (local NVMe WAL and crash recovery)
+
+By default a session host keeps all active groups, trials, proxy URL tokens,
+and TITO token streams purely in process memory (zero SQLite files, zero WAL
+I/O). Adding `session_host.durable` with `"enabled": true` persists active
+state to local NVMe so a session host killed by `SIGKILL`, OOM, or an abnormal
+restart can reattach to surviving sandboxes and continue in-flight trajectories
+without discarding hours of multi-turn work:
+
+```json
+"session_host": {
+  "host": "sbx-0",
+  "proxy_listen": "<docker bridge address>:18080",
+  "tokenizer": "/<absolute path>/tokenizer",
+  "durable": {
+    "enabled": true,
+    "wal_dir": "/nvme/yeto/session_wal",
+    "reattach_timeout_s": 30.0,
+    "max_recovery_age_s": 900.0,
+    "checkpoint_interval_s": 60.0
+  },
+  "engines": { "...": "..." }
+}
+```
+
+| Field | Meaning | Default |
+|---|---|---|
+| `session_host.durable.enabled` | Enable local NVMe WAL persistence and 4-stage crash recovery. When `false` or omitted, zero WAL files are created and the host runs purely in memory. | `false` |
+| `session_host.durable.wal_dir` | Absolute directory path on fast local storage (NVMe) for `session_host.db`, `session_host.lock`, and content-addressed `blobs/`. Required when `enabled` is true; `/` is refused. | - |
+| `session_host.durable.reattach_timeout_s` | Per-sandbox probe timeout (seconds) during Phase 3 concurrent liveness checks. Timed-out sandboxes are treated as lost without blocking healthy trials. | `30.0` |
+| `session_host.durable.max_recovery_age_s` | Maximum age (seconds) since `host_meta.updated_at` to preserve the prior incarnation and recover active WAL groups. Older WAL groups are abandoned and cleaned up instead of adopted. | `900.0` |
+| `session_host.durable.checkpoint_interval_s` | Interval (seconds) between automatic `PRAGMA wal_checkpoint(TRUNCATE)` passes after group settlement to keep WAL disk usage bounded. | `60.0` |
+
+**Storage layout and security permissions.** Because `trials` stores each live
+trajectory's 256-bit `proxy_token` (required to restore identical
+`/t/{tid}/{token}/v1` URLs), `SessionWAL` enforces `0700` on `wal_dir` and
+`blobs/` subdirectories and `0600` on `session_host.lock`, `session_host.db`,
+`-wal`/`-shm`, and `.npy` sidecars. `path_secret` is never stored in plaintext
+(only its SHA-256 digest is kept in `host_meta.path_secret_sha256` for boot
+validation). Large arrays (R3 `routed_experts`, `top_ids`, `top_logprobs`) are
+written atomically (`tmp` + `fsync` + `os.replace`) as content-addressed `.npy`
+sidecar files *before* the SQLite WAL transaction commits; only the latest turn
+of each compaction segment keeps its R3 blob, and settling or abandoning a
+group deletes all its sidecar blobs immediately.
+
+**Four-stage crash recovery state machine.** On startup with `durable.enabled:
+true`, the session host executes four strictly ordered phases before drawing
+new rollout rounds:
+
+1. **Phase 1 — WAL exclusive lock, validation, and incarnation continuity.**
+   Acquires a non-blocking exclusive `fcntl.flock` on `wal_dir/session_host.lock`
+   (preventing split-brain if an earlier host process is still alive), verifies
+   `schema_version`, `run_prefix`, `sampler_id`, `proxy_listen`, and
+   `path_secret_sha256`, and checks `max_recovery_age_s`. If unsettled active
+   groups exist within `max_recovery_age_s`, the host preserves the prior
+   `incarnation` (incrementing `epoch`) and checks shard lease continuity so a
+   fenced or retired host exits `FENCED` without overwriting another owner's
+   lease. If the recovery window has expired, stale WAL groups are abandoned,
+   their sandboxes torn down, and a fresh incarnation starts.
+2. **Phase 2 — Buffer deduplication and dispenser reconciliation.** Matches
+   every active WAL group against `buffer.entries()`: any group already written
+   to the sample buffer before the crash is marked `SETTLED` and its blobs
+   purged (zero duplicate writes). Remaining groups pass their dispenser
+   positions as `keep_positions` to `prompts.recover(..., sweep_orphans=False)`
+   and verify `still_holds`: held slots stay protected while reassigned or
+   expired groups are marked `ABANDONED` and torn down.
+3. **Phase 3 — Concurrent sandbox probing and protected stale sweep.** Probes
+   every surviving trial's `SandboxHandle` concurrently under
+   `reattach_timeout_s`, checking both liveness and run/shard ownership. Live
+   owned sandboxes are placed into the protected whitelist (`exclude_ids` and
+   `exclude_projects`); lost, exited, or timed-out trials are marked `FAILED`
+   and torn down idempotently. Only after building the whitelist does the host
+   run stale orphan sweeping across `remote-docker`, `agentenv`, and `boat`,
+   preventing live trials from being killed while still removing unregistered
+   orphans.
+4. **Phase 4 — Gateway restoration and hot reattach.** Registers every live and
+   completed trial in `RecordsProxy` via `restore_trajectory` (restoring the
+   exact original `(trajectory_id, proxy_token)`, `ChainRegistry`,
+   `replay_retries` cache, `_Session`, compaction `Segment`s, and `TurnRecord`s
+   with verified R3/top-K sidecars) *before* binding `proxy_listen`. Reattached
+   trials poll `DetachedAgentSentinel` (`.yeto_agent.exit`) to completion, run
+   Harbor verification, and settle into `FileSampleBuffer`; failed trials enter
+   normal `infra_retries` recovery. Emits `rl_session_host_recovered`.
+
+**Operations, troubleshooting, and rollback.**
+
+- **Lock contention (`SessionWALLockError`).** Means another live SessionHost
+  process holds `wal_dir/session_host.lock` (inspect its contents for `pid=`
+  and `acquired_at=`). Confirm the old process is stopped before restarting;
+  never delete the lock file while an active host is running.
+- **Identity mismatch (`SessionWALMismatchError`).** Triggered when `wal_dir`
+  belongs to a different `run_prefix`, `sampler_id`, `proxy_listen`, or proxy
+  `path_secret`. Point the new run at a fresh `wal_dir` rather than sharing one
+  across runs or hosts.
+- **Corrupted WAL quarantine.** If the SQLite file is structurally corrupted on
+  boot, Phase 1 moves `session_host.db{,-wal,-shm}` into
+  `<wal_dir>/quarantine-<timestamp>/`, emits `rl_session_host_wal_quarantined`,
+  and initializes a clean WAL. If an individual trial's `.npy` sidecar fails
+  SHA-256 or shape/dtype verification, only that trial is isolated as failed
+  (`wal_sidecar_corrupted`) while healthy trials recover normally.
+- **Instant rollback.** Set `session_host.durable.enabled: false` (or remove
+  the `durable` section) and restart to return immediately to pure in-memory
+  mode with zero sample-buffer migration required.
+
 ## 4. Start order and commands
 
 The order does not matter: a host that starts before any engine waits for the
@@ -926,14 +1031,24 @@ read again, digest and delta errors as on a sampler).
 
 ### 5.5 The session host fails
 
-Not recoverable in this topology. Every live session of the host lives in its
-process: if the host process or its machine dies, every running trajectory is
-lost, as in the default topology when a sampler dies. The next host
-incarnation sweeps the old incarnation's sandboxes, and the positions it held
-are dispensed again when their leases run out. This is why the host must run
-on a machine that is not preemptible, and why the checks refuse a preemptible
-host entry, a pool that would start the host on its nodes and a spot reclaim
-marker.
+- **Default mode (`session_host.durable` unset or `enabled: false`).** Every
+  live session of the host lives in process memory: if the host process or its
+  machine dies, every running trajectory is lost, as in the default topology
+  when a sampler dies. The next host incarnation sweeps the old incarnation's
+  sandboxes, and the positions it held are dispensed again when their leases
+  run out.
+- **Durable mode (`session_host.durable.enabled: true`).** If the session host
+  process crashes (`SIGKILL`, OOM, or abnormal exit) and restarts on the same
+  machine within `max_recovery_age_s` and the dispenser lease, the 4-stage
+  recovery state machine ([section 3.5](#35-durable-sessionhost-local-nvme-wal-and-crash-recovery))
+  preserves the host's incarnation, protects surviving sandboxes from stale
+  sweeps, restores the exact original proxy URLs and TITO token streams from
+  local NVMe WAL, reattaches to detached agents, and settles completed groups
+  without duplicate buffer writes.
+
+In both modes the host must run on a machine that is not preemptible, so the
+checks continue to refuse a preemptible host entry, a sampler pool that would
+start the host on its nodes, and a spot reclaim marker.
 
 ### 5.6 The `turn` switch with several engines
 
@@ -983,6 +1098,8 @@ sampler tapes); the agent events are on each agent's tape.
 | `rl_sampler_waiting` | `reason` `engines` (no engine up) or `release_refused` (every engine refused the start release); at the start also `waited_s`, `policy_version`, `engines`, `error` |
 | `rl_sampler_start` | carries the host's `incarnation`: the owner of the sandboxes, leases and writes |
 | `rl_sampler_start_on_latest` | `base_version`, `resolved_on` `engines` |
+| `rl_session_host_recovered` | emitted on durable SessionHost boot after 4-stage recovery: `epoch`, `incarnation`, `continued_incarnation`, `reason`, `recovered_groups`, `reattached_trials`, `completed_trials`, `failed_trials`, `corrupted_trials`, `deduped_groups`, `abandoned_groups`, `expired_groups`, `preserved_turns`, `protected_sandboxes`, `kept_positions`, `swept_orphans`, `wal_quarantined`, `recovery_s` |
+| `rl_session_host_wal_quarantined` | emitted when Phase 1 quarantines a structurally corrupted SQLite WAL before clean reinitialization: `wal_dir`, `quarantine_path` |
 
 **Reading an outage from the tape.** When every engine was down, the first
 `rl_engine_pool_up` with `held_calls` above 0 is the recovery: `held_max_s` is
@@ -1093,8 +1210,10 @@ the `fast_cache` summary (`used_gib`, `cached_releases`, `hits_shm`,
   host is not supported.
 - **The topology view does not show a turn switch in progress**: the switch
   writes its one event (`rl_agentic_turn_switch`) when the gate opens.
-- **The session host is a single point of failure** ([section 5.5](#55-the-session-host-fails)).
-  Resuming its sessions after a host crash is not part of this topology.
+- **No cross-machine session host failover** ([section 5.5](#55-the-session-host-fails)).
+  Enabling `session_host.durable` recovers in-flight trajectories across host
+  process crashes and restarts on the same machine via local NVMe WAL, but
+  losing the host machine itself still drops in-flight sessions.
 - **Engine pools run on the National Compute SSH + docker route only**; other
   providers and routes are refused.
 - **`yeto run up` does not run engine pools**: it refuses a pool config with

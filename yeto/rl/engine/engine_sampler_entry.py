@@ -1349,6 +1349,7 @@ def run(spec: Mapping[str, Any], *, environ: Mapping[str, str] | None = None,
         spec = normalize_spec(spec)
     spec = apply_rollout_quant(spec)
     config = check_spec_static(spec)  # what pool --dry-run also checks, on every member's spec
+    parsed_host = None
     if spec.get("session_host") is not None:
         from .session_host import SessionHostError, refuse_session_host_start  # noqa: PLC0415
 
@@ -1365,6 +1366,21 @@ def run(spec: Mapping[str, Any], *, environ: Mapping[str, str] | None = None,
     if note is not None:
         print(f"[engine-sampler] max_backlog_groups {config.max_backlog_groups} ({note})", flush=True)
     incarnation = incarnation or new_incarnation()
+    durable_phase1 = None
+    if parsed_host is not None and parsed_host.durable is not None:
+        from .session_host import resolve_proxy_secret  # noqa: PLC0415
+        from .session_recovery import phase1_open_wal  # noqa: PLC0415
+        from .session_wal import path_secret_digest  # noqa: PLC0415
+
+        durable_phase1 = phase1_open_wal(
+            parsed_host.durable,
+            run_prefix=str(spec.get("run_prefix") or ""),
+            sampler_id=config.sampler_id,
+            incarnation=incarnation,
+            proxy_listen=parsed_host.proxy_listen,
+            path_secret_sha256=path_secret_digest(resolve_proxy_secret(parsed_host, env)),
+        )
+        incarnation = durable_phase1.host_meta.incarnation
     if env.get("YETO_BOAT_RUN_ID") and env.get("YETO_BOAT_INCARNATION") != incarnation:
         # An engine sampler (the release-store path, e.g. the 120B spot island) labels its
         # boat sandboxes with its incarnation too and sweeps its earlier incarnations' ones; before
@@ -1373,10 +1389,18 @@ def run(spec: Mapping[str, Any], *, environ: Mapping[str, str] | None = None,
         from yeto.rl.spot_rollout.sampler import label_boat_sandboxes  # noqa: PLC0415
 
         label_boat_sandboxes(spec, incarnation, environ=env)
-    with _member_incarnation_env(env, incarnation, shard=spec.get("sampler_id")):
-        return _run(spec, env, config, incarnation, environ=environ, resource_sampler=resource_sampler,
-                    stop=stop, on_event=on_event, stores=stores, stop_reason=stop_reason,
-                    reclaim_deadline=reclaim_deadline, on_data_path=on_data_path)
+    try:
+        with _member_incarnation_env(env, incarnation, shard=spec.get("sampler_id")):
+            result = _run(spec, env, config, incarnation, environ=environ, resource_sampler=resource_sampler,
+                          stop=stop, on_event=on_event, stores=stores, stop_reason=stop_reason,
+                          reclaim_deadline=reclaim_deadline, on_data_path=on_data_path,
+                          durable_phase1=durable_phase1)
+        if durable_phase1 is not None:
+            durable_phase1.wal.mark_clean_stop()
+        return result
+    finally:
+        if durable_phase1 is not None:
+            durable_phase1.wal.close()
 
 
 @contextlib.contextmanager
@@ -1683,7 +1707,8 @@ def _run(spec: Mapping[str, Any], env: Any, config: Any, incarnation: str, *,
          stores: Callable[[str, Callable[..., None]], tuple[Any, Any]] | None,
          stop_reason: Callable[[], tuple[Any, Mapping[str, Any]] | None] | None = None,
          reclaim_deadline: "ReclaimDeadline | None" = None,
-         on_data_path: Callable[[Any], Any] | None = None) -> int:
+         on_data_path: Callable[[Any], Any] | None = None,
+         durable_phase1: Any = None) -> int:
     tape = incarnation_tape(_require(spec, "event_tape"), incarnation)
     write = tape_writer(tape, config.sampler_id, spec.get("island_id"))
     status: list[Any] = [None]  # the breaker status thread (started by the sampler's start event)
@@ -1723,7 +1748,8 @@ def _run(spec: Mapping[str, Any], env: Any, config: Any, incarnation: str, *,
     try:
         return _run_on(data_path, spec, env, config, incarnation, emit=emit, tape=tape, environ=environ,
                        resource_sampler=resource_sampler, stop=stop, stop_reason=stop_reason,
-                       reclaim_deadline=reclaim_deadline, host_signals=host_signals)
+                       reclaim_deadline=reclaim_deadline, host_signals=host_signals,
+                       durable_phase1=durable_phase1)
     finally:
         if host_signals is not None:
             host_signals.restore()
@@ -1736,7 +1762,8 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
             emit: Callable[..., None], tape: Path, environ: Mapping[str, str] | None,
             resource_sampler: Callable[[Callable[..., None]], Any] | None, stop: Callable[[], bool] | None,
             stop_reason: Callable[[], tuple[Any, Mapping[str, Any]] | None] | None,
-            reclaim_deadline: "ReclaimDeadline | None", host_signals: HostStopSignals | None = None) -> int:
+            reclaim_deadline: "ReclaimDeadline | None", host_signals: HostStopSignals | None = None,
+            durable_phase1: Any = None) -> int:
     from yeto.rl.pool_client import LeaveReason  # noqa: PLC0415
 
     from .incarnation_lease import FENCED_EVENT, LEASE_EVENT  # noqa: PLC0415
@@ -1791,14 +1818,46 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
     limits = spec_breakers(spec)  # the registry's sampler entries (yeto.breakers.layers.sampler)
     lease, lease_poll_s = incarnation_lease(spec, config.sampler_id, incarnation, member_store, environ,
                                             buffer=buffer, resolved=limits)
-    if lease is not None and lease.take_shard() is not None:
-        buffer.refresh()  # the resume point below sees every valid write of an earlier incarnation
-    sweep_agentenv_orphans(spec, env, emit)  # the lease is ours: no earlier incarnation still runs trials
-    resume = resume_point(buffer.entries(), config.sampler_id)
-    if callable(getattr(prompts, "recover", None)):  # store dispenser: settle what was written, free the rest
+    recovery_plan = None
+    if durable_phase1 is not None and host is not None and host.durable is not None:
+        from .session_recovery import check_lease_continuity, reconcile_and_probe  # noqa: PLC0415
+
+        fenced_by = (
+            check_lease_continuity(member_store, config.sampler_id, incarnation, buffer=buffer, prompts=prompts)
+            if durable_phase1.continued_incarnation
+            else None
+        )
+        if fenced_by is not None:
+            if lease is not None:
+                lease.fenced_by = fenced_by
+        elif lease is not None and lease.take_shard() is not None:
+            buffer.refresh()
         if getattr(prompts, "emit", False) is None:
             prompts.emit = emit
-        prompts.recover(buffer.entries())
+        recovery_plan = reconcile_and_probe(
+            durable_phase1,
+            spec=spec,
+            env=env,
+            durable=host.durable,
+            sampler_id=config.sampler_id,
+            buffer_entries=buffer.entries(),
+            prompts=prompts,
+            emit=emit,
+            fenced_by=fenced_by,
+        )
+        resume = resume_point(buffer.entries(), config.sampler_id)
+        max_rec_rid = recovery_plan.max_recovered_rollout_id
+        if max_rec_rid is not None and resume.next_rollout_id <= max_rec_rid:
+            resume = dataclasses.replace(resume, next_rollout_id=max_rec_rid + 1)
+    else:
+        if lease is not None and lease.take_shard() is not None:
+            buffer.refresh()  # the resume point below sees every valid write of an earlier incarnation
+        sweep_agentenv_orphans(spec, env, emit)  # the lease is ours: no earlier incarnation still runs trials
+        resume = resume_point(buffer.entries(), config.sampler_id)
+        if callable(getattr(prompts, "recover", None)):  # store dispenser: settle what was written, free the rest
+            if getattr(prompts, "emit", False) is None:
+                prompts.emit = emit
+            prompts.recover(buffer.entries())
     membership = SamplerMembership(member_store, config.sampler_id, incarnation, resume, emit,
                                    node=None if node is None else node.member_fields())
     reclaimed = lambda: reclaim_requested(env)  # noqa: E731
@@ -1811,7 +1870,8 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
         host_signals.run_ended = lambda: (bool(buffer.data_ended) or bool(until and trainers_ended())
                                           or run_ended())
     # the shard writer's own verdict too: a write refused by the shard's ownership records
-    fenced = lambda: (lease is not None and lease.fenced) or bool(getattr(buffer, "fenced", False))  # noqa: E731
+    fenced = lambda: ((lease is not None and lease.fenced) or bool(getattr(buffer, "fenced", False))  # noqa: E731
+                      or bool(recovery_plan is not None and recovery_plan.fenced_by is not None))
     island = None
     from .sampler_resume import handoff_identity, read_handoff  # noqa: PLC0415
 
@@ -1908,7 +1968,11 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
         if spec.get("agentic"):  # Harbor trials through the records proxy
             from .agentic_round import round_factory  # noqa: PLC0415
 
-            make_round = round_factory(spec, engine, env)
+            make_round = (
+                round_factory(spec, engine, env, wal=durable_phase1.wal)
+                if durable_phase1 is not None
+                else round_factory(spec, engine, env)
+            )
             if reclaim_deadline is not None:
                 from yeto.rl.harness.harbor.boat_pool import close_pools_now  # noqa: PLC0415
 
@@ -1953,14 +2017,16 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
             node.progress = lambda: {"rounds": int(getattr(island.loop, "rounds_done", 0) or 0),
                                      "policy_version": island.follower.version}
             node.ready(shard=config.sampler_id, incarnation=incarnation, tape=str(tape))
-        if lease is not None:  # this incarnation now owns the island's shard
+        if lease is not None and not fenced():  # this incarnation now owns the island's shard
             from yeto.rl.engine.incarnation_lease import claim_patiently  # noqa: PLC0415
 
             claimed = claim_patiently(lease, buffer.entries, resume.incarnations,
                                       should_stop=lambda: reclaimed() or (stop is not None and stop()))
+        else:
+            claimed = None
         # stopped (a reclaim, a stop) while the previous lease could not be read: no round runs
-        unclaimed = lease is not None and claimed is None
-        if lease is not None and not unclaimed:
+        unclaimed = lease is not None and claimed is None and not fenced()
+        if lease is not None and not unclaimed and claimed is not None:
             emit(LEASE_EVENT, incarnation=incarnation, generation=claimed["generation"],
                  superseded=claimed["superseded"], sealed=claimed["sealed"], owned=lease.owned)
             if lease.owned:  # the shard's ownership record is the fence (sample_buffer module doc)
@@ -1998,8 +2064,8 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
             fence_watcher = ReclaimWatcher(poll_lease, on_fenced, poll_s=lease_poll_s,
                                            name="sampler-lease-watcher").start()
         not_run = None
-        if not unclaimed:  # before a replacement asks its predecessor to stop: this one may not run
-            superseded = None if lease is None else list(claimed.get("superseded") or ())
+        if not unclaimed and not fenced():  # before a replacement asks its predecessor to stop: this one may not run
+            superseded = None if lease is None or claimed is None else list(claimed.get("superseded") or ())
             not_run, stale_handoff[0] = join_check(buffer, member_store, config.sampler_id, incarnation,
                                                    superseded, emit)
         if not_run is not None:
@@ -2013,7 +2079,20 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
                                          environ=env)
         dispense_fence = None
         try:
-            rounds = 0 if buffer.data_ended or unclaimed or not_run is not None else island.run(start)
+            if recovery_plan is not None:
+                if recovery_plan.fenced_by is not None or fenced():
+                    from .session_recovery import RECOVERED_EVENT  # noqa: PLC0415
+
+                    emit(RECOVERED_EVENT, **recovery_plan.event_fields())
+                elif not buffer.data_ended and not unclaimed and not_run is None:
+                    recover_fn = getattr(island.round, "recover_from_plan", None)
+                    if callable(recover_fn):
+                        recover_fn(recovery_plan)
+                    else:
+                        from .session_recovery import RECOVERED_EVENT  # noqa: PLC0415
+
+                        emit(RECOVERED_EVENT, **recovery_plan.event_fields())
+            rounds = 0 if buffer.data_ended or unclaimed or not_run is not None or fenced() else island.run(start)
             settle = getattr(island.round, "settle_stopped", None)
             if host_signals is not None and callable(settle) and host_signals.stops_host():
                 settle()  # the loop stopped for the signal: the started groups run out and settle
@@ -2049,7 +2128,12 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
             except ShardFenced as error:  # fenced between the poll and the write: nothing written
                 print(f"[engine-sampler] the shard's data end was not written: {error}", flush=True)
         preempted = reclaimed()
-        fence = None if preempted else (LeaveReason.FENCED, lease.detail()) if fenced() \
+        fence_detail = (
+            lease.detail()
+            if lease is not None
+            else {"fenced_by": getattr(recovery_plan, "fenced_by", None)}
+        )
+        fence = None if preempted else (LeaveReason.FENCED, fence_detail) if fenced() \
             else (LeaveReason.FENCED, dispense_fence) if dispense_fence is not None \
             else None if stop_reason is None else stop_reason()
         # the member record says why this incarnation did not run (the pool reads it)
