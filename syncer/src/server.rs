@@ -262,6 +262,16 @@ pub struct Config {
     /// Linux `TCP_NOTSENT_LOWAT` in bytes applied to accepted sockets before
     /// any TLS handshake (0 = off). Transport-only, not in the profile hash.
     pub tcp_notsent_lowat: u32,
+    /// Optional bind IP for the inbound TCP listener (`None` keeps `0.0.0.0`;
+    /// e.g. `127.0.0.1` allows coexisting local direct connections with an
+    /// outbound `yeto-fabric` reverse pool). Transport-only, not in the profile hash.
+    pub inbound_bind: Option<std::net::IpAddr>,
+    /// Disable the inbound TCP listener completely (0 inbound ports); requires
+    /// `outbound` to be configured. Transport-only, not in the profile hash.
+    pub no_inbound_listener: bool,
+    /// Optional outbound `yeto-fabric` mTLS + Yamux reverse-registration pool.
+    /// Transport-only, deliberately excluded from the semantic profile hash.
+    pub outbound: Option<crate::outbound::OutboundConfig>,
 }
 
 // v2 drops `resume`: it is how a run (re)starts, not its semantics, so a
@@ -1914,6 +1924,15 @@ fn validate_config(cfg: &Config) -> Result<()> {
         relay.validate()?;
     }
     cfg.tls.validate()?;
+    if cfg.no_inbound_listener && cfg.outbound.is_none() {
+        bail!("--no-inbound-listener requires --outbound-gateway");
+    }
+    if cfg.no_inbound_listener && cfg.inbound_bind.is_some() {
+        bail!("--no-inbound-listener cannot be combined with --inbound-bind");
+    }
+    if let Some(outbound) = &cfg.outbound {
+        outbound.validate_fields()?;
+    }
     cfg.membership.validate(cfg.learners, cfg.quorum)?;
     if !cfg.membership.is_static() {
         // Dynamic membership needs rounds that may merge without some island.
@@ -2274,24 +2293,48 @@ pub async fn run(cfg: Config) -> Result<()> {
         }
         None => None,
     };
-    let listener = TcpListener::bind(("0.0.0.0", cfg.port))
-        .await
-        .with_context(|| format!("bind port {}", cfg.port))?;
-    // The port actually bound: `--port 0` takes a free one (a test reads it from this line).
-    let port = listener
-        .local_addr()
-        .map_or(cfg.port, |address| address.port());
+    let listener = if cfg.no_inbound_listener {
+        None
+    } else {
+        let bind_ip = cfg
+            .inbound_bind
+            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        Some(
+            TcpListener::bind((bind_ip, cfg.port))
+                .await
+                .with_context(|| format!("bind port {} ({bind_ip})", cfg.port))?,
+        )
+    };
+    let mut outbound_parts = match cfg.outbound.clone() {
+        Some(outbound_cfg) => Some(crate::outbound::OutboundRuntime::start(outbound_cfg)?),
+        None => None,
+    };
     tokio::spawn(wire_bytes_logger());
     let semantic_profile_sha256: String = semantic_profile_hash
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    info!(
-        port,
-        semantic_profile_sha256,
-        require_profile_binding = cfg.require_profile_binding,
-        "syncer listening"
-    );
+    if let Some(listener) = &listener {
+        // The port actually bound: `--port 0` takes a free one (a test reads it from this line).
+        let port = listener
+            .local_addr()
+            .map_or(cfg.port, |address| address.port());
+        info!(
+            port,
+            semantic_profile_sha256,
+            require_profile_binding = cfg.require_profile_binding,
+            "syncer listening"
+        );
+    } else if let Some((rt, _)) = &outbound_parts {
+        info!(
+            gateway = %rt.gateway_addr(),
+            node_id = %rt.node_id(),
+            service = %rt.service_name(),
+            semantic_profile_sha256,
+            require_profile_binding = cfg.require_profile_binding,
+            "syncer outbound-only mode started (no inbound listener)"
+        );
+    }
     if tls_runtime.is_some() {
         info!(
             tls_mode = "mtls",
@@ -2379,66 +2422,149 @@ pub async fn run(cfg: Config) -> Result<()> {
         notsent_lowat: cfg.tcp_notsent_lowat,
         ..Default::default()
     };
-    tokio::spawn(async move {
-        loop {
-            match listener.accept().await {
-                Ok((stream, peer)) => {
-                    crate::tls::configure_tcp_socket(&stream, &socket_cfg);
-                    let reg = accept_registry.clone();
-                    let session = accept_session.clone();
-                    let budget_cutoff = accept_budget_cutoff.clone();
-                    let tx = event_tx.clone();
-                    let hello_auth = hello_auth.clone();
-                    let dispense = dispense.clone();
-                    let relay = accept_relay.clone();
-                    let members = accept_members.clone();
-                    let tls_rt = tls_runtime.clone();
-                    tokio::spawn(async move {
-                        let (sync_stream, peer_identity) = match tls_rt {
-                            Some(rt) => match rt.accept(stream, Some(peer), first_frame_timeout).await {
-                                Ok(pair) => pair,
-                                Err(e) => {
-                                    warn!(%peer, "mTLS handshake rejected: {e:#}");
-                                    return;
+    if let Some(listener) = listener {
+        let accept_registry = accept_registry.clone();
+        let accept_session = accept_session.clone();
+        let accept_budget_cutoff = accept_budget_cutoff.clone();
+        let event_tx = event_tx.clone();
+        let hello_auth = hello_auth.clone();
+        let dispense = dispense.clone();
+        let accept_relay = accept_relay.clone();
+        let accept_members = accept_members.clone();
+        let tls_runtime = tls_runtime.clone();
+        tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((stream, peer)) => {
+                        crate::tls::configure_tcp_socket(&stream, &socket_cfg);
+                        let reg = accept_registry.clone();
+                        let session = accept_session.clone();
+                        let budget_cutoff = accept_budget_cutoff.clone();
+                        let tx = event_tx.clone();
+                        let hello_auth = hello_auth.clone();
+                        let dispense = dispense.clone();
+                        let relay = accept_relay.clone();
+                        let members = accept_members.clone();
+                        let tls_rt = tls_runtime.clone();
+                        tokio::spawn(async move {
+                            let (sync_stream, peer_identity) = match tls_rt {
+                                Some(rt) => match rt.accept(stream, Some(peer), first_frame_timeout).await {
+                                    Ok(pair) => pair,
+                                    Err(e) => {
+                                        warn!(%peer, "mTLS handshake rejected: {e:#}");
+                                        return;
+                                    }
+                                },
+                                None => (SyncStream::from_plain(stream), PeerIdentity::plain(Some(peer))),
+                            };
+                            if let Err(e) = handle_connection(
+                                sync_stream,
+                                peer_identity,
+                                members,
+                                reg,
+                                session,
+                                expected_learners,
+                                semantic_profile_hash,
+                                require_profile_binding,
+                                expert_token_weights,
+                                tx,
+                                budget_cutoff,
+                                hello_auth,
+                                dispense,
+                                relay,
+                                first_frame_timeout,
+                            )
+                            .await
+                            {
+                                if e.downcast_ref::<FirstFrameTimeout>().is_some() {
+                                    FIRST_FRAME_TIMEOUT_LOG.note(&peer, first_frame_timeout);
+                                } else {
+                                    warn!(%peer, "connection ended: {e:#}");
                                 }
-                            },
-                            None => (SyncStream::from_plain(stream), PeerIdentity::plain(Some(peer))),
-                        };
-                        if let Err(e) = handle_connection(
-                            sync_stream,
-                            peer_identity,
-                            members,
-                            reg,
-                            session,
-                            expected_learners,
-                            semantic_profile_hash,
-                            require_profile_binding,
-                            expert_token_weights,
-                            tx,
-                            budget_cutoff,
-                            hello_auth,
-                            dispense,
-                            relay,
-                            first_frame_timeout,
-                        )
-                        .await
-                        {
-                            if e.downcast_ref::<FirstFrameTimeout>().is_some() {
-                                FIRST_FRAME_TIMEOUT_LOG.note(&peer, first_frame_timeout);
-                            } else {
-                                warn!(%peer, "connection ended: {e:#}");
                             }
-                        }
-                    });
+                        });
+                    }
+                    Err(e) => warn!("accept failed: {e}"),
                 }
-                Err(e) => warn!("accept failed: {e}"),
             }
-        }
-    });
+        });
+    }
+
+    let outbound_runtime = if let Some((rt, mut outbound_rx)) = outbound_parts.take() {
+        let accept_registry = accept_registry.clone();
+        let accept_session = accept_session.clone();
+        let accept_budget_cutoff = accept_budget_cutoff.clone();
+        let event_tx = event_tx.clone();
+        let hello_auth = hello_auth.clone();
+        let dispense = dispense.clone();
+        let accept_relay = accept_relay.clone();
+        let accept_members = accept_members.clone();
+        tokio::spawn(async move {
+            while let Some(accepted) = outbound_rx.recv().await {
+                let reg = accept_registry.clone();
+                let session = accept_session.clone();
+                let budget_cutoff = accept_budget_cutoff.clone();
+                let tx = event_tx.clone();
+                let hello_auth = hello_auth.clone();
+                let dispense = dispense.clone();
+                let relay = accept_relay.clone();
+                let members = accept_members.clone();
+                tokio::spawn(async move {
+                    // Outer mTLS tunnel authentication (per-run CA + FabricGateway URI SAN)
+                    // and service allowlist enforcement already ran in `outbound.rs`.
+                    let peer_identity = PeerIdentity::plain(accepted.peer_addr);
+                    let log_peer = accepted
+                        .peer_addr
+                        .unwrap_or_else(|| std::net::SocketAddr::from(([0, 0, 0, 0], 0)));
+                    let request_id = accepted.request_id;
+                    let service = accepted.service;
+                    let class = accepted.class;
+                    if let Err(e) = handle_connection(
+                        accepted.stream,
+                        peer_identity,
+                        members,
+                        reg,
+                        session,
+                        expected_learners,
+                        semantic_profile_hash,
+                        require_profile_binding,
+                        expert_token_weights,
+                        tx,
+                        budget_cutoff,
+                        hello_auth,
+                        dispense,
+                        relay,
+                        first_frame_timeout,
+                    )
+                    .await
+                    {
+                        if e.downcast_ref::<FirstFrameTimeout>().is_some() {
+                            FIRST_FRAME_TIMEOUT_LOG.note(&log_peer, first_frame_timeout);
+                        } else {
+                            warn!(
+                                peer = %log_peer,
+                                via = "outbound-fabric",
+                                %request_id,
+                                %service,
+                                pool = %class,
+                                "outbound mux connection ended: {e:#}"
+                            );
+                        }
+                    }
+                });
+            }
+        });
+        Some(rt)
+    } else {
+        None
+    };
 
     let result = scheduler(cfg, event_rx, registry, budget_cutoff).await;
     if let Some(hub) = subscribers {
         hub.finish().await;
+    }
+    if let Some(rt) = outbound_runtime {
+        rt.shutdown().await;
     }
     result
 }
@@ -3449,6 +3575,7 @@ async fn send_direct<W: AsyncWrite + Unpin>(wr: &mut W, msg_type: u8, payload: &
     header[5..13].copy_from_slice(&(payload.len() as u64).to_le_bytes());
     wr.write_all(&header).await?;
     wr.write_all(payload).await?;
+    wr.flush().await?;
     Ok(())
 }
 
@@ -3541,6 +3668,7 @@ async fn writer_task<W: AsyncWrite + Unpin + Send + 'static>(
             for part in &frame.parts {
                 wr.write_all(part).await?;
             }
+            wr.flush().await?;
             std::io::Result::Ok(())
         };
         match tokio::time::timeout(WRITE_TIMEOUT, write).await {
@@ -11105,6 +11233,9 @@ mod tests {
             shard: Default::default(),
             tls: Default::default(),
             tcp_notsent_lowat: crate::tls::DEFAULT_TCP_NOTSENT_LOWAT,
+            inbound_bind: None,
+            no_inbound_listener: false,
+            outbound: None,
         }
     }
 
@@ -11156,6 +11287,18 @@ mod tests {
             auth_only: true,
         };
         config.tcp_notsent_lowat = 65536;
+        config.inbound_bind = Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        config.no_inbound_listener = true;
+        config.outbound = Some(crate::outbound::OutboundConfig::with_defaults(
+            "127.0.0.1:8443".into(),
+            "syncer-actor".into(),
+            yeto_net_common::tls::TlsMaterialPaths {
+                ca_path: std::path::PathBuf::from("/ignored/ca.crt"),
+                cert_path: std::path::PathBuf::from("/ignored/srv.crt"),
+                key_path: std::path::PathBuf::from("/ignored/srv.key"),
+                expected_run_id: Some("run-1".into()),
+            },
+        ));
         assert_eq!(config.semantic_profile_hash(), original);
         config.pipeline = 3;
         assert_ne!(config.semantic_profile_hash(), original);

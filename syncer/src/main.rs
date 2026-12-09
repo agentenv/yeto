@@ -17,6 +17,7 @@ mod member_retire;
 mod members;
 mod downlink;
 mod eval_checkpoint;
+mod outbound;
 mod protocol;
 mod sample_relay;
 mod server;
@@ -419,6 +420,61 @@ struct Args {
     /// Linux TCP_NOTSENT_LOWAT socket option in bytes (0 disables).
     #[arg(long, default_value_t = tls::DEFAULT_TCP_NOTSENT_LOWAT)]
     tcp_notsent_lowat: u32,
+    /// Optional bind IP for the inbound TCP listener (unset keeps 0.0.0.0;
+    /// set to 127.0.0.1 to accept local direct connections alongside an
+    /// outbound `yeto-fabric` reverse pool).
+    #[arg(long)]
+    inbound_bind: Option<std::net::IpAddr>,
+    /// Disable the inbound TCP listener completely (0 inbound ports);
+    /// requires --outbound-gateway.
+    #[arg(long, default_value_t = false)]
+    no_inbound_listener: bool,
+    /// Outbound `yeto-fabric gateway` mTLS address (`host:port`). When set, the
+    /// syncer proactively dials the gateway over TLS 1.3 mTLS + Yamux and
+    /// accepts logical streams into `handle_connection(SyncStream::Mux(...))`.
+    #[arg(long)]
+    outbound_gateway: Option<String>,
+    /// Allowlisted service name registered on the `yeto-fabric` gateway when
+    /// --outbound-gateway is set.
+    #[arg(long, default_value = outbound::DEFAULT_OUTBOUND_SERVICE)]
+    outbound_service: String,
+    /// Node identifier registered on the `yeto-fabric` gateway (defaults to the
+    /// URI SAN id of the syncer/fabric-node client certificate when omitted).
+    #[arg(long)]
+    outbound_node_id: Option<String>,
+    /// TLS SNI server name verified against the `yeto-fabric` gateway certificate.
+    #[arg(long, default_value = outbound::DEFAULT_OUTBOUND_SERVER_NAME)]
+    outbound_server_name: String,
+    /// Number of outbound `bulk` reverse-pool TCP connections to the gateway.
+    #[arg(long, default_value_t = outbound::DEFAULT_OUTBOUND_POOL_SIZE)]
+    outbound_pool_size: usize,
+    /// Number of outbound `control` reverse-pool TCP connections to the gateway.
+    #[arg(long, default_value_t = outbound::DEFAULT_OUTBOUND_CONTROL_POOL_SIZE)]
+    outbound_control_pool_size: usize,
+    /// Initial jittered exponential backoff delay in milliseconds when
+    /// reconnecting to --outbound-gateway.
+    #[arg(long, default_value_t = outbound::DEFAULT_OUTBOUND_RECONNECT_BASE_MS)]
+    outbound_reconnect_base_ms: u64,
+    /// Maximum jittered exponential backoff delay in milliseconds when
+    /// reconnecting to --outbound-gateway.
+    #[arg(long, default_value_t = outbound::DEFAULT_OUTBOUND_RECONNECT_MAX_MS)]
+    outbound_reconnect_max_ms: u64,
+    /// Override CA certificate PEM for the outbound `yeto-fabric` mTLS dialer
+    /// (falls back to --tls-ca when omitted).
+    #[arg(long)]
+    outbound_tls_ca: Option<std::path::PathBuf>,
+    /// Override client certificate PEM for the outbound `yeto-fabric` mTLS
+    /// dialer (falls back to --tls-cert when omitted).
+    #[arg(long)]
+    outbound_tls_cert: Option<std::path::PathBuf>,
+    /// Override client private key PEM for the outbound `yeto-fabric` mTLS
+    /// dialer (falls back to --tls-key when omitted).
+    #[arg(long)]
+    outbound_tls_key: Option<std::path::PathBuf>,
+    /// Override expected run identifier for the outbound `yeto-fabric` mTLS
+    /// dialer (falls back to --tls-run-id or the client certificate URI SAN).
+    #[arg(long)]
+    outbound_tls_run_id: Option<String>,
 }
 
 /// Membership options of the fragment-round server; every unset flag keeps
@@ -531,6 +587,16 @@ fn main() -> anyhow::Result<()> {
         donor_timeout: std::time::Duration::from_secs(args.recovery_donor_timeout_s),
     };
     recovery.validate()?;
+    let tls_cfg = tls::ServerTlsConfig {
+        mode: args.tls_mode.parse()?,
+        ca_path: args.tls_ca.clone(),
+        cert_path: args.tls_cert.clone(),
+        key_path: args.tls_key.clone(),
+        expected_run_id: args.tls_run_id.clone(),
+        auth_only: args.tls_auth_only,
+    };
+    tls_cfg.validate()?;
+    let outbound_cfg = build_outbound_config(&args, &tls_cfg)?;
     let devices = if args.iso_worker_devices.is_empty() {
         vec![args.iso_worker_device.clone()]
     } else {
@@ -549,15 +615,6 @@ fn main() -> anyhow::Result<()> {
         device: args.iso_worker_device,
     }
     .with_pool(devices, args.iso_worker_queue_capacity)?;
-    let tls_cfg = tls::ServerTlsConfig {
-        mode: args.tls_mode.parse()?,
-        ca_path: args.tls_ca.clone(),
-        cert_path: args.tls_cert.clone(),
-        key_path: args.tls_key.clone(),
-        expected_run_id: args.tls_run_id.clone(),
-        auth_only: args.tls_auth_only,
-    };
-    tls_cfg.validate()?;
     let island_hmac_key = args
         .island_hmac_key
         .clone()
@@ -651,6 +708,9 @@ fn main() -> anyhow::Result<()> {
         }),
         tls: tls_cfg,
         tcp_notsent_lowat: args.tcp_notsent_lowat,
+        inbound_bind: args.inbound_bind,
+        no_inbound_listener: args.no_inbound_listener,
+        outbound: outbound_cfg,
     };
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -710,6 +770,90 @@ fn dispense_config(args: &Args) -> anyhow::Result<Option<dispense::DispenseConfi
         max_block: args.dispense_max_block,
     };
     cfg.validate()?;
+    Ok(Some(cfg))
+}
+
+fn build_outbound_config(
+    args: &Args,
+    tls_cfg: &tls::ServerTlsConfig,
+) -> anyhow::Result<Option<outbound::OutboundConfig>> {
+    let Some(gateway_addr) = args.outbound_gateway.clone() else {
+        if args.no_inbound_listener {
+            anyhow::bail!("--no-inbound-listener requires --outbound-gateway");
+        }
+        if args.outbound_node_id.is_some()
+            || args.outbound_tls_ca.is_some()
+            || args.outbound_tls_cert.is_some()
+            || args.outbound_tls_key.is_some()
+            || args.outbound_tls_run_id.is_some()
+        {
+            anyhow::bail!(
+                "--outbound-node-id / --outbound-tls-ca / --outbound-tls-cert / \
+                 --outbound-tls-key / --outbound-tls-run-id require --outbound-gateway"
+            );
+        }
+        return Ok(None);
+    };
+
+    if args.no_inbound_listener && args.inbound_bind.is_some() {
+        anyhow::bail!("--no-inbound-listener cannot be combined with --inbound-bind");
+    }
+
+    let ca_path = args
+        .outbound_tls_ca
+        .clone()
+        .or_else(|| tls_cfg.ca_path.clone())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "--outbound-gateway requires --outbound-tls-ca (or --tls-mode mtls --tls-ca)"
+            )
+        })?;
+    let cert_path = args
+        .outbound_tls_cert
+        .clone()
+        .or_else(|| tls_cfg.cert_path.clone())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "--outbound-gateway requires --outbound-tls-cert (or --tls-mode mtls --tls-cert)"
+            )
+        })?;
+    let key_path = args
+        .outbound_tls_key
+        .clone()
+        .or_else(|| tls_cfg.key_path.clone())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "--outbound-gateway requires --outbound-tls-key (or --tls-mode mtls --tls-key)"
+            )
+        })?;
+    let expected_run_id = args
+        .outbound_tls_run_id
+        .clone()
+        .or_else(|| tls_cfg.expected_run_id.clone());
+
+    let mut cfg = outbound::OutboundConfig::with_defaults(
+        gateway_addr,
+        args.outbound_service.clone(),
+        yeto_net_common::tls::TlsMaterialPaths {
+            ca_path,
+            cert_path,
+            key_path,
+            expected_run_id,
+        },
+    );
+    cfg.node_id = args.outbound_node_id.clone();
+    cfg.server_name = args.outbound_server_name.clone();
+    cfg.bulk_pool_size = args.outbound_pool_size;
+    cfg.control_pool_size = args.outbound_control_pool_size;
+    cfg.bulk_notsent_lowat = args.tcp_notsent_lowat;
+    cfg.control_notsent_lowat = if args.tcp_notsent_lowat == 0 {
+        0
+    } else {
+        yeto_net_common::socket::CONTROL_TCP_NOTSENT_LOWAT.min(args.tcp_notsent_lowat)
+    };
+    cfg.reconnect_base_delay = std::time::Duration::from_millis(args.outbound_reconnect_base_ms);
+    cfg.reconnect_max_delay = std::time::Duration::from_millis(args.outbound_reconnect_max_ms);
+    cfg.validate_fields()?;
     Ok(Some(cfg))
 }
 
@@ -942,5 +1086,129 @@ mod tests {
             "bogus",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn outbound_flags_default_off_and_validate_combinations() {
+        let direct =
+            Args::try_parse_from(["yeto-syncer", "--learners", "2", "--total-steps", "4"]).unwrap();
+        assert!(direct.outbound_gateway.is_none());
+        assert_eq!(direct.outbound_service, outbound::DEFAULT_OUTBOUND_SERVICE);
+        assert!(!direct.no_inbound_listener);
+        assert!(direct.inbound_bind.is_none());
+        assert!(build_outbound_config(&direct, &tls::ServerTlsConfig::default())
+            .unwrap()
+            .is_none());
+
+        // --no-inbound-listener without --outbound-gateway is refused.
+        let orphan_no_inbound = Args::try_parse_from([
+            "yeto-syncer",
+            "--learners",
+            "2",
+            "--total-steps",
+            "4",
+            "--no-inbound-listener",
+        ])
+        .unwrap();
+        assert!(build_outbound_config(&orphan_no_inbound, &tls::ServerTlsConfig::default()).is_err());
+
+        // --outbound-gateway inheriting --tls-* from --tls-mode mtls works.
+        let mtls_outbound = Args::try_parse_from([
+            "yeto-syncer",
+            "--learners",
+            "2",
+            "--total-steps",
+            "4",
+            "--tls-mode",
+            "mtls",
+            "--tls-ca",
+            "/tmp/ca.crt",
+            "--tls-cert",
+            "/tmp/syncer.crt",
+            "--tls-key",
+            "/tmp/syncer.key",
+            "--tls-run-id",
+            "run-7",
+            "--outbound-gateway",
+            "127.0.0.1:8443",
+            "--outbound-service",
+            "syncer-actor",
+            "--outbound-node-id",
+            "actor",
+            "--outbound-pool-size",
+            "3",
+            "--outbound-control-pool-size",
+            "1",
+            "--no-inbound-listener",
+        ])
+        .unwrap();
+        let tls_cfg = tls::ServerTlsConfig {
+            mode: mtls_outbound.tls_mode.parse().unwrap(),
+            ca_path: mtls_outbound.tls_ca.clone(),
+            cert_path: mtls_outbound.tls_cert.clone(),
+            key_path: mtls_outbound.tls_key.clone(),
+            expected_run_id: mtls_outbound.tls_run_id.clone(),
+            auth_only: mtls_outbound.tls_auth_only,
+        };
+        let out = build_outbound_config(&mtls_outbound, &tls_cfg)
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.gateway_addr, "127.0.0.1:8443");
+        assert_eq!(out.service_name, "syncer-actor");
+        assert_eq!(out.node_id.as_deref(), Some("actor"));
+        assert_eq!(out.bulk_pool_size, 3);
+        assert_eq!(out.control_pool_size, 1);
+        assert_eq!(out.tls.expected_run_id.as_deref(), Some("run-7"));
+
+        // Plain inbound on 127.0.0.1 + outbound mTLS override coexists cleanly.
+        let hybrid = Args::try_parse_from([
+            "yeto-syncer",
+            "--learners",
+            "2",
+            "--total-steps",
+            "4",
+            "--inbound-bind",
+            "127.0.0.1",
+            "--outbound-gateway",
+            "127.0.0.1:8443",
+            "--outbound-service",
+            "syncer-hybrid",
+            "--outbound-tls-ca",
+            "/tmp/ca.crt",
+            "--outbound-tls-cert",
+            "/tmp/syncer.crt",
+            "--outbound-tls-key",
+            "/tmp/syncer.key",
+        ])
+        .unwrap();
+        assert_eq!(
+            hybrid.inbound_bind,
+            Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+        );
+        assert!(build_outbound_config(&hybrid, &tls::ServerTlsConfig::default())
+            .unwrap()
+            .is_some());
+
+        // Combining --no-inbound-listener and --inbound-bind is refused.
+        let conflict = Args::try_parse_from([
+            "yeto-syncer",
+            "--learners",
+            "2",
+            "--total-steps",
+            "4",
+            "--no-inbound-listener",
+            "--inbound-bind",
+            "127.0.0.1",
+            "--outbound-gateway",
+            "127.0.0.1:8443",
+            "--outbound-tls-ca",
+            "/tmp/ca.crt",
+            "--outbound-tls-cert",
+            "/tmp/syncer.crt",
+            "--outbound-tls-key",
+            "/tmp/syncer.key",
+        ])
+        .unwrap();
+        assert!(build_outbound_config(&conflict, &tls::ServerTlsConfig::default()).is_err());
     }
 }
