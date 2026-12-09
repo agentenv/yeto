@@ -7,10 +7,16 @@ from pathlib import Path
 
 
 # WAN transport tuning applied to every node at setup: BBR keeps throughput
-# up on lossy long-RTT paths, and raised buffer ceilings let kernel
-# auto-tuning grow windows to high-BDP sizes (we deliberately do NOT set
-# per-socket SO_SNDBUF/SO_RCVBUF — static values disable auto-tuning).
+# up on lossy long-RTT paths, raised buffer ceilings let kernel auto-tuning
+# grow windows to high-BDP sizes (we deliberately do NOT set per-socket
+# SO_SNDBUF/SO_RCVBUF — static values disable auto-tuning), and
+# tcp_slow_start_after_idle=0 keeps bursty long-lived connections from
+# collapsing back to initial cwnd after an idle RTO.
 # Every line is best-effort: restricted kernels just keep their defaults.
+WAN_SLOW_START_AFTER_IDLE_CLAUSE = (
+    "sudo sysctl -qw net.ipv4.tcp_slow_start_after_idle=0 2>/dev/null || true"
+)
+
 WAN_TUNING = (
     "sudo modprobe tcp_bbr 2>/dev/null || true; "
     "sudo sysctl -qw net.core.default_qdisc=fq "
@@ -18,8 +24,14 @@ WAN_TUNING = (
     "sudo sysctl -qw net.core.rmem_max=67108864 net.core.wmem_max=67108864 "
     "2>/dev/null || true; "
     "sudo sysctl -qw 'net.ipv4.tcp_rmem=4096 131072 67108864' "
-    "'net.ipv4.tcp_wmem=4096 131072 67108864' 2>/dev/null || true"
+    "'net.ipv4.tcp_wmem=4096 131072 67108864' 2>/dev/null || true; "
+    + WAN_SLOW_START_AFTER_IDLE_CLAUSE
 )
+
+# Non-interactive variant for SSH-managed hosts where passwordless sudo is not
+# guaranteed: ``sudo -n`` fails immediately instead of prompting for a password,
+# and each clause stays best-effort (``2>/dev/null || true``).
+WAN_TUNING_NONINTERACTIVE = WAN_TUNING.replace("sudo ", "sudo -n ")
 
 # GPU nodes (p4/p5/p6, g5/g6) ship terabytes of local instance-store NVMe
 # that sky leaves untouched, while the EBS root's default throughput

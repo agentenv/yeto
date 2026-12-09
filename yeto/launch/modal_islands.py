@@ -146,6 +146,12 @@ def build_modal_island_config(args, spec: ClusterSpec, learner_id: int, task, sy
             for line in req_file.read_text(encoding="utf-8").splitlines()
             if line.strip() and not line.startswith("#")
         )
+    # Modal containers run in unprivileged isolated network namespaces where
+    # kernel sysctl (e.g. WAN_TUNING's BBR / rmem / tcp_slow_start_after_idle)
+    # is read-only. We do not invoke sudo sysctl in Modal container setup;
+    # any best-effort WAN_TUNING inherited from a sky setup script degrades
+    # silently, and Modal relies on socket-level options (TCP_NODELAY,
+    # keepalive, TCP_NOTSENT_LOWAT via yeto.protocol.set_tcp_notsent_lowat).
     return ModalIslandConfig(
         app_name=modal_app_name(args.cluster_prefix),
         learner_id=learner_id,

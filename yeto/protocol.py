@@ -34,6 +34,7 @@ import re
 import secrets
 import socket
 import struct
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -1612,6 +1613,7 @@ class SyncerClient:
         sock.settimeout(None)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         enable_tcp_keepalive(sock)
+        set_tcp_notsent_lowat(sock)
         if self.stream_stall_timeout is not None and self._initial_cut_received.is_set():
             set_tcp_user_timeout(sock, self.stream_stall_timeout)
         return sock
@@ -3446,6 +3448,57 @@ def enable_tcp_keepalive(sock: socket.socket) -> None:
         option = getattr(socket, name, None)
         if option is not None:  # Linux; other platforms keep their defaults
             sock.setsockopt(socket.IPPROTO_TCP, option, value)
+
+
+# Bound unsent bytes queued in the kernel send buffer on Linux mixed streams
+# so large payloads cannot fill a 64 MiB tcp_wmem FIFO and stall keepalives or
+# control frames. Override via YETO_TCP_NOTSENT_LOWAT (bytes; 0 disables).
+TCP_NOTSENT_LOWAT_BYTES = 131072
+TCP_NOTSENT_LOWAT_ENV = "YETO_TCP_NOTSENT_LOWAT"
+
+
+def tcp_notsent_lowat_bytes(lowat_bytes: int | None = None) -> int:
+    """Effective TCP_NOTSENT_LOWAT limit in bytes (0 disables the option)."""
+    if lowat_bytes is not None:
+        return max(0, int(lowat_bytes))
+    raw = os.environ.get(TCP_NOTSENT_LOWAT_ENV)
+    if raw is None or not raw.strip():
+        return TCP_NOTSENT_LOWAT_BYTES
+    try:
+        return max(0, int(raw.strip()))
+    except ValueError:
+        return TCP_NOTSENT_LOWAT_BYTES
+
+
+def tcp_notsent_lowat_socket_options(lowat_bytes: int | None = None) -> list[tuple[int, int, int]]:
+    """Socket option list for httpx/httpcore transport on Linux; empty elsewhere or when disabled."""
+    if not sys.platform.startswith("linux"):
+        return []
+    limit = tcp_notsent_lowat_bytes(lowat_bytes)
+    if limit <= 0:
+        return []
+    option = getattr(socket, "TCP_NOTSENT_LOWAT", None)
+    if option is None:
+        return []
+    return [(socket.IPPROTO_TCP, option, limit)]
+
+
+def set_tcp_notsent_lowat(sock: socket.socket, lowat_bytes: int | None = None) -> bool:
+    """Set Linux TCP_NOTSENT_LOWAT on ``sock``; silently skip on non-Linux,
+    when disabled (0), when unsupported, or on OSError. Returns True if set."""
+    if not sys.platform.startswith("linux"):
+        return False
+    limit = tcp_notsent_lowat_bytes(lowat_bytes)
+    if limit <= 0:
+        return False
+    option = getattr(socket, "TCP_NOTSENT_LOWAT", None)
+    if option is None:
+        return False
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, option, limit)
+    except OSError:
+        return False
+    return True
 
 
 def set_tcp_user_timeout(sock: socket.socket, seconds: float) -> None:

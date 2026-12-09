@@ -110,6 +110,7 @@ from . import ssh_node_storage, ssh_trainer_ledger, ssh_transport
 from .credentials import _secret_value
 from .node_inventory import InventoryError, Node
 from .node_lease import TRAINER_STATE_DIR
+from .remote_setup import WAN_SLOW_START_AFTER_IDLE_CLAUSE, WAN_TUNING_NONINTERACTIVE
 from .topology import island_comm_env
 from .trainer_island import (
     JOBS_FILE,
@@ -976,8 +977,18 @@ class SshTrainerIslands:
             raise SshIslandError(f"node {node.name}: no card tool of family {node.device_family} "
                                  f"answered ({[shlex.join(a) for a in node.preflight_commands()]})")
         self._check_scratch(node)
+        self._apply_wan_tuning(node)
         if self.spec.docker:
             self._pull(node)
+
+    def _apply_wan_tuning(self, node: Node) -> None:
+        """Best-effort WAN TCP kernel tuning on the SSH host: uses ``sudo -n``
+        with silent fallback so hosts without passwordless sudo or with
+        restricted sysctl never hang or abort preflight."""
+        try:
+            self.ops.run(node, WAN_TUNING_NONINTERACTIVE, timeout=30.0)
+        except Exception:  # noqa: BLE001 - best-effort host tuning must not fail preflight
+            pass
 
     def _check_scratch(self, node: Node) -> None:
         """The node's scratch directory exists, is writable and has the free space
@@ -1847,6 +1858,12 @@ def island_spec_from_inventory(args: Any, island: Any, task: Any, *, name: str |
     if not isinstance(run, str) or not run.strip():
         raise SshIslandError("the ssh: trainer island's task has no run script")
     setup = getattr(task, "setup", None) or ""
+    # Host-level WAN_TUNING_NONINTERACTIVE (including tcp_slow_start_after_idle=0)
+    # runs on the SSH host in SshTrainerIslands._preflight_node, and trainer
+    # containers share the host network namespace (--network host). Strip the
+    # redundant inner clause from the embedded sky setup so the rendered SSH
+    # island script stays byte-identical to existing customer/own-cluster plans.
+    setup = setup.replace("; " + WAN_SLOW_START_AFTER_IDLE_CLAUSE, "")
     env = {**(getattr(task, "envs", None) or {}), **(getattr(task, "secrets", None) or {})}
     files = {str(k): str(v) for k, v in (getattr(task, "file_mounts", None) or {}).items()
              if isinstance(v, (str, Path))}  # a bucket mount (dict / Storage) is no file

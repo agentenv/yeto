@@ -185,14 +185,36 @@ def is_non_delivery_data(data: Any) -> bool:
     return isinstance(data, Mapping) and data.get("non_delivery") is True
 
 
+def _httpx_transport(httpx_mod: Any) -> Any:
+    """Linux HTTPTransport with TCP_NOTSENT_LOWAT socket_options, or None."""
+    from yeto.protocol import tcp_notsent_lowat_socket_options  # noqa: PLC0415
+
+    opts = tcp_notsent_lowat_socket_options()
+    if not opts:
+        return None
+    return httpx_mod.HTTPTransport(socket_options=opts, trust_env=False)
+
+
+def _httpx_api_unpatched(httpx_mod: Any, name: str) -> bool:
+    """True when ``httpx.<name>`` is still the stock function (not monkeypatched by a test)."""
+    api = getattr(httpx_mod, "_api", None)
+    return api is not None and getattr(httpx_mod, name, None) is getattr(api, name, None)
+
+
 def httpx_call(method: str, url: str, body: Any, timeout_s: float,
                headers: Mapping[str, str] | None = None) -> tuple[int, Any]:
     import httpx  # noqa: PLC0415 - optional on hosts that only run tests
 
+    req_headers = dict(headers) if headers else None
     try:
         # engine control traffic is direct: an env proxy (e.g. all_proxy=socks5://) must not reroute or break it
-        response = httpx.request(method, url, json=body, timeout=timeout_s, trust_env=False,
-                                 headers=dict(headers) if headers else None)
+        transport = _httpx_transport(httpx) if _httpx_api_unpatched(httpx, "request") else None
+        if transport is not None:
+            with httpx.Client(transport=transport, timeout=timeout_s, trust_env=False) as client:
+                response = client.request(method, url, json=body, headers=req_headers)
+        else:
+            response = httpx.request(method, url, json=body, timeout=timeout_s, trust_env=False,
+                                     headers=req_headers)
     except httpx.HTTPError as exc:
         non_delivery = isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout,
                                         httpx.PoolTimeout, httpx.ProxyError))
@@ -220,8 +242,14 @@ def httpx_get_text(url: str, timeout_s: float, headers: Mapping[str, str] | None
     """``GET url`` as text (0 and the error when nothing answered)."""
     import httpx  # noqa: PLC0415 - optional on hosts that only run tests
 
+    req_headers = dict(headers) if headers else None
     try:
-        response = httpx.get(url, timeout=timeout_s, trust_env=False, headers=dict(headers) if headers else None)
+        transport = _httpx_transport(httpx) if _httpx_api_unpatched(httpx, "get") else None
+        if transport is not None:
+            with httpx.Client(transport=transport, timeout=timeout_s, trust_env=False) as client:
+                response = client.get(url, headers=req_headers)
+        else:
+            response = httpx.get(url, timeout=timeout_s, trust_env=False, headers=req_headers)
     except httpx.HTTPError as exc:
         return 0, f"{type(exc).__name__}: {exc}"
     return response.status_code, response.text
