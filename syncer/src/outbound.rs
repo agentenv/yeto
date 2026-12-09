@@ -250,6 +250,8 @@ impl OutboundRuntime {
             control_notsent_lowat: cfg.control_notsent_lowat,
             bulk_notsent_lowat: cfg.bulk_notsent_lowat,
             connect_timeout: cfg.connect_timeout,
+            outer_transport: yeto_fabric::ws::OuterTransport::Tcp,
+            ws_client: None,
         });
 
         static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
