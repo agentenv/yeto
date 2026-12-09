@@ -2389,11 +2389,12 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
             proxy_executors["engine_executor"] = engine_executor
         if render_executor is not None:
             proxy_executors["render_executor"] = render_executor
+        if streaming_mode == STREAMING_PASSTHROUGH:
+            proxy_executors["streaming_mode"] = streaming_mode
         proxy = RecordsProxy(proxy_engine, template, model=model, signed_sampling=signed,
                              sampler_id=str(spec.get("sampler_id", "records-proxy")),
                              compaction=compaction,  # None (no agentic.compaction): as before
                              r3_response_len=max_response_len,  # R3 rows cut to the training window
-                             streaming_mode=streaming_mode,
                              **proxy_executors)
         recorder = ProxyTokenRecorder(proxy, host=str(proxy_cfg.get("host", "127.0.0.1")),
                                       port=int(proxy_cfg.get("port", 0)), public_base=public_base,
