@@ -36,6 +36,7 @@ use crate::transport::{
     TcpMtlsDialer, TransportDialer, DEFAULT_COPY_BUF_BYTES, DEFAULT_MAX_CONN_RECEIVE_WINDOW,
     DEFAULT_MAX_STREAMS_PER_CONN,
 };
+use crate::ws::{OuterTransport, WsClientConfig};
 
 /// Configuration for `yeto-fabric agent`.
 #[derive(Clone, Debug)]
@@ -43,6 +44,8 @@ pub struct AgentConfig {
     pub gateway_addr: String,
     pub server_name: String,
     pub tls: TlsMaterialPaths,
+    pub outer_transport: OuterTransport,
+    pub ws_client: Option<WsClientConfig>,
     pub node_id: String,
     pub run_id: String,
     pub services: Vec<ServiceSpec>,
@@ -71,6 +74,8 @@ impl AgentConfig {
             gateway_addr,
             server_name,
             tls,
+            outer_transport: OuterTransport::Tcp,
+            ws_client: None,
             node_id,
             run_id,
             services,
@@ -229,6 +234,8 @@ impl RunningAgent {
             control_notsent_lowat: cfg.control_notsent_lowat,
             bulk_notsent_lowat: cfg.bulk_notsent_lowat,
             connect_timeout: Duration::from_secs(10),
+            outer_transport: cfg.outer_transport,
+            ws_client: cfg.ws_client.clone(),
         });
 
         let (admin_addr, admin_task) = if let Some(addr) = cfg.admin_addr {

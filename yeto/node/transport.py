@@ -32,9 +32,10 @@ node (``yeto.node.records``), and nothing is executed on it from outside.
 
 from __future__ import annotations
 
+import os
 import shlex
 import subprocess
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -262,16 +263,51 @@ def nc_relay_identity_options() -> list[str]:
             "-o", f"IdentityFile={key_path()}"]
 
 
-def relay_proxy_command(via: str) -> str:
+def _resolve_reach_backend(backend: str | None) -> str:
+    from yeto.fabric_client import resolve_fabric_backend  # noqa: PLC0415
+
+    try:
+        return resolve_fabric_backend(backend)
+    except ValueError as exc:
+        raise ReachError(str(exc)) from None
+
+
+def _sanitize_node_id(node_id: str | None) -> str | None:
+    if node_id is None:
+        return None
+    text = str(node_id).strip()
+    if not text:
+        return None
+    if set(text) & _RELAY_URL_FORBIDDEN:
+        raise ReachError(f"relay node_id {node_id!r} contains forbidden shell characters")
+    return text
+
+
+def relay_proxy_command(
+    via: str,
+    *,
+    backend: str | None = None,
+    node_id: str | None = None,
+) -> str:
     """The ``ProxyCommand`` that dials ``%h:%p`` through the relay ``via``.
 
     ``nc:<account>`` or ``nc:<account>:<relay port>``: the National Compute workspace
     relay of that account (:func:`yeto.launch.nc.node_pool.proxy_command`, the very
     line of a lease's ssh alias). A ``ws(s)://`` / ``http(s)://`` URL: a ``relay.mjs``
-    the site runs behind an authenticating gateway (:mod:`yeto.node.relay_proxy`: its
-    bearer token from the environment, never the argv; plaintext and credentials in
-    the URL refused; checked here so a dry-run reports it before any ssh)."""
+    or native ``yeto-fabric ws-relay`` the site runs behind an authenticating gateway
+    (:mod:`yeto.node.relay_proxy`: its bearer token from the environment, never the
+    argv; plaintext and credentials in the URL refused; checked here so a dry-run
+    reports it before any ssh).
+
+    Default ``backend="legacy"`` produces the exact legacy ProxyCommand string.
+    Opting into ``backend="fabric"`` (or ``YETO_FABRIC_BACKEND=rust``) switches the
+    ProxyCommand to native ``yeto-fabric`` WS-over-HTTPS framing while keeping cookie
+    refresh, Bearer token authentication, and strict host-key checks intact.
+    """
     import sys  # noqa: PLC0415
+
+    effective_backend = _resolve_reach_backend(backend)
+    clean_node_id = _sanitize_node_id(node_id) if effective_backend == "fabric" else None
 
     text = str(via or "").strip()
     if text.startswith("nc:"):
@@ -281,7 +317,23 @@ def relay_proxy_command(via: str) -> str:
         from yeto.launch.nc.node_pool import proxy_command  # noqa: PLC0415
         from yeto.launch.nc.tunnel import RELAY_PORT  # noqa: PLC0415
 
-        return proxy_command(int(parts[0]), int(parts[1]) if len(parts) == 2 else RELAY_PORT)
+        account = int(parts[0])
+        relay_port = int(parts[1]) if len(parts) == 2 else RELAY_PORT
+        if effective_backend == "legacy":
+            return proxy_command(account, relay_port)
+
+        root = str(Path(__file__).resolve().parents[2])
+        env_parts = ["YETO_FABRIC_BACKEND=rust"]
+        if clean_node_id is not None:
+            env_parts.append(f"YETO_FABRIC_NODE_ID={shlex.quote(clean_node_id)}")
+        env_parts.append(f"PYTHONPATH={shlex.quote(root)}")
+        for name in ("NC_TOOL_DIR", "NC_NODE_BIN", "YETO_NC_STATE_DIR", "YETO_FABRIC_BIN", "YETO_WS_CA"):
+            if os.environ.get(name):
+                env_parts.append(f"{name}={shlex.quote(os.environ[name])}")
+        return (
+            f"env {' '.join(env_parts)} {shlex.quote(sys.executable)} -P -m yeto.launch.nc proxy "
+            f"--account {account} --relay-port {relay_port} %h %p"
+        )
     if text.startswith(RELAY_URL_SCHEMES) and len(text) > text.index("//") + 2 \
             and not set(text) & _RELAY_URL_FORBIDDEN:
         from yeto.launch.nc.tunnel import TunnelError  # noqa: PLC0415
@@ -296,17 +348,33 @@ def relay_proxy_command(via: str) -> str:
             raise ReachError(str(error)) from None
         root = str(Path(__file__).resolve().parents[2])  # the tree holding yeto/
         url = shlex.quote(text).replace("%", "%%")  # ssh expands %-tokens in a ProxyCommand: %% is a literal %
-        return (f"env PYTHONPATH={shlex.quote(root)} {shlex.quote(sys.executable)} -P -m yeto.node.relay_proxy "
-                f"--url {url} %h %p")
+        if effective_backend == "legacy":
+            return (f"env PYTHONPATH={shlex.quote(root)} {shlex.quote(sys.executable)} -P -m yeto.node.relay_proxy "
+                    f"--url {url} %h %p")
+        env_parts = ["YETO_FABRIC_BACKEND=rust", f"PYTHONPATH={shlex.quote(root)}"]
+        for name in ("YETO_FABRIC_BIN", "YETO_WS_CA"):
+            if os.environ.get(name):
+                env_parts.append(f"{name}={shlex.quote(os.environ[name])}")
+        node_flag = f" --node-id {shlex.quote(clean_node_id)}" if clean_node_id is not None else ""
+        return (
+            f"env {' '.join(env_parts)} {shlex.quote(sys.executable)} -P -m yeto.node.relay_proxy "
+            f"--url {url} --backend fabric{node_flag} %h %p"
+        )
     raise ReachError(f"relay via {via!r} must be nc:<account>[:<port>] (a National Compute workspace relay) or a "
                      f"relay URL ({', '.join(RELAY_URL_SCHEMES)}) without blanks or shell characters")
 
 
-def reach_options(reach: Any) -> list[str]:
+def reach_options(reach: Any, *, node_id: str | None = None) -> list[str]:
     """``ssh`` options that dial a node through ``reach`` (a
-    :class:`yeto.launch.node_inventory.Reach`; None: direct)."""
-    mode = getattr(reach, "mode", None) or "direct"
-    via = getattr(reach, "via", None)
+    :class:`yeto.launch.node_inventory.Reach` or mapping; None: direct)."""
+    if isinstance(reach, Mapping):
+        mode = reach.get("mode") or "direct"
+        via = reach.get("via")
+        backend = reach.get("backend")
+    else:
+        mode = getattr(reach, "mode", None) or "direct"
+        via = getattr(reach, "via", None)
+        backend = getattr(reach, "backend", None)
     if mode == "direct":
         return []
     if mode == "jump":
@@ -316,7 +384,8 @@ def reach_options(reach: Any) -> list[str]:
     if mode == "relay":
         # the relay host must not stand in for the node: its key is pinned (known_hosts), never learned here
         extra = nc_relay_identity_options() if str(via or "").strip().startswith("nc:") else []
-        return ["-o", "StrictHostKeyChecking=yes", *extra, "-o", f"ProxyCommand={relay_proxy_command(via)}"]
+        proxy_cmd = relay_proxy_command(via, backend=backend, node_id=node_id)
+        return ["-o", "StrictHostKeyChecking=yes", *extra, "-o", f"ProxyCommand={proxy_cmd}"]
     raise ReachError(f"reach {mode!r}: the control host cannot open an ssh connection to such a node "
                      "(outbound: it only dials the store; function: the platform's calls)")
 
@@ -326,10 +395,11 @@ def node_ssh_options(node: Any) -> list[str]:
     else the inventory's ``proxy_jump`` (``Node.ssh_options``)."""
     reach = getattr(node, "reach", None)
     if reach is not None:
-        if reach.mode == "relay" and getattr(node, "proxy_jump", None):
+        mode = reach.get("mode") if isinstance(reach, Mapping) else getattr(reach, "mode", None)
+        if mode == "relay" and getattr(node, "proxy_jump", None):
             raise ReachError(f"node {node.name}: reach relay and proxy_jump {node.proxy_jump} name two routes; "
                              "keep one")
-        return reach_options(reach)
+        return reach_options(reach, node_id=getattr(node, "name", None))
     return list(node.ssh_options())
 
 
