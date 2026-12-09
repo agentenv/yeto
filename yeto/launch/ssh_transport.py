@@ -21,8 +21,10 @@ Two things make a flaky route to a node's public address survivable:
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
+import shlex
 import subprocess
 import tempfile
 import time
@@ -89,15 +91,148 @@ def user_controls(target: Sequence[str]) -> bool:
     return _user_controls[key]
 
 
-def mux_options(target: Sequence[str]) -> list[str]:
+def logical_route_hash(
+    via: str,
+    node_id: str = "",
+    *,
+    host: str = "",
+    proxy_command: str = "",
+) -> str:
+    """Return a 32-hex-char SHA-256 hash of a logical relayed SSH route.
+
+    Including ``via`` (relay URL or NC account/port), ``node_id``, destination
+    ``host``, and the full ``proxy_command`` ensures two distinct nodes sharing
+    an inner IP (e.g. two clusters' ``192.0.2.7``) never share a ControlMaster
+    socket and never skip ``StrictHostKeyChecking=yes``.
+    """
+    payload = f"v1\0{via}\0{node_id}\0{host}\0{proxy_command}".encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:32]
+
+
+def _is_fabric_proxy_command(proxy_cmd: str) -> bool:
+    """True when ``proxy_cmd`` runs through the opt-in ``yeto-fabric`` backend."""
+    if os.environ.get("YETO_FABRIC_BACKEND", "").strip().lower() == "legacy":
+        return False
+    try:
+        tokens = shlex.split(proxy_cmd)
+    except ValueError:
+        tokens = proxy_cmd.split()
+    for idx, tok in enumerate(tokens):
+        if tok in ("YETO_FABRIC_BACKEND=rust", "YETO_FABRIC_BACKEND=fabric"):
+            return True
+        if tok == "--backend" and idx + 1 < len(tokens) and tokens[idx + 1] in ("fabric", "rust"):
+            return True
+        if tok in ("--backend=fabric", "--backend=rust"):
+            return True
+        if Path(tok).name == "yeto-fabric":
+            return True
+    return False
+
+
+def _extract_route_identity(proxy_cmd: str, target: Sequence[str]) -> tuple[str, str, str]:
+    """Extract ``(via, node_id, host)`` from a relayed ``ProxyCommand`` and SSH target."""
+    try:
+        tokens = shlex.split(proxy_cmd)
+    except ValueError:
+        tokens = proxy_cmd.split()
+
+    via = ""
+    node_id = ""
+    account: str | None = None
+    relay_port = "8791"
+
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        nxt = tokens[idx + 1] if idx + 1 < len(tokens) else ""
+        if tok in ("--url", "--ws-url") and nxt:
+            via = nxt.replace("%%", "%")
+            idx += 2
+            continue
+        if tok.startswith("--url="):
+            via = tok.split("=", 1)[1].replace("%%", "%")
+        elif tok.startswith("--ws-url="):
+            via = tok.split("=", 1)[1].replace("%%", "%")
+        elif tok == "--account" and nxt:
+            account = nxt
+            idx += 2
+            continue
+        elif tok == "--relay-port" and nxt:
+            relay_port = nxt
+            idx += 2
+            continue
+        elif tok == "--node-id" and nxt:
+            node_id = nxt
+            idx += 2
+            continue
+        elif tok.startswith("--node-id="):
+            node_id = tok.split("=", 1)[1]
+        elif tok.startswith("YETO_FABRIC_NODE_ID="):
+            node_id = tok.split("=", 1)[1]
+        idx += 1
+
+    if not via and account is not None:
+        via = f"nc:{account}:{relay_port}"
+    if not via:
+        via = proxy_cmd
+
+    host = ""
+    skip_next = False
+    for item in target:
+        s = str(item)
+        if skip_next:
+            skip_next = False
+            continue
+        if s in ("-o", "-i", "-p", "-l", "-F", "-J", "-W", "-c", "-b", "-L", "-R"):
+            skip_next = True
+            continue
+        if s.startswith("-"):
+            continue
+        host = s
+    return via, node_id, host
+
+
+def mux_options(
+    target: Sequence[str],
+    *,
+    route_via: str | None = None,
+    node_id: str | None = None,
+    fabric_mux: bool | None = None,
+) -> list[str]:
     """``-o`` options that make ``ssh ... <target>`` reuse one master connection
     (module doc); ``target``: the options and host the call dials (``ProxyJump`` and
-    the host), so the user's configuration is read for exactly that route."""
-    if any(str(o).startswith("ProxyCommand=") for o in target):
-        # ControlPath's %C does not hash the ProxyCommand: two relay nodes with one inner
-        # address (two sites' 192.0.2.7) would share a master, and the second would skip its
-        # host key check. A relayed route never shares a connection, the user's config included.
-        return ["-o", "ControlMaster=no", "-o", "ControlPath=none"]
+    the host), so the user's configuration is read for exactly that route.
+
+    Legacy relayed routes (``ProxyCommand=`` without the ``yeto-fabric`` backend)
+    disable ControlMaster because OpenSSH's ``%C`` does not hash ``ProxyCommand``.
+    Opt-in ``yeto-fabric`` relayed routes safely restore ControlMaster reuse using
+    a logical-route-hashed ``ControlPath`` incorporating ``via`` + ``node_id`` +
+    destination host.
+    """
+    proxy_opt = next((str(o) for o in target if str(o).startswith("ProxyCommand=")), None)
+    if proxy_opt is not None:
+        proxy_cmd = proxy_opt[len("ProxyCommand="):]
+        use_fabric_mux = (
+            fabric_mux
+            if fabric_mux is not None
+            else _is_fabric_proxy_command(proxy_cmd)
+        )
+        if not use_fabric_mux or os.environ.get("YETO_FABRIC_BACKEND", "").strip().lower() == "legacy":
+            # ControlPath's %C does not hash the ProxyCommand: two relay nodes with one inner
+            # address (two sites' 192.0.2.7) would share a master, and the second would skip its
+            # host key check. A legacy relayed route never shares a connection.
+            return ["-o", "ControlMaster=no", "-o", "ControlPath=none"]
+        if os.environ.get(MUX_ENV, "").strip().lower() in ("off", "0", "false", "no"):
+            return ["-o", "ControlMaster=no", "-o", "ControlPath=none"]
+        parsed_via, parsed_node_id, parsed_host = _extract_route_identity(proxy_cmd, target)
+        via = route_via if route_via is not None else parsed_via
+        nid = node_id if node_id is not None else parsed_node_id
+        route_hash = logical_route_hash(via, nid, host=parsed_host, proxy_command=proxy_cmd)
+        return [
+            "-o", "ControlMaster=auto",
+            "-o", f"ControlPath={control_dir()}/f-{route_hash}",
+            "-o", f"ControlPersist={CONTROL_PERSIST}",
+        ]
     if os.environ.get(MUX_ENV, "").strip().lower() in ("off", "0", "false", "no"):
         return []
     if user_controls(target):

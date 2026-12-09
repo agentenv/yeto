@@ -42,6 +42,9 @@ use crate::transport::{
     TcpMtlsListener, DEFAULT_COPY_BUF_BYTES, DEFAULT_MAX_CONN_RECEIVE_WINDOW,
     DEFAULT_MAX_STREAMS_PER_CONN,
 };
+use crate::ws::{
+    OuterTransport, WsServerAuthConfig, DEFAULT_WS_FRAME_BYTES, DEFAULT_WS_PING_INTERVAL,
+};
 
 /// Optional static local port forward bound by the gateway.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -97,6 +100,10 @@ impl StaticForward {
 pub struct GatewayConfig {
     pub listen_addr: SocketAddr,
     pub tls: TlsMaterialPaths,
+    pub outer_transport: OuterTransport,
+    pub ws_auth: WsServerAuthConfig,
+    pub ws_max_frame_bytes: usize,
+    pub ws_ping_interval: Option<Duration>,
     pub bridge_unix_path: Option<PathBuf>,
     pub bridge_tcp_addr: Option<SocketAddr>,
     pub http_forward_addr: Option<SocketAddr>,
@@ -114,6 +121,10 @@ impl GatewayConfig {
         Self {
             listen_addr,
             tls,
+            outer_transport: OuterTransport::Tcp,
+            ws_auth: WsServerAuthConfig::default(),
+            ws_max_frame_bytes: DEFAULT_WS_FRAME_BYTES,
+            ws_ping_interval: Some(DEFAULT_WS_PING_INTERVAL),
             bridge_unix_path: None,
             bridge_tcp_addr: None,
             http_forward_addr: None,
@@ -626,16 +637,24 @@ impl RunningGateway {
         let core = Arc::new(GatewayCore::new(drain_tx));
 
         let mtls_listener = Arc::new(
-            TcpMtlsListener::bind(
+            TcpMtlsListener::bind_with_outer(
                 cfg.listen_addr,
                 acceptor,
                 expected_run_id,
                 cfg.bulk_notsent_lowat,
+                cfg.outer_transport,
+                cfg.ws_auth.clone(),
+                cfg.ws_max_frame_bytes,
+                cfg.ws_ping_interval,
             )
             .await?,
         );
         let listen_addr = mtls_listener.local_addr()?;
-        info!(addr = %listen_addr, "yeto-fabric gateway mTLS listener ready");
+        info!(
+            addr = %listen_addr,
+            outer_transport = %cfg.outer_transport,
+            "yeto-fabric gateway mTLS listener ready"
+        );
 
         let mut tasks = Vec::new();
 

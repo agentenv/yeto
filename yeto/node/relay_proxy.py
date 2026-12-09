@@ -35,6 +35,7 @@ reaches port 22 of every node it allows. So:
 
 from __future__ import annotations
 
+import logging
 import os
 import stat
 import sys
@@ -44,6 +45,8 @@ from urllib.parse import urlsplit
 
 from yeto.exact_argparse import ExactArgumentParser
 from yeto.launch.nc import tunnel
+
+LOGGER = logging.getLogger(__name__)
 
 TOKEN_ENV = "YETO_RELAY_TOKEN"
 TOKEN_FILE_ENV = "YETO_RELAY_TOKEN_FILE"
@@ -119,22 +122,55 @@ def endpoint(url: str, env: Mapping[str, str] | None = None) -> tunnel.Endpoint:
     return tunnel.Endpoint(base, "", authorization=token(env))
 
 
-def proxy(url: str, host: str, port: int) -> int:
-    """Dial ``host:port`` through the relay at ``url`` and pipe stdin / stdout."""
-    sock, rest = tunnel.open_ws(endpoint(url), f"{host}:{port}")
+def proxy(
+    url: str,
+    host: str,
+    port: int,
+    *,
+    backend: str | None = None,
+    fabric_bin: str | Path | None = None,
+    stdin=None,
+    stdout=None,
+) -> int:
+    """Dial ``host:port`` through the relay at ``url`` and pipe stdin / stdout.
+
+    When ``backend="fabric"`` (or ``YETO_FABRIC_BACKEND=rust`` without an explicit
+    ``legacy`` override), delegates the WebSocket framing and stdio pump to native
+    ``yeto-fabric proxy --outer-transport ws --stdio`` while keeping the exact same
+    URL safety checks and owner-only Bearer token validation.
+    """
+    ep = endpoint(url)
+    effective = tunnel.resolve_backend(backend)
+    if effective == "fabric":
+        LOGGER.info("site relay proxy using native yeto-fabric ws outer transport")
+        token_file_raw = os.environ.get(TOKEN_FILE_ENV, "").strip()
+        token_file = Path(token_file_raw).expanduser() if token_file_raw else None
+        return tunnel.run_fabric_ws_proxy(
+            ep,
+            f"{host}:{port}",
+            fabric_bin=fabric_bin,
+            token_file=token_file,
+            stdin=stdin,
+            stdout=stdout,
+        )
+    sock, rest = tunnel.open_ws(ep, f"{host}:{port}")
     tunnel.pipe(sock, rest)
     return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = ExactArgumentParser(prog="python -m yeto.node.relay_proxy",
-                                     description="ssh ProxyCommand through a relay.mjs WebSocket relay "
+                                     description="ssh ProxyCommand through a WebSocket relay "
                                                  f"(token: ${TOKEN_FILE_ENV} or ${TOKEN_ENV})")
     parser.add_argument("--url", required=True, help="the relay's URL (wss:// or https://)")
+    parser.add_argument("--backend", choices=("legacy", "fabric"), default=None,
+                        help="relay backend ('legacy' Python framing or native 'fabric')")
+    parser.add_argument("--node-id", default=None,
+                        help="optional logical node identifier used for SSH ControlPath hashing")
     parser.add_argument("host")
     parser.add_argument("port", type=int)
     args = parser.parse_args(argv)
-    return proxy(args.url, args.host, args.port)
+    return proxy(args.url, args.host, args.port, backend=args.backend)
 
 
 if __name__ == "__main__":

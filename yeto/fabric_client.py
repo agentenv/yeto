@@ -805,3 +805,50 @@ def build_agent_cmd(
     if admin_listen is not None:
         cmd.extend(["--admin-listen", admin_listen])
     return cmd
+
+
+FABRIC_BACKEND_ENV = "YETO_FABRIC_BACKEND"
+_VALID_FABRIC_ENV_VALUES = frozenset({"", "legacy", "rust", "fabric"})
+_VALID_COMPONENT_BACKENDS = frozenset({"legacy", "fabric", "rust"})
+
+
+def resolve_fabric_backend(
+    component_backend: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve effective tunnel backend (``"legacy"`` or ``"fabric"``).
+
+    Precedence guarantees one-click rollback:
+
+    1. ``YETO_FABRIC_BACKEND=legacy`` forces ``"legacy"`` even when a component
+       config specifies ``backend="fabric"``.
+    2. An explicit per-component ``"legacy"`` pins that route to ``"legacy"``.
+    3. An explicit per-component ``"fabric"`` (or ``"rust"``) enables ``"fabric"``.
+    4. ``YETO_FABRIC_BACKEND=rust`` (or ``"fabric"``) enables ``"fabric"`` when
+       no per-component override is set.
+    5. Default when neither is set: ``"legacy"``.
+    """
+    environ = os.environ if env is None else env
+    env_raw = str(environ.get(FABRIC_BACKEND_ENV, "") or "").strip().lower()
+    if env_raw not in _VALID_FABRIC_ENV_VALUES:
+        raise ValueError(
+            f"invalid {FABRIC_BACKEND_ENV}={env_raw!r}: expected 'legacy' or 'rust'"
+        )
+
+    comp = "" if component_backend is None else str(component_backend).strip().lower()
+    if comp and comp not in _VALID_COMPONENT_BACKENDS:
+        raise ValueError(
+            f"invalid reach/tunnel backend {component_backend!r}: expected 'legacy' or 'fabric'"
+        )
+
+    if env_raw == "legacy":
+        return "legacy"
+    if comp == "legacy":
+        return "legacy"
+    if comp in ("fabric", "rust"):
+        return "fabric"
+    if env_raw in ("rust", "fabric"):
+        return "fabric"
+    return "legacy"
+

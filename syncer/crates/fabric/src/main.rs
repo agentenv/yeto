@@ -20,6 +20,10 @@ use yeto_fabric::gateway::{GatewayConfig, RunningGateway, StaticForward};
 use yeto_fabric::protocol::ServiceSpec;
 use yeto_fabric::proxy::{run_proxy, BridgeEndpoint, ProxyConfig};
 use yeto_fabric::transport::{DEFAULT_MAX_CONN_RECEIVE_WINDOW, DEFAULT_MAX_STREAMS_PER_CONN};
+use yeto_fabric::ws::{
+    OuterTransport, RunningWsRelay, WsClientConfig, WsRelayConfig, WsServerAuthConfig,
+    DEFAULT_WS_FRAME_BYTES,
+};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -37,6 +41,20 @@ enum Command {
     Gateway {
         #[arg(long, default_value = "127.0.0.1:8443")]
         listen: SocketAddr,
+        #[arg(long, default_value = "tcp")]
+        outer_transport: String,
+        #[arg(long)]
+        ws_allow_file: Option<PathBuf>,
+        #[arg(long)]
+        ws_auth_token: Option<String>,
+        #[arg(long)]
+        ws_auth_token_file: Option<PathBuf>,
+        #[arg(long)]
+        ws_cookie: Option<String>,
+        #[arg(long, default_value_t = DEFAULT_WS_FRAME_BYTES)]
+        ws_max_frame_bytes: usize,
+        #[arg(long, default_value_t = 15)]
+        ws_ping_interval_s: u64,
         #[arg(long)]
         tls_ca: PathBuf,
         #[arg(long)]
@@ -72,6 +90,26 @@ enum Command {
     Agent {
         #[arg(long)]
         gateway: String,
+        #[arg(long, default_value = "tcp")]
+        outer_transport: String,
+        #[arg(long)]
+        ws_url: Option<String>,
+        #[arg(long)]
+        ws_target: Option<String>,
+        #[arg(long)]
+        ws_cookie: Option<String>,
+        #[arg(long)]
+        ws_cookie_file: Option<PathBuf>,
+        #[arg(long)]
+        ws_auth_token: Option<String>,
+        #[arg(long)]
+        ws_auth_token_file: Option<PathBuf>,
+        #[arg(long)]
+        ws_ca: Option<PathBuf>,
+        #[arg(long, default_value_t = DEFAULT_WS_FRAME_BYTES)]
+        ws_max_frame_bytes: usize,
+        #[arg(long, default_value_t = 15)]
+        ws_ping_interval_s: u64,
         #[arg(long, default_value = "localhost")]
         server_name: String,
         #[arg(long)]
@@ -111,27 +149,70 @@ enum Command {
 
     /// Local SSH ProxyCommand (--stdio) or local TCP/HTTP port forwarder (--listen).
     Proxy {
+        #[arg(long, default_value = "tcp")]
+        outer_transport: String,
         #[arg(long)]
         bridge_unix: Option<PathBuf>,
         #[arg(long)]
         bridge_tcp: Option<SocketAddr>,
         #[arg(long)]
-        node_id: String,
+        node_id: Option<String>,
         #[arg(long)]
-        service: String,
+        service: Option<String>,
         #[arg(long, default_value = "bulk")]
         class: String,
         /// Optional metadata key=value pairs forwarded in StreamOpenHeader.
         #[arg(long = "meta")]
         metadata: Vec<String>,
+        #[arg(long)]
+        ws_url: Option<String>,
+        #[arg(long)]
+        ws_target: Option<String>,
+        #[arg(long)]
+        ws_cookie: Option<String>,
+        #[arg(long)]
+        ws_cookie_file: Option<PathBuf>,
+        #[arg(long)]
+        ws_auth_token: Option<String>,
+        #[arg(long)]
+        ws_auth_token_file: Option<PathBuf>,
+        #[arg(long)]
+        ws_ca: Option<PathBuf>,
+        #[arg(long, default_value_t = DEFAULT_WS_FRAME_BYTES)]
+        ws_max_frame_bytes: usize,
+        #[arg(long, default_value_t = 15)]
+        ws_ping_interval_s: u64,
         #[arg(long, default_value_t = false)]
         stdio: bool,
         #[arg(long)]
         listen: Option<SocketAddr>,
         #[arg(long, default_value_t = false)]
         http: bool,
+        #[arg(long, default_value_t = 30)]
+        connect_timeout_s: u64,
+    },
+
+    /// High-throughput WebSocket -> TCP relay with dynamic allow-file hot-reload
+    /// (native replacement for NC workspace and site `relay.mjs`).
+    WsRelay {
+        #[arg(long, default_value = "127.0.0.1:8791")]
+        listen: SocketAddr,
+        #[arg(long)]
+        allow_file: PathBuf,
+        #[arg(long)]
+        auth_token: Option<String>,
+        #[arg(long)]
+        auth_token_file: Option<PathBuf>,
+        #[arg(long)]
+        required_cookie: Option<String>,
+        #[arg(long, default_value_t = DEFAULT_WS_FRAME_BYTES)]
+        max_frame_bytes: usize,
+        #[arg(long, default_value_t = 15)]
+        ping_interval_s: u64,
         #[arg(long, default_value_t = 15)]
         connect_timeout_s: u64,
+        #[arg(long, default_value_t = BULK_TCP_NOTSENT_LOWAT)]
+        tcp_notsent_lowat: u32,
     },
 
     /// Self-contained mTLS + Yamux loopback throughput benchmark.
@@ -210,6 +291,21 @@ async fn wait_for_termination_or_drain(mut drain_rx: tokio::sync::watch::Receive
     }
 }
 
+fn env_non_empty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn ping_duration(secs: u64) -> Option<Duration> {
+    if secs == 0 {
+        None
+    } else {
+        Some(Duration::from_secs(secs))
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -223,6 +319,13 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Gateway {
             listen,
+            outer_transport,
+            ws_allow_file,
+            ws_auth_token,
+            ws_auth_token_file,
+            ws_cookie,
+            ws_max_frame_bytes,
+            ws_ping_interval_s,
             tls_ca,
             tls_cert,
             tls_key,
@@ -238,10 +341,12 @@ async fn main() -> Result<()> {
             max_streams_per_conn,
             max_conn_receive_window,
         } => {
+            let outer = OuterTransport::parse(&outer_transport)?;
             let mut static_forwards = Vec::with_capacity(forwards.len());
             for raw in forwards {
                 static_forwards.push(StaticForward::parse_cli(&raw)?);
             }
+            let auth_token = ws_auth_token.or_else(|| env_non_empty("YETO_WS_AUTH_TOKEN"));
             let cfg = GatewayConfig {
                 listen_addr: listen,
                 tls: TlsMaterialPaths {
@@ -250,6 +355,16 @@ async fn main() -> Result<()> {
                     key_path: tls_key,
                     expected_run_id: run_id,
                 },
+                outer_transport: outer,
+                ws_auth: WsServerAuthConfig {
+                    allow_file: ws_allow_file,
+                    auth_token,
+                    auth_token_file: ws_auth_token_file,
+                    required_cookie: ws_cookie,
+                    require_host_port_target: false,
+                },
+                ws_max_frame_bytes,
+                ws_ping_interval: ping_duration(ws_ping_interval_s),
                 bridge_unix_path: bridge_unix,
                 bridge_tcp_addr: bridge_tcp,
                 http_forward_addr: http_forward,
@@ -273,6 +388,16 @@ async fn main() -> Result<()> {
 
         Command::Agent {
             gateway,
+            outer_transport,
+            ws_url,
+            ws_target,
+            ws_cookie,
+            ws_cookie_file,
+            ws_auth_token,
+            ws_auth_token_file,
+            ws_ca,
+            ws_max_frame_bytes,
+            ws_ping_interval_s,
             server_name,
             tls_ca,
             tls_cert,
@@ -291,10 +416,38 @@ async fn main() -> Result<()> {
             max_streams_per_conn,
             max_conn_receive_window,
         } => {
+            let outer = OuterTransport::parse(&outer_transport)?;
             let mut parsed_services = Vec::with_capacity(services.len());
             for raw in services {
                 parsed_services.push(ServiceSpec::parse_cli(&raw)?);
             }
+            let ws_client = if outer == OuterTransport::Ws {
+                let auth_token_file = ws_auth_token_file
+                    .or_else(|| env_non_empty("YETO_RELAY_TOKEN_FILE").map(PathBuf::from));
+                let auth_token = if auth_token_file.is_some() {
+                    ws_auth_token
+                } else {
+                    ws_auth_token
+                        .or_else(|| env_non_empty("YETO_WS_AUTH_TOKEN"))
+                        .or_else(|| env_non_empty("YETO_RELAY_TOKEN"))
+                };
+                let cookie = ws_cookie.or_else(|| env_non_empty("YETO_WS_COOKIE"));
+                Some(WsClientConfig {
+                    url: ws_url.unwrap_or_else(|| gateway.clone()),
+                    target: ws_target,
+                    cookie,
+                    cookie_file: ws_cookie_file,
+                    auth_token,
+                    auth_token_file,
+                    ca_path: ws_ca,
+                    max_frame_bytes: ws_max_frame_bytes,
+                    ping_interval: ping_duration(ws_ping_interval_s),
+                    connect_timeout: Duration::from_secs(15),
+                    notsent_lowat: bulk_notsent_lowat,
+                })
+            } else {
+                None
+            };
             let cfg = AgentConfig {
                 gateway_addr: gateway,
                 server_name,
@@ -304,6 +457,8 @@ async fn main() -> Result<()> {
                     key_path: tls_key,
                     expected_run_id: Some(run_id.clone()),
                 },
+                outer_transport: outer,
+                ws_client,
                 node_id,
                 run_id,
                 services: parsed_services,
@@ -326,42 +481,135 @@ async fn main() -> Result<()> {
         }
 
         Command::Proxy {
+            outer_transport,
             bridge_unix,
             bridge_tcp,
             node_id,
             service,
             class,
             metadata,
+            ws_url,
+            ws_target,
+            ws_cookie,
+            ws_cookie_file,
+            ws_auth_token,
+            ws_auth_token_file,
+            ws_ca,
+            ws_max_frame_bytes,
+            ws_ping_interval_s,
             stdio,
             listen,
             http,
             connect_timeout_s,
         } => {
-            let bridge = match (bridge_unix, bridge_tcp) {
-                (Some(p), None) => BridgeEndpoint::Unix(p),
-                (None, Some(a)) => BridgeEndpoint::Tcp(a),
-                _ => bail!("proxy requires exactly one of --bridge-unix or --bridge-tcp"),
-            };
-            let channel_class = ChannelClass::parse(&class)?;
-            let mut meta_map = BTreeMap::new();
-            for kv in metadata {
-                let (k, v) = kv
-                    .split_once('=')
-                    .with_context(|| format!("invalid --meta {kv:?}: expected key=value"))?;
-                meta_map.insert(k.to_string(), v.to_string());
-            }
-            let cfg = ProxyConfig {
-                bridge,
-                node_id,
-                service,
-                class: channel_class,
-                metadata: meta_map,
-                stdio,
-                listen_addr: listen,
-                http_mode: http,
-                connect_timeout: Duration::from_secs(connect_timeout_s),
+            let outer = OuterTransport::parse(&outer_transport)?;
+            let cfg = match outer {
+                OuterTransport::Tcp => {
+                    let bridge = match (bridge_unix, bridge_tcp) {
+                        (Some(p), None) => BridgeEndpoint::Unix(p),
+                        (None, Some(a)) => BridgeEndpoint::Tcp(a),
+                        _ => bail!(
+                            "proxy --outer-transport tcp requires exactly one of --bridge-unix or --bridge-tcp"
+                        ),
+                    };
+                    let node_id = node_id
+                        .ok_or_else(|| anyhow::anyhow!("proxy --outer-transport tcp requires --node-id"))?;
+                    let service = service
+                        .ok_or_else(|| anyhow::anyhow!("proxy --outer-transport tcp requires --service"))?;
+                    let channel_class = ChannelClass::parse(&class)?;
+                    let mut meta_map = BTreeMap::new();
+                    for kv in metadata {
+                        let (k, v) = kv
+                            .split_once('=')
+                            .with_context(|| format!("invalid --meta {kv:?}: expected key=value"))?;
+                        meta_map.insert(k.to_string(), v.to_string());
+                    }
+                    ProxyConfig {
+                        outer_transport: OuterTransport::Tcp,
+                        bridge: Some(bridge),
+                        node_id,
+                        service,
+                        class: channel_class,
+                        metadata: meta_map,
+                        ws_client: None,
+                        stdio,
+                        listen_addr: listen,
+                        http_mode: http,
+                        connect_timeout: Duration::from_secs(connect_timeout_s),
+                    }
+                }
+                OuterTransport::Ws => {
+                    if ws_url.is_none() && ws_cookie_file.is_none() {
+                        bail!("proxy --outer-transport ws requires --ws-url or --ws-cookie-file");
+                    }
+                    let auth_token_file = ws_auth_token_file
+                        .or_else(|| env_non_empty("YETO_RELAY_TOKEN_FILE").map(PathBuf::from));
+                    let auth_token = if auth_token_file.is_some() {
+                        ws_auth_token
+                    } else {
+                        ws_auth_token
+                            .or_else(|| env_non_empty("YETO_WS_AUTH_TOKEN"))
+                            .or_else(|| env_non_empty("YETO_RELAY_TOKEN"))
+                    };
+                    let cookie = ws_cookie.or_else(|| env_non_empty("YETO_WS_COOKIE"));
+                    ProxyConfig {
+                        outer_transport: OuterTransport::Ws,
+                        bridge: None,
+                        node_id: node_id.unwrap_or_default(),
+                        service: service.unwrap_or_default(),
+                        class: ChannelClass::Bulk,
+                        metadata: BTreeMap::new(),
+                        ws_client: Some(WsClientConfig {
+                            url: ws_url.unwrap_or_default(),
+                            target: ws_target,
+                            cookie,
+                            cookie_file: ws_cookie_file,
+                            auth_token,
+                            auth_token_file,
+                            ca_path: ws_ca,
+                            max_frame_bytes: ws_max_frame_bytes,
+                            ping_interval: ping_duration(ws_ping_interval_s),
+                            connect_timeout: Duration::from_secs(connect_timeout_s),
+                            notsent_lowat: BULK_TCP_NOTSENT_LOWAT,
+                        }),
+                        stdio,
+                        listen_addr: listen,
+                        http_mode: http,
+                        connect_timeout: Duration::from_secs(connect_timeout_s),
+                    }
+                }
             };
             run_proxy(cfg).await
+        }
+
+        Command::WsRelay {
+            listen,
+            allow_file,
+            auth_token,
+            auth_token_file,
+            required_cookie,
+            max_frame_bytes,
+            ping_interval_s,
+            connect_timeout_s,
+            tcp_notsent_lowat,
+        } => {
+            let auth_token = auth_token.or_else(|| env_non_empty("YETO_WS_AUTH_TOKEN"));
+            let cfg = WsRelayConfig {
+                listen_addr: listen,
+                allow_file,
+                auth_token,
+                auth_token_file,
+                required_cookie,
+                max_frame_bytes,
+                ping_interval: ping_duration(ping_interval_s),
+                connect_timeout: Duration::from_secs(connect_timeout_s),
+                tcp_notsent_lowat,
+            };
+            let relay = RunningWsRelay::start(cfg).await?;
+            let (_tx, drain_rx) = tokio::sync::watch::channel(false);
+            wait_for_termination_or_drain(drain_rx).await;
+            relay.shutdown().await;
+            Ok(())
         }
 
         Command::Bench {

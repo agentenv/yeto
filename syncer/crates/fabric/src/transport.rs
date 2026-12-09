@@ -3,17 +3,19 @@
 
 use std::collections::VecDeque;
 use std::future::{poll_fn, Future};
+use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::task::Poll;
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use futures::{AsyncRead as FuturesAsyncRead, AsyncWrite as FuturesAsyncWrite};
 use rustls::pki_types::ServerName;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -27,6 +29,10 @@ use yeto_net_common::socket::{
 use yeto_net_common::tls::verify_peer_certificate_identity;
 
 use crate::channel::ChannelClass;
+use crate::ws::{
+    accept_ws_stream, connect_ws_stream, OuterTransport, WsByteStream, WsClientConfig,
+    WsServerAuthConfig, DEFAULT_WS_FRAME_BYTES, DEFAULT_WS_PING_INTERVAL,
+};
 
 /// Default maximum concurrent Yamux streams per underlying TCP connection.
 pub const DEFAULT_MAX_STREAMS_PER_CONN: usize = 256;
@@ -68,19 +74,67 @@ pub fn default_notsent_lowat(class: ChannelClass) -> u32 {
     }
 }
 
-/// Apply channel-class-specific `TCP_NOTSENT_LOWAT` on an already-accepted TLS
-/// server stream once the registration handshake reveals `pool_class`.
-pub fn tune_tls_server_lowat(
-    tls: &tokio_rustls::server::TlsStream<TcpStream>,
-    notsent_lowat: u32,
-) {
-    if notsent_lowat > 0 {
-        let _ = apply_tcp_notsent_lowat(tls.get_ref().0, notsent_lowat);
+/// Underlying outer transport stream carrying inner TLS 1.3 mTLS + Yamux.
+pub enum OuterStream {
+    Tcp(TcpStream),
+    Ws(WsByteStream),
+}
+
+impl AsyncRead for OuterStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Ws(s) => Pin::new(s).poll_read(cx, buf),
+        }
     }
 }
 
-/// Extension point for outbound transport dialers (TCP+mTLS today; WS-over-HTTPS
-/// and QUIC can implement the same trait without changing session management).
+impl AsyncWrite for OuterStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Ws(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_flush(cx),
+            Self::Ws(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Ws(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+/// Apply channel-class-specific `TCP_NOTSENT_LOWAT` on an already-accepted TLS
+/// server stream once the registration handshake reveals `pool_class`.
+pub fn tune_tls_server_lowat(
+    tls: &tokio_rustls::server::TlsStream<OuterStream>,
+    notsent_lowat: u32,
+) {
+    if notsent_lowat > 0 {
+        if let OuterStream::Tcp(tcp) = tls.get_ref().0 {
+            let _ = apply_tcp_notsent_lowat(tcp, notsent_lowat);
+        }
+    }
+}
+
+/// Extension point for outbound transport dialers (TCP+mTLS and WS-over-HTTPS+mTLS
+/// today; QUIC can implement the same trait without changing session management).
 #[async_trait]
 pub trait TransportDialer: Send + Sync {
     type Stream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static;
@@ -97,7 +151,7 @@ pub trait TransportListener: Send + Sync {
     fn local_addr(&self) -> Result<SocketAddr>;
 }
 
-/// TCP + TLS 1.3 mTLS outbound dialer used by `yeto-fabric agent`.
+/// TCP or WS-over-HTTPS + inner TLS 1.3 mTLS outbound dialer used by `yeto-fabric agent`.
 #[derive(Clone)]
 pub struct TcpMtlsDialer {
     pub gateway_addr: String,
@@ -107,37 +161,58 @@ pub struct TcpMtlsDialer {
     pub control_notsent_lowat: u32,
     pub bulk_notsent_lowat: u32,
     pub connect_timeout: Duration,
+    pub outer_transport: OuterTransport,
+    pub ws_client: Option<WsClientConfig>,
 }
 
 #[async_trait]
 impl TransportDialer for TcpMtlsDialer {
-    type Stream = tokio_rustls::client::TlsStream<TcpStream>;
+    type Stream = tokio_rustls::client::TlsStream<OuterStream>;
 
     async fn dial(&self, class: ChannelClass) -> Result<(Self::Stream, PeerIdentity)> {
         let lowat = match class {
             ChannelClass::Control => self.control_notsent_lowat,
             ChannelClass::Bulk => self.bulk_notsent_lowat,
         };
-        let tcp = tokio::time::timeout(
-            self.connect_timeout,
-            TcpStream::connect(&self.gateway_addr),
-        )
-        .await
-        .with_context(|| format!("connect timeout dialing gateway {}", self.gateway_addr))?
-        .with_context(|| format!("TCP connect to gateway {}", self.gateway_addr))?;
+        let (outer, peer_addr) = match self.outer_transport {
+            OuterTransport::Tcp => {
+                let tcp = tokio::time::timeout(
+                    self.connect_timeout,
+                    TcpStream::connect(&self.gateway_addr),
+                )
+                .await
+                .with_context(|| {
+                    format!("connect timeout dialing gateway {}", self.gateway_addr)
+                })?
+                .with_context(|| format!("TCP connect to gateway {}", self.gateway_addr))?;
 
-        let peer_addr = tcp.peer_addr().ok();
-        configure_tcp_socket(
-            &tcp,
-            &TcpSocketConfig {
-                notsent_lowat: lowat,
-                ..TcpSocketConfig::default()
-            },
-        );
+                let peer_addr = tcp.peer_addr().ok();
+                configure_tcp_socket(
+                    &tcp,
+                    &TcpSocketConfig {
+                        notsent_lowat: lowat,
+                        ..TcpSocketConfig::default()
+                    },
+                );
+                (OuterStream::Tcp(tcp), peer_addr)
+            }
+            OuterTransport::Ws => {
+                let mut ws_cfg = self
+                    .ws_client
+                    .clone()
+                    .unwrap_or_else(|| WsClientConfig::new(self.gateway_addr.clone()));
+                ws_cfg.notsent_lowat = lowat;
+                ws_cfg.connect_timeout = self.connect_timeout;
+                let ws = connect_ws_stream(&ws_cfg)
+                    .await
+                    .context("WS outer transport connect to gateway failed")?;
+                (OuterStream::Ws(ws), None)
+            }
+        };
 
         let sni = ServerName::try_from(self.server_name.clone())
             .map_err(|_| anyhow::anyhow!("invalid TLS server_name {:?}", self.server_name))?;
-        let tls = tokio::time::timeout(self.connect_timeout, self.connector.connect(sni, tcp))
+        let tls = tokio::time::timeout(self.connect_timeout, self.connector.connect(sni, outer))
             .await
             .context("TLS handshake timeout dialing gateway")?
             .context("TLS 1.3 mTLS handshake with gateway failed")?;
@@ -153,13 +228,17 @@ impl TransportDialer for TcpMtlsDialer {
     }
 }
 
-/// TCP + TLS 1.3 mTLS listener used by `yeto-fabric gateway`.
+/// TCP or WS-over-HTTPS + inner TLS 1.3 mTLS listener used by `yeto-fabric gateway`.
 pub struct TcpMtlsListener {
     listener: TcpListener,
     acceptor: TlsAcceptor,
     expected_run_id: Option<String>,
     default_notsent_lowat: u32,
     handshake_timeout: Duration,
+    outer_transport: OuterTransport,
+    ws_auth: WsServerAuthConfig,
+    ws_max_frame_bytes: usize,
+    ws_ping_interval: Option<Duration>,
 }
 
 impl TcpMtlsListener {
@@ -168,6 +247,30 @@ impl TcpMtlsListener {
         acceptor: TlsAcceptor,
         expected_run_id: Option<String>,
         default_notsent_lowat: u32,
+    ) -> Result<Self> {
+        Self::bind_with_outer(
+            addr,
+            acceptor,
+            expected_run_id,
+            default_notsent_lowat,
+            OuterTransport::Tcp,
+            WsServerAuthConfig::default(),
+            DEFAULT_WS_FRAME_BYTES,
+            Some(DEFAULT_WS_PING_INTERVAL),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn bind_with_outer(
+        addr: SocketAddr,
+        acceptor: TlsAcceptor,
+        expected_run_id: Option<String>,
+        default_notsent_lowat: u32,
+        outer_transport: OuterTransport,
+        ws_auth: WsServerAuthConfig,
+        ws_max_frame_bytes: usize,
+        ws_ping_interval: Option<Duration>,
     ) -> Result<Self> {
         let listener = TcpListener::bind(addr)
             .await
@@ -178,6 +281,10 @@ impl TcpMtlsListener {
             expected_run_id,
             default_notsent_lowat,
             handshake_timeout: Duration::from_secs(15),
+            outer_transport,
+            ws_auth,
+            ws_max_frame_bytes: ws_max_frame_bytes.max(1),
+            ws_ping_interval,
         })
     }
 
@@ -196,7 +303,7 @@ impl TcpMtlsListener {
         &self,
         tcp: TcpStream,
         peer_addr: SocketAddr,
-    ) -> Result<(tokio_rustls::server::TlsStream<TcpStream>, PeerIdentity)> {
+    ) -> Result<(tokio_rustls::server::TlsStream<OuterStream>, PeerIdentity)> {
         configure_tcp_socket(
             &tcp,
             &TcpSocketConfig {
@@ -204,7 +311,25 @@ impl TcpMtlsListener {
                 ..TcpSocketConfig::default()
             },
         );
-        let tls = tokio::time::timeout(self.handshake_timeout, self.acceptor.accept(tcp))
+        let outer = match self.outer_transport {
+            OuterTransport::Tcp => OuterStream::Tcp(tcp),
+            OuterTransport::Ws => {
+                let (ws, _target) = tokio::time::timeout(
+                    self.handshake_timeout,
+                    accept_ws_stream(
+                        tcp,
+                        &self.ws_auth,
+                        self.ws_max_frame_bytes,
+                        self.ws_ping_interval,
+                    ),
+                )
+                .await
+                .context("WS outer handshake timeout accepting agent")?
+                .context("WS outer handshake failed accepting agent")?;
+                OuterStream::Ws(ws)
+            }
+        };
+        let tls = tokio::time::timeout(self.handshake_timeout, self.acceptor.accept(outer))
             .await
             .context("TLS handshake timeout accepting agent")?
             .context("TLS 1.3 mTLS handshake failed")?;
@@ -220,7 +345,7 @@ impl TcpMtlsListener {
 
 #[async_trait]
 impl TransportListener for TcpMtlsListener {
-    type Stream = tokio_rustls::server::TlsStream<TcpStream>;
+    type Stream = tokio_rustls::server::TlsStream<OuterStream>;
 
     async fn accept(&self) -> Result<(Self::Stream, PeerIdentity)> {
         let (tcp, peer_addr) = self.accept_raw().await?;

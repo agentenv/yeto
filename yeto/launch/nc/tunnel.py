@@ -19,16 +19,23 @@ from __future__ import annotations
 import base64
 import contextlib
 import json
+import logging
 import os
+import re
+import shlex
 import socket
 import ssl
 import subprocess
 import sys
 import tempfile
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
+
+LOGGER = logging.getLogger(__name__)
+_WS_REFUSED_RE = re.compile(r"ws handshake refused:\s*HTTP\s+(\d{3})")
 
 RELAY_PORT = 8791
 HERE = Path(__file__).resolve().parent
@@ -261,9 +268,160 @@ def pipe(sock: socket.socket, rest: bytes, stdin=None, stdout=None) -> None:
         sock.close()
 
 
-def proxy(account: int, host: str, port: int, *, relay_port: int = RELAY_PORT) -> int:
+def resolve_backend(backend: str | None = None, *, env: Mapping[str, str] | None = None) -> str:
+    """Resolve effective NC/relay tunnel backend (``"legacy"`` or ``"fabric"``)."""
+    from yeto.fabric_client import resolve_fabric_backend  # noqa: PLC0415
+
+    return resolve_fabric_backend(backend, env=env)
+
+
+def _resolve_fabric_bin(explicit: str | Path | None = None) -> Path:
+    from yeto.fabric_client import FabricError, resolve_fabric_binary  # noqa: PLC0415
+
+    try:
+        res = resolve_fabric_binary(explicit_bin=explicit, allow_local_build=False)
+    except FabricError as exc:
+        raise TunnelError(f"yeto-fabric binary unavailable: {exc}") from None
+    if res.path is None or not res.path.is_file():
+        raise TunnelError(
+            "yeto-fabric binary is not installed or built locally; set YETO_FABRIC_BIN "
+            "or build with `cargo build --release --manifest-path syncer/Cargo.toml -p yeto-fabric`"
+        )
+    return res.path
+
+
+def run_fabric_ws_proxy(
+    endpoint: Endpoint,
+    target: str,
+    *,
+    fabric_bin: str | Path | None = None,
+    cookie_file: Path | None = None,
+    token_file: Path | None = None,
+    stdin=None,
+    stdout=None,
+    ca_path: Path | None = None,
+    ping_interval_s: int = 15,
+    max_frame_bytes: int = 65536,
+    connect_timeout_s: int = 30,
+    run=subprocess.run,
+) -> int:
+    """Run ``yeto-fabric proxy --outer-transport ws --stdio`` for ``target``.
+
+    Credentials are passed via ``0600`` files or child environment variables,
+    never on process argv. HTTP upgrade rejections are raised as
+    :class:`HandshakeRefused` so callers can refresh stale cookies once.
+    """
+    bin_path = _resolve_fabric_bin(fabric_bin)
+    argv = [
+        str(bin_path),
+        "proxy",
+        "--outer-transport",
+        "ws",
+        "--stdio",
+        "--ws-url",
+        endpoint.base_url,
+        "--ws-target",
+        target,
+        "--ws-max-frame-bytes",
+        str(max_frame_bytes),
+        "--ws-ping-interval-s",
+        str(ping_interval_s),
+        "--connect-timeout-s",
+        str(connect_timeout_s),
+    ]
+    child_env = dict(os.environ)
+    child_env.pop("YETO_WS_COOKIE", None)
+    child_env.pop("YETO_WS_AUTH_TOKEN", None)
+
+    if cookie_file is not None:
+        argv.extend(["--ws-cookie-file", str(cookie_file)])
+    elif endpoint.cookie:
+        child_env["YETO_WS_COOKIE"] = endpoint.cookie
+
+    if token_file is not None:
+        argv.extend(["--ws-auth-token-file", str(token_file)])
+    elif endpoint.authorization:
+        child_env["YETO_WS_AUTH_TOKEN"] = endpoint.authorization
+
+    resolved_ca = ca_path
+    if resolved_ca is None:
+        env_ca = os.environ.get("YETO_WS_CA", "").strip()
+        if env_ca:
+            resolved_ca = Path(env_ca)
+    if resolved_ca is not None:
+        argv.extend(["--ws-ca", str(resolved_ca)])
+
+    out = run(
+        argv,
+        stdin=stdin,
+        stdout=stdout,
+        stderr=subprocess.PIPE,
+        env=child_env,
+        check=False,
+    )
+    if out.returncode == 0:
+        return 0
+    raw_err = out.stderr
+    err_text = raw_err.decode(errors="replace") if isinstance(raw_err, bytes) else str(raw_err or "")
+    match = _WS_REFUSED_RE.search(err_text)
+    if match:
+        raise HandshakeRefused(int(match.group(1)), err_text.strip()[-300:])
+    raise TunnelError(
+        f"yeto-fabric ws proxy failed (exit {out.returncode}): {err_text.strip()[-300:]}"
+    )
+
+
+def _matching_cookie_file(account: int, relay_port: int, endpoint: Endpoint) -> Path | None:
+    """Return ``cookie_path`` when it exists on disk and matches ``endpoint.cookie``."""
+    path = cookie_path(account, relay_port)
+    try:
+        doc = json.loads(path.read_text())
+        if doc.get("cookie") == endpoint.cookie and doc.get("base_url") == endpoint.base_url:
+            return path
+    except (OSError, ValueError, KeyError):
+        pass
+    return None
+
+
+def proxy(
+    account: int,
+    host: str,
+    port: int,
+    *,
+    relay_port: int = RELAY_PORT,
+    backend: str | None = None,
+    fabric_bin: str | Path | None = None,
+    stdin=None,
+    stdout=None,
+) -> int:
     """``ProxyCommand`` entry: dial ``host:port`` through the workspace relay."""
     target = f"{host}:{port}"
+    effective = resolve_backend(backend)
+    if effective == "fabric":
+        LOGGER.info("nc tunnel proxy using native yeto-fabric ws outer transport")
+        endpoint = cached_endpoint(account, relay_port) or fetch_endpoint(account, relay_port)
+        try:
+            return run_fabric_ws_proxy(
+                endpoint,
+                target,
+                fabric_bin=fabric_bin,
+                cookie_file=_matching_cookie_file(account, relay_port, endpoint),
+                stdin=stdin,
+                stdout=stdout,
+            )
+        except HandshakeRefused as exc:
+            if exc.status not in (401, 403, 302, 502):
+                raise
+            endpoint = fetch_endpoint(account, relay_port)  # stale cookie, or the port was closed
+            return run_fabric_ws_proxy(
+                endpoint,
+                target,
+                fabric_bin=fabric_bin,
+                cookie_file=_matching_cookie_file(account, relay_port, endpoint),
+                stdin=stdin,
+                stdout=stdout,
+            )
+
     endpoint = cached_endpoint(account, relay_port) or fetch_endpoint(account, relay_port)
     try:
         sock, rest = open_ws(endpoint, target)
@@ -272,7 +430,7 @@ def proxy(account: int, host: str, port: int, *, relay_port: int = RELAY_PORT) -
             raise
         endpoint = fetch_endpoint(account, relay_port)  # stale cookie, or the port was closed
         sock, rest = open_ws(endpoint, target)
-    pipe(sock, rest)
+    pipe(sock, rest, stdin=stdin, stdout=stdout)
     return 0
 
 
@@ -288,13 +446,43 @@ def relay_dir() -> str:
     return value.rstrip("/")
 
 
-def relay_start_command(allow: list[str], *, port: int = RELAY_PORT, directory: str | None = None) -> str:
-    """Shell (run in the workspace) that installs relay.mjs, writes the allow list and
+def relay_start_command(
+    allow: list[str],
+    *,
+    port: int = RELAY_PORT,
+    directory: str | None = None,
+    backend: str | None = None,
+    fabric_bin: str | Path | None = None,
+) -> str:
+    """Shell (run in the workspace) that installs the relay, writes the allow list and
     starts the relay once (an already running relay is reused; the allow file is
-    re-read per connection)."""
+    re-read per connection).
+
+    Default ``backend="legacy"`` installs and runs ``relay.mjs`` byte-for-byte as
+    before; opting into ``backend="fabric"`` (or ``YETO_FABRIC_BACKEND=rust``) starts
+    native ``yeto-fabric ws-relay`` with dynamic allow-file hot-reload.
+    """
     d = directory or relay_dir()
-    src = base64.b64encode(RELAY_JS.read_bytes()).decode()
+    effective = resolve_backend(backend)
     allow_b64 = base64.b64encode(("\n".join(allow) + "\n").encode()).decode()
+    if effective == "fabric":
+        alive = _fabric_relay_alive(d)
+        bin_expr = (
+            shlex.quote(str(fabric_bin))
+            if fabric_bin is not None
+            else f'${{YETO_FABRIC_BIN:-$(command -v yeto-fabric 2>/dev/null || echo {d}/yeto-fabric)}}'
+        )
+        return (
+            f"mkdir -p {d} && chmod 700 {d} && "
+            f"echo {allow_b64} | base64 -d > {d}/relay-allow && chmod 600 {d}/relay-allow && "
+            f"{alive} || (FABRIC_BIN={bin_expr}; "
+            f"nohup \"$FABRIC_BIN\" ws-relay --listen 127.0.0.1:{port} "
+            f"--allow-file {d}/relay-allow "
+            f">{d}/relay.log 2>&1 </dev/null & echo $! > {d}/relay.pid); sleep 1; "
+            f"{alive} && echo __RELAY_UP__ || echo __RELAY_DOWN__"
+        )
+
+    src = base64.b64encode(RELAY_JS.read_bytes()).decode()
     alive = _relay_alive(d)
     return (
         f"mkdir -p {d} && chmod 700 {d} && "
@@ -312,6 +500,12 @@ def relay_start_command(allow: list[str], *, port: int = RELAY_PORT, directory: 
 def _relay_alive(d: str) -> str:
     return (f"{{ p=$(cat {d}/relay.pid 2>/dev/null); [ -n \"$p\" ] && kill -0 \"$p\" 2>/dev/null "
             f"&& tr '\\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -q '{d}/relay.mjs'; }}")
+
+
+def _fabric_relay_alive(d: str) -> str:
+    return (f"{{ p=$(cat {d}/relay.pid 2>/dev/null); [ -n \"$p\" ] && kill -0 \"$p\" 2>/dev/null "
+            f"&& tr '\\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -q 'ws-relay' "
+            f"&& tr '\\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -q '{d}/relay-allow'; }}")
 
 
 _RELAY_ALIVE = _relay_alive(DEFAULT_RELAY_DIR)
