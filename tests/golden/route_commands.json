@@ -328,6 +328,19 @@
     "-o",
     "ConnectTimeout=20",
     "u@a0",
+    "sudo -n modprobe tcp_bbr 2>/dev/null || true; sudo -n sysctl -qw net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr 2>/dev/null || true; sudo -n sysctl -qw net.core.rmem_max=67108864 net.core.wmem_max=67108864 2>/dev/null || true; sudo -n sysctl -qw 'net.ipv4.tcp_rmem=4096 131072 67108864' 'net.ipv4.tcp_wmem=4096 131072 67108864' 2>/dev/null || true; sudo -n sysctl -qw net.ipv4.tcp_slow_start_after_idle=0 2>/dev/null || true"
+   ]
+  },
+  {
+   "argv": [
+    "ssh",
+    "-n",
+    "-T",
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ConnectTimeout=20",
+    "u@a0",
     "test -d /srv/yeto/run0/yeto/abcdef123456/yeto && cat >/dev/null || (rm -rf /srv/yeto/run0/yeto/abcdef123456.tmp && mkdir -p /srv/yeto/run0/yeto/abcdef123456.tmp && tar xz -C /srv/yeto/run0/yeto/abcdef123456.tmp && mv /srv/yeto/run0/yeto/abcdef123456.tmp /srv/yeto/run0/yeto/abcdef123456)"
    ]
   },
@@ -396,6 +409,19 @@
     "ConnectTimeout=20",
     "u@a0",
     "set -u; mkdir -p /srv/yeto/run0/sampler /srv/yeto/run0/logs || exit 3; echo YETO_SSH_ARCH $(uname -m); for f in /dev/davinci_manager /dev/devmm_svm /dev/hisi_hdc /usr/local/Ascend/driver /usr/local/dcmi /usr/local/bin/npu-smi /usr/local/sbin/npu-smi /etc/ascend_install.info /etc/vnpu.cfg; do [ -e $f ] && echo YETO_SSH_HOSTPATH $f; done; echo YETO_SSH_FREE_GIB $(df -Pk /srv/yeto/run0 | awk 'NR==2{printf \"%d\", $4/1048576}'); echo YETO_SSH_CARDS_BEGIN; npu-smi info 2>&1; echo YETO_SSH_CARDS_END rc=$?"
+   ]
+  },
+  {
+   "argv": [
+    "ssh",
+    "-n",
+    "-T",
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ConnectTimeout=20",
+    "u@a0",
+    "sudo -n modprobe tcp_bbr 2>/dev/null || true; sudo -n sysctl -qw net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr 2>/dev/null || true; sudo -n sysctl -qw net.core.rmem_max=67108864 net.core.wmem_max=67108864 2>/dev/null || true; sudo -n sysctl -qw 'net.ipv4.tcp_rmem=4096 131072 67108864' 'net.ipv4.tcp_wmem=4096 131072 67108864' 2>/dev/null || true; sudo -n sysctl -qw net.ipv4.tcp_slow_start_after_idle=0 2>/dev/null || true"
    ]
   },
   {
