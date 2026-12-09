@@ -36,6 +36,7 @@ FULL_C = "f1afc740e002b93914a521fc567e8cbe3b00b07a"
 FULL_D = "9fa600b9ae9d8c4024f3c2e4cd23a8ed433b2b54"
 FULL_E = "aa6b6ff5f7e4195e85a370724e3ba2b85725dc9a"  # k31/integ-trainer: the full-form image's Miles
 NEXT9 = "f61eb35dd2d9e63323aea2f5bac7ef6ee5c3e912"  # k31/integ-next9: the next9 overlay-safe image's Miles (pre-rewrite)
+SR = "0001c88f65b00aa7af3191372f88822a2d75855f"  # k31/mxfp4-sr: NEXT9 + opt-in MXFP4 stochastic rounding
 # branch heads the rebase replaced; nothing may pin them any more
 REPLACED = ("aca2484357ad519f8f30a3c03b8f655e2d08a948", "640de460", "fa1a4607", "daf21371", "033f97e7")
 B4_FEATURES = ("placement_map", "membership_epoch", "router_cordon", "member_publish", "trainer_rebuild")
@@ -51,7 +52,7 @@ def test_k31_lineage_is_linear_and_ends_at_full():
     assert (pins.MILES_K31_F1_COMMIT, pins.MILES_K31_B2_COMMIT, pins.MILES_K31_B3B7_COMMIT,
             pins.MILES_K31_B4_COMMIT, pins.MILES_K31_B8_COMMIT) == (F1, B2, B3B7, B4, B8)
     assert pins.MILES_LINEAGES["k31"].commits == (F1, B2, B3B7, B4, B8, GPUA, FULL, STUB, FULL_B, FULL_C, FULL_D, FULL_E,
-                                                 NEXT9)
+                                                 NEXT9, SR)
     assert pins.MILES_NEXT_COMMIT == FULL_D == pins.MILES_NEXT_PINS.commit
     from yeto import rl
 
@@ -69,9 +70,11 @@ def test_b4_and_b8_features_start_at_their_batch():
             assert pins.pin_has(feature) and pins.pin_has(feature, B8)
             assert not pins.pin_has(feature, B3B7) and not pins.pin_has(feature, F1)
     assert not pins.pin_has("loss_variants", B4)
-    # every earlier k31 feature carries forward to the head
+    # every k31 feature introduced at or before B8 carries forward to B8; every feature carries forward to SR
     for feature, first in pins.K31_FEATURES.items():
-        assert pins.pin_has(feature, B8), feature
+        if first != SR:
+            assert pins.pin_has(feature, B8), feature
+        assert pins.pin_has(feature, SR), feature
     # the frozen ports-v1 entries keep their values
     assert pins.PORTS_V1_FEATURES["loss_variants"] == "5c1b49ebccbc7508c1d9ef89eacc2db3e448b6ba"
     assert pins.PORTS_V1_FEATURES["elastic_m1_m6"] == "0af62f4d48ed6a5b185c257578d8f7e22312aa87"
