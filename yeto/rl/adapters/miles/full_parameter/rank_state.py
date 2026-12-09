@@ -122,22 +122,35 @@ def can_set_model_weight_version(actor: Any) -> bool:
     return getattr(actor, "weight_updater", None) is not None
 
 
-def set_model_weight_version(actor: Any, version: int) -> int:
+def set_model_weight_version(actor: Any, version: int, *, allow_realign: bool = False) -> int:
     """Stamp the published weight version on this rank and return it.
 
     k31/b2 Miles: ``full_parameter_state.set_model_weight_version(actor, version)``
     (every companion and its CPU backup). Older Miles: the companions are filled
     (and the ``actor`` weights backup refreshed) by hand; a Miles whose updater
     still counts versions gets its counter set too.
+
+    When ``allow_realign=True`` (used by ``align_weight_version`` right before
+    publishing a round), Miles' ``train_one_step`` may have incremented the
+    unpublished companion counter once per optimizer step past yeto's
+    round-level ``version`` (e.g. ``optimizer_steps >= 2``). If the monotone
+    Miles helper refuses ``version < current``, fall through to rewrite the
+    companions and CPU backup directly to ``version`` so engines still receive
+    monotone yeto policy versions.
     """
     version = int(version)
     if version < 0:
         raise ValueError(f"weight version must be >= 0 (got {version})")
     module = _state_module()
     setter = getattr(module, "set_model_weight_version", None) if module is not None else None
-    if callable(setter) and _companions(actor):
-        return int(setter(actor, version))
     companions = _companions(actor)
+    if callable(setter) and companions:
+        try:
+            return int(setter(actor, version))
+        except RuntimeError:
+            current = model_weight_version(actor)
+            if not allow_realign or current is None or version >= current:
+                raise
     if companions:
         for companion in companions:
             companion.weight_version.fill_(version)

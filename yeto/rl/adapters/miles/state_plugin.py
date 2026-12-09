@@ -2086,8 +2086,9 @@ def align_weight_version(actor: Any, *, next_version: int) -> None:
             return
         raise RuntimeError("the trainer model has no companion to carry the policy version")
     # k31/b2 Miles: full_parameter_state.set_model_weight_version (companions and
-    # their CPU backup); older pins: the companions are filled by hand.
-    set_model_weight_version(actor, int(next_version))
+    # their CPU backup); allow_realign handles multi-optimizer-step rounds where
+    # train_one_step bumped the unpublished counter past yeto's round version.
+    set_model_weight_version(actor, int(next_version), allow_realign=True)
 
 
 def ping_worker(actor: Any) -> bool:

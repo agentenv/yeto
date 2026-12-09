@@ -296,7 +296,7 @@ def test_rebuild_comes_from_the_trainer_rebuild_module_on_b4(monkeypatch):
     assert tr.rebuild_module() is legacy and tr._default_rebuild() is legacy.rebuild_training_models
 
 
-# -- B8: the 11 pin-bound mechanisms need their k31 GPU re-run ---------------------
+# -- B8: the 11 pin-bound mechanisms and k31 GPU re-verification -----------------
 
 PIN_BOUND = {
     "losses:cispo", "losses:sapo", "losses:gmpo", "features:dual_clip", "features:kl_unbiased",
@@ -304,6 +304,8 @@ PIN_BOUND = {
     "corrections:opsm_rollout", "features:rollout_logprobs_as_old",
 }
 
+# Re-verified on k31 FULL_D (9fa600b9+) by GPU evidence in MILES_DECLARED_EVIDENCE.
+K31_REVERIFIED_AT_FULL_D = {"losses:cispo"}
 
 K31_ONLY = {"losses:score_centering"}
 
@@ -311,13 +313,23 @@ K31_ONLY = {"losses:score_centering"}
 def test_pin_bound_mechanisms_are_marked_for_k31_reverification():
     # the ports-v1-evidenced mechanisms; a k31-only one (score_centering) has k31 evidence only
     assert set(entry.K31_REVERIFY) == set(entry.MILES_DECLARED_EVIDENCE) - K31_ONLY == PIN_BOUND
-    assert set(entry.needs_k31_reverification()) == PIN_BOUND  # the k31 head: none re-run yet
+    # on k31 head (FULL_D) and NEXT9, losses:cispo is covered by k31 GPU evidence; the remaining 10 still need re-run
+    assert set(entry.needs_k31_reverification()) == PIN_BOUND - K31_REVERIFIED_AT_FULL_D
+    assert set(entry.needs_k31_reverification(NEXT9)) == PIN_BOUND - K31_REVERIFIED_AT_FULL_D
+    # earlier k31 pins (before FULL_D) are not covered by the FULL_D evidence and still require re-verification
+    assert set(entry.needs_k31_reverification(B8)) == PIN_BOUND
+    assert set(entry.needs_k31_reverification(FULL_C)) == PIN_BOUND
     assert entry.needs_k31_reverification(pins.MILES_PORTS_V1_COMMIT) == {}
     assert entry.needs_k31_reverification("f" * 40) == {}
-    declared = entry.declared_by_dimension(B8)
+    declared_b8 = entry.declared_by_dimension(B8)
     for mechanism in PIN_BOUND:
         dimension, name = mechanism.split(":", 1)
-        assert name not in declared.get(dimension, set()), mechanism
+        assert name not in declared_b8.get(dimension, set()), mechanism
+    declared_head = entry.declared_by_dimension(FULL_D)
+    assert "cispo" in declared_head["losses"]
+    for mechanism in PIN_BOUND - K31_REVERIFIED_AT_FULL_D:
+        dimension, name = mechanism.split(":", 1)
+        assert name not in declared_head.get(dimension, set()), mechanism
     assert "yeto/dual_clipfrac" in entry.MILES_DECLARED["features:dual_clip"]
     assert "yeto/dual_clipfrac" in entry.K31_REVERIFY["features:dual_clip"]
 
@@ -325,7 +337,8 @@ def test_pin_bound_mechanisms_are_marked_for_k31_reverification():
 @pytest.mark.parametrize("extra, mechanisms", [
     ("--eps-clip-c 1.01", ("features:dual_clip",)),
     ("--policy-loss-variant cispo --calculate-per-token-loss --eps-clip 0.2 --eps-clip-high 0.28",
-     ("losses:cispo", "loss_aggregations:token", "features:clip_higher")),
+     ("loss_aggregations:token", "features:clip_higher")),
+    ("--policy-loss-variant sapo", ("losses:sapo",)),
     ("--eps-clip-high 0.28", ("features:clip_higher",)),
 ])
 def test_launcher_refuses_them_on_k31_like_any_unverified_mechanism(extra, mechanisms):
@@ -334,6 +347,9 @@ def test_launcher_refuses_them_on_k31_like_any_unverified_mechanism(extra, mecha
     refused = af.dry_run(["--dry-run", "--extra", extra])
     assert refused["verdict"] == "rejected"
     assert all(m.split(":", 1)[1] in refused["error"] for m in mechanisms), refused["error"]
+    if "cispo" in extra:
+        # losses:cispo is declared on FULL_D and must not appear as an unsupported mechanism
+        assert "losses mechanism 'cispo' not supported" not in refused["error"]
     allow = [x for m in mechanisms for x in ("--rl-allow-unverified-mechanism", m)]
     allowed = af.dry_run(["--dry-run", "--extra", extra, *allow])
     assert allowed["verdict"] == "accepted", allowed.get("error")

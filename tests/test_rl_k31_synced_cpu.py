@@ -351,6 +351,20 @@ def test_rank_state_helpers_read_the_b2_dataclass_and_fall_back_to_the_legacy_at
 
     state_plugin.align_weight_version(actor, next_version=9)
     assert calls[-1] == ("set", 9) and cut_plugin.miles_counters(actor) == {"weight_version": 9}
+    # multi-optimizer-step round: train_one_step bumped companion past yeto's round version;
+    # align_weight_version realigns companion + CPU backup while cut_plugin stays strictly monotone
+    backup_tensor = _Companion(11).weight_version
+    actor.weights_backuper = SimpleNamespace(
+        backup_tags=["actor"],
+        get=lambda tag: {"model_companion.weight_version": backup_tensor},
+    )
+    for c in companions[id(actor)]:
+        c.weight_version.fill_(11)
+    state_plugin.align_weight_version(actor, next_version=10)
+    assert cut_plugin.miles_counters(actor) == {"weight_version": 10}
+    assert int(backup_tensor.item()) == 10
+    with pytest.raises(RuntimeError, match="below the installed"):
+        cut_plugin.set_miles_counters(actor, {"weight_version": 9})
     # a rank without a companion and without the legacy counter has no carrier
     bare = SimpleNamespace(model=SimpleNamespace(companions=[]))
     assert cut_plugin.miles_counters(bare) == {}

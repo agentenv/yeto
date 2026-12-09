@@ -19,9 +19,11 @@ adds:
     non-default value is rejected (one semantics, one hash). CISPO reuses
     ``loss.eps_clip`` / ``loss.eps_clip_high`` as its eps_l / eps_h;
 * mechanisms ``losses:cispo`` / ``losses:sapo`` / ``losses:gmpo``: declared
-  by the fake engine only. The Miles adapter does not declare them (GPU
-  validation paused by the user 2026-09-30, alignment §7b): expressible, not
-  opened;
+  by the fake engine and by the Miles adapter on GPU-verified pins
+  (``entry.MILES_DECLARED_EVIDENCE``: ``ports-v1`` ``64b591a4b+`` for all
+  three, and ``k31`` ``FULL_D`` ``9fa600b9+`` for ``losses:cispo``;
+  ``losses:sapo`` and ``losses:gmpo`` stay in ``entry.K31_REVERIFY`` on
+  ``k31`` until re-verified on GPU);
 * flag rows (absorption + conflict detection) for the fork flags;
 * rejections, launch checks (fork pin, GMPO context parallel) and
   the GMPO gradient rule.

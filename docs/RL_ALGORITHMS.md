@@ -383,9 +383,15 @@ enters the algorithm hash. Each round emits `rl_advantage_transform`
 Registered by `yeto/rl/algos/loss_variants.py`. The computation is a variant
 branch in the Miles fork (`--policy-loss-variant`); Yeto only describes,
 translates and validates. A launch is refused on any Miles pin outside
-`yeto.rl.algos.loss_variants.FORK_COMMITS`. The variants are not declared, so
-only the single-island `--rl-allow-unverified-mechanism losses:<v>` entry can
-run them.
+`yeto.rl.algos.loss_variants.FORK_COMMITS`. All three variants are declared by
+the Miles adapter on `ports-v1` (`64b591a4b+`); on the `k31` lineage,
+`losses:cispo` is GPU-verified and declared from `FULL_D` (`9fa600b9+`,
+covering `MILES_NEXT_COMMIT` and `MILES_K31_NEXT9_COMMIT`), whereas
+`losses:sapo` and `losses:gmpo` remain in `K31_REVERIFY` (single-island
+`--rl-allow-unverified-mechanism losses:<v>` only until GPU-verified on `k31`).
+Note that CISPO also requires `loss.aggregation="token"` and explicit
+`loss.eps_clip` / `loss.eps_clip_high`, and is mutually exclusive with
+`loss.variant="score_centering"`.
 
 The variants replace only the token-level pg_loss inside `--loss-type
 policy_loss`; TIS / IcePop / OPSM weights, KL loss, entropy and the
