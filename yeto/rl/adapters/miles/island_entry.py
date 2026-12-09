@@ -2213,6 +2213,8 @@ def run_miles(
                 parameter_mode,
                 expert_selection=getattr(args, "rl_expert_selection", None),
                 routed_expert_qat=getattr(args, "rl_routed_expert_qat", None),
+                mxfp4_rounding=getattr(args, "rl_mxfp4_rounding", None),
+                mxfp4_sr_scope=getattr(args, "rl_mxfp4_sr_scope", None),
                 lora_targets=args.lora_targets, policy_sync=yeto_policy_sync,
                 sync_preset=sync_preset)
             native_lora_export = kimi_k31_lora.NATIVE_EXPORT

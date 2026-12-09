@@ -732,6 +732,8 @@ def qat_lr_advisory(args) -> str | None:
     ``--inner-lr`` <= :data:`QAT_FROZEN_LR`, else None. It never refuses the launch."""
     if getattr(args, "rl_model_recipe", None) != "kimi_k31" or getattr(args, "rl_routed_expert_qat", None) != "mxfp4":
         return None
+    if getattr(args, "rl_mxfp4_rounding", None) == "sr":
+        return None
     lr = getattr(args, "inner_lr", None)
     if lr is None or float(lr) > QAT_FROZEN_LR:
         return None

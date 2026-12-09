@@ -48,6 +48,11 @@ MEGATRON_TO_HF_MODE = "raw"
 SELECTION_FLAG = "--partial-experts-selection"
 ROUTED_EXPERT_QAT_FLAG = "--routed-expert-qat"
 ROUTED_EXPERT_QAT_FORMATS = ("mxfp4",)
+MXFP4_ROUNDING_FLAG = "--mxfp4-rounding"
+MXFP4_SR_SCOPE_FLAG = "--mxfp4-sr-scope"
+MXFP4_ROUNDING_MODES = ("rtn", "sr")
+MXFP4_SR_SCOPES = ("qat_and_export", "export_only")
+MXFP4_SR_DEFAULT_SCOPE = "qat_and_export"
 SPEC = ("miles_plugins.models.kimi_k31", "get_kimi_k31_spec")
 # A Kimi-K3 checkpoint (HF model_type kimi_k3: MLA without the K3.1 DSA indexer, e.g.
 # the Pinaster/Kimi-K3-4layer smoke model) takes the K3 spec and bridge: the K3.1
@@ -211,6 +216,8 @@ def recipe_argv(
     num_layers: int = NUM_LAYERS,
     first_k_dense_replace: int = FIRST_K_DENSE_REPLACE,
     routed_expert_qat: str | None = None,
+    mxfp4_rounding: str = "rtn",
+    mxfp4_sr_scope: str | None = None,
     hf_model_type: str = MODEL_TYPE,
     num_experts: int | None = None,
 ) -> list[str]:
@@ -223,7 +230,9 @@ def recipe_argv(
     ``first_k_dense_replace`` / ``num_experts``: the checkpoint's (a cut-down
     smoke model; ``num_experts`` None keeps Kimi-K3.1-Pro's 896).
     ``routed_expert_qat``: Miles ``--routed-expert-qat`` (needs Miles k31/qat);
-    None leaves the argv as before. ``selection_path`` None: the LoRA form
+    None leaves the argv as before. ``mxfp4_rounding``: ``"rtn"`` (default, emits
+    no new flag) or ``"sr"`` (emits ``--mxfp4-rounding sr --mxfp4-sr-scope <scope>``,
+    needs Miles feature ``mxfp4_sr``). ``selection_path`` None: the LoRA form
     (``yeto.rl.engine.kimi_k31_lora``), no partial experts, so no selection flag;
     the full form always passes one.
     """
@@ -239,6 +248,25 @@ def recipe_argv(
         raise KimiK31RecipeError("routed-expert QAT trains MXFP4 experts; the LoRA form keeps them frozen")
     if routed_expert_qat is not None and routed_expert_qat not in ROUTED_EXPERT_QAT_FORMATS:
         raise KimiK31RecipeError(f"routed-expert QAT {routed_expert_qat!r}: supported {ROUTED_EXPERT_QAT_FORMATS}")
+    rounding = "rtn" if mxfp4_rounding is None else str(mxfp4_rounding)
+    if rounding not in MXFP4_ROUNDING_MODES:
+        raise KimiK31RecipeError(f"MXFP4 rounding {rounding!r}: supported {MXFP4_ROUNDING_MODES}")
+    if mxfp4_sr_scope is not None and str(mxfp4_sr_scope) not in MXFP4_SR_SCOPES:
+        raise KimiK31RecipeError(f"MXFP4 SR scope {mxfp4_sr_scope!r}: supported {MXFP4_SR_SCOPES}")
+    if rounding == "rtn" and mxfp4_sr_scope is not None:
+        raise KimiK31RecipeError("--rl-mxfp4-sr-scope requires --rl-mxfp4-rounding sr")
+    if lora and (rounding == "sr" or mxfp4_sr_scope is not None):
+        raise KimiK31RecipeError("MXFP4 stochastic rounding trains MXFP4 experts; the LoRA form keeps them frozen")
+    sr_argv: tuple[str, ...] = ()
+    if rounding == "sr":
+        scope = MXFP4_SR_DEFAULT_SCOPE if mxfp4_sr_scope is None else str(mxfp4_sr_scope)
+        if scope == "qat_and_export" and routed_expert_qat != "mxfp4":
+            raise KimiK31RecipeError(
+                "MXFP4 SR scope 'qat_and_export' requires --rl-routed-expert-qat mxfp4 so QAT forward "
+                "and release export share the same SR grid (pass --rl-mxfp4-sr-scope export_only to "
+                "explicitly test export-only SR)"
+            )
+        sr_argv = (MXFP4_ROUNDING_FLAG, rounding, MXFP4_SR_SCOPE_FLAG, scope)
     return [
         *(model_argv(num_layers=num_layers, first_k_dense_replace=first_k_dense_replace,
                      hf_model_type=hf_model_type, num_experts=num_experts)
@@ -246,11 +274,14 @@ def recipe_argv(
         *_recipe_flags(extra_argv),
         *(() if lora else (SELECTION_FLAG, path)),
         *((ROUTED_EXPERT_QAT_FLAG, routed_expert_qat) if routed_expert_qat else ()),
+        *sr_argv,
     ]
 
 
 __all__ = ["ADAM_EPS", "ADAM_EPS_FLAG",
-           "MODEL_ARGV", "MODEL_NAME", "MODEL_NAME_K3", "SPEC_K3", "spec_for", "model_name_for", "RECIPE_ARGV", "ROUTED_EXPERT_QAT_FLAG", "SELECTION_FLAG", "VPP_FLAGS", "KimiK31RecipeError",
+           "MODEL_ARGV", "MODEL_NAME", "MODEL_NAME_K3", "MXFP4_ROUNDING_FLAG", "MXFP4_ROUNDING_MODES",
+           "MXFP4_SR_DEFAULT_SCOPE", "MXFP4_SR_SCOPE_FLAG", "MXFP4_SR_SCOPES",
+           "SPEC_K3", "spec_for", "model_name_for", "RECIPE_ARGV", "ROUTED_EXPERT_QAT_FLAG", "SELECTION_FLAG", "VPP_FLAGS", "KimiK31RecipeError",
            "apply_recipe", "check_expert_parallel", "check_zigzag_context_parallel", "model_argv",
            "moe_layer_freq", "recipe_argv", "refuse_virtual_pipeline", "trainable_summary"]
 

@@ -98,7 +98,7 @@ def _k31_island_flags(args, selection_path: str | None = None) -> str:
         out += f" --rl-release-tag {shlex.quote(str(tag))}"
     for dest in ("rl_loss", "rl_score_centering_is", "rl_score_centering_tis_clip",
                  "rl_score_centering_mis_low", "rl_score_centering_mis_high", "rl_rollout_top_logprobs_num",
-                 "rl_routed_expert_qat"):
+                 "rl_routed_expert_qat", "rl_mxfp4_rounding", "rl_mxfp4_sr_scope"):
         value = getattr(args, dest, None)
         if value is not None:
             out += f" --{dest.replace('_', '-')} {shlex.quote(str(value))}"

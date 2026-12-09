@@ -178,6 +178,11 @@ class ModelRecipe:
     # kimi_k31: routed-expert fake QAT format (--rl-routed-expert-qat, Miles
     # --routed-expert-qat); None (off) for every other recipe.
     routed_expert_qat: str | None = None
+    # kimi_k31: MXFP4 rounding mode (--rl-mxfp4-rounding, default "rtn" = off;
+    # "sr" enables unbiased stochastic rounding) and scope (--rl-mxfp4-sr-scope,
+    # None -> "qat_and_export" when rounding is "sr").
+    mxfp4_rounding: str = "rtn"
+    mxfp4_sr_scope: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1009,6 +1014,17 @@ def resolve_rl_run_config(
     routed_expert_qat = getattr(args, "rl_routed_expert_qat", None) or None
     if routed_expert_qat is not None and recipe != RECIPE_KIMI_K31:
         raise ValueError("--rl-routed-expert-qat belongs to --rl-model-recipe kimi_k31")
+    raw_rounding = getattr(args, "rl_mxfp4_rounding", None)
+    mxfp4_rounding = "rtn" if raw_rounding is None else str(raw_rounding)
+    mxfp4_sr_scope = getattr(args, "rl_mxfp4_sr_scope", None) or None
+    if mxfp4_rounding not in ("rtn", "sr"):
+        raise ValueError(f"--rl-mxfp4-rounding must be 'rtn' or 'sr', got {mxfp4_rounding!r}")
+    if mxfp4_sr_scope is not None and mxfp4_sr_scope not in ("qat_and_export", "export_only"):
+        raise ValueError(f"--rl-mxfp4-sr-scope must be 'qat_and_export' or 'export_only', got {mxfp4_sr_scope!r}")
+    if (mxfp4_rounding == "sr" or mxfp4_sr_scope is not None) and recipe != RECIPE_KIMI_K31:
+        raise ValueError("--rl-mxfp4-rounding / --rl-mxfp4-sr-scope belong to --rl-model-recipe kimi_k31")
+    if mxfp4_rounding != "sr" and mxfp4_sr_scope is not None:
+        raise ValueError("--rl-mxfp4-sr-scope requires --rl-mxfp4-rounding sr")
     if args.lora_targets == "attention-routed-experts" and (
         not is_moe or recipe != RECIPE_DEEPSEEK_V4_FLASH
     ):
@@ -1155,9 +1171,16 @@ def resolve_rl_run_config(
         # full: the selected experts train in place; lora: an adapter over the frozen base
         kimi_k31_lora.check_tuning(parameter_mode, expert_selection=expert_selection,
                                    routed_expert_qat=routed_expert_qat,
+                                   mxfp4_rounding=mxfp4_rounding,
+                                   mxfp4_sr_scope=mxfp4_sr_scope,
                                    lora_targets=getattr(args, "lora_targets", None))
         if parameter_mode == "full" and expert_selection is None:
             raise ValueError("the kimi_k31 recipe needs --rl-expert-selection PATH (expert_selection.json)")
+        if mxfp4_rounding == "sr" and (mxfp4_sr_scope or "qat_and_export") == "qat_and_export" and routed_expert_qat != "mxfp4":
+            raise ValueError(
+                "--rl-mxfp4-rounding sr with scope 'qat_and_export' requires --rl-routed-expert-qat mxfp4 "
+                "(pass --rl-mxfp4-sr-scope export_only to explicitly test export-only SR)"
+            )
         if not is_moe or not multi_latent_attention:
             raise ValueError("the kimi_k31 recipe needs the Kimi-K3.1 MoE/MLA provider view")
         # Megatron picks the backend (Miles scripts/run_kimi_k3.py passes none)
@@ -1339,6 +1362,8 @@ def resolve_rl_run_config(
             # island freezes in its model-provider hook instead
             expert_selection=expert_selection if recipe == RECIPE_KIMI_K31 else None,
             routed_expert_qat=routed_expert_qat,
+            mxfp4_rounding=mxfp4_rounding,
+            mxfp4_sr_scope=mxfp4_sr_scope,
         ),
         geometry=geometry,
         parallel=ParallelLayout(

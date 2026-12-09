@@ -996,6 +996,32 @@ def _check_trainer_tp_cp_node(args, iargs, gpus_per_node: int, cross_tp: bool) -
           f"spans nodes: {note}; journaled as topology.layout.cross_node_tp=1", file=sys.stderr)
 
 
+def check_mxfp4_rounding(args) -> None:
+    """Validate ``--rl-mxfp4-rounding`` / ``--rl-mxfp4-sr-scope`` and Miles pin support before launch."""
+    mxfp4_rounding = getattr(args, "rl_mxfp4_rounding", None)
+    mxfp4_sr_scope = getattr(args, "rl_mxfp4_sr_scope", None)
+    if (mxfp4_rounding == "sr" or mxfp4_sr_scope) and getattr(args, "rl_model_recipe", "generic") != "kimi_k31":
+        raise ValueError("--rl-mxfp4-rounding / --rl-mxfp4-sr-scope belong to --rl-model-recipe kimi_k31")
+    if mxfp4_sr_scope and mxfp4_rounding != "sr":
+        raise ValueError("--rl-mxfp4-sr-scope requires --rl-mxfp4-rounding sr")
+    if mxfp4_rounding != "sr":
+        return
+    scope = mxfp4_sr_scope or "qat_and_export"
+    if scope == "qat_and_export" and getattr(args, "rl_routed_expert_qat", None) != "mxfp4":
+        raise ValueError(
+            "--rl-mxfp4-rounding sr with scope 'qat_and_export' requires --rl-routed-expert-qat mxfp4 "
+            "so QAT forward and release export share the same SR grid (pass --rl-mxfp4-sr-scope "
+            "export_only to explicitly test export-only SR)"
+        )
+    from ..rl.adapters.miles import pins
+
+    image_ref = getattr(args, "rl_image", None)
+    if not image_ref and getattr(args, "rl_model_recipe", None) == "kimi_k31" and getattr(args, "tuning", None) == "full":
+        image_ref = pins.MILES_K31_NEXT9_IMAGE
+    if error := pins.mxfp4_sr_pin_error(getattr(args, "miles_commit", None), image_ref=image_ref):
+        raise ValueError(error)
+
+
 def _prepare_rl_args(
     args,
     *,
@@ -1462,6 +1488,8 @@ def _prepare_rl_args(
             getattr(args, "tuning", "lora"),
             expert_selection=getattr(args, "rl_expert_selection", None),
             routed_expert_qat=getattr(args, "rl_routed_expert_qat", None),
+            mxfp4_rounding=getattr(args, "rl_mxfp4_rounding", None),
+            mxfp4_sr_scope=getattr(args, "rl_mxfp4_sr_scope", None),
             lora_targets=getattr(args, "lora_targets", None),
             # synced LoRA trainer islands (decoupled DiLoCo): attention targets, strict-avg
             policy_sync=not getattr(args, "rl_single_island_no_sync", False),
@@ -1482,6 +1510,7 @@ def _prepare_rl_args(
         args._partial_experts = check_generic_selection(args)
     if getattr(args, "rl_routed_expert_qat", None) and getattr(args, "rl_model_recipe", "generic") != "kimi_k31":
         raise ValueError("--rl-routed-expert-qat belongs to --rl-model-recipe kimi_k31")
+    check_mxfp4_rounding(args)
     if getattr(args, "rl_model_recipe", "generic") == "deepseek-v4-flash":
         expected_lora_targets = (
             "attention" if expert_full_count else "attention-routed-experts"
