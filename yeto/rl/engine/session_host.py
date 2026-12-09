@@ -62,6 +62,7 @@ paths (docker socket, tokenizer, agent secret), are checked at start
 from __future__ import annotations
 
 import copy
+import math
 import os
 import re
 from collections.abc import Callable, Mapping
@@ -80,13 +81,17 @@ DEFAULT_HEALTH_FAILURES = 3
 DEFAULT_PREFETCH_QUORUM_S = 600.0
 DEFAULT_GROUP_AFFINITY = True
 DEFAULT_GROUP_OVERFLOW_SLACK = 8
+DEFAULT_REATTACH_TIMEOUT_S = 30.0
+DEFAULT_MAX_RECOVERY_AGE_S = 900.0
+DEFAULT_CHECKPOINT_INTERVAL_S = 60.0
 RECLAIM_MARKER_ENV = "YETO_SPOT_RECLAIM_MARKER"  # yeto.rl.engine.sampler_resume.RECLAIM_MARKER_ENV
 AGENT_ADAPTER = "vllm-agent"  # the adapter of each engine the host drives (an engine node's agent)
 
-SECTION_KEYS = frozenset({"host", "docker_host", "proxy_listen", "tokenizer", "engines"})
+SECTION_KEYS = frozenset({"host", "docker_host", "proxy_listen", "tokenizer", "engines", "durable"})
 ENGINES_KEYS = frozenset({"static", "pool", "agent_secret", "wait_limit_s", "health_failures",
                           "prefetch_quorum_s", "group_affinity", "group_overflow_inflight",
                           "group_overflow_slack", "group_overflow_tokens"})
+DURABLE_KEYS = frozenset({"enabled", "wal_dir", "reattach_timeout_s", "max_recovery_age_s", "checkpoint_interval_s"})
 STATIC_KEYS = frozenset({"id", "vllm", "agent"})
 POOL_KEYS = frozenset({"vllm_ports", "agent_ports"})
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}")
@@ -121,6 +126,17 @@ class EnginePorts:
 
 
 @dataclass(frozen=True)
+class DurableConfig:
+    """Optional ``session_host.durable`` section: local NVMe WAL persistence and crash recovery."""
+
+    enabled: bool
+    wal_dir: str
+    reattach_timeout_s: float = DEFAULT_REATTACH_TIMEOUT_S
+    max_recovery_age_s: float = DEFAULT_MAX_RECOVERY_AGE_S
+    checkpoint_interval_s: float = DEFAULT_CHECKPOINT_INTERVAL_S
+
+
+@dataclass(frozen=True)
 class SessionHostSpec:
     host: str
     docker_host: str
@@ -137,6 +153,7 @@ class SessionHostSpec:
     group_overflow_inflight: int | None = None
     group_overflow_slack: int = DEFAULT_GROUP_OVERFLOW_SLACK
     group_overflow_tokens: int | None = None
+    durable: DurableConfig | None = None
 
     @property
     def proxy_listen(self) -> str:
@@ -200,7 +217,8 @@ def parse_session_host(spec: Mapping[str, Any]) -> SessionHostSpec | None:
         group_overflow_inflight=_optional_positive_int(engines, "group_overflow_inflight"),
         group_overflow_slack=int(_positive(engines, "group_overflow_slack", DEFAULT_GROUP_OVERFLOW_SLACK,
                                            integer=True)),
-        group_overflow_tokens=_optional_positive_int(engines, "group_overflow_tokens"))
+        group_overflow_tokens=_optional_positive_int(engines, "group_overflow_tokens"),
+        durable=_durable(doc.get("durable")))
 
 
 def check_session_host_static(spec: Mapping[str, Any], *, pool_config: Mapping[str, Any] | None = None,
@@ -524,11 +542,49 @@ def _secret(value: Any) -> tuple[str, str]:
     return str(how), str(ref).strip()
 
 
-def _positive(doc: Mapping[str, Any], key: str, default: float, *, integer: bool = False) -> float:
+def _durable(doc: Any) -> DurableConfig | None:
+    if doc is None:
+        return None
+    if not isinstance(doc, Mapping):
+        raise SessionHostError("session_host.durable must be an object (enabled, wal_dir, reattach_timeout_s, "
+                               "max_recovery_age_s, checkpoint_interval_s)")
+    _unknown(doc, DURABLE_KEYS, "session_host.durable")
+    enabled = doc.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise SessionHostError(f"session_host.durable.enabled must be true or false, got {enabled!r}")
+    reattach_timeout_s = _positive(doc, "reattach_timeout_s", DEFAULT_REATTACH_TIMEOUT_S, where="session_host.durable")
+    max_recovery_age_s = _positive(doc, "max_recovery_age_s", DEFAULT_MAX_RECOVERY_AGE_S, where="session_host.durable")
+    checkpoint_interval_s = _positive(
+        doc, "checkpoint_interval_s", DEFAULT_CHECKPOINT_INTERVAL_S, where="session_host.durable"
+    )
+    wal_dir = doc.get("wal_dir")
+    if wal_dir is not None:
+        if not isinstance(wal_dir, str) or not wal_dir.strip().startswith("/"):
+            raise SessionHostError(f"session_host.durable.wal_dir must be an absolute directory path, got {wal_dir!r}")
+        norm_wal_dir = os.path.normpath(wal_dir.strip())
+        if norm_wal_dir == "/":
+            raise SessionHostError("session_host.durable.wal_dir must not be the filesystem root '/'")
+    elif enabled:
+        raise SessionHostError("session_host.durable.wal_dir is required when session_host.durable.enabled is true")
+    else:
+        norm_wal_dir = ""
+    if not enabled:
+        return None
+    return DurableConfig(
+        enabled=True,
+        wal_dir=norm_wal_dir,
+        reattach_timeout_s=reattach_timeout_s,
+        max_recovery_age_s=max_recovery_age_s,
+        checkpoint_interval_s=checkpoint_interval_s,
+    )
+
+
+def _positive(doc: Mapping[str, Any], key: str, default: float, *, integer: bool = False,
+              where: str = "session_host.engines") -> float:
     value = doc.get(key, default)
     ok = isinstance(value, int) if integer else isinstance(value, (int, float))
-    if isinstance(value, bool) or not ok or value <= 0:
-        raise SessionHostError(f"session_host.engines.{key} must be a positive {'integer' if integer else 'number'} "
+    if isinstance(value, bool) or not ok or not math.isfinite(value) or value <= 0:
+        raise SessionHostError(f"{where}.{key} must be a positive {'integer' if integer else 'number'} "
                                f"(default {default:g}), got {value!r}")
     return float(value)
 

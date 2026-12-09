@@ -908,3 +908,98 @@ def test_one_claim_pass_does_not_take_two_passes_of_one_task_while_others_are_le
     s.written(0, [3, 5], keep=[2])
     assert _slots(s(0)) == [4]  # the last slot runs next to its task's other pass
 
+
+# -- recover(keep_positions=...) for durable SessionHost restart ---------------
+
+
+def test_recover_with_empty_keep_positions_matches_legacy_behavior(tmp_path):
+    store = FakeObjects()
+    path = _write(tmp_path, _rows(5))
+    first = _open(path, store, holder="s0", inc="a", groups=4)
+    assert _slots(first(0)) == [0, 1, 2, 3]
+
+    class Entry:
+        sampler_round = {"sampler": "s0", "incarnation": "a", "dispense_position": 0}
+
+    swept_calls: list[int] = []
+
+    class FakeGate:
+        def sweep_stale(self):
+            swept_calls.append(1)
+            return 2
+
+    events: list[tuple[str, dict]] = []
+    second = _open(path, store, holder="s0", inc="b", groups=4, emit=lambda e, **f: events.append((e, f)))
+    second.gate = FakeGate()
+    res = second.recover([Entry()], keep_positions=())
+    assert res == {"recovered": 1, "released": 3}  # exact legacy shape, no extra keys
+    assert swept_calls == [1]
+    assert second.holding() == 0
+    rec_events = [f for e, f in events if e == sd.RECOVER_EVENT]
+    assert len(rec_events) == 1 and "kept" not in rec_events[0]
+
+
+def test_recover_keep_positions_preserves_active_and_releases_stale_claims(tmp_path):
+    store = FakeObjects()
+    path = _write(tmp_path, _rows(6))
+    first = _open(path, store, holder="s0", inc="inc-1", groups=4)
+    other = _open(path, store, holder="s1", inc="other-1", groups=1)
+    assert _slots(first(0)) == [0, 1, 2, 3]
+    assert _slots(other(0)) == [4]  # owned by another holder
+
+    class Entry:
+        sampler_round = {"sampler": "s0", "incarnation": "inc-1", "dispense_position": 0}
+
+    swept_calls: list[int] = []
+
+    class FakeGate:
+        def sweep_stale(self):
+            swept_calls.append(1)
+            return 1
+
+    # Durable restart with incarnation continuity (same incarnation "inc-1"):
+    # slot 0 is in buffer (settled trained), slots 1 & 2 are active in WAL (kept + adopted),
+    # slot 3 is an unrecovered legacy claim (released), slot 4 belongs to s1 (untouched).
+    restarted = _open(path, store, holder="s0", inc="inc-1", groups=4)
+    restarted.gate = FakeGate()
+
+    assert restarted.active_claims([0, 1, 2, 3, 4]) == {0: 0, 1: 0, 2: 0, 3: 0}
+    res = restarted.recover([Entry()], keep_positions=(0, 1, 2, 4))
+    assert res == {"recovered": 1, "released": 1, "kept": 2}
+    # Unprotected sweep is deferred when active claims are kept.
+    assert swept_calls == []
+    # Kept slots are adopted into _held so still_holds, renew, and written work.
+    assert restarted.held() == {1, 2}
+    assert restarted.still_holds(1) is True
+    assert restarted.still_holds(2) is True
+    assert restarted.still_holds(3) is False
+    assert restarted.still_holds(4) is False
+    assert restarted.renew() == 2
+    # Slot 3 was released (unrecovered_claim) and can now be claimed by another sampler.
+    assert _slots(other(1)) == [3]
+    # Kept slots settle cleanly when their recovered trials finish.
+    w = restarted.written(0, [1, 2])
+    assert w["trained"] == 2 and restarted.holding() == 0
+    totals = _status(store)["totals"]
+    assert totals["trained"] == 3  # slots 0, 1, 2
+
+
+def test_recover_keep_positions_across_new_incarnation_and_expired_active_claims(tmp_path):
+    store = FakeObjects()
+    path = _write(tmp_path, _rows(4))
+    first = _open(path, store, holder="s0", inc="inc-old", groups=3, config={"lease_s": 60})
+    assert _slots(first(0)) == [0, 1, 2]
+
+    # New incarnation keeping slot 1, releasing slots 0 and 2 (superseded_incarnation).
+    second = _open(path, store, holder="s0", inc="inc-new", groups=3, config={"lease_s": 60})
+    assert second.active_claims(same_incarnation=True) == {}
+    assert second.active_claims(same_incarnation=False) == {0: 0, 1: 0, 2: 0}
+    res = second.recover(keep_positions=[1])
+    assert res == {"recovered": 0, "released": 2, "kept": 1}
+    assert second.held() == {1} and second.still_holds(1) is True
+
+    # Past lease expiry, active_claims excludes expired claims.
+    store.now += 120.0
+    assert second.active_claims(same_incarnation=False) == {}
+
+

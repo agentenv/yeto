@@ -154,7 +154,7 @@ import sys
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -1281,17 +1281,62 @@ class StoreDispensedPrompts:
             return None
         return {"backend": BACKEND, "namespace": self.ledger.ns, "plan": plan, "slots": int(self.ledger.limit)}
 
-    def recover(self, entries: Iterable[Any] = ()) -> dict[str, int]:
+    def active_claims(
+        self,
+        positions: Collection[int] | None = None,
+        *,
+        same_incarnation: bool = True,
+    ) -> dict[int, int]:
+        """Scan the ledger and return ``{slot: attempt}`` for open, non-expired claims
+        owned by this holder (and this incarnation when ``same_incarnation`` is true).
+        Returns ``{}`` when this process is retired."""
+        states, now = self.ledger.scan()
+        if self.ledger.is_retired() or self.ledger.retired_now():
+            return {}
+        wanted = None if positions is None else frozenset(int(p) for p in positions)
+        out: dict[int, int] = {}
+        for p, state in states.items():
+            if p >= self.ledger.limit or self.ledger.is_settled(p, states):
+                continue
+            if wanted is not None and p not in wanted:
+                continue
+            a = state.open_attempt()
+            if a is None:
+                continue
+            body = self.ledger.claim_body(p, a)
+            if body.get("holder") != self.ledger.holder:
+                continue
+            if same_incarnation and str(body.get("incarnation")) != str(self.ledger.incarnation):
+                continue
+            lease = max(self.ledger.lease_of(p), self.ledger.holder_lease(p, a))
+            if state.last_seen(a) + lease <= now:
+                continue
+            out[int(p)] = int(a)
+        return out
+
+    def recover(
+        self,
+        entries: Iterable[Any] = (),
+        *,
+        keep_positions: Collection[int] = (),
+        release_unheld: bool = False,
+        sweep_orphans: bool | None = None,
+    ) -> dict[str, int]:
         """Restart: settle ``trained`` the slots this sampler's buffer ``entries``
-        hold (written by an earlier incarnation, not yet settled), then release
-        the open claims of its earlier incarnations."""
+        hold (written by an earlier incarnation, not yet settled), keep and adopt
+        open claims listed in ``keep_positions`` (durable host recovery), then
+        release the remaining open claims of earlier incarnations (and unkept
+        claims of the same incarnation when ``keep_positions`` is non-empty or
+        ``release_unheld`` is true). With ``keep_positions`` empty and default
+        flags, behavior is identical to the non-durable path."""
         written = set()
         for entry in entries:
             record = getattr(entry, "sampler_round", None) or {}
             if record.get("sampler") == self.ledger.holder and record.get("dispense_position") is not None:
                 written.add(int(record["dispense_position"]))
+        keep = frozenset(int(p) for p in keep_positions)
         states, _now = self.ledger.scan()
-        recovered = released = 0
+        recovered = released = kept = 0
         for p in sorted(written):
             if p < self.ledger.limit and not self.ledger.is_settled(p, states):
                 if self.ledger.settle(p, "trained", reason="recovered_from_buffer"):
@@ -1302,18 +1347,36 @@ class StoreDispensedPrompts:
             if a is None:
                 continue
             body = self.ledger.claim_body(p, a)
-            if body.get("holder") == self.ledger.holder and body.get("incarnation") != self.ledger.incarnation:
+            if body.get("holder") != self.ledger.holder:
+                continue
+            if p in keep and 0 <= p < self.ledger.limit and not self.ledger.is_retired():
+                with self._lock:
+                    if p not in self._held:
+                        self._held[p] = _Held(a, self.slots.row(p), self._clock())
+                kept += 1
+                continue
+            if body.get("incarnation") != self.ledger.incarnation:
                 if self.ledger.fail(p, a, "release", reason="superseded_incarnation"):
                     released += 1
+            elif keep or release_unheld:
+                with self._lock:
+                    already_held = p in self._held
+                if not already_held and self.ledger.fail(p, a, "release", reason="unrecovered_claim"):
+                    released += 1
         self.stats["recovered"] += recovered
-        sweep = getattr(self.gate, "sweep_stale", None)
-        if callable(sweep):  # trial containers a killed earlier incarnation left on the sandbox host
-            swept = sweep()
-            if swept:
-                self._emit("rl_sandbox_orphans_removed", removed=swept)
-        if recovered or released:
-            logger.info("store dispenser: recovered %d written slots, released %d earlier claims",
-                        recovered, released)
+        do_sweep = (not keep) if sweep_orphans is None else bool(sweep_orphans)
+        if do_sweep:
+            sweep = getattr(self.gate, "sweep_stale", None)
+            if callable(sweep):  # trial containers a killed earlier incarnation left on the sandbox host
+                swept = sweep()
+                if swept:
+                    self._emit("rl_sandbox_orphans_removed", removed=swept)
+        if recovered or released or kept:
+            logger.info("store dispenser: recovered %d written slots, released %d earlier claims%s",
+                        recovered, released, f", kept {kept} active claims" if kept else "")
+        if keep:
+            self._emit(RECOVER_EVENT, recovered=recovered, released=released, kept=kept)
+            return {"recovered": recovered, "released": released, "kept": kept}
         self._emit(RECOVER_EVENT, recovered=recovered, released=released)
         return {"recovered": recovered, "released": released}
 
