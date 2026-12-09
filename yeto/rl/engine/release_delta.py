@@ -52,7 +52,7 @@ nodes encodes each node's files there (``release_nodes``) with the same
 rebuilt releases, so the next delta applies to a local copy; a delta whose base
 is not there is rebuilt from the newest full release along its chain.
 
-This module is engine-neutral and imports only numpy (plus zstd for v2).
+This module is engine-neutral and imports numpy lazily (plus zstd for v2).
 """
 
 from __future__ import annotations
@@ -69,9 +69,10 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 MIRROR_ENV = "YETO_RL_RELEASE_MIRROR"  # sampler: local directory of rebuilt delta releases
 MAGIC = b"YDELTA1\n"
@@ -169,10 +170,14 @@ def delta_format(environ: Mapping[str, str] | None = None) -> int:
 
 def _shuffle(values: np.ndarray) -> bytes:
     """Byte planes of ``values`` (little-endian): every byte 0, then every byte 1, ..."""
+    import numpy as np  # noqa: PLC0415 - keep module import light (no numpy needed at CLI startup)
+
     return values.view(np.uint8).reshape(-1, values.itemsize).T.tobytes()
 
 
 def _unshuffle(raw: bytes, dtype: str, count: int) -> np.ndarray:
+    import numpy as np  # noqa: PLC0415
+
     size = np.dtype(dtype).itemsize
     planes = np.frombuffer(raw, dtype=np.uint8, count=size * count).reshape(size, count)
     return np.ascontiguousarray(planes.T).view(dtype).reshape(count)
@@ -180,6 +185,8 @@ def _unshuffle(raw: bytes, dtype: str, count: int) -> np.ndarray:
 
 def _v2_frame(a: np.ndarray, b: np.ndarray, index: np.ndarray, compress: Callable[[bytes, int], bytes],
               level: int) -> bytes:
+    import numpy as np  # noqa: PLC0415
+
     gaps = np.diff(index, prepend=np.uint32(0)).astype("<u4")
     values = (a[index] ^ b[index]).astype("<u2")
     return compress(_shuffle(gaps) + _shuffle(values), level)
@@ -188,6 +195,8 @@ def _v2_frame(a: np.ndarray, b: np.ndarray, index: np.ndarray, compress: Callabl
 # ---------------------------------------------------------------- one file
 def _read_words(handle: Any, count: int) -> np.ndarray:
     """``count`` little-endian 16-bit words from ``handle`` into a new writable array."""
+    import numpy as np  # noqa: PLC0415
+
     words = np.empty(count, dtype="<u2")
     got = handle.readinto(memoryview(words).cast("B"))
     if got != 2 * count:
@@ -208,6 +217,8 @@ def encode_file(base: Path, target: Path, out: Path, *, chunk_words: int = CHUNK
     ``out`` is written (the caller drops it)."""
     if fmt not in (1, 2):
         raise ValueError(f"unknown delta format {fmt}")
+    import numpy as np  # noqa: PLC0415
+
     compress = _zstd()[0] if fmt == 2 else None
     size = os.path.getsize(target)
     if os.path.getsize(base) != size:
@@ -286,6 +297,8 @@ def _footer(handle: Any, path: Path) -> dict[str, Any]:
 
 def _apply_chunk(words: np.ndarray, record: Sequence[Any], patch: Any, name: str) -> None:
     """Apply one chunk record of a delta file (read from ``patch``) to ``words``."""
+    import numpy as np  # noqa: PLC0415
+
     kind, changed = record[0], int(record[1])
     if kind == _ZST:
         frame = patch.read(int(record[2]))
@@ -319,6 +332,8 @@ def apply_chain(base: Path, deltas: Sequence[Path], out: Path, *, changed: Path 
     16-bit words of ``out`` that differ from ``base`` there (:func:`write_changed_words`)."""
     if not deltas:
         raise ValueError("apply_chain needs at least one delta")
+    import numpy as np  # noqa: PLC0415
+
     with ExitStack() as stack:
         patches = [stack.enter_context(Path(d).open("rb")) for d in deltas]
         footers = [_footer(patch, Path(d)) for patch, d in zip(patches, deltas)]
@@ -361,6 +376,8 @@ def write_changed_words(base: Path, target: Path, out: Path, *, chunk_words: int
     """Write into ``out`` the indexes (little-endian uint64, ascending) of the
     16-bit words of ``target`` that differ from ``base`` (same size); an odd
     trailing byte that differs counts as word ``size // 2``. Returns the count."""
+    import numpy as np  # noqa: PLC0415
+
     size = os.path.getsize(target)
     if os.path.getsize(base) != size:
         raise ReleaseDeltaError(f"{Path(target).name}: base and target sizes differ")
@@ -380,6 +397,8 @@ def write_changed_words(base: Path, target: Path, out: Path, *, chunk_words: int
 
 def read_changed_words(path: Path) -> np.ndarray:
     """The word indexes :func:`write_changed_words` (or ``apply_chain(changed=)``) wrote."""
+    import numpy as np  # noqa: PLC0415
+
     return np.fromfile(path, dtype="<u8")
 
 
