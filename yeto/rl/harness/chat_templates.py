@@ -419,7 +419,9 @@ class ChatTemplate:
         # renders the whole history again, and the earlier segments have the same text)
         self._pieces: "collections.OrderedDict[tuple[str, bool], array.array]" = collections.OrderedDict()
         self._pieces_bytes = 0
-        self._pieces_lock = threading.Lock()
+        # Reentrant lock protecting PIECE_MEMO LRU state and shared lazy-init state across worker threads.
+        self._memo_lock = threading.RLock()
+        self._pieces_lock = self._memo_lock
         self._reasoning_ids_loaded = False
         self._reasoning_ids: tuple[tuple[int, ...], tuple[int, ...]] | None = None
 
@@ -463,21 +465,25 @@ class ChatTemplate:
         """The checkpoint's prompt encoder module (``spec.checkpoint_encoder`` under the
         tokenizer directory), loaded once."""
         module = getattr(self, "_encoder_module", None)
-        if module is None:
-            import importlib.util
-            from pathlib import Path
+        if module is not None:
+            return module
+        with self._memo_lock:
+            module = getattr(self, "_encoder_module", None)
+            if module is None:
+                import importlib.util
+                from pathlib import Path
 
-            path = Path(str(getattr(self.tokenizer, "name_or_path", ""))) / str(self.spec.checkpoint_encoder)
-            if not path.is_file():
-                raise TemplateError(f"{self.spec.name}: no prompt encoder at {path} (load the template with the "
-                                    "checkpoint's tokenizer directory)")
-            loader = importlib.util.spec_from_file_location(f"_yeto_{self.spec.name}_encoding", path)
-            if loader is None or loader.loader is None:
-                raise TemplateError(f"{self.spec.name}: {path} is not a Python module")
-            module = importlib.util.module_from_spec(loader)
-            loader.loader.exec_module(module)
-            self._encoder_module = module
-        return module
+                path = Path(str(getattr(self.tokenizer, "name_or_path", ""))) / str(self.spec.checkpoint_encoder)
+                if not path.is_file():
+                    raise TemplateError(f"{self.spec.name}: no prompt encoder at {path} (load the template with the "
+                                        "checkpoint's tokenizer directory)")
+                loader = importlib.util.spec_from_file_location(f"_yeto_{self.spec.name}_encoding", path)
+                if loader is None or loader.loader is None:
+                    raise TemplateError(f"{self.spec.name}: {path} is not a Python module")
+                module = importlib.util.module_from_spec(loader)
+                loader.loader.exec_module(module)
+                self._encoder_module = module
+            return module
 
     def _render_encoder(self, messages: Sequence[Message], *, tools: Sequence[Message] | None,
                         add_generation_prompt: bool) -> str:
@@ -567,17 +573,20 @@ class ChatTemplate:
         """Ids of one segment: the tokenizer's ``_encode_text_piece`` (a function of
         the text and the flag), kept in an LRU bounded by :attr:`PIECE_MEMO_BYTES`."""
         key = (text, allow_special)
-        with self._pieces_lock:
+        with self._memo_lock:
             ids = self._pieces.get(key)
             if ids is not None:
                 self._pieces.move_to_end(key)
                 return ids
         ids = array.array("I", self.tokenizer._encode_text_piece(text, allow_special_tokens=allow_special))
         size = sys.getsizeof(text) + sys.getsizeof(ids) + 160  # key tuple, dict entry
-        with self._pieces_lock:
-            if key not in self._pieces:
-                self._pieces[key] = ids
-                self._pieces_bytes += size
+        with self._memo_lock:
+            existing = self._pieces.get(key)
+            if existing is not None:
+                self._pieces.move_to_end(key)
+                return existing
+            self._pieces[key] = ids
+            self._pieces_bytes += size
             while self._pieces_bytes > self.PIECE_MEMO_BYTES and self._pieces:
                 (old_text, _), old = self._pieces.popitem(last=False)
                 self._pieces_bytes -= sys.getsizeof(old_text) + sys.getsizeof(old) + 160

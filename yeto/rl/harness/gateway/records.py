@@ -33,7 +33,8 @@ signed sampling. This backend replaces the session server behind it:
   (:func:`_same`); otherwise it renders again. Rendering is a pure function of
   the messages and tool schemas, so the ids, masks and counters are the ones
   a second rendering gives (a 262k-token Kimi-K3.1 history costs ~250 ms per
-  rendering on one core, and the proxy runs it on its event loop);
+  rendering on one core; with ``render_executor`` set, rendering, encoding,
+  parsing and compaction rebuilds run off the event loop);
 * optional context compaction (CompactionRL, :mod:`yeto.rl.compaction`): when
   ``C - |h| < T_comp`` the policy writes a summary in the current segment
   (trainable), and the next segment starts from ``system + task + u_resume(S) +
@@ -380,10 +381,12 @@ class RecordingBackend:
     """``SessionBackend`` over a :class:`TokenSamplerEngine` (module doc)."""
 
     executor: Any = None  # the engine calls' executor (None: the event loop's default one)
+    render_executor: Any = None  # CPU-bound render/encode/parse executor (None: run inline)
 
     def __init__(self, engine: TokenSamplerEngine, template: ChatTemplate, *, sampler_id: str = "records-proxy",
                  compaction: CompactionConfig | None = None, check_render: bool = True,
-                 r3_response_len: int | None = None, executor: Any = None) -> None:
+                 r3_response_len: int | None = None, executor: Any = None,
+                 render_executor: Any = None) -> None:
         if r3_response_len is not None and int(r3_response_len) <= 0:
             raise ValueError("r3_response_len must be positive")
         if not isinstance(engine, TokenSamplerEngine):
@@ -395,12 +398,23 @@ class RecordingBackend:
         self.check_render = check_render
         self.r3_response_len = None if r3_response_len is None else int(r3_response_len)
         self.executor = executor  # None: the event loop's default executor (module doc)
+        self.render_executor = render_executor  # None: run render/encode/parse inline on the event loop
         self.sessions: dict[str, _Session] = {}
         self.tools: dict[str, list[Message]] = {}
         self.counters: dict[str, Counter[str]] = {}
         self.groups: dict[str, str] = {}
         self._groups_lock = threading.Lock()
         self._ids = itertools.count()
+
+    async def _run_render(self, func: Any, *args: Any, **kwargs: Any) -> Any:
+        """Run CPU-bound template rendering/encoding/parsing on ``render_executor``
+        when configured, keeping the event loop responsive under 262k-1M histories;
+        when ``render_executor`` is None, execute inline."""
+        if self.render_executor is None:
+            return func(*args, **kwargs)
+        call = functools.partial(func, *args, **kwargs)
+        return await asyncio.get_running_loop().run_in_executor(
+            self.render_executor, functools.partial(contextvars.copy_context().run, call))
 
     # -------------------------------------------------------------- gateway seam
     def register_group(self, trajectory_id: str, group_key: str | None) -> None:
@@ -436,23 +450,31 @@ class RecordingBackend:
             self._check_alive(session)  # forgotten while this request waited for the lock
             segment = session.segments[-1]
             context = segment.head + list(messages[segment.base:])
-            pending = self._prompt(session, segment, context)
+            pending = await self._run_render(self._prompt, session, segment, context)
+            self._check_alive(session)  # forgotten while the prompt rendered
             if self._should_compact(session, segment, pending):
                 await self._compact(session, segment, context, params)
                 self._check_alive(session)  # forgotten during the summary turn
                 segment = session.segments[-1]
                 context = segment.head + list(messages[segment.base:])
-                pending = self._prompt(session, segment, context)
+                pending = await self._run_render(self._prompt, session, segment, context)
+                self._check_alive(session)
             completion = await self._sample(session, segment, pending, params, kind=KIND_ACTION)
             segment.n_context = len(context) + 1
             prompt_tokens = len(segment.token_ids) - len(completion.token_ids)
         try:
-            message = self._parse(completion)
+            message = await self._run_render(self._parse, completion)
         except TemplateError as exc:  # malformed model output: the policy's failure
             segment.turns[-1].parse_error = str(exc)[:500]
             self._counters(session)["policy_output_errors"] += 1
             raise
         return self._chat_response(session_id, message, completion, prompt_tokens=prompt_tokens)
+
+    def _render_sidecar_prompt(self, messages: list[Message], tools: list[Message]) -> list[int]:
+        """Render and encode a sidecar prompt in one worker call (segment_encoding
+        requires render and encode to run on the same thread)."""
+        text = self.template.render(messages, tools=tools, add_generation_prompt=True)
+        return list(self.template.encode(text))
 
     async def sidecar(self, trajectory_id: str, messages: list[Message], sampling: dict[str, Any],
                       tools: Sequence[Message] | None = None) -> dict[str, Any]:
@@ -460,16 +482,15 @@ class RecordingBackend:
         own ``tools``, sampled and parsed like a turn, but nothing is recorded: no
         session, no counter, no tool schemas declared, no compaction."""
         params = sampling_params(sampling)
-        text = self.template.render(list(messages), tools=list(tools or []), add_generation_prompt=True)
-        prompt = list(self.template.encode(text))
+        prompt = await self._run_render(self._render_sidecar_prompt, list(messages), list(tools or []))
         room = int(self.engine.max_model_len) - len(prompt)
         if room < 1:
             raise ContextFull(f"sidecar prompt has {len(prompt)} tokens; max_model_len is {self.engine.max_model_len}")
         params = params.replace(max_tokens=min(params.max_tokens, room))
         (group,), _ = await self._generate(prompt, params)
         completion = group[0]
-        return self._chat_response(f"sidecar-{trajectory_id}", self._parse(completion), completion,
-                                   prompt_tokens=len(prompt))
+        message = await self._run_render(self._parse, completion)
+        return self._chat_response(f"sidecar-{trajectory_id}", message, completion, prompt_tokens=len(prompt))
 
     async def _generate(self, prompt: list[int], params: SamplingParams, *,
                         affinity: str | None = None, group_key: str | None = None) -> tuple[Any, Any]:
@@ -672,11 +693,14 @@ class RecordingBackend:
         counters = self._counters(session)
         params = params.replace(max_tokens=cfg.summary_tokens(params.max_tokens))
         request = {"role": "user", "content": cfg.summary_prompt}
-        pending = self._prompt(session, segment, context + [request])
+        pending = await self._run_render(self._prompt, session, segment, context + [request])
+        self._check_alive(session)
         room = int(self.engine.max_model_len) - len(segment.token_ids) - len(pending)
         if room < params.max_tokens and len(context) > segment.n_context:
             newest = [{**m, "content": OMITTED_FROM_SUMMARY} for m in context[segment.n_context:]]
-            pending = self._prompt(session, segment, context[: segment.n_context] + newest + [request])
+            pending = await self._run_render(self._prompt, session, segment,
+                                             context[: segment.n_context] + newest + [request])
+            self._check_alive(session)
             counters["summary_newest_omitted"] += 1
         prompt_len = len(segment.token_ids) + len(pending)
         if prompt_len >= int(self.engine.max_model_len):  # nothing left to write the summary in
@@ -685,14 +709,12 @@ class RecordingBackend:
                                                  f"tokens; max_model_len is {self.engine.max_model_len}")
         completion = await self._sample(session, segment, pending, params, kind=KIND_SUMMARY)
         self._check_alive(session)  # forgotten while the engine wrote it
-        try:
-            reply: Message | None = self._parse(completion)
-        except TemplateError:
-            reply = None
-            counters["summary_parse_errors"] += 1
+        reply, decoded_fallback = await self._run_render(self._parse_summary, completion)
+        self._check_alive(session)
         from_reasoning = False
         if reply is None:
-            text = self.template.decode(self._strip_stop(completion.token_ids))
+            counters["summary_parse_errors"] += 1
+            text = decoded_fallback or ""
         else:
             text = str(reply.get("content") or "")
             if not text.strip():  # cut inside the reasoning: what was written (never a good summary)
@@ -714,26 +736,57 @@ class RecordingBackend:
         elif not segment.summary_ok:
             counters["summary_not_ok"] += 1
 
+        tools = self.tools.get(session.trajectory_id)
+        task = self._task_message(session, segment, context) if cfg.keep_task_message else None
+        head, first, kept, task_cut, step_cut, counter_deltas, no_room_used = await self._run_render(
+            self._plan_compacted_segment, segment, context, summary, cfg, tools, task)
+        self._check_alive(session)
+        counters = self._counters(session)
+        for key in counter_deltas:
+            counters[key] += 1
+        if no_room_used is not None:
+            counters[COMPACTION_NO_ROOM] += 1
+            self._context_full(session, segment, f"{COMPACTION_NO_ROOM}: the rebuilt context has {no_room_used} "
+                                                 f"tokens; max_model_len is {self.engine.max_model_len}")
+        session.segments.append(Segment(len(session.segments), head=head, base=segment.base + first, kept_steps=kept,
+                                        task_truncated=task_cut,
+                                        last_step_truncated=None if cfg.keep_last_step_max_tokens is None
+                                        else bool(step_cut)))
+
+    def _parse_summary(self, completion: Completion) -> tuple[Message | None, str | None]:
+        """Parse a summary completion, or decode its raw text when parsing fails."""
+        try:
+            return self._parse(completion), None
+        except TemplateError:
+            return None, self.template.decode(self._strip_stop(completion.token_ids))
+
+    def _plan_compacted_segment(
+        self, segment: Segment, context: list[Message], summary: str, cfg: CompactionConfig,
+        tools: list[Message] | None, task: Message | None,
+    ) -> tuple[list[Message], int, int, bool | None, bool | None, list[str], int | None]:
+        """Pure CPU computation of the rebuilt compaction segment's head and kept steps
+        (runs on ``render_executor`` so all render+encode probes stay off the event loop
+        and on one worker thread for ``segment_encoding``)."""
         systems = list(itertools.takewhile(lambda m: m.get("role") == "system", context))
         resume = {"role": "user", "content": cfg.resume_template.format(summary=summary)}
         history = context[len(segment.head):]
         steps = _atomic_step_starts(history)
-        tools = self.tools.get(session.trajectory_id)
 
         def tokens(rebuilt: list[Message]) -> int:
             return len(self.template.encode(self.template.render(rebuilt, tools=tools, add_generation_prompt=True)))
 
+        counter_deltas: list[str] = []
         head = systems + [resume]
         task_cut: bool | None = None
-        task = self._task_message(session, segment, context) if cfg.keep_task_message else None
         if task is not None:
             head, task_cut = systems + [task, resume], False
             if should_compact(tokens(head), cfg):  # the whole task would keep the rebuilt context over the trigger
                 short, task_cut = self._cut_message(task, cfg.task_message_max_tokens)
                 if task_cut:
                     head = systems + [short, resume]
-                    counters["task_message_truncated"] += 1
+                    counter_deltas.append("task_message_truncated")
         kept, first, step_cut = 0, len(history), None
+        no_room_used: int | None = None
         for k in range(min(cfg.keep_recent_steps, len(steps)), 0, -1):
             if not should_compact(tokens(head + history[steps[-k]:]), cfg):
                 kept, first = k, steps[-k]
@@ -742,19 +795,14 @@ class RecordingBackend:
             last = self._cut_last_step(history[steps[-1]:]) if steps and cfg.keep_recent_steps else None
             if last is not None and not should_compact(tokens(head + last), cfg):
                 head, kept, step_cut = head + last, 1, True  # the step is in the head, the agent's copy behind base
-                counters["compaction_last_step_truncated"] += 1
+                counter_deltas.append("compaction_last_step_truncated")
             else:
                 used = tokens(head)
                 if used >= int(self.engine.max_model_len):  # the next segment could not sample a token
-                    counters[COMPACTION_NO_ROOM] += 1
-                    self._context_full(session, segment, f"{COMPACTION_NO_ROOM}: the rebuilt context has {used} "
-                                                         f"tokens; max_model_len is {self.engine.max_model_len}")
-                if should_compact(used, cfg):  # even k = 0 is over the trigger: _should_compact will not compact it again
-                    counters["compaction_rebuild_over_budget"] += 1
-        session.segments.append(Segment(len(session.segments), head=head, base=segment.base + first, kept_steps=kept,
-                                        task_truncated=task_cut,
-                                        last_step_truncated=None if cfg.keep_last_step_max_tokens is None
-                                        else bool(step_cut)))
+                    no_room_used = used
+                elif should_compact(used, cfg):  # even k = 0 is over the trigger: _should_compact will not compact it again
+                    counter_deltas.append("compaction_rebuild_over_budget")
+        return head, first, kept, task_cut, step_cut, counter_deltas, no_room_used
 
     @staticmethod
     def _task_message(session: _Session, segment: Segment, context: list[Message]) -> Message | None:

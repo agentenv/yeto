@@ -157,6 +157,7 @@ import concurrent.futures
 import dataclasses
 import inspect
 import logging
+import os
 import re
 import statistics
 import threading
@@ -2164,6 +2165,34 @@ def proxy_compaction_trials(build: Callable[..., Any]) -> Callable[..., Any]:
     return checked
 
 
+# Upper bound for the default CPU render worker pool (``agentic.proxy.render_workers``).
+DEFAULT_RENDER_WORKERS_CAP = 8
+
+
+def default_render_workers() -> int:
+    """Default thread count for the records proxy's isolated CPU render executor."""
+    return max(1, min(os.cpu_count() or 4, DEFAULT_RENDER_WORKERS_CAP))
+
+
+def _render_workers_setting(proxy_cfg: Mapping[str, Any], *, session_host: bool) -> int | None:
+    """Thread count for ``RecordsProxy``'s ``render_executor``, or None to run inline.
+
+    Explicit ``agentic.proxy.render_workers``: ``0`` disables offloading and an
+    int >= 1 sizes the bounded ``records-cpu`` thread pool on either a session
+    host or a plain agentic sampler. When omitted or ``None``, a session host
+    defaults to :func:`default_render_workers` while a plain sampler stays
+    inline (unchanged behavior).
+    """
+    from yeto.rl.agentic import HarnessConfigError
+
+    if "render_workers" not in proxy_cfg or proxy_cfg["render_workers"] is None:
+        return default_render_workers() if session_host else None
+    raw = proxy_cfg["render_workers"]
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        raise HarnessConfigError(f"spec agentic.proxy.render_workers must be an int >= 0, got {raw!r}")
+    return None if raw == 0 else raw
+
+
 def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, str]) -> Callable[..., AgenticRound]:
     """``make_round`` of :func:`~.engine_sampler.build_engine_sampler` from the
     spec's ``agentic`` section (``engine_sampler_entry``):
@@ -2208,9 +2237,14 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
       trials start (``agentic.detached_in_flight`` in the round event). Its
       recorder session is closed, so it gets no further model output; its
       sandbox is left to the trial's own teardown;
-    * ``proxy``: ``{"host", "port"}`` of the records proxy; the public base and
-      the path secret come from ``YETO_RECORDS_PROXY_PUBLIC_BASE`` and
-      ``YETO_RECORDS_PROXY_SECRET_FILE`` (the Modal tunnel, written in the container);
+    * ``proxy``: ``{"host", "port", "render_workers"}`` of the records proxy;
+      the public base and the path secret come from
+      ``YETO_RECORDS_PROXY_PUBLIC_BASE`` and ``YETO_RECORDS_PROXY_SECRET_FILE``
+      (the Modal tunnel, written in the container). ``render_workers`` (optional
+      int >= 0) sizes the isolated CPU worker pool (``records-cpu``) that
+      offloads template rendering, encoding, parsing and large JSON
+      serialization off the ``aiohttp`` event loop (``0`` disables offloading;
+      defaults to ``min(cpu_count, 8)`` on a session host and inline otherwise);
     * ``infra_retries``: runs again of a trial that failed on infrastructure before
       the policy ran, per slot (default 2; 0 = off);
     * ``infra_retry_backoff_s``: the first such retry's wait, doubled per retry of
@@ -2274,12 +2308,13 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
     except (KeyError, TypeError, ValueError) as exc:
         raise HarnessConfigError(f"spec agentic section: bad or missing {exc}") from exc
     proxy_cfg = dict(section.get("proxy") or {})
+    render_workers = _render_workers_setting(proxy_cfg, session_host=host is not None)
     secret_file = str(environ.get(records_env.PROXY_SECRET_FILE_ENV, "") or "").strip()
     public_base = str(environ.get(records_env.PROXY_PUBLIC_BASE_ENV, "") or "").strip() or None
     if public_base and not secret_file:
         raise HarnessConfigError("a public records-proxy base needs a path secret (the tunnel is public)")
     if host is not None:  # the sandboxes on this host reach the proxy on its docker bridge address
-        proxy_cfg = {"host": host.proxy_host, "port": host.proxy_port}
+        proxy_cfg = {**proxy_cfg, "host": host.proxy_host, "port": host.proxy_port}
         bridge = f"[{host.proxy_host}]" if ":" in host.proxy_host else host.proxy_host
         public_base = public_base or f"http://{bridge}:{host.proxy_port}"
     compaction = spec_compaction(spec, engine)
@@ -2305,70 +2340,84 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
     if host is not None:  # its own threads: calls waiting for an engine never take the loop's default ones
         engine_executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_in_flight + 4,
                                                                 thread_name_prefix="records-engine")
-    proxy = RecordsProxy(turn_switch or engine, template, model=model, signed_sampling=signed,
-                         sampler_id=str(spec.get("sampler_id", "records-proxy")),
-                         compaction=compaction,  # None (no agentic.compaction): as before
-                         r3_response_len=max_response_len,  # R3 rows cut to the training window
-                         **({} if engine_executor is None else {"engine_executor": engine_executor}))
-    recorder = ProxyTokenRecorder(proxy, host=str(proxy_cfg.get("host", "127.0.0.1")),
-                                  port=int(proxy_cfg.get("port", 0)), public_base=public_base,
-                                  path_secret=Path(secret_file).read_text().strip() if secret_file else None,
-                                  allow_compaction=True)  # one buffer sample per compaction segment
-    settings = dataclasses.replace(HarborSettings.from_env(), turn_max_tokens=signed["max_tokens"])
-    build = partial(build_trial_config, settings=settings)
-    if compaction is not None:
-        build = proxy_compaction_trials(build)
-    harness = HarborHarness(build, setup_retries=settings.setup_retries)
-    defaults = {"model_name": model, **dict(section.get("task_defaults") or {})}
-    provider = str(environ.get("HARBOR_ENV_TYPE", "") or "").strip().lower()
-    if provider and "provider" not in defaults:
-        defaults["provider"] = provider
-    if switch not in WEIGHT_SWITCHES:
-        raise HarnessConfigError(f"spec agentic.weight_switch must be one of {WEIGHT_SWITCHES}, got {switch!r}")
-    switch = resolve_weight_switch(switch, engine)
-    if switch == "live" and not updates_during_generation(engine):
-        raise HarnessConfigError("spec agentic.weight_switch live needs an engine with live_update")
-    if defaults.get("provider") == "boat":
-        check_in_flight_cap(max_in_flight)
-    if defaults.get("provider") == "agentenv":
-        check_agentenv_cap(max_in_flight)
-    if defaults.get("provider"):
-        # A trial waiting for a sandbox slot would spend its wall-clock budget waiting:
-        # the cap (harness.sandbox_caps.max_sandboxes, required for remote-docker) must cover max_in_flight.
-        from yeto.rl.harness.harbor.capacity import process_limits
+    render_executor = None
+    if render_workers is not None:  # isolated CPU pool: long template renders never stall the event loop
+        render_executor = concurrent.futures.ThreadPoolExecutor(max_workers=render_workers,
+                                                                thread_name_prefix="records-cpu")
+    owned_executors = [ex for ex in (engine_executor, render_executor) if ex is not None]
+    try:
+        proxy_executors: dict[str, Any] = {}
+        if engine_executor is not None:
+            proxy_executors["engine_executor"] = engine_executor
+        if render_executor is not None:
+            proxy_executors["render_executor"] = render_executor
+        proxy = RecordsProxy(turn_switch or engine, template, model=model, signed_sampling=signed,
+                             sampler_id=str(spec.get("sampler_id", "records-proxy")),
+                             compaction=compaction,  # None (no agentic.compaction): as before
+                             r3_response_len=max_response_len,  # R3 rows cut to the training window
+                             **proxy_executors)
+        recorder = ProxyTokenRecorder(proxy, host=str(proxy_cfg.get("host", "127.0.0.1")),
+                                      port=int(proxy_cfg.get("port", 0)), public_base=public_base,
+                                      path_secret=Path(secret_file).read_text().strip() if secret_file else None,
+                                      allow_compaction=True)  # one buffer sample per compaction segment
+        settings = dataclasses.replace(HarborSettings.from_env(), turn_max_tokens=signed["max_tokens"])
+        build = partial(build_trial_config, settings=settings)
+        if compaction is not None:
+            build = proxy_compaction_trials(build)
+        harness = HarborHarness(build, setup_retries=settings.setup_retries)
+        defaults = {"model_name": model, **dict(section.get("task_defaults") or {})}
+        provider = str(environ.get("HARBOR_ENV_TYPE", "") or "").strip().lower()
+        if provider and "provider" not in defaults:
+            defaults["provider"] = provider
+        if switch not in WEIGHT_SWITCHES:
+            raise HarnessConfigError(f"spec agentic.weight_switch must be one of {WEIGHT_SWITCHES}, got {switch!r}")
+        switch = resolve_weight_switch(switch, engine)
+        if switch == "live" and not updates_during_generation(engine):
+            raise HarnessConfigError("spec agentic.weight_switch live needs an engine with live_update")
+        if defaults.get("provider") == "boat":
+            check_in_flight_cap(max_in_flight)
+        if defaults.get("provider") == "agentenv":
+            check_agentenv_cap(max_in_flight)
+        if defaults.get("provider"):
+            # A trial waiting for a sandbox slot would spend its wall-clock budget waiting:
+            # the cap (harness.sandbox_caps.max_sandboxes, required for remote-docker) must cover max_in_flight.
+            from yeto.rl.harness.harbor.capacity import process_limits
 
-        slots = process_limits().slots(str(defaults["provider"]))
-        if slots is not None and slots.limit < max_in_flight:
-            raise HarnessConfigError(f"agentic.max_in_flight {max_in_flight} exceeds the {defaults['provider']} "
-                                     f"sandbox cap {slots.limit} (harness.sandbox_caps.max_sandboxes, "
-                                     "env HARBOR_MAX_SANDBOXES)")
-    from yeto.breakers import BreakerConfigError
+            slots = process_limits().slots(str(defaults["provider"]))
+            if slots is not None and slots.limit < max_in_flight:
+                raise HarnessConfigError(f"agentic.max_in_flight {max_in_flight} exceeds the {defaults['provider']} "
+                                         f"sandbox cap {slots.limit} (harness.sandbox_caps.max_sandboxes, "
+                                         "env HARBOR_MAX_SANDBOXES)")
+        from yeto.breakers import BreakerConfigError
 
-    from .infra_streak import InfraStreak, startup_line
-    from .sampler_breakers import spec_breakers
+        from .infra_streak import InfraStreak, startup_line
+        from .sampler_breakers import spec_breakers
 
-    try:  # min_samples, infra_retries, the drain: the breaker registry's sampler entries
-        limits = spec_breakers(spec)
-    except BreakerConfigError as exc:
-        raise HarnessConfigError(f"spec agentic section: {exc}") from exc
-    drain_timeout_s, abandon_grace_s = drain_settings(spec, drain=switch == "drain", resolved=limits)  # checked first
-    infra_retries = limits.get("sampler.infra_retries.max_n")
-    backoff = section.get("infra_retry_backoff_s", DEFAULT_INFRA_RETRY_BACKOFF_S)
-    if isinstance(backoff, bool) or not isinstance(backoff, (int, float)) or not 0 <= backoff < float("inf"):
-        raise HarnessConfigError(f"spec agentic.infra_retry_backoff_s must be a number >= 0, got {backoff!r}")
-    min_samples = limits.get("sampler.min_samples.min_n")
-    print(startup_line(InfraStreak.of(limits)), flush=True)
-    if switch == "drain":
-        warning = drain_timeout_warning(spec, live_engine=False)
-        if warning is not None:
-            logger.warning(warning)
-    if switch == "turn":
-        warning = turn_checks_warning(spec)
-        if warning is not None:
-            logger.warning(warning)
-    loop = LoopThread(workers=max_in_flight + 8)
-    if engine_executor is not None:
-        loop.executors.append(engine_executor)
+        try:  # min_samples, infra_retries, the drain: the breaker registry's sampler entries
+            limits = spec_breakers(spec)
+        except BreakerConfigError as exc:
+            raise HarnessConfigError(f"spec agentic section: {exc}") from exc
+        drain_timeout_s, abandon_grace_s = drain_settings(spec, drain=switch == "drain", resolved=limits)  # checked first
+        infra_retries = limits.get("sampler.infra_retries.max_n")
+        backoff = section.get("infra_retry_backoff_s", DEFAULT_INFRA_RETRY_BACKOFF_S)
+        if isinstance(backoff, bool) or not isinstance(backoff, (int, float)) or not 0 <= backoff < float("inf"):
+            raise HarnessConfigError(f"spec agentic.infra_retry_backoff_s must be a number >= 0, got {backoff!r}")
+        min_samples = limits.get("sampler.min_samples.min_n")
+        print(startup_line(InfraStreak.of(limits)), flush=True)
+        if switch == "drain":
+            warning = drain_timeout_warning(spec, live_engine=False)
+            if warning is not None:
+                logger.warning(warning)
+        if switch == "turn":
+            warning = turn_checks_warning(spec)
+            if warning is not None:
+                logger.warning(warning)
+        loop = LoopThread(workers=max_in_flight + 8)
+        loop.executors.extend(owned_executors)
+    except BaseException:
+        for executor in owned_executors:
+            executor.shutdown(wait=False, cancel_futures=True)
+        raise
 
     def make(engine_: Any, writer: Any, **kwargs: Any) -> AgenticRound:
         return AgenticRound(engine_, writer, recorder=recorder, harness=harness, max_in_flight=max_in_flight,
