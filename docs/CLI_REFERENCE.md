@@ -682,6 +682,7 @@ injection and are omitted here.
 | `--rl-algorithm-spec` | — | AlgorithmSpec JSON ([docs/RL_ALGORITHMS.md](RL_ALGORITHMS.md)) |
 | `--rl-optimizer-steps` | `1` | optimizer steps per RL round |
 | `--rl-lr-schedule` | `auto` | `auto`, `linear`, `constant` |
+| `--rl-adam-eps` | — | explicit AdamW epsilon passed to Miles as `--adam-eps` (positive finite float). When unset, inherits the recipe / Megatron-LM default (`1e-08`; Kimi-K3.1 partial experts stay at `1e-08` because embedding and `lm_head` are frozen). For full-parameter long-context RL (`>= 32768` tokens) with unfrozen embedding and `lm_head`, evaluate `--rl-adam-eps 1e-7` to prevent unsampled vocabulary rows from drifting under sparse gradients; leaving `<= 1e-8` prints a non-blocking launch advisory. Recorded in the resume fingerprint (`adam_eps`): resuming a run under a different value is refused |
 | `--rl-max-policy-age` | `0` | policy versions a trained sample may lag (0 = on-policy) |
 | `--rl-lora-dropout` | — | LoRA dropout during RL training (default 0) |
 | `--rl-initial-adapter` | — | local PEFT adapter to start a fresh RL phase from |

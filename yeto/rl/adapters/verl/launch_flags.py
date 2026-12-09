@@ -266,6 +266,7 @@ IGNORED_ON_VERL_FULL_PARAMETER = (
     ("rl_lora_expert_rank", None, "--rl-lora-expert-rank"),
     ("rl_profile_trainer", False, "--rl-profile-trainer"),
     ("rl_log_probs_chunk_size", "auto", "--rl-log-probs-chunk-size"),
+    ("rl_adam_eps", None, "--rl-adam-eps"),
 )
 # Why each option above has no verl mapping yet (the launcher's refusal says it).
 NOT_MAPPED_REASONS = {
@@ -281,6 +282,8 @@ NOT_MAPPED_REASONS = {
                             "there",
     "--rl-log-probs-chunk-size": "Miles' log-prob row chunks; verl's actor computes log-probs in its own "
                                  "workers and no chunk option is mapped there",
+    "--rl-adam-eps": "Miles/Megatron AdamW epsilon; verl's actor optimizer uses its own config and "
+                     "does not read --rl-adam-eps",
 }
 # The options above that do not apply to a full-parameter
 # FSDP2 island at all (the rest wait for a mapping)

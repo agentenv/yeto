@@ -1481,6 +1481,14 @@ Miles' `--partial-experts-selection` argument, which every actor receives.
 A trainer island (`--rl-sample-role trainer`) reads groups from the store, not
 `--data` rows: its `--data` may be a local file without a revision.
 
+### AdamW epsilon (`--rl-adam-eps`) for full-parameter long-context RL vs. K3.1 partial experts
+
+By default, Miles/Megatron-LM uses `--adam-eps 1e-08`, and the Kimi-K3.1 partial-experts recipe pins `--adam-eps 1e-08` explicitly in its argv so pin bumps cannot change it silently. Pass `--rl-adam-eps <float>` (positive finite float) to override the trainer's `--adam-eps` explicitly without emitting duplicate recipe flags.
+
+- **Full-parameter long-context RL (unfrozen `embedding` / `lm_head`, `--seq-len >= 32768`)**: rarely sampled vocabulary rows receive sparse gradients under long contexts, where `adam_eps <= 1e-8` can amplify AdamW second-moment noise and drift unsampled token rows. Evaluate `--rl-adam-eps 1e-7` for new runs. When a full-parameter Miles run with unfrozen `embedding`/`lm_head` and context length `>= 32768` keeps an effective `adam_eps <= 1e-8`, the launcher and island startup emit a non-blocking `[launcher] advisory` / `[rl] advisory` (and dry-run plans list it under `advisories`).
+- **Kimi-K3.1 partial experts (`--rl-model-recipe kimi_k31`) and LoRA (`--tuning lora`)**: `embedding`, `lm_head`, and norm weights stay frozen (no unsampled vocabulary row drift), so Kimi-K3.1 keeps its default `1e-08` and neither K3.1 partial experts nor LoRA triggers the advisory.
+- **Resume fingerprint**: `adam_eps` is recorded in the round-cut run fingerprint whether set via `--rl-adam-eps`, a recipe default, or extra argv. Resuming a cut with a different `adam_eps` is refused with both values unless `--rl-resume-allow-config-change` is passed.
+
 ### Kimi-K3.1 synced islands (decoupled DiLoCo): launch checks
 
 A K3.1 trainer island behind the full-parameter sync (`--tuning full

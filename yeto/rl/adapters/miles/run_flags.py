@@ -335,6 +335,16 @@ _ROLLOUT_ENGINE = (
         "Miles supports it, else replicated. Same synced values either way",
     ),
     shared_flag(
+        "--rl-adam-eps",
+        type=float,
+        default=None,
+        metavar="EPS",
+        help="ports: explicit AdamW epsilon passed to Miles as --adam-eps (positive finite float). "
+        "Unset (default): inherit the recipe / Megatron-LM default (1e-08; Kimi-K3.1 partial "
+        "experts stay at 1e-08 because embedding/lm_head are frozen). For full-parameter "
+        "long-context RL with unfrozen embedding/lm_head, evaluate --rl-adam-eps 1e-7",
+    ),
+    shared_flag(
         "--rl-distributed-timeout-minutes",
         type=int,
         default=10,

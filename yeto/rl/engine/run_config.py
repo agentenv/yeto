@@ -22,6 +22,7 @@ Slots filled by merged PRs (see migration-ledger.md):
 from __future__ import annotations
 
 import json
+import math
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -372,6 +373,71 @@ class AlgorithmConfig:
     observe_training_entropy: bool = False
     # Mamba training inter-chunk SSM state dtype ("fp32"/"bf16"; None = Megatron default).
     mamba_training_ssm_states_dtype: str | None = None
+    # Explicit AdamW epsilon (--rl-adam-eps -> Miles --adam-eps); None inherits the recipe /
+    # Megatron-LM default (1e-08).
+    adam_eps: float | None = None
+
+
+# Inherited Megatron-LM / recipe default for --adam-eps.
+DEFAULT_ADAM_EPS = 1e-08
+# Context length at or above which full-parameter RL with unfrozen embedding/lm_head and
+# effective adam_eps <= DEFAULT_ADAM_EPS prints a non-blocking advisory to evaluate 1e-7.
+FULL_PARAM_ADAM_EPS_CONTEXT_THRESHOLD = 32768
+
+
+def validate_adam_eps(value: Any) -> float | None:
+    """Validate ``--rl-adam-eps``: None (unset) or a positive finite float."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ConfigError(f"--rl-adam-eps must be a positive finite float, got {value!r}")
+    try:
+        eps = float(value)
+    except (TypeError, ValueError):
+        raise ConfigError(f"--rl-adam-eps must be a positive finite float, got {value!r}") from None
+    if not (math.isfinite(eps) and eps > 0.0):
+        raise ConfigError(f"--rl-adam-eps must be positive and finite (got {value!r})")
+    return eps
+
+
+def full_param_adam_eps_advisory(
+    *,
+    parameter_mode: str,
+    recipe_name: str,
+    max_seq_len: int,
+    adam_eps: float | None,
+    expert_selection: str | None = None,
+    backend: str = "miles",
+    sample_role: str | None = None,
+) -> str | None:
+    """Non-blocking advisory for full-parameter long-context RL with unfrozen
+    embedding/lm_head when effective ``adam_eps <= 1e-08``, else None.
+
+    Never triggers for LoRA, Kimi-K3.1 partial experts, generic partial-expert
+    selections (which freeze embedding/lm_head), non-Miles backends, sampler-only
+    islands, or context lengths below :data:`FULL_PARAM_ADAM_EPS_CONTEXT_THRESHOLD`.
+    """
+    if backend != "miles":
+        return None
+    if parameter_mode != "full":
+        return None
+    if recipe_name == RECIPE_KIMI_K31 or expert_selection:
+        return None
+    if sample_role == "sampler":
+        return None
+    if int(max_seq_len) < FULL_PARAM_ADAM_EPS_CONTEXT_THRESHOLD:
+        return None
+    effective = DEFAULT_ADAM_EPS if adam_eps is None else float(adam_eps)
+    if effective > DEFAULT_ADAM_EPS:
+        return None
+    return (
+        f"full-parameter long-context RL (seq_len={int(max_seq_len)}, effective adam_eps={effective:g}): "
+        "unfrozen embedding and lm_head rows see sparse gradients at >= 32768 tokens where "
+        "adam_eps <= 1e-8 can amplify second-moment noise and drift unsampled vocabulary rows. "
+        "Consider evaluating --rl-adam-eps 1e-7 for new runs (see docs/CLI_REFERENCE.md and "
+        "docs/MILES_RL.md; resume fingerprints refuse changing adam_eps mid-run). "
+        "The run starts as configured"
+    )
 
 
 @dataclass(frozen=True)
@@ -1347,6 +1413,7 @@ def resolve_rl_run_config(
             ),
             observe_training_entropy=bool(getattr(args, "observe_training_entropy", False)),
             mamba_training_ssm_states_dtype=getattr(args, "mamba_training_ssm_states_dtype", None) or None,
+            adam_eps=validate_adam_eps(getattr(args, "rl_adam_eps", None)),
             seed=args.seed,
             critic=resolve_critic_run_config(args),
             rollout_seed=getattr(args, "rollout_seed", args.seed + args.learner_id),
