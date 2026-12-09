@@ -152,6 +152,33 @@ pub fn load_server_config_from_paths(
     Ok((cfg, resolved_run_id))
 }
 
+/// Load a TLS 1.3 mTLS client config from disk paths and extract the client
+/// certificate's parsed identity URI (validating `expected_run_id` when set).
+pub fn load_client_config_from_paths(
+    paths: &TlsMaterialPaths,
+) -> Result<(Arc<ClientConfig>, Option<crate::identity::ParsedIdentityUri>)> {
+    let ca_pem = std::fs::read(&paths.ca_path)
+        .with_context(|| format!("read CA file {}", paths.ca_path.display()))?;
+    let cert_pem = std::fs::read(&paths.cert_path)
+        .with_context(|| format!("read client cert file {}", paths.cert_path.display()))?;
+    let key_pem = std::fs::read(&paths.key_path)
+        .with_context(|| format!("read client key file {}", paths.key_path.display()))?;
+
+    let certs = load_certs_from_pem(&cert_pem)?;
+    let client_ident = extract_identity_from_der(certs[0].as_ref()).ok();
+    if let (Some(expected), Some(ident)) = (&paths.expected_run_id, &client_ident) {
+        ensure!(
+            ident.run_id == *expected,
+            "client certificate run_id {:?} does not match expected run_id {:?}",
+            ident.run_id,
+            expected
+        );
+    }
+
+    let cfg = build_mtls_client_config(&ca_pem, &cert_pem, &key_pem)?;
+    Ok((cfg, client_ident))
+}
+
 /// Extract and verify the client's `PeerIdentity` from a completed mTLS handshake.
 pub fn verify_peer_certificate_identity(
     peer_certs: Option<&[CertificateDer<'_>]>,

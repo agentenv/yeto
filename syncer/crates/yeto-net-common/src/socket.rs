@@ -8,6 +8,10 @@ use tracing::{debug, warn};
 
 /// Default `TCP_NOTSENT_LOWAT` in bytes (128 KiB) to curb bufferbloat on high-BDP WAN links.
 pub const DEFAULT_TCP_NOTSENT_LOWAT: u32 = 128 * 1024;
+/// Default `TCP_NOTSENT_LOWAT` for latency-sensitive control channels (64 KiB).
+pub const CONTROL_TCP_NOTSENT_LOWAT: u32 = 64 * 1024;
+/// Default `TCP_NOTSENT_LOWAT` for high-throughput bulk data channels (128 KiB).
+pub const BULK_TCP_NOTSENT_LOWAT: u32 = 128 * 1024;
 pub const DEFAULT_KEEPALIVE_TIME: Duration = Duration::from_secs(60);
 pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 pub const DEFAULT_KEEPALIVE_RETRIES: u32 = 6;

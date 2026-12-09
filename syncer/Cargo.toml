@@ -1,6 +1,6 @@
 [workspace]
-members = [".", "crates/yeto-net-common"]
-default-members = [".", "crates/yeto-net-common"]
+members = [".", "crates/yeto-net-common", "crates/fabric"]
+default-members = [".", "crates/yeto-net-common", "crates/fabric"]
 resolver = "2"
 
 [package]
