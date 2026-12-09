@@ -170,16 +170,7 @@ class AgentSpecError(ValueError):
     """The agent spec is incomplete or contradicts itself."""
 
 
-@dataclass(frozen=True)
-class DirectStreamSettings:
-    """Validated ``engine_agent.direct_stream`` (or ``session_host.engines.direct_stream``) block."""
-
-    enabled: bool = False
-    pool_zone: str | None = None
-    fanout_endpoint: str | None = None
-    chunk_timeout_s: float = DEFAULT_DIRECT_STREAM_CHUNK_TIMEOUT_S
-    max_seed_reelections: int = DEFAULT_DIRECT_STREAM_MAX_SEED_REELECTIONS
-    max_buffer_mib: int = DEFAULT_DIRECT_STREAM_MAX_BUFFER_MIB
+DirectStreamSettings = DirectStreamConfig
 
 
 def validate_pool_zone(value: Any, *, where: str) -> str:

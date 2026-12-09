@@ -92,6 +92,7 @@ adapter (``yeto.rl.adapters.sampler_engines.vllm_agent``).
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import signal
@@ -280,7 +281,7 @@ def parse_direct_stream_config(
     if raw is None:
         return None
     if not isinstance(raw, Mapping):
-        raise ValueError(f"{where} must be a mapping, got {type(raw).__name__}")
+        raise ValueError(f"{where} must be an object, got {type(raw).__name__}")
     unknown = sorted(set(raw) - DIRECT_STREAM_SPEC_KEYS)
     if unknown:
         raise ValueError(f"{where}: unknown keys {unknown} (known: {sorted(DIRECT_STREAM_SPEC_KEYS)})")
@@ -289,6 +290,11 @@ def parse_direct_stream_config(
         raise ValueError(f"{where}.enabled must be a boolean, got {enabled!r}")
     try:
         pool_zone = validate_pool_zone(raw.get("pool_zone"), f"{where}.pool_zone")
+    except RegistrationError:
+        raise ValueError(
+            f"{where}.pool_zone must be a zone label of [A-Za-z0-9_.-] (1..63 chars), got {raw.get('pool_zone')!r}"
+        ) from None
+    try:
         fanout_endpoint = mtls_fanout_endpoint(raw.get("fanout_endpoint"), f"{where}.fanout_endpoint")
     except RegistrationError as error:
         raise ValueError(str(error)) from None
@@ -301,8 +307,8 @@ def parse_direct_stream_config(
 
     def _pos_float(key: str, default: float, *, allow_zero: bool = False) -> float:
         val = raw.get(key, default)
-        if isinstance(val, bool) or not isinstance(val, (int, float)):
-            raise ValueError(f"{where}.{key} must be a number, got {val!r}")
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+            raise ValueError(f"{where}.{key} must be a finite number, got {val!r}")
         if (val < 0) if allow_zero else (val <= 0):
             op = ">=" if allow_zero else ">"
             raise ValueError(f"{where}.{key} must be {op} 0, got {val!r}")
@@ -318,8 +324,8 @@ def parse_direct_stream_config(
     stream_timeout_s = _pos_float("stream_timeout_s", DEFAULT_STREAM_TIMEOUT_S)
     max_seed_reelections = _int_min("max_seed_reelections", DEFAULT_STREAM_MAX_SEED_REELECTIONS, 0)
     max_buffer_mib = _int_min("max_buffer_mib", DEFAULT_STREAM_MAX_BUFFER_MIB, 1)
-    if max_buffer_mib > 4096:
-        raise ValueError(f"{where}.max_buffer_mib must be <= 4096, got {max_buffer_mib!r}")
+    if max_buffer_mib > 1024:
+        raise ValueError(f"{where}.max_buffer_mib must be <= 1024, got {max_buffer_mib!r}")
     late_joiner_grace_s = _pos_float("late_joiner_grace_s", 0.0, allow_zero=True)
     incomplete_retry_base_s = _pos_float("incomplete_retry_base_s", DEFAULT_INCOMPLETE_RETRY_BASE_S)
     incomplete_retry_max_s = _pos_float("incomplete_retry_max_s", DEFAULT_INCOMPLETE_RETRY_MAX_S)
