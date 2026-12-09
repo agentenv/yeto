@@ -15,13 +15,19 @@ budget), but a member is an engine, not a buffer shard:
   continuity fields of the shard it replaces;
 * a node runs the engine agent (``python -m yeto.rl.engine.engine_agent_entry``, in
   the sampler image, container ``yeto-engine-<shard>``) instead of the engine
-  sampler, and the engine tunnel: one helper container (``yeto-engine-tunnel``,
-  ``--restart unless-stopped``) running :mod:`yeto.launch.agentic_node_agent`
-  ``tunnel`` with two reverse forwards to the session host, both bound to the host's
+  sampler, and two physically isolated engine tunnel helper containers
+  (``yeto-engine-tunnel-vllm`` for the vLLM data plane and
+  ``yeto-engine-tunnel-agent`` for the engine agent control plane, both
+  ``--restart unless-stopped``) each running :mod:`yeto.launch.agentic_node_agent`
+  ``tunnel`` with a single reverse forward to the session host, bound to the host's
   ``127.0.0.1`` only::
 
       ssh -N -R 127.0.0.1:<vllm port>:127.0.0.1:<engine.server.port>    (vLLM: the data plane)
-             -R 127.0.0.1:<agent port>:127.0.0.1:<engine_agent.port>    (engine agent: the control plane)
+      ssh -N -R 127.0.0.1:<agent port>:127.0.0.1:<engine_agent.port>    (engine agent: the control plane)
+
+  Keeping the two reverse forwards on separate SSH/TCP connections prevents large
+  vLLM prompts or R3 responses from head-of-line blocking control-plane heartbeats,
+  ``/agent/state`` checks, or round-boundary ``/pause?mode=abort`` calls.
 
   An engine takes a port slot ``k`` (:class:`EngineSlots`): the k-th port (after the
   spec's ``shard_offset``) of ``session_host.engines.pool.vllm_ports`` and of
@@ -89,7 +95,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 ROLE_KEY = "role"
@@ -108,10 +114,14 @@ DEFAULT_NODE_AGENT_PORT = 18200
 DEFAULT_VLLM_PORT = 30000  # yeto.rl.adapters.sampler_engines.server.ServerConfig.port
 LOOPBACK = "127.0.0.1"
 TUNNEL_ALIAS = "yeto-session-host"
-TUNNEL_CONTAINER = "yeto-engine-tunnel"
+TUNNEL_CONTAINER = "yeto-engine-tunnel"  # legacy single-tunnel container name, kept for upgrade cleanup
+VLLM_TUNNEL_CONTAINER = "yeto-engine-tunnel-vllm"
+AGENT_TUNNEL_CONTAINER = "yeto-engine-tunnel-agent"
+TUNNEL_CONTAINERS = (VLLM_TUNNEL_CONTAINER, AGENT_TUNNEL_CONTAINER)
 ENGINE_CONTAINER_PREFIX = "yeto-engine-"
 NODE_DIR = "/work/engine"  # container path (the node's <nvme>/work/engine)
-TUNNEL_EVENTS = "/events/tunnel.jsonl"
+VLLM_TUNNEL_EVENTS = "/events/tunnel-vllm.jsonl"
+AGENT_TUNNEL_EVENTS = "/events/tunnel-agent.jsonl"
 JOIN_EVENT = "rl_engine_agent_start"  # yeto.rl.engine.engine_agent.START_EVENT: the engine started checked
 # hidden from the pool (module doc): the work contract of a buffer shard
 HIDDEN_OPS = frozenset({"fence", "fence_incarnation", "clear_stale_handoff", "write_leave", "exit_evidence",
@@ -121,7 +131,11 @@ STOPPED_EXIT = 143  # an agent that exited 0 (stopped) is restarted, never "the 
 RUN_END_POLL_S = 60.0
 DEFAULT_SLOT_COOLDOWN_S = 600.0  # a freed slot waits this long: an sshd may hold a lost node's forwards a while
 SLOT_WAIT_S = 1800.0  # a start waits this long for a free port slot before it counts as failed
-TUNNEL_LABEL = "yeto.engine-tunnel"  # the tunnel container's label: a digest of its command
+TUNNEL_LABEL = "yeto.engine-tunnel"  # per-tunnel container label: a digest of its command
+TUNNEL_ROLE_LABEL = "yeto.engine-tunnel-role"  # "vllm" (data plane) or "agent" (control plane)
+TUNNEL_ROLE_VLLM: Literal["vllm"] = "vllm"
+TUNNEL_ROLE_AGENT: Literal["agent"] = "agent"
+TunnelKind = Literal["vllm", "agent"]
 RECOMMENDED_CLIENT_ALIVE = (15, 4)  # sshd ClientAliveInterval / ClientAliveCountMax of the tunnel user
 FINISHED = "FINISHED"  # yeto.rl.leave_code.LeaveReason.FINISHED.name: the session host ended its run
 STALE_HANDOFF_DETAIL = "stale_handoff"  # yeto.rl.engine.engine_sampler_entry.STALE_HANDOFF_DETAIL
@@ -440,33 +454,98 @@ def tunnel_ssh_config(t: EngineTunnel) -> str:
         "  ServerAliveInterval 15", "  ServerAliveCountMax 3", ""])
 
 
-def tunnel_ssh_argv(shard: EngineShard) -> list[str]:
-    """The engine tunnel's ssh command: two reverse forwards (module doc)."""
+@dataclass(frozen=True)
+class TunnelSpec:
+    """One isolated reverse-tunnel container of an engine node (data or control plane)."""
+
+    role: TunnelKind
+    plane: str
+    container: str
+    events: str
+    host_events: str
+    forward: str
+    host_port: int
+    node_port: int
+    ssh_argv: list[str]
+    run_argv: list[str]
+    digest: str
+
+
+def vllm_tunnel_ssh_argv(shard: EngineShard) -> list[str]:
+    """The data-plane tunnel's ssh command: vLLM reverse forward only."""
+    vllm, _agent = shard.forwards
+    return ["ssh", "-N", "-F", "/tunnel/config", "-R", vllm, TUNNEL_ALIAS]
+
+
+def agent_tunnel_ssh_argv(shard: EngineShard) -> list[str]:
+    """The control-plane tunnel's ssh command: engine_agent reverse forward only."""
+    _vllm, agent = shard.forwards
+    return ["ssh", "-N", "-F", "/tunnel/config", "-R", agent, TUNNEL_ALIAS]
+
+
+def _tunnel_meta(shard: EngineShard, kind: TunnelKind) -> tuple[str, str, str, str, int, int, list[str]]:
     vllm, agent = shard.forwards
-    return ["ssh", "-N", "-F", "/tunnel/config", "-R", vllm, "-R", agent, TUNNEL_ALIAS]
+    if kind == TUNNEL_ROLE_VLLM:
+        return (VLLM_TUNNEL_CONTAINER, VLLM_TUNNEL_EVENTS, "vLLM data plane", vllm,
+                shard.host_vllm_port, shard.node_vllm_port, vllm_tunnel_ssh_argv(shard))
+    if kind == TUNNEL_ROLE_AGENT:
+        return (AGENT_TUNNEL_CONTAINER, AGENT_TUNNEL_EVENTS, "engine agent control plane", agent,
+                shard.host_agent_port, shard.node_agent_port, agent_tunnel_ssh_argv(shard))
+    raise ValueError(f"unknown engine tunnel kind {kind!r} (expected {TUNNEL_ROLE_VLLM!r} or {TUNNEL_ROLE_AGENT!r})")
 
 
-def tunnel_run_argv(t: EngineTunnel, shard: EngineShard, *, nvme: str, yeto_dir: str, image: str,
-                    python: str) -> list[str]:
-    """``docker run`` of the tunnel helper (:mod:`yeto.launch.agentic_node_agent` ``tunnel``):
-    host network, the tunnel key directory and the events directory only; no remote
-    port probe (the tunnel key runs no command on the session host). The label
-    :data:`TUNNEL_LABEL` holds a digest of the rest of the command (the forwards, the
-    image, the settings): a container with another digest is replaced."""
+def tunnel_ssh_argv(shard: EngineShard, kind: TunnelKind) -> list[str]:
+    """The ssh command for one engine tunnel plane (``"vllm"`` or ``"agent"``)."""
+    return _tunnel_meta(shard, kind)[6]
+
+
+def tunnel_run_argv(t: EngineTunnel, shard: EngineShard, *, kind: TunnelKind, nvme: str, yeto_dir: str,
+                    image: str, python: str) -> list[str]:
+    """``docker run`` of one tunnel helper container (:mod:`yeto.launch.agentic_node_agent`
+    ``tunnel``) for either the vLLM data plane (``kind="vllm"``) or the engine agent
+    control plane (``kind="agent"``): host network, the tunnel key directory and the
+    events directory only; no remote port probe (the tunnel key runs no command on the
+    session host). :data:`TUNNEL_ROLE_LABEL` identifies the plane and
+    :data:`TUNNEL_LABEL` holds an independent digest of this tunnel's command: a
+    container with another digest is replaced without touching its sibling."""
+    container, events, _plane, _fwd, _hp, _np, ssh_argv = _tunnel_meta(shard, kind)
     rest = ["-v", f"{yeto_dir}:/yeto:ro", "-v", f"{nvme}/engine-tunnel:/tunnel",
             "-v", f"{nvme}{NODE_DIR}/events:/events", "-e", "PYTHONPATH=/yeto", "--entrypoint", python, image,
-            "-m", "yeto.launch.agentic_node_agent", "tunnel", "--events", TUNNEL_EVENTS,
+            "-m", "yeto.launch.agentic_node_agent", "tunnel", "--events", events,
             "--settle-s", f"{t.settle_s:g}", "--retry-s", f"{t.retry_s:g}", "--max-backoff-s",
-            f"{t.max_backoff_s:g}", "--remote-port-probe", "off", "--", *tunnel_ssh_argv(shard)]
-    digest = hashlib.sha256(shlex.join([shard.engine_id, *rest]).encode()).hexdigest()[:16]
-    return ["sudo", "docker", "run", "-d", "--name", TUNNEL_CONTAINER, "--restart", "unless-stopped",
-            "--network", "host", "--label", f"yeto.engine={shard.engine_id}", "--label", f"{TUNNEL_LABEL}={digest}",
+            f"{t.max_backoff_s:g}", "--remote-port-probe", "off", "--", *ssh_argv]
+    digest = hashlib.sha256(shlex.join([shard.engine_id, kind, *rest]).encode()).hexdigest()[:16]
+    return ["sudo", "docker", "run", "-d", "--name", container, "--restart", "unless-stopped",
+            "--network", "host", "--label", f"yeto.engine={shard.engine_id}",
+            "--label", f"{TUNNEL_ROLE_LABEL}={kind}", "--label", f"{TUNNEL_LABEL}={digest}",
             *rest]
 
 
 def tunnel_digest(argv: list[str]) -> str:
     """The :data:`TUNNEL_LABEL` value of a :func:`tunnel_run_argv`."""
     return next(a.partition("=")[2] for a in argv if a.startswith(f"{TUNNEL_LABEL}="))
+
+
+def tunnel_role(argv: list[str]) -> str:
+    """The :data:`TUNNEL_ROLE_LABEL` value of a :func:`tunnel_run_argv`."""
+    return next(a.partition("=")[2] for a in argv if a.startswith(f"{TUNNEL_ROLE_LABEL}="))
+
+
+def tunnel_specs(t: EngineTunnel, shard: EngineShard, *, nvme: str, yeto_dir: str, image: str,
+                 python: str) -> tuple[TunnelSpec, TunnelSpec]:
+    """Both isolated tunnel specs for ``shard``: ``(vllm_spec, agent_spec)``."""
+    out: list[TunnelSpec] = []
+    for kind in (TUNNEL_ROLE_VLLM, TUNNEL_ROLE_AGENT):
+        container, events, plane, forward, host_port, node_port, ssh_argv = _tunnel_meta(shard, kind)
+        run_argv = tunnel_run_argv(t, shard, kind=kind, nvme=nvme, yeto_dir=yeto_dir, image=image, python=python)
+        rel_events = events.removeprefix("/events/")
+        out.append(TunnelSpec(
+            role=kind, plane=plane, container=container, events=events,
+            host_events=f"{nvme}{NODE_DIR}/events/{rel_events}", forward=forward,
+            host_port=host_port, node_port=node_port, ssh_argv=ssh_argv, run_argv=run_argv,
+            digest=tunnel_digest(run_argv),
+        ))
+    return out[0], out[1]
 
 
 def container_name(shard: str) -> str:
@@ -603,9 +682,12 @@ def dry_run_report(cfg: Mapping[str, Any], pc: Any) -> tuple[list[str], list[str
     for i, name in enumerate(f"{pc.shard_base}-{i}" for i in range(pc.target)):
         shard = engine_shard(spec, host, name, agent, i)
         vllm, ctrl = shard.forwards
-        lines.append(f"engine-tunnel {name}: -R {vllm} (vLLM data plane) -R {ctrl} (engine agent control plane) "
-                     f"to {tunnel.target}, {TUNNEL_CONTAINER} (agentic_node_agent tunnel, key "
-                     f"{tunnel.key.describe()}): {shlex.join(tunnel_ssh_argv(shard))}")
+        lines.append(f"engine-tunnel {name} [vllm]: -R {vllm} (vLLM data plane) "
+                     f"to {tunnel.target}, {VLLM_TUNNEL_CONTAINER} (agentic_node_agent tunnel, key "
+                     f"{tunnel.key.describe()}): {shlex.join(vllm_tunnel_ssh_argv(shard))}")
+        lines.append(f"engine-tunnel {name} [agent]: -R {ctrl} (engine agent control plane) "
+                     f"to {tunnel.target}, {AGENT_TUNNEL_CONTAINER} (agentic_node_agent tunnel, key "
+                     f"{tunnel.key.describe()}): {shlex.join(agent_tunnel_ssh_argv(shard))}")
         lines.append(f"engine agent {name}: {container_name(name)} (engine_agent_entry, {LOOPBACK}:"
                      f"{shard.node_agent_port} on the node, vLLM {LOOPBACK}:{shard.node_vllm_port}), registers "
                      f"{shard.vllm_url} / {shard.agent_url}, beat {agent.heartbeat_s:g} s")
@@ -1109,36 +1191,71 @@ def _start_tunnel(node: Any, t: EngineTunnel, shard: EngineShard, *, image: str,
     changed |= node.put(tunnel_ssh_config(t), f"{tdir}/config")
     if t.known_hosts is not None:
         changed |= node.put(t.known_hosts.read(os.environ), f"{tdir}/known_hosts", mode="644")
-    argv = tunnel_run_argv(t, shard, nvme=node.nvme, yeto_dir=node.yeto_dir, image=image, python=python)
-    # the forwards are part of the container's command: any change of it (another slot, other ranges, a
-    # reused node of another shard) replaces the container, which the digest label tells
-    events = f"{node.nvme}{NODE_DIR}/events/tunnel.jsonl"
-    out = node.sh(f"sudo docker inspect -f '{{{{.State.Running}}}} {{{{index .Config.Labels \"yeto.engine\"}}}} "
-                  f"{{{{index .Config.Labels \"{TUNNEL_LABEL}\"}}}}' {TUNNEL_CONTAINER} 2>/dev/null", timeout=120)
-    running = (out.stdout or "").split() == ["true", shard.engine_id, tunnel_digest(argv)]
-    node.sh(f"sudo mkdir -p {shlex.quote(os.path.dirname(events))}", timeout=120)
-    known = _tunnel_events(node, events)
-    seen = len(known)
-    if running and not changed:
-        # kept: ready only while its forward is up (the helper's last event), else wait for the next up
-        if [e.get("state") for e in known][-1:] == ["up"]:
-            return
-    else:
-        out = node.sh(f"sudo docker rm -f {TUNNEL_CONTAINER} >/dev/null 2>&1; {shlex.join(argv)}", timeout=300)
-        if out.returncode != 0:
-            raise RuntimeError(f"starting {TUNNEL_CONTAINER}: {(out.stderr or '').strip()[-300:]}")
+    # remove any legacy single-tunnel container from before the data/control plane split so it cannot hold
+    # the reverse-forward ports on the session host
+    node.sh(f"sudo docker rm -f {TUNNEL_CONTAINER} >/dev/null 2>&1 || true", timeout=120)
+    events_dir = f"{node.nvme}{NODE_DIR}/events"
+    node.sh(f"sudo mkdir -p {shlex.quote(events_dir)}", timeout=120)
+    specs = tunnel_specs(t, shard, nvme=node.nvme, yeto_dir=node.yeto_dir, image=image, python=python)
+    pending: dict[str, tuple[TunnelSpec, int]] = {}
+    for spec in specs:
+        # each tunnel's forward and settings ride in its own digest label: a change to one plane replaces
+        # only that plane's container without disturbing its sibling
+        out = node.sh(
+            f"sudo docker inspect -f '{{{{.State.Running}}}} {{{{index .Config.Labels \"yeto.engine\"}}}} "
+            f"{{{{index .Config.Labels \"{TUNNEL_ROLE_LABEL}\"}}}} "
+            f"{{{{index .Config.Labels \"{TUNNEL_LABEL}\"}}}}' {spec.container} 2>/dev/null",
+            timeout=120,
+        )
+        running = (out.stdout or "").split() == ["true", shard.engine_id, spec.role, spec.digest]
+        known = _tunnel_events(node, spec.host_events)
+        seen = len(known)
+        if running and not changed:
+            # kept: ready only while its forward is up (the helper's last event), else wait for the next up
+            if [e.get("state") for e in known][-1:] == ["up"]:
+                continue
+        else:
+            out = node.sh(f"sudo docker rm -f {spec.container} >/dev/null 2>&1; {shlex.join(spec.run_argv)}",
+                          timeout=300)
+            if out.returncode != 0:
+                raise RuntimeError(f"starting {spec.container} ({spec.plane}): {(out.stderr or '').strip()[-300:]}")
+        pending[spec.role] = (spec, seen)
+    if not pending:
+        return
     deadline = clock() + t.ready_timeout_s
-    while True:
-        fresh = _tunnel_events(node, events)[seen:]
-        states = [e.get("state") for e in fresh]
-        if states and states[-1] == "up":
+    last_downs: dict[str, list[dict[str, Any]]] = {}
+    while pending:
+        for role in list(pending):
+            spec, seen = pending[role]
+            fresh = _tunnel_events(node, spec.host_events)[seen:]
+            states = [e.get("state") for e in fresh]
+            if states and states[-1] == "up":
+                del pending[role]
+                last_downs.pop(role, None)
+                continue
+            downs = [e for e in fresh if e.get("state") in ("down", "port_busy")]
+            last_downs[role] = downs
+            if len(downs) >= 3:
+                detail = str(downs[-1].get("stderr") or downs[-1].get("holder") or downs[-1].get("state") or "")[-300:]
+                raise RuntimeError(
+                    f"engine {spec.role} tunnel ({spec.plane}, {spec.container}) of {shard.engine_id} to {t.target} "
+                    f"did not come up: {detail} (the tunnel key needs permitlisten {LOOPBACK}:{spec.host_port} on "
+                    f"the session host, and that port free there)"
+                )
+        if not pending:
             return
-        downs = [e for e in fresh if e.get("state") in ("down", "port_busy")]
-        if len(downs) >= 3 or clock() >= deadline:
-            detail = str(downs[-1].get("stderr") or downs[-1].get("holder") or "")[-300:] if downs else "no up event"
-            raise RuntimeError(f"engine tunnel of {shard.engine_id} to {t.target} did not come up: {detail} (the "
-                               f"tunnel key needs permitlisten {LOOPBACK}:{shard.host_vllm_port} and "
-                               f"{LOOPBACK}:{shard.host_agent_port} on the session host, and both ports free there)")
+        if clock() >= deadline:
+            parts = []
+            for role, (spec, _seen) in pending.items():
+                downs = last_downs.get(role) or []
+                detail = str(downs[-1].get("stderr") or downs[-1].get("holder")
+                             or downs[-1].get("state") or "")[-300:] if downs else "no up event"
+                parts.append(f"{spec.role} ({spec.plane}, {spec.container}, {LOOPBACK}:{spec.host_port}): {detail}")
+            raise RuntimeError(
+                f"engine tunnel of {shard.engine_id} to {t.target} did not come up: {'; '.join(parts)} "
+                f"(the tunnel key needs permitlisten on the session host for the listed port(s), "
+                f"and those port(s) free there)"
+            )
         sleep(2.0)
 
 
@@ -1160,14 +1277,16 @@ def _tunnel_events(node: Any, events: str) -> list[dict[str, Any]]:
 
 def stop_engine_node(cfg: Mapping[str, Any], member: Any, *, run: Callable[..., Any] = subprocess.run) -> None:
     """Best effort before the node is released: stop the agent (SIGTERM: it writes its
-    leave, the session host takes the engine out at once) and the tunnel."""
+    leave, the session host takes the engine out at once) and both tunnel containers
+    (plus any legacy single-tunnel container)."""
     from yeto.launch.nc import node_pool, ssh_sampler  # noqa: PLC0415
 
     if not member.shard:
         return
     name = container_name(member.shard)
+    tunnels = " ".join((*TUNNEL_CONTAINERS, TUNNEL_CONTAINER))
     command = (f"sudo docker stop -t 30 {name} >/dev/null 2>&1; sudo docker logs --tail 500 {name} "
-               f"> {ssh_sampler.NVME}/logs/{name}.last.log 2>&1; sudo docker rm -f {name} {TUNNEL_CONTAINER} "
+               f"> {ssh_sampler.NVME}/logs/{name}.last.log 2>&1; sudo docker rm -f {name} {tunnels} "
                ">/dev/null 2>&1; echo stopped")
     try:
         run(["ssh", "-n", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", node_pool.host_alias(member.ticket),
