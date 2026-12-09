@@ -32,14 +32,19 @@ the host is ordered, not here. Only public keys leave the launcher.
 
 from __future__ import annotations
 
+import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
 import os
 import shlex
 import subprocess
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from .. import agentic_setup as su
 
@@ -47,6 +52,8 @@ SSHD_DROPIN = "/etc/ssh/sshd_config.d/60-yeto-records-relay.conf"
 CHAIN = "YETO-RECORDS-RELAY"
 SSHD_CONF = "GatewayPorts clientspecified\nClientAliveInterval 15\nClientAliveCountMax 4\n"
 RESULT = "YETO_RELAY"
+FABRIC_STATE_ROOT = "$HOME/.yeto/records-relay"
+FABRIC_GATEWAY_ADMIN_PORT = 18490
 
 
 class RelayError(RuntimeError):
@@ -68,17 +75,261 @@ class Grant:
 
 
 @dataclass(frozen=True)
+class FabricRouteGrant:
+    """One unprivileged ``yeto-fabric gateway`` route grant for a sampler shard."""
+
+    shard: int
+    node_id: str
+    listen: str
+    forward: str
+
+
+@dataclass(frozen=True)
 class Plan:
     relay: su.RelaySection
     label: str
     grants: tuple[Grant, ...]
+    fabric_routes: tuple[FabricRouteGrant, ...] = ()
+
+    @property
+    def backend(self) -> str:
+        return self.relay.backend
+
+    @property
+    def is_fabric(self) -> bool:
+        return self.relay.is_fabric
 
     @property
     def ports(self) -> tuple[int, ...]:
+        if self.fabric_routes:
+            return tuple(sorted({int(r.listen.rpartition(":")[2]) for r in self.fabric_routes}))
         return tuple(sorted({int(a.rpartition(":")[2]) for g in self.grants for a in g.listens}))
 
 
-def load_section(spec: Mapping[str, Any], *, base_dir: str | Path | None) -> su.RelaySection:
+@dataclass(frozen=True)
+class RecordsCallbackPolicy:
+    """Ingress access policy for ``yeto-fabric`` records relay callbacks.
+
+    Enforces optional source-IP CIDR filtering and constant-time URL path
+    secret gating without modifying host ``iptables`` or ``sshd_config.d``.
+    """
+
+    allow_cidrs: tuple[str, ...] = ()
+    path_secret: str | None = None
+
+    def _networks(self) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+        return tuple(ipaddress.ip_network(c, strict=False) for c in self.allow_cidrs)
+
+    def ip_allowed(self, source_ip: str) -> bool:
+        """Return True iff ``source_ip`` matches ``allow_cidrs`` (or no CIDRs are configured)."""
+        nets = self._networks()
+        if not nets:
+            return True
+        try:
+            addr = ipaddress.ip_address(source_ip.strip())
+        except ValueError:
+            return False
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        return any(addr.version == net.version and addr in net for net in nets)
+
+    def secret_allowed(self, path: str) -> bool:
+        """Validate the first URL path segment against ``path_secret`` in constant time."""
+        if not self.path_secret:
+            return True
+        raw_path = urlsplit(path).path.lstrip("/")
+        first_segment, _, _ = raw_path.partition("/")
+        if not first_segment:
+            return False
+        return hmac.compare_digest(first_segment.encode("utf-8"), self.path_secret.encode("utf-8"))
+
+    def authorize(self, source_ip: str, path: str) -> tuple[bool, int, str]:
+        """Evaluate CIDR + path-secret checks; returns ``(allowed, status_code, reason)``."""
+        if not self.ip_allowed(source_ip):
+            return False, 403, "source IP rejected by allow_cidrs"
+        if not self.secret_allowed(path):
+            return False, 403, "invalid records path secret"
+        return True, 200, "ok"
+
+
+class FabricRecordsIngressProxy:
+    """Unprivileged HTTP ingress guard routing sandbox callbacks over ``yeto-fabric``.
+
+    Applies :class:`RecordsCallbackPolicy` (CIDR allowlist + constant-time path
+    secret verification) before opening a ``yeto-fabric`` stream to the sampler
+    node's ``RecordsProxy``. Never touches ``sshd_config.d`` or ``iptables``.
+    """
+
+    def __init__(
+        self,
+        *,
+        policy: RecordsCallbackPolicy,
+        node_id: str,
+        service: str = su.DEFAULT_FABRIC_RECORDS_SERVICE,
+        stream_opener: Callable[..., Any],
+        bind_host: str = "127.0.0.1",
+        bind_port: int = 0,
+        timeout_s: float = 30.0,
+    ) -> None:
+        self.policy = policy
+        self.node_id = node_id
+        self.service = service
+        self.stream_opener = stream_opener
+        self.timeout_s = float(timeout_s)
+        self.rejected_cidr = 0
+        self.rejected_secret = 0
+        self.forwarded = 0
+        self._lock = threading.Lock()
+        self._server = ThreadingHTTPServer((bind_host, int(bind_port)), self._make_handler())
+        self._server.daemon_threads = True
+        self._thread: threading.Thread | None = None
+
+    @property
+    def address(self) -> tuple[str, int]:
+        host, port = self._server.server_address[:2]
+        return str(host), int(port)
+
+    @property
+    def base_url(self) -> str:
+        host, port = self.address
+        return f"http://{host}:{port}"
+
+    def start(self) -> "FabricRecordsIngressProxy":
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            name=f"fabric-records-ingress-{self.node_id}",
+            daemon=True,
+        )
+        self._thread.start()
+        return self
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+            self._thread = None
+
+    def __enter__(self) -> "FabricRecordsIngressProxy":
+        return self.start()
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def _make_handler(self) -> type[BaseHTTPRequestHandler]:
+        proxy = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def _forward(self) -> None:
+                from yeto.fabric_client import FabricNonDeliveryError, FabricUnauthorizedError  # noqa: PLC0415
+
+                client_ip = str(self.client_address[0])
+                allowed, code, reason = proxy.policy.authorize(client_ip, self.path)
+                if not allowed:
+                    with proxy._lock:
+                        if "allow_cidrs" in reason:
+                            proxy.rejected_cidr += 1
+                        else:
+                            proxy.rejected_secret += 1
+                    body = json.dumps({"error": reason}).encode("utf-8")
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                content_len = int(self.headers.get("Content-Length") or 0)
+                req_body = self.rfile.read(content_len) if content_len > 0 else b""
+                header_lines = [f"{self.command} {self.path} HTTP/1.1\r\n"]
+                has_conn = False
+                for k, v in self.headers.items():
+                    if k.lower() == "connection":
+                        has_conn = True
+                        header_lines.append("Connection: close\r\n")
+                    else:
+                        header_lines.append(f"{k}: {v}\r\n")
+                if not has_conn:
+                    header_lines.append("Connection: close\r\n")
+                header_lines.append("\r\n")
+                raw_request = "".join(header_lines).encode("latin-1") + req_body
+
+                try:
+                    stream = proxy.stream_opener(
+                        proxy.node_id,
+                        proxy.service,
+                        channel_class="bulk",
+                        metadata={"client_ip": client_ip, "method": self.command},
+                        timeout_s=proxy.timeout_s,
+                    )
+                except FabricNonDeliveryError as exc:
+                    body = json.dumps({"error": f"non_delivery: {exc}"}).encode("utf-8")
+                    self.send_response(503)
+                    self.send_header("X-Yeto-Non-Delivery", "1")
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                except FabricUnauthorizedError as exc:
+                    body = json.dumps({"error": f"unauthorized: {exc}"}).encode("utf-8")
+                    self.send_response(403)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                with stream:
+                    stream.write_all(raw_request)
+                    if hasattr(stream, "shutdown_write"):
+                        try:
+                            stream.shutdown_write()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    resp_chunks: list[bytes] = []
+                    while True:
+                        chunk = stream.read(65536)
+                        if not chunk:
+                            break
+                        resp_chunks.append(chunk)
+                raw_resp = b"".join(resp_chunks)
+                with proxy._lock:
+                    proxy.forwarded += 1
+                self.wfile.write(raw_resp)
+                self.wfile.flush()
+                self.close_connection = True
+
+            def do_GET(self) -> None:  # noqa: N802
+                self._forward()
+
+            def do_POST(self) -> None:  # noqa: N802
+                self._forward()
+
+            def do_PUT(self) -> None:  # noqa: N802
+                self._forward()
+
+            def do_DELETE(self) -> None:  # noqa: N802
+                self._forward()
+
+        return _Handler
+
+
+def load_section(
+    spec: Mapping[str, Any],
+    *,
+    base_dir: str | Path | None,
+    environ: Mapping[str, str] | None = None,
+) -> su.RelaySection:
     """``agentic.setup.records_relay`` of a sampler spec; relative key paths resolve
     against ``base_dir`` (``{shard}`` is kept for :meth:`RelaySection.key_of`)."""
     doc = ((spec.get("agentic") or {}).get("setup") or {}) if isinstance(spec.get("agentic"), Mapping) else {}
@@ -93,7 +344,12 @@ def load_section(spec: Mapping[str, Any], *, base_dir: str | Path | None) -> su.
         return r
 
     try:
-        return su.parse_relay(doc, ref=ref)
+        return su.parse_relay(
+            doc,
+            ref=ref,
+            environ=environ,
+            default_run_id=str(spec.get("run_prefix") or "default"),
+        )
     except ValueError as error:
         raise RelayError(str(error)) from None
 
@@ -122,6 +378,17 @@ def plan(section: su.RelaySection, *, shards: int | None = None, label: str = "d
         raise RelayError(f"--shards {n}: records_relay.listen_port {section.port_lo}-{section.port_hi} has "
                          f"{len(section.ports)} port(s), one per shard")
     listen = [f"{section.bind}:{section.port_lo + k}" for k in range(n)]
+    if section.is_fabric:
+        routes = tuple(
+            FabricRouteGrant(
+                shard=k,
+                node_id=f"{label}-{k}",
+                listen=listen[k],
+                forward=f"{listen[k]}={label}-{k}/{section.service}:bulk:http",
+            )
+            for k in range(n)
+        )
+        return Plan(relay=section, label=label, grants=(), fabric_routes=routes)
     if section.per_shard_key:
         grants = tuple(Grant((k,), public_key(section.key_of(k), environ=environ, run=run), (listen[k],))
                        for k in range(n))
@@ -133,8 +400,88 @@ def plan(section: su.RelaySection, *, shards: int | None = None, label: str = "d
     return Plan(relay=section, label=label, grants=grants)
 
 
+def _fabric_gateway_script(p: Plan) -> str:
+    """Unprivileged user-space script configuring ``yeto-fabric gateway`` on the relay host.
+
+    Never modifies ``/etc/ssh/sshd_config.d``, ``authorized_keys``, or ``iptables``.
+    """
+    from yeto.fabric_client import build_gateway_cmd  # noqa: PLC0415
+
+    r = p.relay
+    state_dir = f"{FABRIC_STATE_ROOT}/{p.label}"
+    policy_doc = {
+        "backend": su.BACKEND_FABRIC,
+        "label": p.label,
+        "run_id": r.run_id,
+        "gateway_listen": r.fabric_target,
+        "allow_cidrs": list(r.allow_cidrs),
+        "path_secret_required": True,
+        "forwards": [
+            {"shard": rt.shard, "node_id": rt.node_id, "listen": rt.listen, "forward": rt.forward}
+            for rt in p.fabric_routes
+        ],
+    }
+    policy_json = json.dumps(policy_doc, indent=2, sort_keys=True) + "\n"
+    gw_port = r.fabric_target.rpartition(":")[2]
+    gw_cmd = build_gateway_cmd(
+        r.binary,
+        listen=f"{r.bind}:{gw_port}",
+        tls_ca=f"{state_dir}/tls/ca.pem",
+        tls_cert=f"{state_dir}/tls/gateway.crt",
+        tls_key=f"{state_dir}/tls/gateway.key",
+        run_id=r.run_id,
+        admin_listen=f"127.0.0.1:{FABRIC_GATEWAY_ADMIN_PORT}",
+        forwards=[rt.forward for rt in p.fabric_routes],
+        drain_timeout_s=r.drain_timeout_s,
+    )
+    cmd_line = shlex.join(gw_cmd) + "\n"
+    q = shlex.quote
+    return f"""set -eu
+say() {{ echo "{RESULT} $*"; }}
+
+state_dir="{state_dir}"
+mkdir -p "$state_dir/tls"
+chmod 700 "$state_dir" "$state_dir/tls"
+
+# -- policy: CIDR allowlist and path-secret gating (unprivileged user-space)
+want_policy={q(policy_json)}
+policy_file="$state_dir/policy.json"
+if [ "$(cat "$policy_file" 2>/dev/null || true)" != "$(printf %s "$want_policy")" ]; then
+  umask 077
+  printf %s "$want_policy" > "$policy_file.tmp"
+  chmod 600 "$policy_file.tmp"
+  mv -f "$policy_file.tmp" "$policy_file"
+  policy_state=changed
+else
+  policy_state=ok
+fi
+say policy $policy_state
+
+# -- gateway: unprivileged yeto-fabric gateway command manifest
+want_cmd={q(cmd_line)}
+cmd_file="$state_dir/gateway.argv"
+if [ "$(cat "$cmd_file" 2>/dev/null || true)" != "$(printf %s "$want_cmd")" ]; then
+  printf %s "$want_cmd" > "$cmd_file.tmp"
+  chmod 600 "$cmd_file.tmp"
+  mv -f "$cmd_file.tmp" "$cmd_file"
+  gw_state=changed
+else
+  gw_state=ok
+fi
+say gateway $gw_state
+"""
+
+
 def script(p: Plan, *, persist_firewall: bool = False, sshd_dropin: str = SSHD_DROPIN) -> str:
-    """The bash script run on the relay host (as its admin login, root or sudo)."""
+    """The bash script run on the relay host.
+
+    In default ``ssh`` mode, configures ``sshd_config.d``, restricted
+    ``authorized_keys``, and ``iptables`` chain ``YETO-RECORDS-RELAY``.
+    In ``fabric`` mode, runs unprivileged ``yeto-fabric gateway`` setup without
+    modifying ``sshd_config.d``, ``authorized_keys``, or ``iptables``.
+    """
+    if p.is_fabric:
+        return _fabric_gateway_script(p)
     r = p.relay
     begin, end = f"# {su.RELAY_TAG} {p.label} begin", f"# {su.RELAY_TAG} {p.label} end"
     block = "\n".join([begin, *(g.line(p.label) for g in p.grants), end]) + "\n"
@@ -211,6 +558,20 @@ fi
 
 def describe(p: Plan, *, ssh_target: str) -> list[str]:
     r = p.relay
+    if p.is_fabric:
+        lines = [
+            f"records relay {ssh_target} (label {p.label}, backend=fabric): unprivileged yeto-fabric gateway "
+            f"{r.fabric_target}, public base {r.public_scheme}://{r.public_host}:<{min(p.ports)}..{max(p.ports)}>"
+        ]
+        lines.append("  host changes: none to sshd_config.d, authorized_keys, or iptables (unprivileged user-space gateway)")
+        for rt in p.fabric_routes:
+            lines.append(f"  route: shard {rt.shard} ({rt.node_id}) -> {rt.forward}")
+        lines.append(
+            f"  policy: path-secret gated, allow_cidrs {list(r.allow_cidrs)}"
+            if r.allow_cidrs
+            else "  policy: path-secret gated, allow_cidrs unrestricted"
+        )
+        return lines
     lines = [(f"records relay {ssh_target} (label {p.label}): forwards bind {r.bind}, public base "
               f"http://{r.public_host}:<{min(p.ports)}..{max(p.ports)}>")]
     lines.append(f"  sshd: {SSHD_DROPIN} (GatewayPorts clientspecified, ClientAliveInterval 15), reload if changed")
@@ -219,6 +580,8 @@ def describe(p: Plan, *, ssh_target: str) -> list[str]:
                      f"({g.public_key.split()[0]} ...{g.public_key.split()[1][-12:]})")
     lines.append(f"  firewall: chain {CHAIN}, accept {list(r.allow_cidrs)} on ports {min(p.ports)}-{max(p.ports)}"
                  if r.allow_cidrs else "  firewall: skipped (no allow_cidrs)")
+    if r.forced_legacy_note:
+        lines.append(f"  note: {r.forced_legacy_note}")
     return lines
 
 
@@ -242,7 +605,8 @@ def apply(p: Plan, *, ssh_target: str, identity_file: str | None = None, persist
         report[part] = rest.split()[0] if rest else ""
         if report[part] == "failed":
             raise RelayError(f"records relay [{part}]: {rest.partition(' ')[2]}")
-    if out.returncode != 0 or not {"sshd", "keys", "firewall"} <= set(report):
+    required = {"policy", "gateway"} if p.is_fabric else {"sshd", "keys", "firewall"}
+    if out.returncode != 0 or not required <= set(report):
         raise RelayError(f"records relay on {ssh_target}: exit {out.returncode}: "
                          f"{(out.stderr or out.stdout or '').strip()[-300:]}")
     for w in warnings:
@@ -253,12 +617,13 @@ def apply(p: Plan, *, ssh_target: str, identity_file: str | None = None, persist
 
 def main_cmd(spec_path: str, *, shards: int | None, label: str, ssh_target: str | None,
              identity_file: str | None, dry_run: bool, persist_firewall: bool,
-             run: Callable[..., Any] = subprocess.run, out: Callable[[str], None] = print) -> int:
+             run: Callable[..., Any] = subprocess.run, out: Callable[[str], None] = print,
+             environ: Mapping[str, str] | None = None) -> int:
     path = Path(spec_path).resolve()
     spec = json.loads(path.read_text().replace("__RUN_PREFIX__", "run"))
     try:
-        section = load_section(spec, base_dir=path.parent)
-        p = plan(section, shards=shards, label=label, run=run)
+        section = load_section(spec, base_dir=path.parent, environ=environ)
+        p = plan(section, shards=shards, label=label, environ=environ, run=run)
     except RelayError as error:
         out(f"records-relay: {error}")
         return 2
@@ -281,5 +646,18 @@ def main_cmd(spec_path: str, *, shards: int | None, label: str, ssh_target: str 
     return 0
 
 
-__all__: Sequence[str] = ("Grant", "Plan", "RelayError", "apply", "describe", "load_section", "main_cmd", "plan",
-                          "public_key", "script")
+__all__: Sequence[str] = (
+    "FabricRecordsIngressProxy",
+    "FabricRouteGrant",
+    "Grant",
+    "Plan",
+    "RecordsCallbackPolicy",
+    "RelayError",
+    "apply",
+    "describe",
+    "load_section",
+    "main_cmd",
+    "plan",
+    "public_key",
+    "script",
+)
