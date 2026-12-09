@@ -894,6 +894,15 @@ baseline (waiting up to 600 s, then `late`), and `rl_policy_flips` reports the
 fractions for the same `seq`, with `flips_wait_s`. The chart and the breakers
 read both events.
 
+**AdamW epsilon (`1e-08`).** The K3.1 partial-experts recipe freezes
+`embedding`, `lm_head`, and norm weights and trains only the selected routed
+experts, so it keeps `--adam-eps 1e-08` by default and never triggers the
+full-parameter long-context `--rl-adam-eps 1e-7` advisory (which applies only to
+full-parameter runs with unfrozen `embedding`/`lm_head` at `>= 32768` tokens;
+see [MILES_RL.md](MILES_RL.md)). If you explicitly override it with
+`--rl-adam-eps`, the value is recorded in the resume fingerprint (`adam_eps`),
+and resuming with a different epsilon is refused.
+
 **4 h lease.** An NC node is released at its 4 h lease end. A pool with only
 one account has no replacement and the node is simply gone (*measured*). For
 anything longer than 4 h minus 10 minutes, list replacement accounts

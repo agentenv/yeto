@@ -1066,6 +1066,8 @@ def run_fingerprint_of(miles_args: Any, algorithm: Any) -> dict[str, Any]:
         return str(value)
 
     out = {name: plain(getattr(miles_args, name, None)) for name in RUN_FINGERPRINT_ARGS}
+    if out.get("adam_eps") is not None:
+        out["adam_eps"] = float(out["adam_eps"])
     sha = getattr(algorithm, "sha256", None)
     out["algorithm_spec_sha256"] = sha() if callable(sha) else None
     # a partial-experts run: the cut's trainable slots belong to this selection (the argv

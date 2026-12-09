@@ -24,6 +24,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+import math
 import os
 import sys
 from pathlib import Path
@@ -388,6 +389,7 @@ LEAF_POLICY: dict[str, _Check] = {
     "algorithm.seed": _ok,
     "algorithm.observe_training_entropy": _ok,
     "algorithm.mamba_training_ssm_states_dtype": _ok,
+    "algorithm.adam_eps": _ok,
     "algorithm.rollout_seed": _ok,
     # rl-algo-critic-family 2.4: translated with the AlgorithmSpec (critic_load_argv)
     "algorithm.critic": _ok,
@@ -604,6 +606,26 @@ def _flags(tokens: Sequence[str]) -> Iterator[str]:
 
 
 PIPELINE_SPLIT_FLAGS = ("--decoder-first-pipeline-num-layers", "--decoder-last-pipeline-num-layers")
+ADAM_EPS_FLAG = "--adam-eps"
+
+
+def argv_adam_eps(tokens: Sequence[str]) -> float | None:
+    """The last positive finite ``--adam-eps`` value in ``tokens`` (``--adam-eps V`` or
+    ``--adam-eps=V``), or None if absent; raises :class:`MilesConfigError` on an invalid value."""
+    found: float | None = None
+    for i, token in enumerate(tokens):
+        name, eq, value = token.partition("=")
+        if name != ADAM_EPS_FLAG:
+            continue
+        raw = value if eq else (tokens[i + 1] if i + 1 < len(tokens) else "")
+        try:
+            eps = float(raw)
+        except ValueError as exc:
+            raise MilesConfigError(f"{ADAM_EPS_FLAG} needs a positive finite float, got {raw!r}") from exc
+        if not (math.isfinite(eps) and eps > 0.0):
+            raise MilesConfigError(f"{ADAM_EPS_FLAG} must be positive and finite (got {raw!r})")
+        found = eps
+    return found
 
 
 def _argv_int(tokens: Sequence[str], flag: str) -> int | None:
@@ -905,6 +927,22 @@ def translate_run_config(
         RECIPE_NEMOTRON_H,
         RECIPE_QWEN3_5,
         RECIPE_QWEN3_8_NEXT,
+        validate_adam_eps,
+    )
+    try:
+        adam_eps = validate_adam_eps(getattr(config.algorithm, "adam_eps", None))
+    except ConfigError as exc:
+        raise MilesConfigError(str(exc)) from exc
+    extra_adam_eps = argv_adam_eps(extra_argv)
+    if adam_eps is not None and extra_adam_eps is not None and adam_eps != extra_adam_eps:
+        raise MilesConfigError(
+            f"adam_eps conflict: --rl-adam-eps sets {adam_eps:g}, "
+            f"extra argv sets {ADAM_EPS_FLAG} {extra_adam_eps:g}"
+        )
+    recipe_extra_argv = (
+        (*extra_argv, ADAM_EPS_FLAG, str(adam_eps))
+        if adam_eps is not None and extra_adam_eps is None
+        else extra_argv
     )
     from .lr_schedule import lr_schedule_argv
     from .models import glm5_next, nemotron_h
@@ -998,7 +1036,7 @@ def translate_run_config(
         model_name = kimi_k31_recipe.model_name_for(kimi_hf_model_type)
     elif recipe.name == RECIPE_DEEPSEEK_V4_FLASH:
         model_name = deepseek_v4.MODEL_NAME
-        model_recipe_values = deepseek_v4.recipe_argv(trainable)
+        model_recipe_values = deepseek_v4.recipe_argv(trainable, extra_argv=recipe_extra_argv)
     elif recipe.name == RECIPE_DEEPSEEK_V41:
         model_name = deepseek_v41.MODEL_NAME  # the recipe replaces the geometry flags below
     else:
@@ -1102,6 +1140,8 @@ def translate_run_config(
     # Explicit LR schedule: Miles' default horizon is --num-rollout (global
     # rounds), which under decoupled is not the island's local step count.
     values.extend(lr_schedule_argv(config.algorithm.lr_schedule))
+    if adam_eps is not None and extra_adam_eps is None:
+        values.extend((ADAM_EPS_FLAG, str(adam_eps)))
     if config.algorithm.observe_training_entropy:
         values.append("--observe-training-entropy")
     if config.algorithm.mamba_training_ssm_states_dtype is not None:
@@ -1381,7 +1421,7 @@ def translate_run_config(
             values = kimi_k31_recipe.apply_recipe(values, kimi_k31_recipe.recipe_argv(
                 selection_path=None if lora else recipe.expert_selection, ep_size=parallel.expert_parallel,
                 context_parallel_size=int(getattr(parallel, "context_parallel", 1) or 1),
-                seq_length=batch.seq_len, extra_argv=extra_argv,
+                seq_length=batch.seq_len, extra_argv=recipe_extra_argv,
                 num_layers=geometry.num_layers,
                 first_k_dense_replace=_leading_dense_layers(geometry.moe),
                 routed_expert_qat=getattr(recipe, "routed_expert_qat", None),
@@ -1927,6 +1967,13 @@ def validate_parsed_args(
         getattr(args, "use_session_server", False), getattr(args, "partial_rollout", False)
     )
     check_harness_reward_scope(getattr(args, "yeto_harness_reward_scope", None))
+    requested_eps = argv_adam_eps(launch.argv)
+    if requested_eps is not None:
+        parsed_eps = getattr(args, "adam_eps", None)
+        if parsed_eps is not None and float(parsed_eps) != requested_eps:
+            raise MilesConfigError(
+                f"Miles rewrote {ADAM_EPS_FLAG} from {requested_eps:g} to {parsed_eps!r}"
+            )
     counter = num_cells or _upstream_num_cells
     cells = counter(args)
     if cells != 1:

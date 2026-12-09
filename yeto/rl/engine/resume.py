@@ -720,7 +720,7 @@ FINGERPRINT_KEYS_BEFORE_RECORDED: Mapping[str, Any] = {"adam_eps": 1e-08}
 def fingerprint_diff(saved: Mapping[str, Any] | None, now: Mapping[str, Any]) -> dict[str, Any]:
     saved = dict(saved or {})
     for key, value in FINGERPRINT_KEYS_BEFORE_RECORDED.items():
-        if key in now and key not in saved:
+        if key in now and now[key] is not None and key not in saved:
             saved[key] = value
     keys = sorted(set(saved) | set(now))
     return {k: {"cut": saved.get(k), "now": now.get(k)} for k in keys if saved.get(k) != now.get(k)}

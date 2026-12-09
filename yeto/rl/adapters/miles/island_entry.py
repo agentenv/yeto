@@ -186,6 +186,28 @@ def build_ports_launch(args, run_config, extra_argv=()):
                                 rollout_ahead=int(getattr(args, "rl_rollout_ahead", 0) or 0))
 
 
+def _emit_adam_eps_advisory(run_config: Any, miles_args: Any) -> str | None:
+    """Emit the non-blocking full-parameter long-context ``adam_eps`` advisory on island startup."""
+    from yeto.rl.engine.run_config import full_param_adam_eps_advisory
+
+    max_seq_len = int(
+        run_config.agent.agent_max_seq_len
+        if run_config.agent.agent_max_seq_len is not None
+        else run_config.batch.seq_len
+    )
+    advisory = full_param_adam_eps_advisory(
+        parameter_mode=run_config.trainable.parameter_mode,
+        recipe_name=run_config.model_recipe.name,
+        max_seq_len=max_seq_len,
+        adam_eps=getattr(miles_args, "adam_eps", None),
+        expert_selection=run_config.model_recipe.expert_selection,
+        sample_role=(run_config.sample_buffer.role if run_config.sample_buffer is not None else None),
+    )
+    if advisory is not None:
+        print(f"[rl] advisory: {advisory}", file=sys.stderr, flush=True)
+    return advisory
+
+
 _ELASTIC_COMPANIONS = rl_option_pairs(
     "rl_elastic_resources",
     "rl_elastic_attestation",
@@ -2308,6 +2330,7 @@ def run_miles(
     miles_argv = list(ports_launch.argv)
     miles_args = as_island(parse_miles_args(ports_launch))
     verify_ports_algorithm(args, miles_args, ports_launch)
+    _emit_adam_eps_advisory(run_config, miles_args)
     if print_attestation_fingerprint(args, ports_launch):
         return  # CPU entry: nothing below (Ray, GPU, sync) runs
     if boot_only:

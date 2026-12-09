@@ -10,9 +10,12 @@ the clone experts expert-full unfreezes) and
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 MODEL_NAME = "deepseekv4"
+ADAM_EPS_FLAG = "--adam-eps"
+ADAM_EPS = "1e-08"
 
 # Trainer memory margin the legacy recipe validated on 8x H200.
 _TRAIN_MEMORY_MARGIN_BYTES = 3 * 1024**3
@@ -39,7 +42,7 @@ EXPERT_FULL_ARGV: tuple[str, ...] = (
     "--optimizer", "adam",
     "--adam-beta1", "0.9",
     "--adam-beta2", "0.98",
-    "--adam-eps", "1e-08",
+    ADAM_EPS_FLAG, ADAM_EPS,
     "--weight-decay", "0",
     "--clip-grad", "1.0",
     "--full-parameter-lora-hybrid",
@@ -51,11 +54,20 @@ EXPERT_FULL_ARGV: tuple[str, ...] = (
 CLONE_ONLY_ARGV: tuple[str, ...] = ("--no-sglang-lora-use-virtual-experts",)
 
 
-def recipe_argv(trainable: Any) -> list[str]:
+def _expert_full_flags(extra_argv: Sequence[str]) -> tuple[str, ...]:
+    """:data:`EXPERT_FULL_ARGV`, without ``--adam-eps`` when the extra argv sets its own
+    (the trainer argv then carries that value only)."""
+    if ADAM_EPS_FLAG not in {token.split("=", 1)[0] for token in extra_argv}:
+        return EXPERT_FULL_ARGV
+    at = EXPERT_FULL_ARGV.index(ADAM_EPS_FLAG)
+    return EXPERT_FULL_ARGV[:at] + EXPERT_FULL_ARGV[at + 2:]
+
+
+def recipe_argv(trainable: Any, *, extra_argv: Sequence[str] = ()) -> list[str]:
     """Recipe flags, plus the flags of the selected expert tuning."""
 
     return [
         *RECIPE_ARGV,
-        *(EXPERT_FULL_ARGV if trainable.expert_full else ()),
+        *(_expert_full_flags(extra_argv) if trainable.expert_full else ()),
         *(CLONE_ONLY_ARGV if trainable.routed_expert_lora else ()),
     ]

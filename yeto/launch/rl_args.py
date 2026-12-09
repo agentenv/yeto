@@ -1010,6 +1010,8 @@ def _prepare_rl_args(
             raise ValueError("--rl-initial-adapter requires --training-mode rl")
         if getattr(args, "codex_reasoning_effort", None) is not None:
             raise ValueError("--codex-reasoning-effort requires --training-mode rl")
+        if getattr(args, "rl_adam_eps", None) is not None:
+            raise ValueError("--rl-adam-eps requires --training-mode rl")
         return
 
     if getattr(args, "rl_model_auto", False):  # advisory print only; off by default
@@ -1132,6 +1134,10 @@ def _prepare_rl_args(
     if not (math.isfinite(args.inner_lr) and args.inner_lr > 0):
         raise ValueError(f"RL requires a finite --inner-lr > 0 (got {args.inner_lr})")
     refuse_unset_inner_lr(args)
+    if getattr(args, "rl_adam_eps", None) is not None:
+        from ..rl.engine.run_config import validate_adam_eps
+
+        args.rl_adam_eps = validate_adam_eps(args.rl_adam_eps)
     if args.rl_sync_preset == "strict-avg" or (
         args.rl_sync_preset == FULL_PARAMETER_SYNC_PRESET and not rl_full_parameter_async(args)
     ):
@@ -1605,6 +1611,26 @@ def _prepare_rl_args(
     from .k31_checks import check_full_form
 
     args._kimi_k31_full = check_full_form(args, specs)  # selection validity + rough memory
+    from ..rl.engine.run_config import full_param_adam_eps_advisory
+
+    all_samplers = bool(per_island) and all(
+        (getattr(iargs, "rl_sample_role", None) or "both") == "sampler" for iargs in per_island
+    )
+    adam_eps_advisory = full_param_adam_eps_advisory(
+        parameter_mode=getattr(args, "tuning", "lora"),
+        recipe_name=getattr(args, "rl_model_recipe", "generic") or "generic",
+        max_seq_len=max(
+            int(getattr(args, "seq_len", 0) or 0),
+            int(getattr(args, "rollout_max_response_len", 0) or 0),
+        ),
+        adam_eps=getattr(args, "rl_adam_eps", None),
+        expert_selection=getattr(args, "rl_expert_selection", None),
+        backend=getattr(args, "rl_backend", None) or "miles",
+        sample_role="sampler" if all_samplers else getattr(args, "rl_sample_role", None),
+    )
+    args._rl_advisories = [adam_eps_advisory] if adam_eps_advisory is not None else []
+    if adam_eps_advisory is not None:
+        print(f"[launcher] advisory: {adam_eps_advisory}", file=sys.stderr)
     from .diloco_preflight import check_offload_masters, syncer_memory
 
     check_offload_masters(args, per_island, specs)  # synced islands: offload over replicated masters
