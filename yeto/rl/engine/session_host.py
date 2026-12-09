@@ -50,7 +50,9 @@ by ``pool --dry-run``):
 * ``agentic.setup.tunnel`` (the sandboxes reach the proxy on the host itself);
 * an engine adapter other than ``vllm-server``, or ``engine.server.in_place_reload``
   not true;
-* a sandbox provider other than ``remote-docker``.
+* a sandbox provider other than ``remote-docker``;
+* an invalid ``agentic.turn_rolling`` section (or one set without
+  ``agentic.weight_switch: "turn"``).
 
 ``agentic.setup`` stays on the launcher (:func:`yeto.launch.agentic_setup.strip`):
 on a spec without it, the checks that read it (the tunnel, ``host: "setup"``) are
@@ -218,6 +220,15 @@ def check_session_host_static(spec: Mapping[str, Any], *, pool_config: Mapping[s
     if not isinstance(agentic, Mapping) or not agentic:
         raise SessionHostError("session_host hosts agentic sessions: the spec has no agentic section "
                                "(drop session_host, or make the spec agentic)")
+    if agentic.get("turn_rolling") is not None:
+        from yeto.rl.agentic import HarnessConfigError  # noqa: PLC0415
+
+        from .agentic_round import turn_rolling_settings  # noqa: PLC0415
+
+        try:
+            turn_rolling_settings(spec)
+        except HarnessConfigError as error:
+            raise SessionHostError(str(error)) from None
     setup = agentic.get("setup") if isinstance(agentic.get("setup"), Mapping) else None
     provider = _provider(agentic, setup)
     if provider != REMOTE_DOCKER:

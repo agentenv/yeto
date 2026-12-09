@@ -27,7 +27,10 @@ again at the next refresh); anything else a failed download (retried).
 
 :class:`PoolReleaseLoader` (the follower's ``load``; ``verifies_files``: the agents
 check the files against the record, the host has none to check): one release load is
-one :meth:`~.engine_pool.EnginePool.load`, inside the ``turn`` switch like any load.
+one :meth:`~.engine_pool.EnginePool.load`, inside the ``turn`` switch like any load
+(or in staggered rolling batches when configured with a
+:class:`~.engine_pool.RollingConfig`, preserving all ``ReleaseHold`` condemnation and
+fallback invariants).
 
 * One engine that fails is only taken out (the pool does that); the release loads on
   the others and the failure is not counted: an engine that fails is never left
@@ -99,7 +102,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from .engine_agent import DELTA, DIGEST, INCOMPLETE
-from .engine_pool import EnginePool, PoolStopped
+from .engine_pool import EnginePool, PoolStopped, RollingConfig
 from .policy_release import (
     PolicyRelease,
     PolicyReleaseError,
@@ -373,10 +376,12 @@ class PoolReleaseLoader:
     def __init__(self, pool: HostEnginePool, emit: Callable[..., None], *, max_consecutive_failures: int = 3,
                  should_stop: Callable[[], bool] = lambda: False, heartbeat_s: float = DEFAULT_HEARTBEAT_S,
                  poll_s: float = DEFAULT_START_POLL_S, clock: Callable[[], float] = time.monotonic,
-                 sleep: Callable[[float], None] = time.sleep, release_wait_s: float | None = None) -> None:
+                 sleep: Callable[[float], None] = time.sleep, release_wait_s: float | None = None,
+                 rolling: RollingConfig | None = None) -> None:
         if int(max_consecutive_failures) < 1:
             raise ValueError("max_consecutive_failures must be >= 1")
         self.pool = pool
+        self.rolling = rolling
         # the start's wait for a newer release after every engine refused the start release
         # (None: the pool's wait_limit_s)
         self.release_wait_s = float(getattr(pool, "wait_limit_s", DEFAULT_RELEASE_WAIT_S)
@@ -543,7 +548,11 @@ class PoolReleaseLoader:
         try:
             try:
                 # nothing serves it: the pool is back on the served release, under its own lock
-                report = self.pool.load(release, version, fallback=previous)
+                load_kw: dict[str, Any] = {"fallback": previous}
+                if self.rolling is not None:
+                    load_kw["rolling"] = self.rolling
+                    load_kw["should_stop"] = self.should_stop
+                report = self.pool.load(release, version, **load_kw)
             except SamplerEngineError as error:
                 self._failed_load(release, key, error, members)
                 raise  # not reached: _failed_load raises
@@ -616,9 +625,13 @@ class PoolReleaseLoader:
     def _summary(report: LoadReport, *, version: int, loaded: list[str],
                  failed: Mapping[str, Any] | None = None) -> dict[str, Any]:
         engines = dict((report.detail or {}).get("engines") or {})
-        return {"reload_mode": report.reload_mode, "pause_s": round(float(report.pause_s), 3),
-                "scheme": None, "engines_loaded": sorted(loaded), "engines_failed": dict(failed or {}),
-                "engines": engines}
+        out: dict[str, Any] = {"reload_mode": report.reload_mode, "pause_s": round(float(report.pause_s), 3),
+                               "scheme": None, "engines_loaded": sorted(loaded), "engines_failed": dict(failed or {}),
+                               "engines": engines}
+        rolling = (report.detail or {}).get("rolling")
+        if rolling is not None:
+            out["rolling"] = rolling
+        return out
 
     def loaded_fields(self) -> dict[str, Any]:
         """Extra fields of ``rl_sampler_policy_loaded``: how the load went per engine."""
