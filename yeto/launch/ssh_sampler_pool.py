@@ -1922,12 +1922,32 @@ class _SshEngineNode:
         return True
 
 
+@dataclass(frozen=True)
+class SpareReclaimResult:
+    """Outcome of handling one same-run preemptible-spare reclaim request in
+    :class:`SshEngineOps`."""
+
+    node: str
+    ticket: str
+    shard: str
+    ok: bool
+    handed_off: bool
+    stage: str
+    detail: str
+    drain_report: Any = None
+    gpu_detail: str | None = None
+
+
 class SshEngineOps(SshSamplerPoolOps):
     """The own-SSH container route of an engine pool (``provider.kind: ssh`` with
     ``role: engine``): starts the two physically isolated reverse-tunnel containers
     (``yeto-engine-tunnel-vllm`` and ``yeto-engine-tunnel-agent``) and the engine agent
-    container (``yeto-engine-<shard>``) on each SSH inventory node, and stops them
-    deterministically on drain."""
+    container (``yeto-engine-<shard>``) on each SSH inventory node, stops them
+    deterministically on drain, and—when ``allow_trainer_spares`` is enabled—handles
+    same-run ``fleet/nodes/<name>/reclaim.json`` handoffs (graceful drain, deterministic
+    container stop, port-slot release, mandatory GPU idle verification, lease release,
+    and ``handed_off`` transition) plus automatic re-leasing once the trainer releases
+    the spare node."""
 
     engine_slots: Any = None
 
@@ -1935,10 +1955,365 @@ class SshEngineOps(SshSamplerPoolOps):
                  run: Callable[..., Any] = subprocess.run, state_dir: Path | None = None,
                  code_ref: str = "HEAD", clock: Callable[[], float] = time.time,
                  monotonic: Callable[[], float] = time.monotonic,
-                 sleep: Callable[[float], None] = time.sleep):
+                 sleep: Callable[[float], None] = time.sleep,
+                 reclaim_objects: Any = None, engine_pool: Any = None,
+                 registry_store: Any = None,
+                 on_reclaim_drain: Callable[[str, Mapping[str, Any]], Any] | None = None,
+                 gpu_idle_max_mib: float | None = None):
         super().__init__(cfg, conf=conf, run=run, state_dir=state_dir, code_ref=code_ref, clock=clock)
         self._monotonic = monotonic
         self._sleep = sleep
+        self._reclaim_objects = reclaim_objects
+        self._reclaim_objects_cached: Any = None
+        self._engine_pool = engine_pool
+        self._registry_store = registry_store
+        self._on_reclaim_drain = on_reclaim_drain
+        self._gpu_idle_max_mib = gpu_idle_max_mib
+        self._reclaim_lock = threading.Lock()
+        self._reclaimed_tickets: dict[str, SpareReclaimResult] = {}
+        self._trainer_blocked: set[str] = set()
+        self._reclaim_read_errors = 0
+
+    def _reclaim_objects_api(self) -> Any:
+        """Object API of the run store where ``fleet/nodes/<name>/reclaim.json``,
+        ``claim.json`` and ``quarantine.json`` live."""
+        if self._reclaim_objects is not None:
+            return self._reclaim_objects
+        if self.provider._store is not None:  # noqa: SLF001 - our provider's store control plane
+            return self.provider._store[0]  # noqa: SLF001
+        if self._reclaim_objects_cached is not None:
+            return self._reclaim_objects_cached
+        store = self._fence_store()
+        objects = getattr(store, "objects", None)
+        if objects is not None:
+            self._reclaim_objects_cached = objects
+            return objects
+        root = getattr(store, "root", None)
+        if root is not None:
+            from yeto.rl.engine.object_store import DirectoryObjectStore  # noqa: PLC0415
+
+            self._reclaim_objects_cached = DirectoryObjectStore(Path(root))
+            return self._reclaim_objects_cached
+        return None
+
+    def _member_store_api(self) -> Any:
+        if self._registry_store is not None:
+            return self._registry_store
+        try:
+            return self._fence_store()
+        except Exception:  # noqa: BLE001 - optional store in unit tests without r2_env_file
+            return None
+
+    def active_reclaim_for(self, node: Node, *, shard: str | None = None) -> dict[str, Any] | None:
+        """Return the active same-run ``fleet/nodes/<name>/reclaim.json`` record for
+        ``node`` (``state == 'requested'`` and belonging to this pool and run), or None.
+        Cross-run reclaim records and non-spare nodes are strictly ignored."""
+        from . import island_spares as isp  # noqa: PLC0415
+
+        if not self.conf.allow_trainer_spares or SPARE_ROLE not in node.roles:
+            return None
+        if node.name not in {n.name for n in self.conf.nodes}:
+            return None
+        objects = self._reclaim_objects_api()
+        if objects is None:
+            return None
+        doc = isp.read_reclaim(objects, node.name)
+        if doc is None or doc.get("unreadable"):
+            return None
+        if str(doc.get("run_id") or "") != str(self.run_id):
+            return None
+        if str(doc.get("state") or "") != isp.RECLAIM_REQUESTED:
+            return None
+        if doc.get("node") not in (None, node.name):
+            return None
+        if shard and doc.get("engine_id") is not None and str(doc.get("engine_id")) != str(shard):
+            return None
+        return doc
+
+    def verify_gpu_idle(self, node: Node, *, timeout: float = 60.0) -> tuple[bool, str]:
+        """Run :func:`yeto.launch.island_spares.gpu_idle_check_script` on ``node`` and
+        parse it via :func:`parse_gpu_idle_check`."""
+        from . import island_spares as isp  # noqa: PLC0415
+
+        try:
+            script = isp.gpu_idle_check_script(node.device_family)
+        except isp.SpareError as error:
+            return False, str(error)
+        try:
+            out = self.ssh(node, script, timeout=timeout)
+        except Exception as error:  # noqa: BLE001 - unconfirmed GPU state blocks handoff
+            return False, f"GPU idle check unreachable ({type(error).__name__}: {error})"
+        if out.returncode == SSH_UNREACHABLE:
+            return False, f"GPU idle check unreachable (rc {SSH_UNREACHABLE})"
+        kw = {"max_mib": self._gpu_idle_max_mib} if self._gpu_idle_max_mib is not None else {}
+        return isp.parse_gpu_idle_check(_text(out.stdout), int(out.returncode), **kw)
+
+    def _spare_blocked_by_trainer(self, node: Node) -> str | None:
+        """Why a ``trainer-spare`` node may not be re-leased by the engine pool yet
+        (active same-run reclaim, trainer island claim, or quarantine), or None when free."""
+        from . import island_spares as isp  # noqa: PLC0415
+
+        if not self.conf.allow_trainer_spares or SPARE_ROLE not in node.roles:
+            return None
+        objects = self._reclaim_objects_api()
+        if objects is not None:
+            doc = isp.read_reclaim(objects, node.name)
+            if doc is not None:
+                if doc.get("unreadable"):
+                    return "reclaim record unreadable"
+                state = str(doc.get("state") or "")
+                if str(doc.get("run_id") or "") == str(self.run_id) and state in (
+                    isp.RECLAIM_REQUESTED, isp.RECLAIM_HANDED_OFF, isp.RECLAIM_TIMED_OUT
+                ):
+                    return f"active reclaim ({state})"
+            if objects.read(f"{isp.NODES_DIR}/{node.name}/{isp.CLAIM_NAME}") is not None:
+                return "claimed by trainer island"
+            if objects.read(f"{isp.NODES_DIR}/{node.name}/{isp.QUARANTINE_NAME}") is not None:
+                return "quarantined in run store"
+        leases = self.provider.leases
+        shared = getattr(leases, "_objects", None) if leases is not None else None
+        if shared is not None \
+                and shared.read(f"{isp.SHARED_NODES_DIR}/{node.name}/{isp.QUARANTINE_NAME}") is not None:
+            return "quarantined in lease store"
+        return None
+
+    def _resolve_ticket_target(self, member_or_ticket: Any) -> tuple[str, int, Node, str]:
+        if isinstance(member_or_ticket, str):
+            ticket = member_or_ticket
+            row = self.provider._rows().get(ticket)  # noqa: SLF001
+            if row is None:
+                raise KeyError(f"ticket {ticket} is not a ticket of this pool")
+            slot = int(row["slot"])
+            node = self.provider.node_of_slot(slot)
+            shard = str(row.get("shard") or self._shard_of.get(ticket) or "")
+            return ticket, slot, node, shard
+        ticket = str(member_or_ticket.ticket)
+        slot = int(member_or_ticket.account)
+        node = self.provider.node_of_slot(slot)
+        row = self.provider._rows().get(ticket) or {}  # noqa: SLF001
+        shard = str(getattr(member_or_ticket, "shard", "") or row.get("shard") or self._shard_of.get(ticket) or "")
+        return ticket, slot, node, shard
+
+    def handle_reclaim(self, member_or_ticket: Any, *,
+                       reclaim_doc: Mapping[str, Any] | None = None) -> SpareReclaimResult:
+        """Execute the engine-pool side of a same-run preemptible-spare reclaim:
+
+        1. Validate same-run ``requested`` reclaim targeting a borrowed ``trainer-spare``
+           node of this pool (strictly ignoring cross-run requests).
+        2. Gracefully drain the engine (``on_reclaim_drain`` / ``EnginePool.drain_engine``)
+           and mark its registration ``left("reclaimed_for_trainer")``.
+        3. Stop deterministic engine and dual-tunnel containers on the node (zero fuzzy
+           ``pkill``) and release its :class:`EngineSlots` port slot.
+        4. Verify GPU compute processes and memory are zero via
+           ``island_spares.gpu_idle_check_script`` / ``parse_gpu_idle_check``; if residual
+           processes or memory remain, block handoff (do NOT release lease or set
+           ``handed_off``) and emit an alert.
+        5. Release the node's engine lease and ticket, then advance ``reclaim.json`` to
+           ``handed_off``."""
+        from . import island_spares as isp  # noqa: PLC0415
+        from yeto.rl.engine.engine_registry import RECLAIM_LEAVE_REASON, mark_engine_left  # noqa: PLC0415
+
+        with self._reclaim_lock:
+            ticket, slot, node, shard = self._resolve_ticket_target(member_or_ticket)
+            cached = self._reclaimed_tickets.get(ticket)
+            if cached is not None:
+                return cached
+            doc = dict(reclaim_doc) if reclaim_doc is not None else self.active_reclaim_for(node, shard=shard or None)
+            if (not self.conf.allow_trainer_spares or SPARE_ROLE not in node.roles
+                    or doc is None or doc.get("unreadable")
+                    or str(doc.get("run_id") or "") != str(self.run_id)
+                    or str(doc.get("state") or "") != isp.RECLAIM_REQUESTED
+                    or doc.get("node") not in (None, node.name)):
+                return SpareReclaimResult(
+                    node=node.name, ticket=ticket, shard=shard, ok=False, handed_off=False,
+                    stage="ignored", detail="no matching same-run requested reclaim",
+                )
+            if not shard and doc.get("engine_id"):
+                shard = str(doc["engine_id"])
+            mode = str(doc.get("mode") or self.conf.spare_reclaim_mode)
+            raw_timeout = doc.get("drain_timeout_s")
+            drain_timeout_s = self.conf.spare_drain_timeout_s if raw_timeout is None else float(raw_timeout)
+
+            self.event("ssh_spare_reclaim_received", node=node.name, ticket=ticket, shard=shard,
+                       requested_by=doc.get("requested_by"), mode=mode, drain_timeout_s=drain_timeout_s)
+
+            drain_report: Any = None
+            if self._on_reclaim_drain is not None and shard:
+                try:
+                    self._on_reclaim_drain(shard, doc)
+                except Exception as error:  # noqa: BLE001 - best effort before direct drain/stop
+                    self.event("ssh_spare_reclaim_drain_hook_error", node=node.name, ticket=ticket,
+                               shard=shard, error=f"{type(error).__name__}: {error}"[:300])
+            if self._engine_pool is not None and shard and callable(getattr(self._engine_pool, "drain_engine", None)):
+                drain_report = self._engine_pool.drain_engine(
+                    shard, mode=mode, timeout_s=drain_timeout_s, reason=RECLAIM_LEAVE_REASON,
+                )
+            member_store = self._member_store_api()
+            if member_store is not None and shard:
+                try:
+                    mark_engine_left(member_store, shard, reason=RECLAIM_LEAVE_REASON, wall=self.provider.clock)
+                except Exception as error:  # noqa: BLE001 - container stop still proceeds
+                    self.event("ssh_spare_reclaim_leave_error", node=node.name, ticket=ticket,
+                               shard=shard, error=f"{type(error).__name__}: {error}"[:300])
+
+            # Deterministic container stop only (yeto-engine-<shard> + dual tunnel containers)
+            if shard:
+                try:
+                    out = self._stop_result(node, shard)
+                except subprocess.TimeoutExpired:
+                    detail = f"deterministic stop of {shard} on {node.name} timed out"
+                    self.event("ssh_spare_reclaim_handoff_blocked", level="alert", node=node.name,
+                               ticket=ticket, shard=shard, stage="stop_containers", detail=detail)
+                    return SpareReclaimResult(
+                        node=node.name, ticket=ticket, shard=shard, ok=False, handed_off=False,
+                        stage="stop_containers", detail=detail, drain_report=drain_report,
+                    )
+                text = _text(out.stdout)
+                if out.returncode == SSH_UNREACHABLE or "stopped" not in text:
+                    detail = (f"deterministic stop of {shard} on {node.name} failed (rc {out.returncode}): "
+                              f"{(text + _text(out.stderr)).strip()[-300:]}")
+                    self.event("ssh_spare_reclaim_handoff_blocked", level="alert", node=node.name,
+                               ticket=ticket, shard=shard, stage="stop_containers", detail=detail)
+                    return SpareReclaimResult(
+                        node=node.name, ticket=ticket, shard=shard, ok=False, handed_off=False,
+                        stage="stop_containers", detail=detail, drain_report=drain_report,
+                    )
+                if self.engine_slots is not None:
+                    self.engine_slots.release(shard)
+
+            # Mandatory GPU compute-process & memory zeroing verification before lease release / handed_off
+            gpu_ok, gpu_detail = self.verify_gpu_idle(node)
+            if not gpu_ok:
+                self.event("ssh_spare_reclaim_gpu_not_idle", level="alert", node=node.name,
+                           ticket=ticket, shard=shard, detail=gpu_detail)
+                _log(f"ssh engine pool: ALERT: blocking reclaim handoff on {node.name} ({shard}): {gpu_detail}")
+                return SpareReclaimResult(
+                    node=node.name, ticket=ticket, shard=shard, ok=False, handed_off=False,
+                    stage="gpu_idle_check", detail=gpu_detail, drain_report=drain_report, gpu_detail=gpu_detail,
+                )
+
+            # Release engine lease & ticket, then mark reclaim.json handed_off
+            self.provider.release(slot, ticket)
+            if self.provider.leases is not None:
+                try:
+                    if node.name in self.provider.leases.held():
+                        self.provider.leases.release(node)
+                    self.provider._lease_seen.pop(node.name, None)  # noqa: SLF001
+                except Exception as error:  # noqa: BLE001 - best effort after provider.release
+                    _log(f"ssh engine pool: lease release check on {node.name}: {error!r}")
+
+            objects = self._reclaim_objects_api()
+            updated = None
+            if objects is not None:
+                updated = isp.advance_reclaim(
+                    objects, node.name, isp.RECLAIM_HANDED_OFF, run_id=self.run_id,
+                    by=f"{self.run_id}/pool",
+                    reason=f"engine {shard or ticket} drained, containers stopped, GPU verified idle",
+                    wall=self.provider.clock,
+                )
+            handed_off = updated is not None
+            if handed_off:
+                self.event("ssh_spare_reclaim_handed_off", node=node.name, ticket=ticket, shard=shard,
+                           requested_by=doc.get("requested_by"), gpu_detail=gpu_detail)
+                result = SpareReclaimResult(
+                    node=node.name, ticket=ticket, shard=shard, ok=True, handed_off=True,
+                    stage=isp.RECLAIM_HANDED_OFF, detail=isp.RECLAIM_HANDED_OFF,
+                    drain_report=drain_report, gpu_detail=gpu_detail,
+                )
+            else:
+                self.event("ssh_spare_reclaim_advance_skipped", node=node.name, ticket=ticket, shard=shard,
+                           detail="reclaim record changed state before handed_off")
+                result = SpareReclaimResult(
+                    node=node.name, ticket=ticket, shard=shard, ok=False, handed_off=False,
+                    stage="advance_reclaim", detail="reclaim record no longer in requested state",
+                    drain_report=drain_report, gpu_detail=gpu_detail,
+                )
+            self._reclaimed_tickets[ticket] = result
+            return result
+
+    def poll_reclaims(self, members: Sequence[Any] | None = None) -> list[SpareReclaimResult]:
+        """Patrol active pool members/tickets for same-run ``fleet/nodes/<name>/reclaim.json``
+        requests and execute graceful handoff for each matching borrowed spare."""
+        if not self.conf.allow_trainer_spares:
+            return []
+        targets: list[Any]
+        if members is not None:
+            targets = list(members)
+        else:
+            targets = [ticket for _slot, ticket in self.provider.run_tickets()]
+        results: list[SpareReclaimResult] = []
+        for target in targets:
+            try:
+                _ticket, _slot, node, shard = self._resolve_ticket_target(target)
+            except KeyError:
+                continue
+            doc = self.active_reclaim_for(node, shard=shard or None)
+            if doc is not None:
+                results.append(self.handle_reclaim(target, reclaim_doc=doc))
+        return results
+
+    def poll(self, m) -> LeaseStatus:
+        if m.ticket in self._reclaimed_tickets:
+            return LeaseStatus("ended", end_reason="preempted", detail="reclaimed_for_trainer")
+        if self.conf.allow_trainer_spares:
+            try:
+                node = self.provider.node_of_ticket(m.ticket)
+            except KeyError:
+                node = None
+            if node is not None and SPARE_ROLE in node.roles:
+                try:
+                    doc = self.active_reclaim_for(node, shard=getattr(m, "shard", None) or None)
+                except Exception as error:  # noqa: BLE001 - transient store blip never kills member
+                    self._reclaim_read_errors += 1
+                    if self._reclaim_read_errors == 1 or self._reclaim_read_errors % 10 == 0:
+                        self.event("ssh_spare_reclaim_unread", node=node.name, ticket=m.ticket,
+                                   failures=self._reclaim_read_errors, error=repr(error)[:300])
+                    doc = None
+                else:
+                    self._reclaim_read_errors = 0
+                if doc is not None:
+                    res = self.handle_reclaim(m, reclaim_doc=doc)
+                    if res.handed_off or m.ticket in self._reclaimed_tickets:
+                        return LeaseStatus("ended", end_reason="preempted", detail="reclaimed_for_trainer")
+        return super().poll(m)
+
+    def account_free(self, account: int) -> bool:
+        if self.conf.allow_trainer_spares:
+            node = self.provider.node_of_slot(account)
+            if SPARE_ROLE in node.roles:
+                try:
+                    blocked = self._spare_blocked_by_trainer(node)
+                except Exception as error:  # noqa: BLE001 - fail closed when trainer records are unreadable
+                    _log(f"ssh engine pool: spare state of {node.name} unreadable ({error!r}): not offered")
+                    return False
+                if blocked is not None:
+                    self._trainer_blocked.add(node.name)
+                    return False
+                if node.name in self._trainer_blocked:
+                    self._trainer_blocked.discard(node.name)
+                    self.provider._lease_seen.pop(node.name, None)  # noqa: SLF001
+        return super().account_free(account)
+
+    def order(self, account: int) -> str:
+        if self.conf.allow_trainer_spares:
+            node = self.provider.node_of_slot(account)
+            if SPARE_ROLE in node.roles:
+                blocked = self._spare_blocked_by_trainer(node)
+                if blocked is not None:
+                    from .node_lease import NodeLeased  # noqa: PLC0415
+
+                    raise NodeLeased(f"ssh engine pool: spare node {node.name} is {blocked}", {node.name: blocked})
+        return super().order(account)
+
+    def drain(self, m) -> None:
+        if m.ticket in self._reclaimed_tickets:
+            # Already drained, stopped deterministically, verified GPU-idle, and lease-released
+            # during reclaim handoff: do not touch SSH on the trainer's node or mark_lost.
+            self.provider.release(m.account, m.ticket)
+            if self.engine_slots is not None and getattr(m, "shard", None):
+                self.engine_slots.release(m.shard)
+            return
+        super().drain(m)
 
     def engine_env(self, node: Node) -> dict[str, str]:
         prefix = str(self.cfg["run_prefix"]).strip("/")
@@ -1989,6 +2364,15 @@ class SshEngineOps(SshSamplerPoolOps):
         shard = engine_role.engine_shard(spec, host, m.shard, agent, slot)
         engine_dir = f"{self.conf.workdir}/engine"
         node_spec = engine_role.agent_spec(spec, shard, agent, node_dir=engine_dir)
+        preemptible_spare = self.conf.allow_trainer_spares and SPARE_ROLE in node.roles
+        if preemptible_spare:
+            node_spec["engine_agent"]["register"]["node"] = node.name
+            node_spec["engine_agent"]["reclaim"] = {
+                "run_id": self.run_id,
+                "node": node.name,
+                "mode": self.conf.spare_reclaim_mode,
+                "drain_timeout_s": self.conf.spare_drain_timeout_s,
+            }
         image = str(self.image_for(node))
         pull_out = self.ssh(node, container_pull_command(self.conf, image), timeout=3600)
         if pull_out.returncode != 0:
@@ -2016,6 +2400,16 @@ class SshEngineOps(SshSamplerPoolOps):
         adapter.put(Path(os.path.expanduser(str(self.cfg["r2_env_file"]))).read_text(), env_file, mode="600")
         env = self.engine_env(node)
         env[RELEASE_SPREAD_KEY_ENV] = f"{prefix}/{shard.engine_id}"
+        if preemptible_spare:
+            from yeto.rl.engine.engine_agent_entry import (  # noqa: PLC0415
+                PREEMPTIBLE_SPARE_ENV,
+                RECLAIM_NODE_ENV,
+                RECLAIM_RUN_ID_ENV,
+            )
+
+            env[PREEMPTIBLE_SPARE_ENV] = "1"
+            env[RECLAIM_NODE_ENV] = node.name
+            env[RECLAIM_RUN_ID_ENV] = self.run_id
         name = engine_role.container_name(shard.engine_id)
         exec_line = engine_role.agent_exec_line(c.python, f"{engine_dir}/{shard.engine_id}.json", store_uri=False)
         engine_labels = {"yeto.engine": shard.engine_id, **(labels or {})}

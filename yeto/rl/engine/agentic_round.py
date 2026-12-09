@@ -673,6 +673,9 @@ class _Tally:
     rebuild_cuts: Counter[str] = dataclasses.field(default_factory=Counter)  # COMPACTION_REBUILD_FLAGS set
     compaction: CompactionTally = dataclasses.field(default_factory=CompactionTally)  # written samples
     calls: CallTally = dataclasses.field(default_factory=CallTally)  # gateway call accounting (module doc)
+    fast_lane_promoted: int = 0
+    fast_lane_demoted: int = 0
+    fast_lane_calls: int = 0
 
 
 def _accepts_kwarg(fn: Any, name: str) -> bool:
@@ -754,7 +757,8 @@ class AgenticRound(EngineRound):
                  infra_retry_backoff_s: float = 0.0, drop_zero_variance: bool = False,
                  clock: Callable[[], float] = time.monotonic,
                  warmup_max_in_flight: int | None = None, turn_switch: Any = None,
-                 engine_waits: bool = False, wal: Any = None, **kwargs: Any) -> None:
+                 engine_waits: bool = False, wal: Any = None, fast_lane: Any = None,
+                 progress_table: Any = None, **kwargs: Any) -> None:
         kwargs.setdefault("reward", lambda item, completion: 0.0)  # the verifier's reward is used
         super().__init__(engine, writer, **kwargs)
         if int(min_samples) < 1 or int(min_samples) > int(self.sampling.n):
@@ -905,6 +909,22 @@ class AgenticRound(EngineRound):
         # diagnostic bytes this island may still put on its tape (diagnostics.DetailBudget,
         # built on the first lost trial: the agentic package is imported lazily here)
         self._lost_budget: Any = None
+        # optional GroupProgressTable for group-blocking fast-lane scheduling (default off)
+        self.fast_lane: Any = None
+        self.progress_table: Any = None
+        if progress_table is not None:
+            self.progress_table = progress_table
+            self.fast_lane = getattr(progress_table, "config", fast_lane)
+        elif fast_lane is not None and getattr(fast_lane, "enabled", False):
+            from .group_progress import GroupProgressTable  # noqa: PLC0415
+
+            self.fast_lane = fast_lane
+            self.progress_table = GroupProgressTable(
+                fast_lane, max_in_flight=self.in_flight_cap(), clock=self.clock)
+        if self.progress_table is not None:
+            setter = getattr(self.recorder, "set_progress_table", None)
+            if callable(setter):
+                setter(self.progress_table)
 
     def _lost_detail(self, result: Any, *, reason: str, trial: int) -> dict[str, Any] | None:
         """One lost trial's bounded, redacted evidence for the group event, or None
@@ -954,6 +974,8 @@ class AgenticRound(EngineRound):
 
             deleted = int(close_pools_now() or 0)
         finally:
+            if self.progress_table is not None:
+                self.progress_table.clear()
             try:
                 self._finish_recorder_stop(stopping)
             finally:
@@ -1209,6 +1231,10 @@ class AgenticRound(EngineRound):
                 self._unsettled.append(group)
                 self._open_started += 1
                 self._last_rollout = rid if self._last_rollout is None else max(self._last_rollout, rid)
+                if self.progress_table is not None:
+                    self.progress_table.register_group(
+                        group.group_key, rollout_id=group.rollout_id,
+                        total_trials=len(group.sessions), started_at=now)
 
                 done_now = 0
                 for j in range(self.sampling.n):
@@ -1221,6 +1247,10 @@ class AgenticRound(EngineRound):
                         continue
                     group.sessions[j] = rt.trial.trajectory_id
                     group.retries[j] = int(rt.trial.attempt)
+                    if self.progress_table is not None:
+                        self.progress_table.on_trial_start(
+                            group.group_key, version=group.version, is_retry=False,
+                            now=now, pool_version=self.engine.served_version())
                     if rt.state == "completed":
                         task = self._task(rg.item, rt.trial.trajectory_id)
                         traj = deserialize_trajectory(task, rt.trial.verdict or {})
@@ -1283,14 +1313,35 @@ class AgenticRound(EngineRound):
         return self._drain_total + (0.0 if self._drain_since is None else self.clock() - self._drain_since)
 
     def _enqueue(self, groups: Sequence[_Group]) -> None:
+        if self.progress_table is not None:
+            for group in groups:
+                self.progress_table.register_group(
+                    group.group_key, rollout_id=group.rollout_id, total_trials=len(group.sessions))
         self._queue.extend(groups)
         self._fill()
+
+    def _next_queued_group(self, *, fresh: bool) -> _Group | None:
+        if self.progress_table is None:
+            return next((g for g in self._queue if g.started_at is not None or fresh), None)
+        eligible = [g for g in self._queue if g.started_at is not None or fresh]
+        if not eligible:
+            return None
+        active_keys = self.progress_table.active_group_keys(
+            now=self.clock(), pool_version=self.engine.served_version())
+        if active_keys:
+            rank = {key: idx for idx, key in enumerate(active_keys)}
+            fast = [g for g in eligible if g.group_key in rank]
+            if fast:
+                # Most urgent active fast-lane group first (retry slots break ties ahead of new slots).
+                return min(fast, key=lambda g: (rank[g.group_key], 0 if g.retry_slots else 1))
+        return eligible[0]
 
     def _fill(self) -> None:
         """Start queued trials up to ``max_in_flight``: the rest of a started group
         always, a new group unless draining or reclaimed; none while no engine is up
         (``engines_up``: the stream starts them once one is, or ends them as lost after
-        ``engine_hold_s`` without one)."""
+        ``engine_hold_s`` without one). With ``progress_table`` enabled, active
+        fast-lane groups' remaining unstarted and retry slots launch first."""
         if self.engines_up is not None and not self.engines_up():
             now = self.clock()
             if not self._queue:
@@ -1304,7 +1355,7 @@ class AgenticRound(EngineRound):
         # a detached trial still holds its admission slot and its sandbox until it ends
         while len(self._running) + len(self._detached) < self.in_flight_cap() and self._error is None:
             fresh = not self._paused and not self.reclaimed() and not self.stops_new_groups()
-            group = next((g for g in self._queue if g.started_at is not None or fresh), None)
+            group = self._next_queued_group(fresh=fresh)
             if group is None:
                 return
             self._start(group)
@@ -1314,7 +1365,8 @@ class AgenticRound(EngineRound):
             from yeto.rl.agentic import AdmissionGate
 
             self._gate = AdmissionGate(self.max_in_flight, policy_version=self.engine.served_version)
-        if group.retry_slots:
+        is_retry = bool(group.retry_slots)
+        if is_retry:
             j = group.retry_slots.popleft()
         else:
             j = group.started
@@ -1338,6 +1390,9 @@ class AgenticRound(EngineRound):
 
             self.wal.update_group_status(
                 group.group_key, GROUP_ACTIVE, group_version=group.version, started_at=time.time())
+        if self.progress_table is not None:
+            self.progress_table.on_trial_start(
+                group.group_key, version=version, is_retry=is_retry, now=now, pool_version=version)
         self._tick()
         task = self.loop.loop.create_task(self._timed(group, j, now))
         self._running[task] = (group, j)
@@ -1444,10 +1499,17 @@ class AgenticRound(EngineRound):
                   attempt=group.retries[j], reason=name, trial_s=group.trial_s[j],
                   retries_total=sum(self.retries_total.values()),
                   error_type=error_type, detail=detail, backoff_s=backoff))  # emitted by the calling thread
+        if self.progress_table is not None:
+            self.progress_table.on_trial_retry(
+                group.group_key, now=self.clock(), pool_version=self.engine.served_version())
         return True
 
-    def _ended(self, group: _Group, trials: int) -> None:
+    def _ended(self, group: _Group, trials: int, *, was_running: bool = True) -> None:
         group.done += trials
+        if self.progress_table is not None:
+            self.progress_table.on_trial_done(
+                group.group_key, count=trials, was_running=was_running,
+                now=self.clock(), pool_version=self.engine.served_version())
         if group.done < len(group.sessions):
             return
         forget_group = getattr(self.recorder, "forget_group", None)
@@ -1480,7 +1542,7 @@ class AgenticRound(EngineRound):
             group.started = len(group.sessions)
             group.retry_slots.clear()
             given += len(slots)
-            self._ended(group, len(slots))
+            self._ended(group, len(slots), was_running=False)
         self._no_engine_since = None
         self._wake.set()
         return given
@@ -1502,7 +1564,7 @@ class AgenticRound(EngineRound):
             group.retry_slots.clear()
             group.abandoned = True
             abandoned += rest
-            self._ended(group, rest)
+            self._ended(group, rest, was_running=False)
         for task, (group, _j) in list(self._running.items()):
             self._note_drained(group.sessions[_j])  # metrics only: its segments before the cancel
             group.abandoned = True  # cancel() is a no-op on a task whose callback is pending
@@ -1550,6 +1612,8 @@ class AgenticRound(EngineRound):
     def _cancel_all(self, reason: str) -> None:
         self._cancel_reason = reason
         self._queue.clear()
+        if self.progress_table is not None:
+            self.progress_table.clear()
         self._disarm()
         for task in [*self._running, *self._detached]:
             task.cancel()
@@ -1621,6 +1685,9 @@ class AgenticRound(EngineRound):
             trained = False
         if trained:
             self._warm = True
+            if self.progress_table is not None:
+                self.progress_table.set_max_in_flight(
+                    self.in_flight_cap(), now=self.clock(), pool_version=self.engine.served_version())
             self.emit("rl_agentic_warmup_done", max_in_flight=self.max_in_flight,
                       warmup_max_in_flight=self.warmup_max_in_flight)
             self._on_loop(self._fill)
@@ -1903,6 +1970,22 @@ class AgenticRound(EngineRound):
         if self.infra_streak is not None:  # a zero-variance group ran its trials: it ends the streak
             self.infra_streak.group(None if reason == "zero_variance" else reason, lost)
         served = self.engine.served_version()
+        fast_lane_fields: dict[str, Any] = {}
+        if self.progress_table is not None:
+            now = self.clock()
+            prog = self.progress_table.remove_group(group.group_key, now=now, pool_version=served)
+            if prog is not None:
+                if prog.ever_promoted:
+                    tally.fast_lane_promoted += 1
+                if prog.demoted:
+                    tally.fast_lane_demoted += 1
+                tally.fast_lane_calls += int(prog.fast_lane_calls)
+                fast_lane_fields["fast_lane"] = {
+                    "promoted": bool(prog.ever_promoted),
+                    "demoted": bool(prog.demoted),
+                    "boost_s": round(prog.boost_s(now), 3),
+                    "calls": int(prog.fast_lane_calls),
+                }
         self.emit(GROUP_EVENT, rollout_id=rid, prompt_id=group.item.prompt_id, written=reason is None,
                   dropped_reason=reason, trials=n, kept=len(kept), lost=dict(sorted(lost.items())),
                   behavior_version=behavior, versions=None if behavior is None else [behavior, newest],
@@ -1917,7 +2000,8 @@ class AgenticRound(EngineRound):
                   # absent when no trial was lost with a result: a healthy group's event is
                   # byte-for-byte the event it was before
                   **({"lost_details": lost_details} if lost_details else {}),
-                  **({"lost_details_omitted": details_omitted} if details_omitted else {}))
+                  **({"lost_details_omitted": details_omitted} if details_omitted else {}),
+                  **fast_lane_fields)
         # the trials' arrays (R3 up to a whole segment per compaction segment) are in the buffer
         # now or never will be: a group object kept alive elsewhere does not keep them
         group.results = [r if isinstance(r, _Lost) else None for r in group.results]
@@ -1960,6 +2044,20 @@ class AgenticRound(EngineRound):
         if self.drop_zero_variance:  # only with spec drop_zero_variance_groups (absent otherwise)
             agentic["zero_variance_groups"] = tally.zero_variance
             agentic["zero_variance_groups_total"] = self.zero_variance_total
+        if self.progress_table is not None:  # absent when fast lane is disabled
+            snap = self.progress_table.snapshot(now=self.clock(), pool_version=self.engine.served_version())
+            agentic["fast_lane"] = {
+                "active_groups": snap["active_groups"],
+                "active_trials": snap["active_trials"],
+                "tracked_groups": snap["tracked_groups"],
+                "cap": snap["cap"],
+                "promoted_groups": tally.fast_lane_promoted,
+                "demoted_groups": tally.fast_lane_demoted,
+                "promoted_groups_total": snap["promoted_groups_total"],
+                "demoted_groups_total": snap["demoted_groups_total"],
+                "calls": tally.fast_lane_calls,
+                "calls_total": snap["fast_lane_calls_total"],
+            }
         if tally.no_room:  # CompactionRL only (absent without compaction)
             agentic[COMPACTION_NO_ROOM] = tally.no_room
         for key, count in sorted(tally.rebuild_cuts.items()):  # likewise, only when a rebuild cut text
@@ -2087,6 +2185,9 @@ class AgenticRound(EngineRound):
                 from .session_wal import GROUP_ABANDONED
 
                 self.wal.settle_group(group.group_key, status=GROUP_ABANDONED, purge_blobs=True)
+            if self.progress_table is not None:
+                self.progress_table.remove_group(
+                    group.group_key, now=self.clock(), pool_version=self.engine.served_version())
         return len(unstarted)
 
     def flush(self) -> None:
@@ -2254,6 +2355,41 @@ def turn_rolling_settings(spec: Mapping[str, Any]) -> Any:
         inter_batch_delay_s=float(delay),
         affinity_wait_s=float(affinity_wait),
     )
+
+
+def fast_lane_settings(spec: Mapping[str, Any]) -> Any:
+    """Parse and validate ``agentic.fast_lane`` (and optional
+    ``session_host.engines.fast_lane``). Returns :class:`~.group_progress.FastLaneConfig`
+    when enabled, else ``None`` (absent, ``null``, ``false``, or ``enabled: false``).
+    Invalid values, unknown keys, or disagreeing declarations between ``agentic`` and
+    ``session_host.engines`` raise :class:`HarnessConfigError`."""
+    from yeto.rl.agentic import HarnessConfigError
+
+    from .group_progress import parse_fast_lane_config
+
+    section = spec.get("agentic") if isinstance(spec.get("agentic"), Mapping) else {}
+    raw_agentic = section.get("fast_lane")
+    sh_section = spec.get("session_host") if isinstance(spec.get("session_host"), Mapping) else {}
+    sh_engines = sh_section.get("engines") if isinstance(sh_section.get("engines"), Mapping) else {}
+    raw_host = sh_engines.get("fast_lane")
+
+    cfg_agentic = None
+    cfg_host = None
+    try:
+        if raw_agentic is not None:
+            cfg_agentic = parse_fast_lane_config(raw_agentic, where="spec agentic.fast_lane")
+        if raw_host is not None:
+            cfg_host = parse_fast_lane_config(raw_host, where="spec session_host.engines.fast_lane")
+    except ValueError as exc:
+        raise HarnessConfigError(str(exc)) from None
+
+    if cfg_agentic is not None and cfg_host is not None and cfg_agentic != cfg_host:
+        raise HarnessConfigError(
+            "spec agentic.fast_lane and session_host.engines.fast_lane are both set and differ")
+    cfg = cfg_agentic if cfg_agentic is not None else cfg_host
+    if cfg is None or not cfg.enabled:
+        return None
+    return cfg
 
 
 def turn_settings(spec: Mapping[str, Any]) -> float | None:
@@ -2627,11 +2763,18 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
             logger.info(length_note)
     turn_wait_s = turn_settings(spec)  # a bad weight_switch / turn_wait_s / turn_rolling: before anything starts
     turn_rolling = turn_rolling_settings(spec)
+    fast_lane = fast_lane_settings(spec)
     turn_switch = None
     if switch == "turn":
         if not reloads_in_place(engine):
             raise HarnessConfigError(f"spec agentic.{TURN_NEEDS_IN_PLACE}")
         turn_switch = TurnSwitch(engine, wait_s=turn_wait_s, rolling=turn_rolling)
+    progress_table = None
+    if fast_lane is not None:
+        from .group_progress import GroupProgressTable
+
+        initial_cap = min(max_in_flight, int(warmup)) if warmup is not None else max_in_flight
+        progress_table = GroupProgressTable(fast_lane, max_in_flight=initial_cap)
     engine_executor = None
     if host is not None:  # its own threads: calls waiting for an engine never take the loop's default ones
         engine_executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_in_flight + 4,
@@ -2669,6 +2812,8 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
             proxy_executors["streaming_mode"] = streaming_mode
         if wal is not None:
             proxy_executors["wal"] = wal
+        if progress_table is not None:
+            proxy_executors["progress_table"] = progress_table
         proxy = RecordsProxy(proxy_engine, template, model=model, signed_sampling=signed,
                              sampler_id=str(spec.get("sampler_id", "records-proxy")),
                              compaction=compaction,  # None (no agentic.compaction): as before
@@ -2749,6 +2894,7 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
                             infra_retries=infra_retries, infra_streak=InfraStreak.of(limits),
                             infra_retry_backoff_s=float(backoff), warmup_max_in_flight=warmup,
                             **({"turn_switch": turn_switch} if turn_switch is not None else {}),
+                            **({"progress_table": progress_table} if progress_table is not None else {}),
                             **({"engine_waits": True} if host is not None else {}),
                             **({"wal": wal} if wal is not None else {}), **kwargs)
 

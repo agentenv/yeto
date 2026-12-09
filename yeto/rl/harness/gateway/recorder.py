@@ -315,6 +315,10 @@ class ProxyTokenRecorder:
         """Release a finished prompt group's routing state in the proxy and engine pool."""
         self.proxy.forget_group(group_key)
 
+    def set_progress_table(self, progress_table: Any) -> None:
+        """Attach or clear a :class:`~yeto.rl.engine.group_progress.GroupProgressTable`."""
+        self.proxy.backend.progress_table = progress_table
+
     def _close_records(self, trajectory_id: str) -> Mapping[str, Any]:
         if trajectory_id not in self._open:
             raise HarnessConfigError(f"recorder session {trajectory_id!r} is not open")

@@ -417,6 +417,10 @@ class VllmOptions:
     # instead of failing or dropping R3). Direct generate_tokens_stream calls still fail
     # closed if routed_experts is missing from the final frame.
     stream_routed_experts: bool = False
+    # Forward integer ``priority`` on ``POST /v1/completions`` when a caller supplies
+    # one (group-blocking fast lane with vLLM ``--scheduling-policy priority``).
+    # Off by default so servers without priority scheduling see byte-identical bodies.
+    pass_vllm_priority: bool = False
 
 
 def _check_npu_in_place(config: Any, options: VllmOptions) -> bool:
@@ -1173,7 +1177,8 @@ class VllmServerEngine(ServerEngine):
         return guard
 
     # ------------------------------------------------------------------ requests
-    def _body(self, prompt: Any, sampling: SamplingParams, **extra: Any) -> dict[str, Any]:
+    def _body(self, prompt: Any, sampling: SamplingParams, *, priority: int | None = None,
+              **extra: Any) -> dict[str, Any]:
         body: dict[str, Any] = {
             "model": self.options.served_model_name, "prompt": prompt, "n": int(sampling.n),
             "max_tokens": int(sampling.max_tokens), "temperature": float(sampling.temperature),
@@ -1188,18 +1193,24 @@ class VllmServerEngine(ServerEngine):
             body["stop"] = list(sampling.stop)
         if sampling.seed is not None:
             body["seed"] = int(sampling.seed)
+        if self.options.pass_vllm_priority and priority is not None:
+            body["priority"] = int(priority)
         return body
 
     def generate(self, prompts: Sequence[str], sampling: SamplingParams) -> list[list[Completion]]:
         return self._complete(list(prompts), sampling)
 
     def generate_tokens(self, prompts: Sequence[Sequence[int]], sampling: SamplingParams, *,
-                        stop_token_ids: Sequence[int] = ()) -> list[list[Completion]]:
+                        stop_token_ids: Sequence[int] = (), priority: int | None = None) -> list[list[Completion]]:
         """Token-id prompts (a list of id lists as ``prompt``), for the records
         proxy. vLLM does not re-tokenize an id prompt, so the
-        template's own BOS tokens are not doubled."""
+        template's own BOS tokens are not doubled. When ``options.pass_vllm_priority``
+        is enabled and ``priority`` is given, injects integer ``priority`` into the
+        ``/v1/completions`` body."""
         ids = [[int(t) for t in p] for p in prompts]
-        extra = {"stop_token_ids": [int(t) for t in stop_token_ids]} if stop_token_ids else {}
+        extra: dict[str, Any] = {"stop_token_ids": [int(t) for t in stop_token_ids]} if stop_token_ids else {}
+        if self.options.pass_vllm_priority and priority is not None:
+            extra["priority"] = int(priority)
         out = self._complete(ids, sampling, prompt_ids=ids, **extra)
         return [[replace(c, prompt_token_ids=tuple(ids[i])) for c in group] for i, group in enumerate(out)]
 
@@ -1210,13 +1221,16 @@ class VllmServerEngine(ServerEngine):
         *,
         stop_token_ids: Sequence[int] = (),
         on_delta: Callable[[Sequence[int]], None] | None = None,
+        priority: int | None = None,
     ) -> list[list[Completion]]:
         """Stream ``POST /v1/completions`` with ``stream=True`` and
         ``stream_options={"include_usage": True}``, invoking ``on_delta`` with
         each newly arrived batch of response token ids and returning the exact
         same :class:`Completion` structure as :meth:`generate_tokens`."""
         ids = [[int(t) for t in p] for p in prompts]
-        extra = {"stop_token_ids": [int(t) for t in stop_token_ids]} if stop_token_ids else {}
+        extra: dict[str, Any] = {"stop_token_ids": [int(t) for t in stop_token_ids]} if stop_token_ids else {}
+        if self.options.pass_vllm_priority and priority is not None:
+            extra["priority"] = int(priority)
         out = self._complete_stream(ids, sampling, prompt_ids=ids, on_delta=on_delta, **extra)
         return [[replace(c, prompt_token_ids=tuple(ids[i])) for c in group] for i, group in enumerate(out)]
 

@@ -209,7 +209,7 @@ class RecordsProxy:
                  harness_board: Any = None, member: str | None = None,
                  r3_response_len: int | None = None, engine_executor: Any = None,
                  render_executor: Any = None, streaming_mode: str = STREAMING_BUFFERED,
-                 wal: Any = None) -> None:
+                 wal: Any = None, progress_table: Any = None) -> None:
         if streaming_mode not in STREAMING_MODES:
             raise ValueError(f"streaming_mode must be one of {STREAMING_MODES}, got {streaming_mode!r}")
         self.streaming_mode = streaming_mode
@@ -217,7 +217,7 @@ class RecordsProxy:
         self.wal = wal
         self.backend = RecordingBackend(engine, template, sampler_id=sampler_id, compaction=compaction,
                                         r3_response_len=r3_response_len, executor=engine_executor,
-                                        render_executor=render_executor, wal=wal)
+                                        render_executor=render_executor, wal=wal, progress_table=progress_table)
         self.gateway = Gateway(GatewayConfig(
             model=model, signed_sampling=dict(signed_sampling), max_chains=max_chains,
             keeps_history_reasoning=template.spec.keeps_history_reasoning,

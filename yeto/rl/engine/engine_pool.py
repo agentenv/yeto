@@ -121,6 +121,24 @@ engines without waiting, while calls with trajectory ``affinity`` bound to a
 :data:`SWITCHING` engine may wait up to ``affinity_wait_s`` for their engine to
 return before spilling over to another healthy engine.
 
+Graceful engine draining (:meth:`EnginePool.drain_engine`, :data:`DRAINING`,
+:class:`DrainReport`): a lifecycle controller reclaiming an engine (for example,
+a preemptible spare node returning to a trainer island) transitions it to
+:data:`DRAINING` so no new calls route to it (including later turns of bound
+trajectories and prompt-group primary bindings, which rebind to a healthy peer)
+and it is excluded from load targets. In ``"turn_cut"`` mode the drain waits up
+to ``timeout_s`` for in-flight single-turn calls on that engine to finish; in
+``"graceful_drain"`` mode it waits up to ``timeout_s`` for in-flight calls to
+reach zero and degrades to ``"turn_cut"`` on timeout. On timeout, only the
+draining engine is locally aborted (its ``switch_epoch`` and ``epoch`` advance
+together under ``BY_EXTERNAL`` and ``abort_generations`` runs strictly against
+that engine, never disturbing healthy peers) so interrupted calls fail over
+losslessly to healthy peers. If the reclaimed engine was the last healthy engine
+in the pool, ``last_engine_reclaimed=True`` is recorded in the
+:class:`DrainReport` and emitted ``rl_engine_pool_drain`` /
+``rl_engine_pool_down`` events and subsequent calls wait under ``wait_limit_s``
+without crashing.
+
 Only engines that declare ``pool_member = True`` are taken: an adapter whose
 failures the pool can tell apart (:class:`EngineUnavailable` for no answer / 5xx)
 and whose server the pool does not own (``vllm-remote``). Every engine must have
@@ -134,6 +152,7 @@ request ends on the engine's own timeout and its answer is dropped).
 from __future__ import annotations
 
 import contextlib
+import inspect
 import threading
 import time
 from collections import Counter, OrderedDict
@@ -168,6 +187,7 @@ DEFAULT_GROUP_AFFINITY = True
 DEFAULT_GROUP_OVERFLOW_SLACK = 8
 DEFAULT_ABORT_TIMEOUT_S = 30.0
 DEFAULT_ABORT_GRACE_S = 60.0
+DEFAULT_DRAIN_TIMEOUT_S = 30.0
 DEFAULT_ROLLING_INTER_BATCH_DELAY_S = 0.0
 DEFAULT_ROLLING_AFFINITY_WAIT_S = 15.0
 _ROLLING_POLL_S = 0.05  # wake-up cadence while waiting on batch drain / affinity / inter-batch delay
@@ -176,12 +196,17 @@ DEFAULT_STATS_INTERVAL_S = 60.0  # the probe loop's rl_engine_pool_stats cadence
 VOIDED_KEYS_SHOWN = 20  # affinity keys listed in rl_engine_pool_down (the total is always given)
 DOWN_EVENT = "rl_engine_pool_down"
 UP_EVENT = "rl_engine_pool_up"
+DRAIN_EVENT = "rl_engine_pool_drain"
 STATS_EVENT = "rl_engine_pool_stats"
 DEFAULT_STOP_WAIT_S = 300.0  # stop waits this long in all for the starts / loads in flight
 
 UP = "up"
 SWITCHING = "switching"
+DRAINING = "draining"
 DOWN = "down"
+DRAIN_MODE_TURN_CUT = "turn_cut"
+DRAIN_MODE_GRACEFUL = "graceful_drain"
+DRAIN_MODES = (DRAIN_MODE_TURN_CUT, DRAIN_MODE_GRACEFUL)
 # why an engine is down; all but "external" come back through the health probes
 BY_CALL, BY_HEALTH, BY_LOAD, BY_EXTERNAL, BY_STOP = "call", "health", "load", "external", "stopped"
 BY_STARTING = "starting"  # a stopped engine while the pool starts again (a failed start is BY_LOAD)
@@ -261,6 +286,20 @@ class _RollingContext:
 
     config: RollingConfig | None  # None: sync gate already closed (suppress rolling inside load)
     summary: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class DrainReport:
+    """Outcome of :meth:`EnginePool.drain_engine`."""
+
+    engine_id: str
+    mode: str
+    drained_clean: bool
+    aborted_calls: int
+    waited_s: float
+    last_engine_reclaimed: bool
+    already_down: bool
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -345,10 +384,35 @@ def _capabilities(engine: Any) -> dict[str, Any]:
 class _HeldCall:
     """The token of one call while it waits for an engine (:attr:`EnginePool._held`)."""
 
-    __slots__ = ("waiting",)
+    __slots__ = ("waiting", "waiter")
 
     def __init__(self) -> None:
         self.waiting = False
+        self.waiter: _Waiter | None = None
+
+
+@dataclass
+class _Waiter:
+    """One call waiting for an engine in :attr:`EnginePool._waiters`."""
+
+    priority: int  # 0 for fast_lane, 1 for normal
+    seq: int
+    event: threading.Event
+    key: str | None = None
+    ready: bool = False
+
+
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    """Whether ``fn`` accepts ``name`` as a keyword argument (explicit or via ``**kwargs``)."""
+    if not callable(fn):
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in params:
+        return params[name].kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 class EnginePool:
@@ -376,6 +440,7 @@ class EnginePool:
                  group_overflow_inflight: int | None = None,
                  group_overflow_slack: int = DEFAULT_GROUP_OVERFLOW_SLACK,
                  group_overflow_tokens: int | None = None,
+                 fast_lane_reserve_slots: int = 0,
                  clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] | None = None,
                  threaded: bool = True) -> None:
         pairs = list(engines.items() if isinstance(engines, Mapping) else engines)
@@ -389,11 +454,13 @@ class EnginePool:
                 or (group_overflow_inflight is not None
                     and (isinstance(group_overflow_inflight, bool) or int(group_overflow_inflight) < 1))
                 or (group_overflow_tokens is not None
-                    and (isinstance(group_overflow_tokens, bool) or int(group_overflow_tokens) < 1))):
+                    and (isinstance(group_overflow_tokens, bool) or int(group_overflow_tokens) < 1))
+                or isinstance(fast_lane_reserve_slots, bool) or int(fast_lane_reserve_slots) < 0):
             raise SamplerEngineError("engine pool: health_failures >= 1, max_resends >= 0, request_retries >= 0, "
                                      "wait_limit_s >= 0, poll_s > 0, abort_timeout_s > 0, stop_wait_s >= 0, "
                                      "group_overflow_slack >= 1, group_overflow_inflight >= 1 or None, "
-                                     "group_overflow_tokens >= 1 or None and probe_interval_s > 0 or None")
+                                     "group_overflow_tokens >= 1 or None, fast_lane_reserve_slots >= 0 "
+                                     "and probe_interval_s > 0 or None")
         self.wait_limit_s = float(wait_limit_s)
         self.poll_s = float(poll_s)
         self.probe_interval_s = None if probe_interval_s is None else float(probe_interval_s)
@@ -406,6 +473,7 @@ class EnginePool:
         self.group_overflow_inflight = None if group_overflow_inflight is None else int(group_overflow_inflight)
         self.group_overflow_slack = int(group_overflow_slack)
         self.group_overflow_tokens = None if group_overflow_tokens is None else int(group_overflow_tokens)
+        self.fast_lane_reserve_slots = int(fast_lane_reserve_slots)
         self._clock = clock
         self._sleep = sleep
         self._threaded = threaded
@@ -439,11 +507,15 @@ class EnginePool:
         self.stop_waiting: Callable[[], bool] = lambda: False
         self._stats = {"calls": 0, "affinity_hits": 0, "group_affinity_hits": 0, "group_overflows": 0,
                        "rolling_affinity_waits": 0, "rolling_affinity_overflows": 0,
+                       "fast_lane_calls": 0, "fast_lane_wait_wakeups": 0,
                        "migrations": 0, "resends": 0, "request_failures": 0, "post_dispatch_failures": 0,
                        "aborted": 0, "waits": 0, "wait_s": 0.0, "wait_max_s": 0.0, "marked_down": 0,
-                       "readmitted": 0}
+                       "drained": 0, "readmitted": 0}
         # the calls waiting for an engine now: their token -> when the wait began (clock())
         self._held: dict[_HeldCall, float] = {}
+        # priority-ordered engine waiters (fast_lane priority 0 ahead of normal priority 1)
+        self._waiters: list[_Waiter] = []
+        self._waiter_seq = 0
         for engine_id, engine in pairs:
             self._check_member(str(engine_id), engine)
             with self._cond:
@@ -476,6 +548,7 @@ class EnginePool:
         self._order += 1
         self._entries[engine_id] = _Entry(engine=engine, order=self._order, served_version=served_version)
         self._cond.notify_all()
+        self._wake_next_waiter_locked()
 
     def add(self, engine_id: str, engine: Any, *, start: bool = True) -> LoadReport | None:
         """Admit an engine (a replacement under an old id replaces it). ``start``:
@@ -530,9 +603,186 @@ class EnginePool:
                 if self._current is not None:
                     entry.served_version = int(self._current[1])
                 self._cond.notify_all()
+                self._wake_next_waiter_locked()
             target, held = self._current, self._held_locked()
         if came_up:
             self._up_event(str(engine_id), "marked_up", target, held)
+
+    def drain_engine(self, engine_id: str, *, mode: str = DRAIN_MODE_TURN_CUT,
+                     timeout_s: float = DEFAULT_DRAIN_TIMEOUT_S,
+                     reason: str = "reclaimed_for_trainer") -> DrainReport:
+        """Gracefully drain and take ``engine_id`` down (module doc).
+
+        Transitions ``engine_id`` to :data:`DRAINING` so no new calls route to it
+        (including later turns of bound trajectories and prompt-group primary
+        bindings) and rolling/full loads skip it.
+
+        * ``mode == "turn_cut"``: waits up to ``timeout_s`` for currently in-flight
+          single-turn calls on ``engine_id`` to complete; on timeout, atomically
+          advances ``engine_id``'s local ``switch_epoch`` and ``epoch`` under
+          ``BY_EXTERNAL`` and runs ``abort_generations`` strictly against
+          ``engine_id`` (never disturbing healthy peers), triggering lossless
+          failover of interrupted calls to healthy :data:`UP` peers.
+        * ``mode == "graceful_drain"``: waits up to ``timeout_s`` for in-flight
+          calls on ``engine_id`` to reach zero, smoothly degrading to ``turn_cut``
+          local abort + ``BY_EXTERNAL`` down on timeout.
+
+        Idempotent for unknown or already :data:`DOWN` engines (upgrading any
+        auto-readmittable :data:`DOWN` engine to ``BY_EXTERNAL`` so health probes
+        do not re-admit it). When ``engine_id`` was the last healthy engine in the
+        pool, sets ``last_engine_reclaimed=True`` in the report and emitted events;
+        subsequent calls enter ``wait_limit_s`` without crashing."""
+        engine_id = str(engine_id)
+        if mode not in DRAIN_MODES:
+            raise ValueError(f"engine pool: drain mode must be one of {DRAIN_MODES}, got {mode!r}")
+        if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) \
+                or not 0.0 <= float(timeout_s) < float("inf"):
+            raise ValueError(f"engine pool: drain timeout_s must be a finite number >= 0, got {timeout_s!r}")
+        timeout = float(timeout_s)
+        reason_str = str(reason)[:300]
+        began = self._clock()
+        limit = began + timeout
+        was_last_up = False
+        concurrent_drainer = False
+        down_payload = None
+        with self._cond:
+            entry = self._entries.get(engine_id)
+            if entry is None:
+                return DrainReport(
+                    engine_id=engine_id, mode=mode, drained_clean=True, aborted_calls=0,
+                    waited_s=0.0, last_engine_reclaimed=False, already_down=True, reason=reason_str,
+                )
+            if entry.state == DOWN:
+                if entry.down_by != BY_EXTERNAL:
+                    down_payload = self._down_locked(engine_id, BY_EXTERNAL, reason_str, entry=entry)
+                already = True
+            elif entry.state == DRAINING:
+                concurrent_drainer = True
+                already = False
+                was_last_up = not any(eid != engine_id and e.state == UP for eid, e in self._entries.items())
+            else:
+                already = False
+                was_last_up = not any(eid != engine_id and e.state == UP for eid, e in self._entries.items())
+                entry.state = DRAINING
+                self._cond.notify_all()
+        if already:
+            if down_payload is not None:
+                self._emit_down(engine_id, *down_payload)
+            return DrainReport(
+                engine_id=engine_id, mode=mode, drained_clean=True, aborted_calls=0,
+                waited_s=0.0, last_engine_reclaimed=False, already_down=True, reason=reason_str,
+            )
+        while True:
+            with self._cond:
+                if (self._stopping.is_set()
+                        or self._entries.get(engine_id) is not entry
+                        or entry.state != DRAINING):
+                    break
+                if not concurrent_drainer and entry.inflight == 0:
+                    break
+                now = self._clock()
+                if now >= limit:
+                    break
+                step = max(0.0, min(_ROLLING_POLL_S if self._sleep is None else self.poll_s, limit - now))
+                if self._sleep is None:
+                    self._cond.wait(step)
+                    continue
+            self._sleep(step)
+        with self._cond:
+            waited_s = round(max(self._clock() - began, 0.0), 3)
+            current = self._entries.get(engine_id)
+            if current is not entry:
+                return DrainReport(
+                    engine_id=engine_id, mode=mode, drained_clean=True, aborted_calls=0,
+                    waited_s=waited_s, last_engine_reclaimed=False, already_down=True, reason=reason_str,
+                )
+            if entry.state == DOWN and entry.down_by == BY_EXTERNAL:
+                return DrainReport(
+                    engine_id=engine_id, mode=mode, drained_clean=True, aborted_calls=0,
+                    waited_s=waited_s, last_engine_reclaimed=False, already_down=True, reason=reason_str,
+                )
+            if entry.state == DOWN:
+                aborted_calls = 0
+                drained_clean = True
+                no_up_left = not any(eid != engine_id and e.state == UP for eid, e in self._entries.items())
+                last_engine_reclaimed = was_last_up or no_up_left
+                self._stats["drained"] += 1
+                if not self._stopping.is_set():
+                    down_payload = self._down_locked(engine_id, BY_EXTERNAL, reason_str, entry=entry)
+            else:
+                aborted_calls = entry.inflight
+                drained_clean = aborted_calls == 0
+                no_up_left = not any(eid != engine_id and e.state == UP for eid, e in self._entries.items())
+                last_engine_reclaimed = was_last_up or no_up_left
+                self._stats["drained"] += 1
+                down_payload = self._down_locked(
+                    engine_id, BY_EXTERNAL, reason_str, entry=entry,
+                    bump_switch_epoch=aborted_calls > 0,
+                )
+        if down_payload is not None:
+            extra = {"last_engine_reclaimed": True} if last_engine_reclaimed else None
+            self._emit_down(engine_id, *down_payload, extra_event_fields=extra)
+        if aborted_calls > 0:
+            self._abort_targets([(engine_id, entry)])
+        self._event(
+            DRAIN_EVENT,
+            engine_id=engine_id,
+            mode=mode,
+            drained_clean=drained_clean,
+            aborted_calls=aborted_calls,
+            waited_s=waited_s,
+            last_engine_reclaimed=last_engine_reclaimed,
+            already_down=False,
+            degraded_to_turn_cut=(mode == DRAIN_MODE_GRACEFUL and aborted_calls > 0),
+            reason=reason_str,
+        )
+        return DrainReport(
+            engine_id=engine_id,
+            mode=mode,
+            drained_clean=drained_clean,
+            aborted_calls=aborted_calls,
+            waited_s=waited_s,
+            last_engine_reclaimed=last_engine_reclaimed,
+            already_down=False,
+            reason=reason_str,
+        )
+
+    def _down_locked(self, engine_id: str, by: str, reason: str, *, entry: _Entry | None = None,
+                     call: Any = _NO_CALL,
+                     bump_switch_epoch: bool = False) -> tuple[str, str, int, list[str], dict[str, Any]] | None:
+        """Under the lock: transition ``engine_id`` to :data:`DOWN` and return the
+        payload for :meth:`_emit_down` (None when no transition took place)."""
+        current = self._entries.get(engine_id)
+        if current is None or (entry is not None and current is not entry):
+            return None
+        if current.state == DOWN and not (by == BY_EXTERNAL and current.down_by != BY_EXTERNAL) \
+                and not (current.down_by in (BY_STOP, BY_STARTING) and by != current.down_by):
+            return None
+        if current.state in (UP, SWITCHING, DRAINING):
+            self._stats["marked_down"] += 1
+        reason_str = str(reason)[:300]
+        current.state, current.down_by, current.down_reason = DOWN, by, reason_str
+        current.epoch += 1
+        if bump_switch_epoch:
+            current.switch_epoch += 1
+        voided, voided_keys = current.inflight, set(current.keys)
+        self._cond.notify_all()
+        found_by: dict[str, Any] = {}
+        if call is not _NO_CALL:
+            voided += 1
+            if call is not None:
+                voided_keys.add(call)
+            found_by["call_affinity"] = call
+        return by, reason_str, voided, sorted(voided_keys), found_by
+
+    def _emit_down(self, engine_id: str, by: str, reason: str, voided: int, keys: list[str],
+                   found_by: Mapping[str, Any], *,
+                   extra_event_fields: Mapping[str, Any] | None = None) -> None:
+        print(f"[engine-pool] {engine_id} down ({by}): {reason}", flush=True)
+        extra = dict(extra_event_fields) if extra_event_fields else {}
+        self._event(DOWN_EVENT, engine_id=engine_id, by=by, reason=reason, voided_calls=voided,
+                    voided_affinity=keys[:VOIDED_KEYS_SHOWN], voided_affinity_total=len(keys),
+                    **found_by, **extra)
 
     def _down(self, engine_id: str, by: str, reason: str, *, entry: _Entry | None = None,
               call: Any = _NO_CALL) -> None:
@@ -540,28 +790,9 @@ class EnginePool:
         found the engine down; that call no longer counts in flight on it, so it is
         added to the voided calls here (once) and named in the event."""
         with self._cond:
-            current = self._entries.get(engine_id)
-            if current is None or (entry is not None and current is not entry):
-                return
-            if current.state == DOWN and not (by == BY_EXTERNAL and current.down_by != BY_EXTERNAL) \
-                    and not (current.down_by in (BY_STOP, BY_STARTING) and by != current.down_by):
-                return
-            if current.state in (UP, SWITCHING):
-                self._stats["marked_down"] += 1
-            current.state, current.down_by, current.down_reason = DOWN, by, str(reason)[:300]
-            current.epoch += 1
-            voided, voided_keys = current.inflight, set(current.keys)
-            self._cond.notify_all()
-        found_by: dict[str, Any] = {}
-        if call is not _NO_CALL:
-            voided += 1
-            if call is not None:
-                voided_keys.add(call)
-            found_by["call_affinity"] = call
-        keys = sorted(voided_keys)
-        print(f"[engine-pool] {engine_id} down ({by}): {str(reason)[:300]}", flush=True)
-        self._event(DOWN_EVENT, engine_id=engine_id, by=by, reason=str(reason)[:300], voided_calls=voided,
-                    voided_affinity=keys[:VOIDED_KEYS_SHOWN], voided_affinity_total=len(keys), **found_by)
+            payload = self._down_locked(engine_id, by, reason, entry=entry, call=call)
+        if payload is not None:
+            self._emit_down(engine_id, *payload)
 
     def _event(self, event: str, **fields: Any) -> None:
         """One event to ``on_event`` (none without it); a failing writer is only logged."""
@@ -639,6 +870,7 @@ class EnginePool:
             out["wait_max_s"] = round(out["wait_max_s"], 3)
             out.update(self._held_locked())
             out["engines_up"] = sum(1 for e in self._entries.values() if e.state == UP)
+            out["engines_draining"] = sum(1 for e in self._entries.values() if e.state == DRAINING)
             out["engines"] = len(self._entries)
             return out
 
@@ -700,7 +932,7 @@ class EnginePool:
                     out = entry.failures >= self.health_failures
                 if out:
                     self._down(engine_id, BY_HEALTH, f"{entry.failures} failed health checks in a row", entry=entry)
-            elif entry.state == DOWN and entry.down_by in AUTO_READMIT:  # SWITCHING engines are left alone
+            elif entry.state == DOWN and entry.down_by in AUTO_READMIT:  # SWITCHING and DRAINING engines are left alone
                 if background and self._threaded:
                     if not entry.readmitting:
                         thread = threading.Thread(target=self._readmit, args=(engine_id, entry), daemon=True,
@@ -716,7 +948,7 @@ class EnginePool:
 
     def _readmit(self, engine_id: str, entry: _Entry) -> None:
         with self._cond:
-            if entry.readmitting or entry.state == UP or self._entries.get(engine_id) is not entry \
+            if entry.readmitting or entry.state != DOWN or self._entries.get(engine_id) is not entry \
                     or self._stopping.is_set():
                 return
             entry.readmitting = True
@@ -754,6 +986,7 @@ class EnginePool:
                         self._stats["readmitted"] += 1
                         held = self._held_locked()
                         self._cond.notify_all()
+                        self._wake_next_waiter_locked()
                 if stale:
                     self._stop_engine(engine_id, entry.engine)
                     return
@@ -861,6 +1094,7 @@ class EnginePool:
         with self._cond:
             self._abort_epoch += 1
             self._cond.notify_all()
+            self._wake_all_waiters_locked()
             targets = [(eid, e) for eid, e in sorted(self._entries.items(), key=lambda kv: kv[1].order)
                        if e.state == UP]
         return self._abort_targets(targets)
@@ -1146,10 +1380,12 @@ class EnginePool:
                         detail[engine_id] = {"reload_mode": result.reload_mode, "pause_s": round(result.pause_s, 3)}
                         with self._cond:
                             if (self._entries.get(engine_id) is entry and entry.down_by != BY_EXTERNAL
+                                    and entry.state != DRAINING
                                     and self._generation == generation and not self._stopping.is_set()):
                                 entry.served_version = version
                                 entry.state, entry.down_by, entry.down_reason, entry.failures = UP, None, None, 0
                                 self._cond.notify_all()
+                                self._wake_next_waiter_locked()
                     else:
                         batch_failed.append(engine_id)
                         detail[engine_id] = {"error": f"{type(result).__name__}: {result}"[:300]}
@@ -1199,6 +1435,7 @@ class EnginePool:
                             and not self._stopping.is_set()):
                         entry.state = UP
                 self._cond.notify_all()
+                self._wake_next_waiter_locked()
                 affinity_waits = self._stats["rolling_affinity_waits"] - waits_before
                 affinity_overflows = self._stats["rolling_affinity_overflows"] - overflows_before
         span_values = [v for lo, hi in seen_spans for v in (lo, hi) if v is not None]
@@ -1267,13 +1504,16 @@ class EnginePool:
                 came_up = False
                 with self._cond:  # it serves the release: up, unless the lifecycle manager took it out
                     if self._entries.get(engine_id) is entry and entry.down_by != BY_EXTERNAL \
+                            and entry.state != DRAINING \
                             and (op == "start" or self._generation == generation) and not self._stopping.is_set():
-                        if entry.state != UP:
-                            self._cond.notify_all()
-                        # a start attaches every engine (an engine admitted before it is up already)
                         came_up = op == "start" or entry.state != UP
+                        was_down = entry.state != UP
                         entry.served_version = int(version)
                         entry.state, entry.down_by, entry.down_reason, entry.failures = UP, None, None, 0
+                        if was_down:
+                            self._cond.notify_all()
+                        if came_up:
+                            self._wake_next_waiter_locked()
                         held = self._held_locked()
                 if came_up:
                     self._up_event(engine_id, op, (release, version), held)
@@ -1325,24 +1565,33 @@ class EnginePool:
 
     def generate_tokens(self, prompts: Sequence[Sequence[int]], sampling: SamplingParams, *,
                         stop_token_ids: Sequence[int] = (), affinity: str | None = None,
-                        group_key: str | None = None) -> list[list[Completion]]:
+                        group_key: str | None = None, fast_lane: bool = False,
+                        priority: int | None = None) -> list[list[Completion]]:
         """``TokenSamplerEngine.generate_tokens`` on one engine of the pool (module
         doc); ``affinity``: the trajectory id the call belongs to; ``group_key``:
-        optional prompt-group key used to concentrate sibling trials on a primary engine."""
+        optional prompt-group key used to concentrate sibling trials on a primary engine;
+        ``fast_lane`` / ``priority``: optional group-blocking fast-lane hints."""
         return self.generate_tokens_routed(prompts, sampling, stop_token_ids=stop_token_ids,
-                                           affinity=affinity, group_key=group_key).completions
+                                           affinity=affinity, group_key=group_key,
+                                           fast_lane=fast_lane, priority=priority).completions
 
     def generate_tokens_routed(self, prompts: Sequence[Sequence[int]], sampling: SamplingParams, *,
                                stop_token_ids: Sequence[int] = (),
                                affinity: str | None = None,
-                               group_key: str | None = None) -> RoutedCompletions:
+                               group_key: str | None = None,
+                               fast_lane: bool = False,
+                               priority: int | None = None) -> RoutedCompletions:
         """:meth:`generate_tokens` with the :class:`Route` of the call."""
         prompt_tokens = sum(len(p) for p in prompts)
 
         def call(engine: Any) -> Any:
+            if priority is not None and _accepts_kwarg(getattr(engine, "generate_tokens", None), "priority"):
+                return engine.generate_tokens(prompts, sampling, stop_token_ids=stop_token_ids,
+                                              priority=int(priority))
             return engine.generate_tokens(prompts, sampling, stop_token_ids=stop_token_ids)
 
-        return self._dispatch(call, affinity, group_key=group_key, prompt_tokens=prompt_tokens)
+        return self._dispatch(call, affinity, group_key=group_key, prompt_tokens=prompt_tokens,
+                              fast_lane=bool(fast_lane))
 
     def generate_tokens_stream(
         self,
@@ -1352,6 +1601,8 @@ class EnginePool:
         stop_token_ids: Sequence[int] = (),
         affinity: str | None = None,
         group_key: str | None = None,
+        fast_lane: bool = False,
+        priority: int | None = None,
         on_delta: Callable[[Sequence[int]], None] | None = None,
         emitted: Callable[[], bool] | None = None,
         on_reset: Callable[[], None] | None = None,
@@ -1367,7 +1618,7 @@ class EnginePool:
           without replaying on another engine."""
         return self.generate_tokens_stream_routed(
             prompts, sampling, stop_token_ids=stop_token_ids, affinity=affinity,
-            group_key=group_key,
+            group_key=group_key, fast_lane=fast_lane, priority=priority,
             on_delta=on_delta, emitted=emitted, on_reset=on_reset).completions
 
     def generate_tokens_stream_routed(
@@ -1378,6 +1629,8 @@ class EnginePool:
         stop_token_ids: Sequence[int] = (),
         affinity: str | None = None,
         group_key: str | None = None,
+        fast_lane: bool = False,
+        priority: int | None = None,
         on_delta: Callable[[Sequence[int]], None] | None = None,
         emitted: Callable[[], bool] | None = None,
         on_reset: Callable[[], None] | None = None,
@@ -1386,11 +1639,19 @@ class EnginePool:
         prompt_tokens = sum(len(p) for p in prompts)
 
         def make_call(guarded_delta: Callable[[Sequence[int]], None]) -> Callable[[Any], Any]:
-            return lambda engine: engine.generate_tokens_stream(
-                prompts, sampling, stop_token_ids=stop_token_ids, on_delta=guarded_delta)
+            def _invoke(engine: Any) -> Any:
+                if priority is not None and _accepts_kwarg(getattr(engine, "generate_tokens_stream", None), "priority"):
+                    return engine.generate_tokens_stream(
+                        prompts, sampling, stop_token_ids=stop_token_ids,
+                        on_delta=guarded_delta, priority=int(priority))
+                return engine.generate_tokens_stream(
+                    prompts, sampling, stop_token_ids=stop_token_ids, on_delta=guarded_delta)
+
+            return _invoke
 
         return self._dispatch(
             None, affinity, group_key=group_key, prompt_tokens=prompt_tokens,
+            fast_lane=bool(fast_lane),
             make_stream_call=make_call,
             on_delta=on_delta, emitted=emitted, on_reset=on_reset)
 
@@ -1413,6 +1674,7 @@ class EnginePool:
             self._forgotten.move_to_end(key)
             while len(self._forgotten) > self._affinity_capacity:
                 self._forgotten.popitem(last=False)
+            self._wake_all_waiters_locked(key=key)
 
     def forget_group(self, group_key: str) -> None:
         """Drop a finished prompt group's primary engine binding."""
@@ -1444,6 +1706,7 @@ class EnginePool:
         self._stopping.set()
         with self._cond:
             self._cond.notify_all()
+            self._wake_all_waiters_locked()
         prober, self._prober = self._prober, None
         with self._cond:
             readmitters, self._readmitters = list(self._readmitters), set()
@@ -1458,6 +1721,7 @@ class EnginePool:
                     entry.state, entry.down_by, entry.down_reason = DOWN, BY_STOP, "the pool stopped"
                 entry.epoch += 1
             self._cond.notify_all()
+            self._wake_all_waiters_locked()
         deadline = time.monotonic() + self.stop_wait_s
         for engine_id, entry in entries:
             held = entry.op_lock.acquire(timeout=max(deadline - time.monotonic(), 0.0))
@@ -1488,17 +1752,22 @@ class EnginePool:
             self._group_affinity.popitem(last=False)
 
     def _overloaded(self, entry: _Entry, candidates: Sequence[tuple[str, _Entry]],
-                    prompt_tokens: int = 0) -> bool:
+                    prompt_tokens: int = 0, *, fast_lane: bool = False) -> bool:
         """Under the lock: whether ``entry`` crossed a group overflow watermark while
-        another healthy candidate engine is available."""
+        another healthy candidate engine is available. When ``fast_lane_reserve_slots``
+        is positive, normal calls reserve that much headroom ahead of the watermark so
+        fast-lane calls can still land on low-concurrency slots."""
         if len(candidates) <= 1:
             return False
+        reserve = 0 if fast_lane else self.fast_lane_reserve_slots
         if self.group_overflow_inflight is not None:
-            if entry.inflight >= self.group_overflow_inflight:
+            limit = max(1, self.group_overflow_inflight - reserve)
+            if entry.inflight >= limit:
                 return True
         else:
             min_inflight = min(e.inflight for _, e in candidates)
-            if entry.inflight >= max(min_inflight + self.group_overflow_slack, 1):
+            slack = max(1, self.group_overflow_slack - reserve)
+            if entry.inflight >= max(min_inflight + slack, 1):
                 return True
         if self.group_overflow_tokens is not None and entry.inflight_tokens > 0:
             if (entry.inflight_tokens >= self.group_overflow_tokens
@@ -1507,12 +1776,15 @@ class EnginePool:
         return False
 
     def _pick(self, affinity: str | None, avoid: set[str], *,
-              group_key: str | None = None, prompt_tokens: int = 0) -> str | None:
+              group_key: str | None = None, prompt_tokens: int = 0,
+              fast_lane: bool = False) -> str | None:
         """Under the lock: the engine for the next attempt (None: no engine up)."""
         up = [(eid, e) for eid, e in self._entries.items() if e.state == UP]
         if not up:
             return None
         up_map = dict(up)
+        # Tier 1: per-trajectory prefix-cache affinity is always preserved for healthy
+        # engines (both normal and fast-lane calls), keeping engine_migrations unchanged.
         if affinity is not None:
             mapped = self._affinity.get(affinity)
             if mapped is not None and mapped not in avoid and mapped in up_map:
@@ -1523,14 +1795,24 @@ class EnginePool:
             primary_up = primary is not None and primary in up_map
             if primary_up and primary not in avoid:
                 assert primary is not None
-                if not self._overloaded(up_map[primary], fresh, prompt_tokens):
+                primary_entry = up_map[primary]
+                # When reserve_slots is configured, a new fast-lane trajectory can spill
+                # directly to a strictly lighter healthy peer without overwriting primary.
+                if fast_lane and self.fast_lane_reserve_slots > 0 and len(fresh) > 1:
+                    min_inflight = min(e.inflight for _, e in fresh)
+                    if primary_entry.inflight > min_inflight:
+                        chosen = min(fresh, key=lambda kv: (kv[1].inflight, kv[1].inflight_tokens, kv[1].order))[0]
+                        if chosen != primary:
+                            self._stats["group_overflows"] += 1
+                            return chosen
+                if not self._overloaded(primary_entry, fresh, prompt_tokens, fast_lane=fast_lane):
                     self._group_affinity.move_to_end(group_key)
                     self._stats["group_affinity_hits"] += 1
                     return primary
                 # Temporary watermark overflow: spill to a lighter healthy peer without
                 # overwriting the group's primary engine binding.
                 candidates = [(eid, e) for eid, e in fresh
-                              if eid != primary and not self._overloaded(e, fresh, prompt_tokens)]
+                              if eid != primary and not self._overloaded(e, fresh, prompt_tokens, fast_lane=fast_lane)]
                 if candidates:
                     chosen = min(candidates, key=lambda kv: (kv[1].inflight, kv[1].inflight_tokens, kv[1].order))[0]
                     self._stats["group_overflows"] += 1
@@ -1544,10 +1826,56 @@ class EnginePool:
                 key=lambda kv: (kv[1].inflight, kv[1].inflight_tokens, kv[1].last_group_seq, kv[1].order),
             )[0]
             primary_entry = None if primary is None else self._entries.get(primary)
-            if not primary_up and (primary_entry is None or primary_entry.state == DOWN):
+            if not primary_up and (primary_entry is None or primary_entry.state in (DOWN, DRAINING)):
                 self._bind_group_locked(group_key, chosen)
             return chosen
+        if not fast_lane and self.fast_lane_reserve_slots > 0 and self.group_overflow_inflight is not None \
+                and len(fresh) > 1:
+            normal_cap = max(1, self.group_overflow_inflight - self.fast_lane_reserve_slots)
+            below_cap = [(eid, e) for eid, e in fresh if e.inflight < normal_cap]
+            if below_cap:
+                return min(below_cap, key=lambda kv: (kv[1].inflight, kv[1].order))[0]
         return min(fresh, key=lambda kv: (kv[1].inflight, kv[1].order))[0]
+
+    def _register_waiter_locked(self, *, fast_lane: bool, key: str | None) -> _Waiter:
+        """Under the lock: enqueue a priority-ordered waiter (fast_lane 0 before normal 1)."""
+        self._waiter_seq += 1
+        waiter = _Waiter(priority=0 if fast_lane else 1, seq=self._waiter_seq,
+                         event=threading.Event(), key=key)
+        self._waiters.append(waiter)
+        self._waiters.sort(key=lambda w: (w.priority, w.seq))
+        return waiter
+
+    def _remove_waiter_locked(self, waiter: _Waiter | None) -> None:
+        if waiter is not None:
+            try:
+                self._waiters.remove(waiter)
+            except ValueError:
+                pass
+
+    def _wake_next_waiter_locked(self, *, exclude: _Waiter | None = None) -> None:
+        """Under the lock: wake the highest-priority unready waiter."""
+        if not self._waiters:
+            return
+        for waiter in self._waiters:
+            if waiter is exclude or waiter.ready:
+                continue
+            if waiter.priority == 0 and any(other.priority > 0 for other in self._waiters):
+                self._stats["fast_lane_wait_wakeups"] += 1
+            waiter.ready = True
+            waiter.event.set()
+            return
+
+    def _wake_all_waiters_locked(self, *, key: str | None = None) -> None:
+        """Under the lock: wake all waiters (or only waiters matching ``key``)."""
+        for waiter in self._waiters:
+            if key is None or waiter.key == key:
+                waiter.ready = True
+                waiter.event.set()
+
+    def _higher_priority_ready_locked(self, waiter: _Waiter | None, fast_lane: bool) -> bool:
+        my_priority = 0 if fast_lane else 1
+        return any(w is not waiter and w.priority < my_priority and w.ready for w in self._waiters)
 
     def _pause(self, seconds: float) -> None:
         if self._sleep is not None:
@@ -1557,12 +1885,15 @@ class EnginePool:
             self._cond.wait(seconds)
 
     def _aborted(self, abort_epoch: int, *, entry: _Entry | None = None,
-                 switch_epoch: int | None = None) -> SamplerEngineError | None:
+                 switch_epoch: int | None = None, epoch: int | None = None) -> SamplerEngineError | None:
         """Under the lock: the error of a call begun before an abort or a stop (None:
-        neither since)."""
+        neither since). A local drain timeout bumps both ``switch_epoch`` and
+        ``epoch`` under ``BY_EXTERNAL`` so the call fails over to a healthy peer
+        instead of raising :class:`CallAborted`."""
         if self._stopping.is_set():
             return PoolStopped("engine pool: stopped")
-        if entry is not None and switch_epoch is not None and entry.switch_epoch != switch_epoch:
+        if (entry is not None and switch_epoch is not None and entry.switch_epoch != switch_epoch
+                and not (epoch is not None and entry.epoch != epoch and entry.down_by == BY_EXTERNAL)):
             self._stats["aborted"] += 1
             return CallAborted("engine pool: rolling batch abort_generations ended the call "
                                "(finish_reason abort); nothing of it is returned", rolling=True)
@@ -1579,6 +1910,7 @@ class EnginePool:
         *,
         group_key: str | None = None,
         prompt_tokens: int = 0,
+        fast_lane: bool = False,
         make_stream_call: Callable[[Callable[[Sequence[int]], None]], Callable[[Any], Any]] | None = None,
         on_delta: Callable[[Sequence[int]], None] | None = None,
         emitted: Callable[[], bool] | None = None,
@@ -1588,11 +1920,17 @@ class EnginePool:
         try:
             return self._route_call(
                 call, affinity, held, group_key=group_key, prompt_tokens=prompt_tokens,
+                fast_lane=fast_lane,
                 make_stream_call=make_stream_call, on_delta=on_delta, emitted=emitted, on_reset=on_reset)
         finally:
-            if held.waiting:  # it ended while it waited (an abort, a stop, its trajectory ended)
+            if held.waiting or held.waiter is not None:  # ended while waiting (abort, stop, forgotten)
                 with self._cond:
                     self._held.pop(held, None)
+                    if held.waiter is not None:
+                        self._remove_waiter_locked(held.waiter)
+                        held.waiter = None
+                        if any(e.state == UP for e in self._entries.values()):
+                            self._wake_next_waiter_locked()
 
     def _route_call(
         self,
@@ -1602,6 +1940,7 @@ class EnginePool:
         *,
         group_key: str | None = None,
         prompt_tokens: int = 0,
+        fast_lane: bool = False,
         make_stream_call: Callable[[Callable[[Sequence[int]], None]], Callable[[Any], Any]] | None = None,
         on_delta: Callable[[Sequence[int]], None] | None = None,
         emitted: Callable[[], bool] | None = None,
@@ -1620,11 +1959,15 @@ class EnginePool:
         is_stream = make_stream_call is not None
         with self._cond:
             self._stats["calls"] += 1
+            if fast_lane:
+                self._stats["fast_lane_calls"] += 1
             abort_epoch = self._abort_epoch
             # a forget() of the key while the call runs: its routing is not written back
             forgotten = None if key is None else self._forgotten.get(key)
         while True:
             affinity_sleep: float | None = None
+            yield_to_fast = False
+            engine_id: str | None = None
             with self._cond:
                 aborted = self._aborted(abort_epoch)
                 if aborted is not None:
@@ -1676,24 +2019,45 @@ class EnginePool:
                                 continue
                             affinity_sleep = step
                 if affinity_sleep is None:
-                    engine_id = self._pick(key, avoid, group_key=gkey, prompt_tokens=tokens)
-                    if engine_id is not None:
-                        entry = self._entries[engine_id]
-                        entry.inflight += 1
-                        entry.inflight_tokens += tokens
-                        if key is not None:
-                            entry.keys[key] += 1
-                        epoch = entry.epoch
-                        switch_epoch = entry.switch_epoch
-                        version = (entry.served_version if entry.served_version is not None
-                                   else (None if self._current is None else int(self._current[1])))
-                        if key is not None and self._forgotten.get(key) == forgotten:
-                            self._affinity[key] = engine_id
-                            self._affinity.move_to_end(key)
-                            while len(self._affinity) > self._affinity_capacity:
-                                self._affinity.popitem(last=False)
+                    if held.waiter is not None:
+                        held.waiter.ready = False
+                        held.waiter.event.clear()
+                    if self._sleep is None and self._higher_priority_ready_locked(held.waiter, fast_lane):
+                        yield_to_fast = True
+                    else:
+                        engine_id = self._pick(key, avoid, group_key=gkey, prompt_tokens=tokens,
+                                               fast_lane=fast_lane)
+                        if engine_id is not None:
+                            if held.waiter is not None:
+                                self._remove_waiter_locked(held.waiter)
+                                held.waiter = None
+                                self._wake_next_waiter_locked()
+                            entry = self._entries[engine_id]
+                            entry.inflight += 1
+                            entry.inflight_tokens += tokens
+                            if key is not None:
+                                entry.keys[key] += 1
+                            epoch = entry.epoch
+                            switch_epoch = entry.switch_epoch
+                            version = (entry.served_version if entry.served_version is not None
+                                       else (None if self._current is None else int(self._current[1])))
+                            if key is not None and self._forgotten.get(key) == forgotten:
+                                self._affinity[key] = engine_id
+                                self._affinity.move_to_end(key)
+                                while len(self._affinity) > self._affinity_capacity:
+                                    self._affinity.popitem(last=False)
+                        elif held.waiter is not None and any(e.state == UP for e in self._entries.values()):
+                            # This waiter could not use the UP engine (e.g. avoided it); wake the next waiter.
+                            self._wake_next_waiter_locked(exclude=held.waiter)
             if affinity_sleep is not None:
                 self._sleep(affinity_sleep)
+                continue
+            if yield_to_fast:
+                with self._cond:
+                    if held.waiter is None:
+                        held.waiter = self._register_waiter_locked(fast_lane=fast_lane, key=key)
+                    ev = held.waiter.event
+                ev.wait(0.01)
                 continue
             if engine_id is None:
                 with self._cond:  # forgotten before or while it waits (a key is forgotten for good)
@@ -1715,13 +2079,29 @@ class EnginePool:
                         self._stats["wait_max_s"] = max(self._stats["wait_max_s"], waited)
                         self._held.pop(held, None)
                         held.waiting = False
+                        if held.waiter is not None:
+                            self._remove_waiter_locked(held.waiter)
+                            held.waiter = None
                         aborted = self._aborted(abort_epoch)
                     if aborted is not None:
                         raise aborted
                     why = "the pool's owner stops" if given_up else f"wait_limit_s {self.wait_limit_s:g}"
                     raise NoHealthyEngine(f"engine pool: no engine up after waiting {waited:.0f} s "
                                           f"({why}); engines: {self.engine_states()}")
-                self._pause(max(min(self.poll_s, self.wait_limit_s - waited - (now - waiting_since)), 0.0))
+                step = max(min(self.poll_s, self.wait_limit_s - waited - (now - waiting_since)), 0.0)
+                if self._sleep is not None:
+                    self._sleep(step)
+                else:
+                    with self._cond:
+                        if self._aborted(abort_epoch) is not None or (key is not None and key in self._forgotten):
+                            continue
+                        if held.waiter is None:
+                            held.waiter = self._register_waiter_locked(fast_lane=fast_lane, key=key)
+                        if (any(e.state == UP and eid not in avoid for eid, e in self._entries.items())
+                                and not self._higher_priority_ready_locked(held.waiter, fast_lane)):
+                            continue
+                        ev = held.waiter.event
+                    ev.wait(step)
                 continue
             if waiting_since is not None:
                 step = max(self._clock() - waiting_since, 0.0)
@@ -1765,7 +2145,7 @@ class EnginePool:
             was_emitted = freeze_emitted() if is_stream else False
             attempts += 1
             with self._cond:
-                aborted = self._aborted(abort_epoch, entry=entry, switch_epoch=switch_epoch)
+                aborted = self._aborted(abort_epoch, entry=entry, switch_epoch=switch_epoch, epoch=epoch)
             if aborted is not None:
                 if was_emitted:
                     raise StreamAbortedAfterEmit(
@@ -1797,7 +2177,8 @@ class EnginePool:
                         f"engine pool: streaming call failed after first delta was emitted: {attempt.error}",
                         cause=attempt.error,
                     ) from attempt.error
-                self._raise_unless_aborted(abort_epoch, attempt.error, entry=entry, switch_epoch=switch_epoch)
+                self._raise_unless_aborted(abort_epoch, attempt.error, entry=entry,
+                                           switch_epoch=switch_epoch, epoch=epoch)
             avoid.add(engine_id)
             if attempt.done:
                 error: BaseException = attempt.error  # type: ignore[assignment]
@@ -1821,12 +2202,14 @@ class EnginePool:
                         with self._cond:
                             self._stats["request_failures"] += 1
                             self._stats["post_dispatch_failures"] += 1
-                        self._raise_unless_aborted(abort_epoch, error, entry=entry, switch_epoch=switch_epoch)
+                        self._raise_unless_aborted(abort_epoch, error, entry=entry,
+                                                   switch_epoch=switch_epoch, epoch=epoch)
                     request_failures += 1
                     with self._cond:
                         self._stats["request_failures"] += 1
                     if request_failures > self.request_retries:
-                        self._raise_unless_aborted(abort_epoch, error, entry=entry, switch_epoch=switch_epoch)
+                        self._raise_unless_aborted(abort_epoch, error, entry=entry,
+                                                   switch_epoch=switch_epoch, epoch=epoch)
                     if is_stream and on_reset is not None:
                         on_reset()
                     continue
@@ -1840,7 +2223,7 @@ class EnginePool:
             if resends > self.max_resends:
                 self._raise_unless_aborted(abort_epoch, EngineUnavailable(
                     f"engine pool: the call failed on {attempts} attempts (max_resends {self.max_resends}); "
-                    f"last: {last}"), cause=last, entry=entry, switch_epoch=switch_epoch)
+                    f"last: {last}"), cause=last, entry=entry, switch_epoch=switch_epoch, epoch=epoch)
             with self._cond:
                 self._stats["resends"] += 1
             if is_stream and on_reset is not None:
@@ -1848,11 +2231,11 @@ class EnginePool:
 
     def _raise_unless_aborted(self, abort_epoch: int, error: BaseException, *,
                               cause: BaseException | None = None, entry: _Entry | None = None,
-                              switch_epoch: int | None = None) -> None:
+                              switch_epoch: int | None = None, epoch: int | None = None) -> None:
         """Raise ``error`` (from ``cause``), or :class:`CallAborted` / :class:`PoolStopped`
         when the pool aborted / stopped meanwhile (e.g. during the health check)."""
         with self._cond:
-            aborted = self._aborted(abort_epoch, entry=entry, switch_epoch=switch_epoch)
+            aborted = self._aborted(abort_epoch, entry=entry, switch_epoch=switch_epoch, epoch=epoch)
         if aborted is not None:
             raise aborted from error
         if cause is not None:

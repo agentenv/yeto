@@ -112,7 +112,7 @@ SECTION_KEYS = frozenset({"host", "docker_host", "proxy_listen", "proxy_public_b
                           "tokenizer", "engines", "durable"})
 ENGINES_KEYS = frozenset({"static", "pool", "agent_secret", "wait_limit_s", "health_failures",
                           "prefetch_quorum_s", "group_affinity", "group_overflow_inflight",
-                          "group_overflow_slack", "group_overflow_tokens", "direct_stream"})
+                          "group_overflow_slack", "group_overflow_tokens", "direct_stream", "fast_lane"})
 DURABLE_KEYS = frozenset({"enabled", "wal_dir", "reattach_timeout_s", "max_recovery_age_s", "checkpoint_interval_s"})
 STATIC_KEYS = frozenset({"id", "vllm", "agent", "pool_zone", "fanout_endpoint"})
 POOL_KEYS = frozenset({"vllm_ports", "agent_ports"})
@@ -182,6 +182,7 @@ class SessionHostSpec:
     provider: str = REMOTE_DOCKER
     proxy_public_base: str | None = None
     proxy_secret: tuple[str, str] | None = None
+    fast_lane: Any = None
 
     @property
     def proxy_listen(self) -> str:
@@ -253,6 +254,15 @@ def parse_session_host(spec: Mapping[str, Any]) -> SessionHostSpec | None:
         raise SessionHostError(f"session_host.proxy_listen port {proxy_port} is also an engine port of "
                                "engines.static; give the records proxy its own port")
     direct_stream = _direct_stream(engines.get("direct_stream"), "session_host.engines.direct_stream")
+    fast_lane = None
+    if engines.get("fast_lane") is not None:
+        from .group_progress import parse_fast_lane_config  # noqa: PLC0415
+
+        try:
+            parsed_fl = parse_fast_lane_config(engines.get("fast_lane"), where="session_host.engines.fast_lane")
+        except ValueError as error:
+            raise SessionHostError(str(error)) from None
+        fast_lane = parsed_fl if parsed_fl.enabled else None
     return SessionHostSpec(
         host=host.strip(), docker_host=docker_host, proxy_host=proxy_host, proxy_port=proxy_port,
         tokenizer=tokenizer.rstrip("/") or "/", static=static, pool=pool,
@@ -267,7 +277,8 @@ def parse_session_host(spec: Mapping[str, Any]) -> SessionHostSpec | None:
         group_overflow_tokens=_optional_positive_int(engines, "group_overflow_tokens"),
         durable=_durable(doc.get("durable")),
         direct_stream=direct_stream,
-        provider=provider, proxy_public_base=proxy_public_base, proxy_secret=proxy_secret)
+        provider=provider, proxy_public_base=proxy_public_base, proxy_secret=proxy_secret,
+        fast_lane=fast_lane)
 
 
 def check_session_host_static(spec: Mapping[str, Any], *, pool_config: Mapping[str, Any] | None = None,
@@ -295,6 +306,15 @@ def check_session_host_static(spec: Mapping[str, Any], *, pool_config: Mapping[s
 
         try:
             turn_rolling_settings(spec)
+        except HarnessConfigError as error:
+            raise SessionHostError(str(error)) from None
+    if agentic.get("fast_lane") is not None or parsed.fast_lane is not None:
+        from yeto.rl.agentic import HarnessConfigError  # noqa: PLC0415
+
+        from .agentic_round import fast_lane_settings  # noqa: PLC0415
+
+        try:
+            fast_lane_settings(spec)
         except HarnessConfigError as error:
             raise SessionHostError(str(error)) from None
     setup = agentic.get("setup") if isinstance(agentic.get("setup"), Mapping) else None
@@ -567,6 +587,13 @@ def agent_engine_spec(spec: Mapping[str, Any], parsed: SessionHostSpec, entry: E
     else:
         options["agent_secret_env"] = ref
     options["agent_url"] = entry.agent
+    fast_lane = parsed.fast_lane
+    if fast_lane is None and isinstance(spec.get("agentic"), Mapping) and spec["agentic"].get("fast_lane") is not None:
+        from .agentic_round import fast_lane_settings  # noqa: PLC0415
+
+        fast_lane = fast_lane_settings(spec)
+    if fast_lane is not None and getattr(fast_lane, "pass_vllm_priority", False):
+        options.setdefault("pass_vllm_priority", True)
     engine.update(adapter=AGENT_ADAPTER, server=server, options=options)
     return {**dict(spec), "engine": engine}
 

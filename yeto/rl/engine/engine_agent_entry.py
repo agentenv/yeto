@@ -127,6 +127,13 @@ USAGE_EXIT_CODE = 64  # unknown arguments (argparse's own 2 is the refused spec'
 FATAL_GRACE_S = 1.0  # the answer that made the agent fatal goes out before the server stops
 MAX_BODY_BYTES = 16 << 20
 SPEC_REJECTED_MARKER = "[engine-agent] spec rejected:"
+PREEMPTIBLE_SPARE_ENV = "YETO_ENGINE_PREEMPTIBLE_SPARE"
+RECLAIM_RUN_ID_ENV = "YETO_ENGINE_RUN_ID"
+RECLAIM_NODE_ENV = "YETO_ENGINE_NODE"
+RECLAIM_POLL_S_DEFAULT = 2.0
+RECLAIM_MODES = ("turn_cut", "graceful_drain")
+RECLAIM_KEYS = frozenset({"run_id", "node", "poll_s", "mode", "drain_timeout_s"})
+AGENT_RECLAIM_EVENT = "rl_engine_agent_reclaim_requested"
 # blanked in the engine server's environment (module doc): the store's and the clouds'
 STORE_CREDENTIAL_ENV = frozenset({
     "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
@@ -239,6 +246,163 @@ def parse_direct_stream(raw: Any, *, where: str = f"spec.{AGENT_SECTION}.direct_
 
 
 @dataclass(frozen=True)
+class ReclaimSettings:
+    """Opt-in preemptible-spare reclaim configuration (``engine_agent.reclaim`` or
+    ``YETO_ENGINE_PREEMPTIBLE_SPARE=1``)."""
+
+    run_id: str | None = None
+    node: str | None = None
+    poll_s: float = RECLAIM_POLL_S_DEFAULT
+    mode: str = "turn_cut"
+    drain_timeout_s: float = 30.0
+
+
+def _truthy_env(value: str | None) -> bool:
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def reclaim_settings(spec: Mapping[str, Any],
+                     environ: Mapping[str, str] | None = None) -> ReclaimSettings | None:
+    """Parse opt-in preemptible-spare reclaim config from ``spec.engine_agent.reclaim`` or
+    environment variables; returns None when not enabled (zero default behavior change)."""
+    section = spec.get(AGENT_SECTION) if isinstance(spec.get(AGENT_SECTION), Mapping) else {}
+    raw = section.get("reclaim")
+    if raw is not None:
+        if not isinstance(raw, Mapping):
+            raise AgentSpecError(f"spec.{AGENT_SECTION}.reclaim must be a mapping")
+        unknown = sorted(set(raw) - RECLAIM_KEYS)
+        if unknown:
+            raise AgentSpecError(f"spec.{AGENT_SECTION}.reclaim: unknown keys {unknown} "
+                                 f"(known: {sorted(RECLAIM_KEYS)})")
+        run_id = raw.get("run_id")
+        if run_id is not None and (not isinstance(run_id, str) or not run_id.strip()):
+            raise AgentSpecError(f"spec.{AGENT_SECTION}.reclaim.run_id must be a non-empty string, got {run_id!r}")
+        node = raw.get("node")
+        if node is not None and (not isinstance(node, str) or not node.strip()):
+            raise AgentSpecError(f"spec.{AGENT_SECTION}.reclaim.node must be a non-empty string, got {node!r}")
+        poll_s = raw.get("poll_s", RECLAIM_POLL_S_DEFAULT)
+        if isinstance(poll_s, bool) or not isinstance(poll_s, (int, float)) \
+                or not math.isfinite(float(poll_s)) or float(poll_s) <= 0:
+            raise AgentSpecError(f"spec.{AGENT_SECTION}.reclaim.poll_s must be > 0, got {poll_s!r}")
+        mode = raw.get("mode", "turn_cut")
+        if mode not in RECLAIM_MODES:
+            raise AgentSpecError(f"spec.{AGENT_SECTION}.reclaim.mode must be one of {RECLAIM_MODES}, got {mode!r}")
+        drain_timeout_s = raw.get("drain_timeout_s", 30.0)
+        if isinstance(drain_timeout_s, bool) or not isinstance(drain_timeout_s, (int, float)) \
+                or not math.isfinite(float(drain_timeout_s)) or float(drain_timeout_s) < 0:
+            raise AgentSpecError(f"spec.{AGENT_SECTION}.reclaim.drain_timeout_s must be >= 0, got {drain_timeout_s!r}")
+        reg_node = None
+        if isinstance(section.get("register"), Mapping):
+            raw_rn = section["register"].get("node")
+            reg_node = str(raw_rn).strip() if isinstance(raw_rn, str) and raw_rn.strip() else None
+        return ReclaimSettings(
+            run_id=None if run_id is None else run_id.strip(),
+            node=(node.strip() if node is not None else reg_node),
+            poll_s=float(poll_s),
+            mode=str(mode),
+            drain_timeout_s=float(drain_timeout_s),
+        )
+    env = environ or {}
+    if not _truthy_env(env.get(PREEMPTIBLE_SPARE_ENV)):
+        return None
+    run_id = str(env.get(RECLAIM_RUN_ID_ENV) or "").strip() or None
+    node = str(env.get(RECLAIM_NODE_ENV) or "").strip() or None
+    if node is None and isinstance(section.get("register"), Mapping):
+        raw_rn = section["register"].get("node")
+        node = str(raw_rn).strip() if isinstance(raw_rn, str) and raw_rn.strip() else None
+    return ReclaimSettings(run_id=run_id, node=node)
+
+
+class ReclaimHook:
+    """Thread-safe same-run preemptible-spare reclaim state and notification hook
+    (instantiated only when preemptible reclaim is enabled)."""
+
+    def __init__(self, settings: ReclaimSettings, *, engine_id: str, emit: Callable[..., None],
+                 registration: Any = None, stop: threading.Event | None = None,
+                 on_reclaim: Callable[[Mapping[str, Any]], None] | None = None,
+                 wall: Callable[[], float] = time.time) -> None:
+        self.settings = settings
+        self.engine_id = str(engine_id)
+        self.emit = emit
+        self.registration = registration
+        self._stop = stop
+        self._on_reclaim = on_reclaim
+        self._wall = wall
+        self._lock = threading.Lock()
+        self._reclaimed = False
+        self._reason: str | None = None
+        self._mode: str | None = None
+        self._drain_timeout_s: float | None = None
+        self._requested_by: str | None = None
+        self._requested_at: float | None = None
+
+    @property
+    def reclaimed(self) -> bool:
+        with self._lock:
+            return self._reclaimed
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "enabled": True,
+                "reclaimed": self._reclaimed,
+                "run_id": self.settings.run_id,
+                "node": self.settings.node,
+                "reason": self._reason,
+                "mode": self._mode or self.settings.mode,
+                "drain_timeout_s": self.settings.drain_timeout_s if self._drain_timeout_s is None
+                else self._drain_timeout_s,
+                "requested_by": self._requested_by,
+                "requested_at": self._requested_at,
+            }
+
+    def leave_reason(self, default: str = "stopped") -> str:
+        from .engine_registry import RECLAIM_LEAVE_REASON  # noqa: PLC0415
+
+        with self._lock:
+            if self._reclaimed:
+                return self._reason or RECLAIM_LEAVE_REASON
+            return default
+
+    def trigger(self, reason: str | None = None, *, mode: str | None = None,
+                drain_timeout_s: float | None = None, requested_by: str | None = None,
+                leave: bool = False) -> dict[str, Any]:
+        from .engine_registry import RECLAIM_LEAVE_REASON  # noqa: PLC0415
+
+        why = str(reason or RECLAIM_LEAVE_REASON)[:300]
+        eff_mode = str(mode) if mode in RECLAIM_MODES else self.settings.mode
+        eff_timeout = self.settings.drain_timeout_s if drain_timeout_s is None else float(drain_timeout_s)
+        with self._lock:
+            first = not self._reclaimed
+            self._reclaimed = True
+            self._reason = why
+            self._mode = eff_mode
+            self._drain_timeout_s = eff_timeout
+            if requested_by is not None:
+                self._requested_by = str(requested_by)
+            if self._requested_at is None:
+                self._requested_at = self._wall()
+        snap = self.snapshot()
+        if first:
+            self.emit(AGENT_RECLAIM_EVENT, engine_id=self.engine_id, node=self.settings.node,
+                      run_id=self.settings.run_id, reason=why, mode=eff_mode,
+                      drain_timeout_s=eff_timeout, requested_by=self._requested_by)
+        if self.registration is not None:
+            if leave:
+                self.registration.leave(why)
+            elif first:
+                self.registration.drain(why, mode=eff_mode, timeout_s=eff_timeout)
+        if leave and self._stop is not None:
+            self._stop.set()
+        if first and self._on_reclaim is not None:
+            try:
+                self._on_reclaim(snap)
+            except Exception:  # noqa: BLE001 - hook errors never fail reclaim handling
+                pass
+        return snap
+
+
+@dataclass(frozen=True)
 class AgentSettings:
     engine_id: str
     port: int
@@ -255,7 +419,7 @@ def agent_settings(spec: Mapping[str, Any]) -> AgentSettings:
     if not isinstance(section, Mapping):
         raise AgentSpecError(f"spec.{AGENT_SECTION} is required (engine_id, port, secret.path)")
     unknown = set(section) - {"engine_id", "port", "secret", "poll_s", "host", "register", "fast_cache",
-                              "direct_stream",
+                              "direct_stream", "reclaim",
                               *(name for name, *_ in TUNING)}
     if unknown:
         raise AgentSpecError(f"spec.{AGENT_SECTION}: unknown keys {sorted(unknown)}")
@@ -298,6 +462,8 @@ def agent_settings(spec: Mapping[str, Any]) -> AgentSettings:
         except RegistrationError as error:
             raise AgentSpecError(f"spec.{AGENT_SECTION}: {error}") from None
     direct_stream = parse_direct_stream(section.get("direct_stream"))
+    if section.get("reclaim") is not None:
+        reclaim_settings(spec)
     return AgentSettings(engine_id=engine_id, port=int(port), secret_path=Path(str(secret["path"])).expanduser(),
                          poll_s=float(poll_s), tuning=tuning, fast_cache=fast_cache,
                          direct_stream=direct_stream)
@@ -351,7 +517,8 @@ def tape_writer(path: str | os.PathLike[str], engine_id: str) -> Callable[..., N
 
 # ---------------------------------------------------------------------- http
 
-def _handler(agent: EngineAgent, secret: str, debug: bool) -> type[BaseHTTPRequestHandler]:
+def _handler(agent: EngineAgent, secret: str, debug: bool,
+             reclaim_hook: ReclaimHook | None = None) -> type[BaseHTTPRequestHandler]:
     expected = secret.encode("utf-8")
 
     class Handler(BaseHTTPRequestHandler):
@@ -411,7 +578,8 @@ def _handler(agent: EngineAgent, secret: str, debug: bool) -> type[BaseHTTPReque
             url = urlsplit(self.path)
             try:
                 body = self._body() if method == "POST" else {}
-                status, answer = route(agent, method, url.path, parse_qs(url.query), body, debug=debug)
+                status, answer = route(agent, method, url.path, parse_qs(url.query), body, debug=debug,
+                                       reclaim_hook=reclaim_hook)
             except AgentError as error:
                 status, answer = error.status, error.body
             except Exception as error:  # noqa: BLE001 - a 500 answer, never a dead handler
@@ -437,10 +605,13 @@ def _seq(value: Any) -> int:
 
 
 def route(agent: EngineAgent, method: str, path: str, query: Mapping[str, Any], body: Mapping[str, Any], *,
-          debug: bool) -> tuple[int, Any]:
+          debug: bool, reclaim_hook: ReclaimHook | None = None) -> tuple[int, Any]:
     """One authorized request -> ``(status, answer)``; raises :class:`AgentError`."""
     if method == "GET" and path == "/agent/state":
-        return 200, agent.state()
+        state = agent.state()
+        if reclaim_hook is not None and isinstance(state, dict):
+            state = {**state, "reclaim": reclaim_hook.snapshot()}
+        return 200, state
     if method == "GET" and path == "/agent/ready":
         return 200, agent.ready(_seq(query.get("seq")))
     if method == "POST" and path == "/agent/prefetch":
@@ -452,19 +623,50 @@ def route(agent: EngineAgent, method: str, path: str, query: Mapping[str, Any], 
         return agent.attach(body.get("record"), None if version is None else _seq(version))
     if method == "POST" and path == "/agent/mark_served":
         return 200, agent.mark_served(_seq(body.get("seq")))
+    if method == "POST" and path == "/agent/reclaim" and reclaim_hook is not None:
+        given_run = body.get("run_id")
+        if reclaim_hook.settings.run_id and given_run is not None \
+                and str(given_run) != reclaim_hook.settings.run_id:
+            raise AgentError(409, "wrong_run",
+                             f"reclaim run_id {given_run!r} does not match this engine's run "
+                             f"{reclaim_hook.settings.run_id!r}")
+        given_node = body.get("node")
+        if reclaim_hook.settings.node and given_node is not None \
+                and str(given_node) != reclaim_hook.settings.node:
+            raise AgentError(409, "wrong_node",
+                             f"reclaim node {given_node!r} does not match this engine's node "
+                             f"{reclaim_hook.settings.node!r}")
+        raw_timeout = body.get("drain_timeout_s")
+        timeout_s: float | None = None
+        if raw_timeout is not None:
+            if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)) \
+                    or not math.isfinite(float(raw_timeout)) or float(raw_timeout) < 0:
+                raise AgentError(400, ERROR, f"drain_timeout_s must be a finite number >= 0, got {raw_timeout!r}")
+            timeout_s = float(raw_timeout)
+        mode = body.get("mode")
+        if mode is not None and mode not in RECLAIM_MODES:
+            raise AgentError(400, ERROR, f"mode must be one of {RECLAIM_MODES}, got {mode!r}")
+        return 200, reclaim_hook.trigger(
+            reason=body.get("reason"),
+            mode=mode,
+            drain_timeout_s=timeout_s,
+            requested_by=body.get("requested_by"),
+            leave=bool(body.get("leave", False)),
+        )
     if method == "POST" and path == "/agent/debug/kill-engine" and debug:
         return 200, agent.kill_engine()
     raise AgentError(404, "not_found", f"no {method} {path}")
 
 
 def make_server(agent: EngineAgent, *, port: int, secret: str, debug: bool = False,
-                host: str = LISTEN_HOST) -> ThreadingHTTPServer:
+                host: str = LISTEN_HOST,
+                reclaim_hook: ReclaimHook | None = None) -> ThreadingHTTPServer:
     """The agent's HTTP server on ``host:port`` (127.0.0.1 only; port 0: any free one)."""
     if host != LISTEN_HOST:
         raise AgentSpecError(f"the engine agent binds {LISTEN_HOST} only, not {host!r}")
     if not secret:
         raise AgentSpecError("the engine agent needs a non-empty secret")
-    server = ThreadingHTTPServer((host, int(port)), _handler(agent, secret, debug))
+    server = ThreadingHTTPServer((host, int(port)), _handler(agent, secret, debug, reclaim_hook=reclaim_hook))
     server.daemon_threads = True
     return server
 
@@ -566,12 +768,14 @@ def default_resource_sampler(spec: Mapping[str, Any]) -> Callable[[Callable[...,
 def run(spec: Mapping[str, Any], *, environ: Mapping[str, str] | None = None, incarnation: str | None = None,
         engine: Any = None, releases: Any = None, stop: threading.Event | None = None,
         resource_sampler: Callable[[Callable[..., None]], Any] | None = None,
-        on_server: Callable[[ThreadingHTTPServer, EngineAgent], None] | None = None) -> int:
+        on_server: Callable[[ThreadingHTTPServer, EngineAgent], None] | None = None,
+        on_reclaim: Callable[[Mapping[str, Any]], None] | None = None) -> int:
     """Serve the agent until ``stop`` is set (0) or the agent goes fatal (1). The
     server is up before the engine starts (``state`` answers during a long start);
     an engine that does not start checked ends the process (1). ``engine`` /
     ``releases`` / ``resource_sampler``: injected parts (tests); ``on_server(server,
-    agent)`` sees the bound server."""
+    agent)`` sees the bound server; ``on_reclaim`` is invoked when opt-in preemptible
+    reclaim is enabled and a same-run reclaim is triggered."""
     from .engine_sampler_entry import apply_rollout_quant, incarnation_tape  # noqa: PLC0415
     from .sampler_resume import new_incarnation  # noqa: PLC0415
 
@@ -581,6 +785,7 @@ def run(spec: Mapping[str, Any], *, environ: Mapping[str, str] | None = None, in
     except ValueError as error:
         raise AgentSpecError(str(error)) from None
     settings = check_agent_spec(spec)
+    reclaim_cfg = reclaim_settings(spec, env)
     secret = read_secret(settings.secret_path)
     incarnation = incarnation or new_incarnation()
     emit = tape_writer(incarnation_tape(spec["event_tape"], incarnation), settings.engine_id)
@@ -592,9 +797,18 @@ def run(spec: Mapping[str, Any], *, environ: Mapping[str, str] | None = None, in
               file=sys.stderr, flush=True)
         return FATAL_EXIT_CODE
     stop = stop or threading.Event()
+    reclaim_hook: ReclaimHook | None = None
+    if reclaim_cfg is not None:
+        if registration is not None and registration.node is None and reclaim_cfg.node:
+            registration.node = reclaim_cfg.node
+        reclaim_hook = ReclaimHook(
+            reclaim_cfg, engine_id=settings.engine_id, emit=emit,
+            registration=registration, stop=stop, on_reclaim=on_reclaim,
+        )
     agent = build_agent(spec, environ=env, incarnation=incarnation, emit=emit, engine=engine, releases=releases,
                         on_fatal=lambda reason: stop.set())
-    server = make_server(agent, port=settings.port, secret=secret, debug=debug_enabled(env))
+    server = make_server(agent, port=settings.port, secret=secret, debug=debug_enabled(env),
+                         reclaim_hook=reclaim_hook)
     serving = threading.Thread(target=server.serve_forever, name="engine-agent-http", daemon=True)
     serving.start()
     print(f"[engine-agent] {settings.engine_id} (incarnation {incarnation}) listening on "
@@ -604,6 +818,8 @@ def run(spec: Mapping[str, Any], *, environ: Mapping[str, str] | None = None, in
     telemetry = (default_resource_sampler(spec) if resource_sampler is None else resource_sampler)(emit)
     code = 0
     joined = False
+    reclaim_watch_stop = threading.Event()
+    reclaim_watch: threading.Thread | None = None
     try:
         failure = _boot(agent, stop)
         if stop.is_set() and agent.fatal is None:
@@ -616,6 +832,11 @@ def run(spec: Mapping[str, Any], *, environ: Mapping[str, str] | None = None, in
         if registration is not None:
             registration.join()
             joined = True
+        if reclaim_hook is not None and registration is not None and reclaim_hook.settings.run_id \
+                and reclaim_hook.settings.node:
+            reclaim_watch = _start_reclaim_watch(
+                registration.store, reclaim_hook, engine_id=settings.engine_id, stop=reclaim_watch_stop,
+            )
         stop.wait()
         if agent.fatal is not None:
             from .sampler_breakers import stop_reason_of  # noqa: PLC0415
@@ -629,8 +850,17 @@ def run(spec: Mapping[str, Any], *, environ: Mapping[str, str] | None = None, in
             time.sleep(FATAL_GRACE_S)
             code = FATAL_EXIT_CODE
     finally:
+        reclaim_watch_stop.set()
+        if reclaim_watch is not None:
+            reclaim_watch.join(2.0)
         if joined:  # the session host takes the engine out at once (a no-op after the fatal leave)
-            registration.leave("fatal: " + str(agent.fatal)[:200] if agent.fatal is not None else "stopped")
+            if agent.fatal is not None:
+                leave_why = "fatal: " + str(agent.fatal)[:200]
+            elif reclaim_hook is not None:
+                leave_why = reclaim_hook.leave_reason("stopped")
+            else:
+                leave_why = "stopped"
+            registration.leave(leave_why)
         server.shutdown()
         server.server_close()
         agent.stop()
@@ -640,6 +870,43 @@ def run(spec: Mapping[str, Any], *, environ: Mapping[str, str] | None = None, in
             except Exception:  # noqa: BLE001 - stopping
                 pass
     return code
+
+
+def _start_reclaim_watch(store: Any, hook: ReclaimHook, *, engine_id: str,
+                         stop: threading.Event) -> threading.Thread:
+    """Background watcher polling only this run's ``fleet/nodes/<node>/reclaim.json``
+    when opt-in preemptible-spare reclaim is enabled."""
+    from .engine_registry import RECLAIM_LEAVE_REASON, read_reclaim_requests  # noqa: PLC0415
+
+    want_run = str(hook.settings.run_id or "")
+    want_node = str(hook.settings.node or "")
+    poll_s = float(hook.settings.poll_s)
+
+    def _watch() -> None:
+        while not stop.is_set() and not hook.reclaimed:
+            try:
+                docs = read_reclaim_requests(store, run_id=want_run)
+            except Exception:  # noqa: BLE001 - best effort; next poll retries
+                docs = []
+            for doc in docs:
+                doc_node = str(doc.get("node") or "")
+                doc_eid = doc.get("engine_id")
+                if doc_node != want_node:
+                    continue
+                if doc_eid is not None and str(doc_eid) != str(engine_id):
+                    continue
+                hook.trigger(
+                    RECLAIM_LEAVE_REASON,
+                    mode=doc.get("mode"),
+                    drain_timeout_s=doc.get("drain_timeout_s"),
+                    requested_by=doc.get("requested_by"),
+                )
+                return
+            stop.wait(poll_s)
+
+    thread = threading.Thread(target=_watch, name="engine-reclaim-watch", daemon=True)
+    thread.start()
+    return thread
 
 
 def _registration(spec: Mapping[str, Any], settings: AgentSettings, incarnation: str, emit: Callable[..., None],
