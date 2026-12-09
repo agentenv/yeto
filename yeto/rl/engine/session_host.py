@@ -29,7 +29,8 @@ Spec section (top level of the sampler spec)::
         # or, engines registered by an engine pool, one port pair per engine shard:
         # "pool": {"vllm_ports": "31000-31015", "agent_ports": "32000-32015"},
         "agent_secret": {"path": "<file>"} | {"env": "<VAR>"},  # required
-        "wait_limit_s": 900, "health_failures": 3, "prefetch_quorum_s": 600
+        "wait_limit_s": 900, "health_failures": 3, "prefetch_quorum_s": 600,
+        "group_affinity": true, "group_overflow_slack": 8
       }
     }
 
@@ -77,12 +78,15 @@ DEFAULT_DOCKER_HOST = "unix:///var/run/docker.sock"
 DEFAULT_WAIT_LIMIT_S = 900.0  # one engine node replacement (9-12 min measured) and margin
 DEFAULT_HEALTH_FAILURES = 3
 DEFAULT_PREFETCH_QUORUM_S = 600.0
+DEFAULT_GROUP_AFFINITY = True
+DEFAULT_GROUP_OVERFLOW_SLACK = 8
 RECLAIM_MARKER_ENV = "YETO_SPOT_RECLAIM_MARKER"  # yeto.rl.engine.sampler_resume.RECLAIM_MARKER_ENV
 AGENT_ADAPTER = "vllm-agent"  # the adapter of each engine the host drives (an engine node's agent)
 
 SECTION_KEYS = frozenset({"host", "docker_host", "proxy_listen", "tokenizer", "engines"})
 ENGINES_KEYS = frozenset({"static", "pool", "agent_secret", "wait_limit_s", "health_failures",
-                          "prefetch_quorum_s"})
+                          "prefetch_quorum_s", "group_affinity", "group_overflow_inflight",
+                          "group_overflow_slack", "group_overflow_tokens"})
 STATIC_KEYS = frozenset({"id", "vllm", "agent"})
 POOL_KEYS = frozenset({"vllm_ports", "agent_ports"})
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}")
@@ -129,6 +133,10 @@ class SessionHostSpec:
     wait_limit_s: float
     health_failures: int
     prefetch_quorum_s: float
+    group_affinity: bool = DEFAULT_GROUP_AFFINITY
+    group_overflow_inflight: int | None = None
+    group_overflow_slack: int = DEFAULT_GROUP_OVERFLOW_SLACK
+    group_overflow_tokens: int | None = None
 
     @property
     def proxy_listen(self) -> str:
@@ -187,7 +195,12 @@ def parse_session_host(spec: Mapping[str, Any]) -> SessionHostSpec | None:
         agent_secret=_secret(engines.get("agent_secret")),
         wait_limit_s=_positive(engines, "wait_limit_s", DEFAULT_WAIT_LIMIT_S),
         health_failures=int(_positive(engines, "health_failures", DEFAULT_HEALTH_FAILURES, integer=True)),
-        prefetch_quorum_s=_positive(engines, "prefetch_quorum_s", DEFAULT_PREFETCH_QUORUM_S))
+        prefetch_quorum_s=_positive(engines, "prefetch_quorum_s", DEFAULT_PREFETCH_QUORUM_S),
+        group_affinity=_boolean(engines, "group_affinity", DEFAULT_GROUP_AFFINITY),
+        group_overflow_inflight=_optional_positive_int(engines, "group_overflow_inflight"),
+        group_overflow_slack=int(_positive(engines, "group_overflow_slack", DEFAULT_GROUP_OVERFLOW_SLACK,
+                                           integer=True)),
+        group_overflow_tokens=_optional_positive_int(engines, "group_overflow_tokens"))
 
 
 def check_session_host_static(spec: Mapping[str, Any], *, pool_config: Mapping[str, Any] | None = None,
@@ -518,6 +531,22 @@ def _positive(doc: Mapping[str, Any], key: str, default: float, *, integer: bool
         raise SessionHostError(f"session_host.engines.{key} must be a positive {'integer' if integer else 'number'} "
                                f"(default {default:g}), got {value!r}")
     return float(value)
+
+
+def _optional_positive_int(doc: Mapping[str, Any], key: str) -> int | None:
+    value = doc.get(key)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise SessionHostError(f"session_host.engines.{key} must be a positive integer or null, got {value!r}")
+    return int(value)
+
+
+def _boolean(doc: Mapping[str, Any], key: str, default: bool) -> bool:
+    value = doc.get(key, default)
+    if not isinstance(value, bool):
+        raise SessionHostError(f"session_host.engines.{key} must be a boolean (default {default}), got {value!r}")
+    return value
 
 
 def _provider(agentic: Mapping[str, Any], setup: Mapping[str, Any] | None) -> str:

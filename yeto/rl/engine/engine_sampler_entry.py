@@ -265,7 +265,14 @@ def session_host_pool(spec: Mapping[str, Any], host: Any, *, store: Any = None,
     from .host_loader import WAITING_EVENT, WAITING_FOR_ENGINES, build_host_pool  # noqa: PLC0415
     from .session_host import agent_engine_spec  # noqa: PLC0415
 
-    kw = {"wait_limit_s": host.wait_limit_s, "health_failures": host.health_failures}
+    kw = {
+        "wait_limit_s": host.wait_limit_s,
+        "health_failures": host.health_failures,
+        "group_affinity": host.group_affinity,
+        "group_overflow_inflight": host.group_overflow_inflight,
+        "group_overflow_slack": host.group_overflow_slack,
+        "group_overflow_tokens": host.group_overflow_tokens,
+    }
     if host.pool is None:
         engines = [(entry.id, build_engine(agent_engine_spec(spec, host, entry))) for entry in host.static]
         return build_host_pool(engines, **kw)

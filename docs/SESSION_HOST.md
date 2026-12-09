@@ -249,6 +249,10 @@ from it.
 | `session_host.engines.wait_limit_s` | How long a model call waits when no engine is up before its trajectory ends as an infrastructure failure; also how long queued trials are held without an engine, and how long a start waits for a newer release after every engine refused the start release. | `900` |
 | `session_host.engines.health_failures` | Failed health checks in a row that take an engine out. | `3` |
 | `session_host.engines.prefetch_quorum_s` | How long a release's prefetch waits for every engine to have the files before the host goes on with the engines that have them. | `600` |
+| `session_host.engines.group_affinity` | Route new trials of the same prompt group to a shared primary engine (while keeping per-trajectory prefix-cache affinity on later turns) so `YETO_RL_XHW_GUARD` sees a well-conditioned per-engine share matrix instead of collinear splits. | `true` |
+| `session_host.engines.group_overflow_inflight` | Explicit in-flight call watermark for prompt-group routing: when a group's primary engine reaches this many calls in flight and a lighter healthy peer is available, new trials spill over without changing the group's primary binding. | `null` (adaptive) |
+| `session_host.engines.group_overflow_slack` | Adaptive overflow slack used when `group_overflow_inflight` is unset: overflow when the primary engine's in-flight calls reach `max(min_inflight + group_overflow_slack, 1)`. | `8` |
+| `session_host.engines.group_overflow_tokens` | Optional in-flight prompt-token watermark for prompt-group routing: when a group's primary engine already has calls in flight and adding a new trial's prompt tokens would exceed this limit (or its in-flight prompt tokens already reach it), the new trial spills over to a lighter healthy peer. | `null` (off) |
 | `agentic.envs.hosts[].preemptible` | `true`: the cloud may reclaim this host; no session host may run on it. | `false` |
 
 Also required, and refused at the spec check (`pool --dry-run` and the
@@ -605,9 +609,15 @@ engines that come up later are added. A practical order:
   the trajectory's whole token stream. The new engine prefills it and the
   trajectory goes on; the sandbox is untouched. The turn served on the new
   engine is recorded with `migrated` `"true"` and its `engine_id`.
-- **Affinity.** Each records session keeps its calls on the engine that served
-  it last (its prefix cache holds the session); after a migration the session
-  stays on its new engine. A session's first call is never a migration.
+- **Affinity.** Routing is two-tier: each records session keeps its later
+  turns on the engine that served it last (its prefix cache holds the session,
+  never evicted by overflow watermarks); after a migration the session stays on
+  its new engine. For a new trial carrying a prompt-group key (`group_affinity`
+  enabled, the default), the pool prefers that group's primary engine while it
+  is healthy and below the in-flight / token overflow watermarks, spilling over
+  to a lighter peer without changing the group's primary binding. A session's
+  first call is never a migration, so sibling trials that spill over do not
+  increment `engine_migrations`.
 - **Coming back.** An engine taken out by a failure comes back by itself once
   it answers its health probe again, attached to the release the pool serves
   (a load that comes meanwhile is applied before it is put back). Behind an
@@ -799,7 +809,7 @@ sampler tapes); the agent events are on each agent's tape.
 |---|---|
 | `rl_engine_pool_down` | `engine_id`, `by` (`call`, `health`, `load`, `external`, `stopped`), `reason`, `voided_calls` (calls in flight it dropped; a down a call found counts that call too), `voided_affinity` (the first 20 affinity keys), `voided_affinity_total`, `call_affinity` (only on a down a call found: that call's affinity key, or null; the pool sends that call again on another engine), `time_unix` |
 | `rl_engine_pool_up` | `engine_id`, `how` (`readmitted`, `marked_up`, `start`, `load`; the pool's start writes one `start` per engine it started, and an engine added to a started pool one `start`), `version`, `seq`, `held_calls` (calls waiting for an engine when this one came up: the calls it released), `held_max_s` (the oldest of them's wait, in seconds; 0 when none waited), `time_unix` |
-| `rl_engine_pool_stats` | every 60 s, and a last one (`final` true) when the pool stops: `calls`, `affinity_hits`, `migrations`, `resends`, `request_failures`, `aborted`, `waits` (calls that waited for an engine), `wait_s` (their waits in all), `wait_max_s` (the longest wait of one call), `held_calls` and `held_max_s` (calls waiting now and the oldest one's wait so far), `marked_down`, `readmitted`, `engines_up`, `engines`, `engine_states`, `time_unix` |
+| `rl_engine_pool_stats` | every 60 s, and a last one (`final` true) when the pool stops: `calls`, `affinity_hits`, `group_affinity_hits`, `group_overflows`, `migrations`, `resends`, `request_failures`, `aborted`, `waits` (calls that waited for an engine), `wait_s` (their waits in all), `wait_max_s` (the longest wait of one call), `held_calls` and `held_max_s` (calls waiting now and the oldest one's wait so far), `marked_down`, `readmitted`, `engines_up`, `engines`, `engine_states`, `time_unix` |
 | `rl_session_host_prefetch` | one release's prefetch: `seq`, `release_version`, `on_disk` (engines that have it), `late`, `failed`, `waited_s`, `from_store` |
 | `rl_sampler_waiting` | `reason` `engines` (no engine up) or `release_refused` (every engine refused the start release); at the start also `waited_s`, `policy_version`, `engines`, `error` |
 | `rl_sampler_start` | carries the host's `incarnation`: the owner of the sandboxes, leases and writes |
@@ -891,13 +901,17 @@ write independent `rl_agentic_tunnel` up / down events on the node
   chain broke, or that opened a new session on a retry, may continue on another
   engine with a cold prefix cache; that first turn is not marked `migrated`.
   Sidecar calls carry no affinity key and go to the least busy engine.
-- **Cross-hardware attribution is weak under an even spread.** The pool spreads
-  a group's trials (separate sessions) over its engines about evenly, so every
-  group has about the same engine shares; the attribution is then nearly
-  collinear and a drifting engine is held as `collinear` (a warning only) until
-  the mix varies. An engine that is the main engine of no group is never acted
-  on. In practice the engines of one host are the same hardware (the pool
-  requires one identity), so this matters only for drift of one node.
+- **Cross-hardware attribution requires distinct group shares.** With
+  `session_host.engines.group_affinity` enabled (the default), each prompt
+  group's trials concentrate on one primary engine (spilling over only under
+  watermark pressure or engine outage), so `YETO_RL_XHW_GUARD` sees a
+  well-conditioned share matrix and can quarantine a drifting engine within a
+  few windows. Only when `group_affinity` is disabled or sustained overflow
+  spreads every group evenly across engines does the share matrix become nearly
+  collinear (`collinear`, warning only). An engine that is the main engine of no
+  group is never acted on. In practice the engines of one host are the same
+  hardware (the pool requires one identity), so this matters only for drift of
+  one node.
 - **One identity per host.** Every engine must have the same model, card,
   engine version, `max_model_len` and capabilities; mixed hardware behind one
   host is not supported.

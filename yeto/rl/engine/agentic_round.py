@@ -153,6 +153,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import dataclasses
+import inspect
 import logging
 import re
 import statistics
@@ -628,6 +629,11 @@ class _Group:
     def spot(self) -> int | None:
         return dispense_position(self.item)
 
+    @property
+    def group_key(self) -> str:
+        """Prompt-group routing key shared by all trials (including retries) of this group."""
+        return f"r{self.rollout_id}:{self.item.prompt_id}"
+
 
 @dataclasses.dataclass
 class _RoundState:
@@ -662,6 +668,19 @@ class _Tally:
     rebuild_cuts: Counter[str] = dataclasses.field(default_factory=Counter)  # COMPACTION_REBUILD_FLAGS set
     compaction: CompactionTally = dataclasses.field(default_factory=CompactionTally)  # written samples
     calls: CallTally = dataclasses.field(default_factory=CallTally)  # gateway call accounting (module doc)
+
+
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    """Whether ``fn`` accepts ``name`` as a keyword argument (explicit or via ``**kwargs``)."""
+    if not callable(fn):
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in params:
+        return params[name].kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 def _by_round(entries: Sequence[tuple[int, float]]) -> list[tuple[int, list[float]]]:
@@ -975,12 +994,16 @@ class AgenticRound(EngineRound):
             raise HarnessConfigError(f"prompt {item.prompt_id}: {exc}") from exc
         return dataclasses.replace(task, trajectory_id=session)
 
-    async def _trial(self, item: PromptItem, session: str, gate: Any) -> Any:
+    async def _trial(self, item: PromptItem, session: str, gate: Any, *,
+                     group_key: str | None = None) -> Any:
         from yeto.rl.agentic import run_agent_task
         from yeto.rl.agentic.finish import finish_sample
 
         task = self._task(item, session)
-        endpoint = await self.recorder.open(session, self.sampling_params)
+        open_kw: dict[str, Any] = {}
+        if group_key is not None and _accepts_kwarg(self.recorder.open, "group_key"):
+            open_kw["group_key"] = group_key
+        endpoint = await self.recorder.open(session, self.sampling_params, **open_kw)
         try:
             trajectory = await run_agent_task(task, self.harness, endpoint, gate)
         except BaseException:
@@ -1075,7 +1098,7 @@ class AgenticRound(EngineRound):
             await asyncio.sleep(wait)
             started = self.clock()
         try:
-            return await self._trial(group.item, group.sessions[j], self._gate)
+            return await self._trial(group.item, group.sessions[j], self._gate, group_key=group.group_key)
         finally:
             group.trial_s[j] = round(self.clock() - started, 3)
 
@@ -1175,6 +1198,9 @@ class AgenticRound(EngineRound):
         group.done += trials
         if group.done < len(group.sessions):
             return
+        forget_group = getattr(self.recorder, "forget_group", None)
+        if callable(forget_group):
+            forget_group(group.group_key)
         life = self.clock() - (group.started_at or 0.0)
         busy = self._busy_now() - group.busy_at_start
         group.utilization = round(busy / (life * self.max_in_flight), 4) if life > 0 else None

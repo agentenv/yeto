@@ -266,14 +266,19 @@ class ProxyTokenRecorder:
             raise HarnessConfigError(f"trainer sampling differs from the records proxy's signed sampling "
                                      f"(key: (trainer, proxy)): {differ}")
 
-    async def open(self, trajectory_id: str, sampling_params: Mapping[str, Any]) -> str:
+    async def open(self, trajectory_id: str, sampling_params: Mapping[str, Any], *,
+                   group_key: str | None = None) -> str:
         self.check_sampling(sampling_params)
         if trajectory_id in self._open:
             raise SessionAlreadyOpen(f"recorder session {trajectory_id!r} is already open")
         base = await self._base()
-        self.proxy.open(trajectory_id)  # issues the session's own token
+        self.proxy.open(trajectory_id, group_key=group_key)  # issues the session's own token
         self._open.add(trajectory_id)
         return f"{base}{self.proxy.path(trajectory_id)}/v1"
+
+    def forget_group(self, group_key: str) -> None:
+        """Release a finished prompt group's routing state in the proxy and engine pool."""
+        self.proxy.forget_group(group_key)
 
     def _close_records(self, trajectory_id: str) -> Mapping[str, Any]:
         if trajectory_id not in self._open:

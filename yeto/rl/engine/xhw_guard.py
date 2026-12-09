@@ -17,10 +17,14 @@ whose numerics drift biases the update. Miles reports the mismatch only per step
   downweight scales only the groups whose main engine it is, and the rollout-side stats
   and group counts are its. The readers report the groups by group source
   (``buffer_source_groups``) and the guard's ``would_empty_batch`` counts them the same
-  way. Two limits follow. A pool spreads the trials of a group (separate sessions) over
-  its engines about evenly, so every group has about the same engine shares: the share
-  matrix is then nearly collinear and a drifting engine is held as ``collinear`` (warn
-  only), not acted on, until the mix varies enough to separate the engines. And an engine
+  way. With prompt-group affinity routing enabled (``EnginePool(..., group_affinity=True)``,
+  the default when ``AgenticRound`` passes ``group_key``), each prompt group's trials
+  concentrate on a single primary engine (spilling over only when the primary crosses its
+  in-flight / token watermark or goes down), so distinct groups land on distinct engines
+  and the share matrix stays well-conditioned (condition number near 1.0, well below
+  ``max_cond``) allowing ``quarantine`` to act within a few windows. Only when group
+  affinity is disabled or heavy overflow spreads every group evenly across engines does
+  the share matrix become nearly collinear (held as ``collinear``, warn only). An engine
   that is the main engine of no group is never acted on in effect, whatever its estimate;
 * attributes the step values to the sources by their token share: a step from one
   source is exact; a mixed window is solved by least squares over the trailing steps

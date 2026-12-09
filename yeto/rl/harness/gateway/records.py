@@ -75,7 +75,9 @@ import asyncio
 import contextvars
 import copy
 import functools
+import inspect
 import itertools
+import threading
 import time
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -129,6 +131,30 @@ class ContextFull(GatewayError):
 class EngineOutage(TrajectoryEnded):
     """No engine took the call within the engine pool's wait limit: the trajectory
     ends as an infrastructure failure (module doc)."""
+
+
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    """Whether ``fn`` accepts ``name`` as a keyword argument (explicit or via ``**kwargs``)."""
+    if not callable(fn):
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in params:
+        return params[name].kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _routed_accepts_group_key(engine: Any) -> bool:
+    """Whether a routing engine (or the pool behind a TurnSwitch) accepts ``group_key``."""
+    if not _accepts_kwarg(getattr(engine, "generate_tokens_routed", None), "group_key"):
+        return False
+    if turn_switched(engine):
+        inner = getattr(engine, "engine", None)
+        if inner is not None and not _accepts_kwarg(getattr(inner, "generate_tokens_routed", None), "group_key"):
+            return False
+    return True
 
 
 def _no_healthy_engine(error: BaseException) -> bool:
@@ -332,6 +358,8 @@ class _Session:
     task_message: Message | None = None
     # the key an engine that routes calls keeps the session's calls on one engine by
     affinity: str | None = None
+    # optional prompt-group routing key shared by trials of the same prompt group
+    group_key: str | None = None
 
 
 def _common_prefix(a: str, b: str) -> str:
@@ -368,9 +396,19 @@ class RecordingBackend:
         self.sessions: dict[str, _Session] = {}
         self.tools: dict[str, list[Message]] = {}
         self.counters: dict[str, Counter[str]] = {}
+        self.groups: dict[str, str] = {}
+        self._groups_lock = threading.Lock()
         self._ids = itertools.count()
 
     # -------------------------------------------------------------- gateway seam
+    def register_group(self, trajectory_id: str, group_key: str | None) -> None:
+        """Associate ``trajectory_id`` with a prompt-group routing key (None clears it)."""
+        with self._groups_lock:
+            if group_key is None:
+                self.groups.pop(trajectory_id, None)
+            else:
+                self.groups[trajectory_id] = str(group_key)
+
     def declare_tools(self, trajectory_id: str, tools: Sequence[Message] | None) -> None:
         """Tool schemas of a trajectory (rendered into the prompt); fixed once set."""
         tools = list(tools or [])
@@ -380,8 +418,10 @@ class RecordingBackend:
 
     async def create_session(self, trajectory_id: str) -> str:
         session_id = f"rec{next(self._ids)}"
+        with self._groups_lock:
+            group_key = self.groups.get(trajectory_id)
         self.sessions[session_id] = _Session(trajectory_id, [Segment(0, head=[], base=0)],
-                                             affinity=f"{trajectory_id}/{session_id}")
+                                             affinity=f"{trajectory_id}/{session_id}", group_key=group_key)
         self.counters.setdefault(trajectory_id, Counter())
         return session_id
 
@@ -430,15 +470,17 @@ class RecordingBackend:
                                    prompt_tokens=len(prompt))
 
     async def _generate(self, prompt: list[int], params: SamplingParams, *,
-                        affinity: str | None = None) -> tuple[Any, Any]:
+                        affinity: str | None = None, group_key: str | None = None) -> tuple[Any, Any]:
         """``(completions, route)`` of one blocking engine call off the event loop (module
         doc: executor, an engine outage). An engine that routes calls
         (:func:`~yeto.rl.engine.sampler_engine.routes_calls`) gets ``affinity`` (None: a
-        sidecar call, the least busy engine) and gives the call's route; any other engine
-        is called as before and gives route None."""
+        sidecar call, the least busy engine) and optionally ``group_key``, and gives the
+        call's route; any other engine is called as before and gives route None."""
         if routes_calls(self.engine):  # several engines: the session's calls stay on one (prefix cache)
-            call = functools.partial(self.engine.generate_tokens_routed, [prompt], params,
-                                     stop_token_ids=self.template.stop_token_ids, affinity=affinity)
+            routed_kw: dict[str, Any] = {"stop_token_ids": self.template.stop_token_ids, "affinity": affinity}
+            if group_key is not None and _routed_accepts_group_key(self.engine):
+                routed_kw["group_key"] = group_key
+            call = functools.partial(self.engine.generate_tokens_routed, [prompt], params, **routed_kw)
         else:
             call = functools.partial(self.engine.generate_tokens, [prompt], params,
                                      stop_token_ids=self.template.stop_token_ids)
@@ -474,6 +516,19 @@ class RecordingBackend:
                 self.engine.forget(session.affinity)  # the pool's affinity and last route of the session
         self.tools.pop(trajectory_id, None)
         self.counters.pop(trajectory_id, None)
+        with self._groups_lock:
+            self.groups.pop(trajectory_id, None)
+
+    def forget_group(self, group_key: str) -> None:
+        """Drop a finished prompt group's routing state from this backend and the engine pool."""
+        key = str(group_key)
+        with self._groups_lock:
+            for tid in [tid for tid, gk in self.groups.items() if gk == key]:
+                self.groups.pop(tid, None)
+        if routes_calls(self.engine):
+            forget = getattr(self.engine, "forget_group", None)
+            if callable(forget):
+                forget(key)
 
     # -------------------------------------------------------------- internals
     @staticmethod
@@ -747,7 +802,8 @@ class RecordingBackend:
             raise ContextFull(message)
         params = params.replace(max_tokens=min(params.max_tokens, room))
         version = self.engine.served_version()
-        (group,), route = await self._generate(prompt, params, affinity=session.affinity)
+        (group,), route = await self._generate(prompt, params, affinity=session.affinity,
+                                               group_key=session.group_key)
         served_at = None if route is None else round(time.time(), 3)  # a pool's call: when it returned
         completion = group[0]
         if updates_during_generation(self.engine):  # a live reload may fall inside the call
