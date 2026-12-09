@@ -679,6 +679,129 @@ def test_vllm_server_spec_parsing_and_lifecycle_are_unchanged(tmp_path):
         engine.generate_tokens([[1]], SamplingParams(max_tokens=2))
 
 
+# ------------------------------------------------------------------ explicit non-delivery classification (PR-3)
+def test_engine_unavailable_non_delivery_defaults_conservative():
+    assert EngineUnavailable("msg").non_delivery is False
+    assert EngineUnavailable("msg", status=503).non_delivery is False
+    assert EngineUnavailable("msg", status=0, non_delivery=True).non_delivery is True
+    assert EngineUnavailable("msg", status=503, non_delivery=True).non_delivery is True
+
+
+def test_httpx_call_classifies_pre_and_post_dispatch_errors(monkeypatch):
+    httpx = pytest.importorskip("httpx")
+    from yeto.rl.adapters.sampler_engines import server  # noqa: PLC0415
+
+    cases = [
+        (httpx.ConnectError("refused"), True),
+        (httpx.ConnectTimeout("connect timed out"), True),
+        (httpx.PoolTimeout("pool full"), True),
+        (httpx.ProxyError("proxy refused"), True),
+        (httpx.ReadTimeout("read timed out"), False),
+        (httpx.WriteTimeout("write timed out"), False),
+        (httpx.RemoteProtocolError("peer closed"), False),
+        (httpx.HTTPError("generic"), False),
+    ]
+    for exc, want_nd in cases:
+        def raise_exc(method, url, exc=exc, **kw):
+            raise exc
+
+        monkeypatch.setattr(httpx, "request", raise_exc)
+        status, data = server.httpx_call("POST", f"{URL}/v1/completions", {"prompt": [[1]]}, 5.0)
+        assert status == 0 and isinstance(data, dict)
+        assert data["non_delivery"] is want_nd, f"{type(exc).__name__} expected non_delivery={want_nd}"
+        assert type(exc).__name__ in data["error"]
+
+
+@pytest.mark.parametrize("status_code, headers, content, want_nd", [
+    (502, {"x-yeto-non-delivery": "1"}, b'{"error":"bad gateway"}', True),
+    (503, {"X-Yeto-Non-Delivery": "1"}, b"", True),
+    (503, {"x-yeto-non-delivery": "1"}, b"proxy rejected", True),
+    (502, {}, b'{"error":"bad gateway"}', False),
+    (503, {"x-yeto-non-delivery": "0"}, b'{"error":"overloaded"}', False),
+    (500, {"x-yeto-non-delivery": "1"}, b'{"error":"oom"}', False),
+    (500, {}, b'{"error":"oom","non_delivery":true}', False),
+    (504, {"x-yeto-non-delivery": "1"}, b'{"error":"timeout"}', False),
+])
+def test_httpx_call_classifies_http_5xx_headers_and_preserves_tuple(monkeypatch, status_code, headers,
+                                                                   content, want_nd):
+    httpx = pytest.importorskip("httpx")
+    from yeto.rl.adapters.sampler_engines import server  # noqa: PLC0415
+
+    class _Resp:
+        def __init__(self):
+            self.status_code = status_code
+            self.headers = headers
+            self.content = content
+            self.text = content.decode("utf-8", errors="replace")
+
+        def json(self):
+            return json.loads(self.text)
+
+    monkeypatch.setattr(httpx, "request", lambda method, url, **kw: _Resp())
+    got_status, data = server.httpx_call("POST", f"{URL}/v1/completions", {"prompt": [[1]]}, 5.0)
+    assert got_status == status_code
+    assert server.is_non_delivery_data(data) is want_nd
+
+
+def test_attached_server_maps_pre_and_post_dispatch_and_detached_and_legacy_stubs(monkeypatch):
+    httpx = pytest.importorskip("httpx")
+    from yeto.rl.adapters.sampler_engines import server  # noqa: PLC0415
+
+    # Detached adapter (_check_alive): request was never sent -> non_delivery=True
+    unattached, _ = _engine()
+    with pytest.raises(EngineUnavailable, match="not attached") as caught:
+        unattached.generate_tokens([[1]], SamplingParams(max_tokens=2))
+    assert caught.value.status == 0 and caught.value.non_delivery is True
+
+    # Legacy fake http stub returning (status, dict) without non_delivery -> conservative False
+    state = {"answer": (0, {"error": "legacy no answer"})}
+    legacy, _ = _engine({("POST", "/v1/completions"): lambda b: state["answer"]})
+    legacy.start(None, 0)
+    for ans in ((0, {"error": "legacy"}), (500, {"error": "oom"}), (503, {"error": "busy"}), (0, None)):
+        state["answer"] = ans
+        with pytest.raises(EngineUnavailable) as caught:
+            legacy.generate_tokens([[1]], SamplingParams(max_tokens=2))
+        assert caught.value.status == ans[0] and caught.value.non_delivery is False
+
+    # End-to-end via httpx_call on AttachedServer.call
+    outcome: dict[str, object] = {}
+
+    base_routes = _routes({})
+
+    def fake_request(method, url, **kw):
+        path = url[len(URL):]
+        if path == "/v1/completions":
+            action = outcome["next"]
+            if isinstance(action, Exception):
+                raise action
+            return action
+        return httpx.Response(200, json=base_routes[(method, path)])
+
+    monkeypatch.setattr(httpx, "request", fake_request)
+    engine = VllmRemoteEngine(ServerConfig(**_server()), VllmRemoteOptions(platform="rocm", tp=8),
+                              http=server.httpx_call, http_text=_Metrics(_metrics(start=1.0)))
+    engine.start(None, 0)
+
+    for action, want_status, want_nd in [
+        (httpx.ConnectError("refused"), 0, True),
+        (httpx.ConnectTimeout("connect timeout"), 0, True),
+        (httpx.PoolTimeout("pool timeout"), 0, True),
+        (httpx.ProxyError("proxy error"), 0, True),
+        (httpx.Response(503, headers={"x-yeto-non-delivery": "1"}, json={"error": "not forwarded"}), 503, True),
+        (httpx.Response(502, headers={"x-yeto-non-delivery": "1"}, text="tunnel down"), 502, True),
+        (httpx.ReadTimeout("read timeout"), 0, False),
+        (httpx.WriteTimeout("write timeout"), 0, False),
+        (httpx.RemoteProtocolError("reset"), 0, False),
+        (httpx.Response(500, json={"error": "cuda oom"}), 500, False),
+        (httpx.Response(503, json={"error": "engine overloaded"}), 503, False),
+    ]:
+        outcome["next"] = action
+        with pytest.raises(EngineUnavailable) as caught:
+            engine.generate_tokens([[1]], SamplingParams(max_tokens=2))
+        assert caught.value.status == want_status and caught.value.non_delivery is want_nd
+
+
+
 def test_the_remote_adapter_reloads_in_place_for_the_turn_switch():
     a, _ = _engine()
     b, _ = _engine(config={"host": "192.0.2.8"})

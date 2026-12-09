@@ -399,14 +399,17 @@ def test_5xx_on_an_unhealthy_engine_counts_towards_taking_it_out():
 
 
 def test_a_request_every_engine_fails_with_5xx_takes_no_engine_down():
+    """Post-Dispatch HTTP 500 on a healthy engine is raised immediately without
+    replaying onto other healthy engines or taking any engine down."""
     pool, engines = _pool(1, 2, health_failures=1, request_retries=2)
     for engine in engines.values():
         engine.faults = [EngineUnavailable("HTTP 500: poison", status=500)] * 5
     with pytest.raises(EngineUnavailable, match="poison"):
         pool.generate_tokens(PROMPT, SAMPLING)
-    assert engines["e1"].calls + engines["e2"].calls == 3  # the first try and request_retries more
+    assert engines["e1"].calls == 1 and engines["e2"].calls == 0  # Post-Dispatch: no cross-engine replay
     stats = pool.stats()
-    assert stats["request_failures"] == 3 and stats["resends"] == 0 and stats["marked_down"] == 0
+    assert (stats["request_failures"], stats["post_dispatch_failures"], stats["resends"],
+            stats["marked_down"]) == (1, 1, 0, 0)
     assert all(s["state"] == "up" and s["failures"] == 0 for s in pool.engine_states().values())
     for engine in engines.values():
         engine.faults = []
@@ -414,11 +417,136 @@ def test_a_request_every_engine_fails_with_5xx_takes_no_engine_down():
 
 
 def test_a_timeout_on_a_healthy_engine_is_the_requests_failure():
+    """Post-Dispatch ReadTimeout on a healthy engine is not replayed across engines;
+    Pre-Dispatch ConnectTimeout (non_delivery=True) still retries on another healthy engine."""
     pool, engines = _pool(1, 2, request_retries=1)
-    engines["e1"].faults = [EngineUnavailable("ReadTimeout after request_timeout_s", status=0)]
-    result = pool.generate_tokens_routed(PROMPT, SAMPLING, affinity="t1")
+    engines["e1"].faults = [EngineUnavailable("ReadTimeout after request_timeout_s", status=0, non_delivery=False)]
+    with pytest.raises(EngineUnavailable, match="ReadTimeout"):
+        pool.generate_tokens_routed(PROMPT, SAMPLING, affinity="t1")
+    assert engines["e1"].calls == 1 and engines["e2"].calls == 0
+    assert pool.engine_states()["e1"]["state"] == "up"
+    stats = pool.stats()
+    assert stats["request_failures"] == 1 and stats["post_dispatch_failures"] == 1 and pool.resends == 0
+
+    # Pre-Dispatch ConnectTimeout on healthy e1 replays onto e2
+    engines["e1"].faults = [EngineUnavailable("ConnectTimeout", status=0, non_delivery=True)]
+    result = pool.generate_tokens_routed(PROMPT, SAMPLING, affinity="t2")
     assert result.route.engine_id == "e2" and pool.engine_states()["e1"]["state"] == "up"
-    assert pool.stats()["request_failures"] == 1 and pool.resends == 0
+    stats = pool.stats()
+    assert stats["request_failures"] == 2 and stats["post_dispatch_failures"] == 1 and pool.resends == 0
+
+
+# ------------------------------------------------------------------ 4-quadrant non-delivery matrix (PR-3)
+def test_non_delivery_quadrant1_healthy_pre_dispatch_replays_up_to_request_retries():
+    # Single transient Pre-Dispatch failure on healthy e1 replays onto e2 without marking e1 down
+    for err in (
+        EngineUnavailable("ConnectError: tunnel blip", status=0, non_delivery=True),
+        EngineUnavailable("HTTP 503: pre-dispatch proxy rejection", status=503, non_delivery=True),
+    ):
+        pool, engines = _pool(1, 2, health_failures=1, request_retries=2)
+        engines["e1"].faults = [err]
+        result = pool.generate_tokens_routed(PROMPT, SAMPLING, affinity="t1")
+        assert result.route.engine_id == "e2" and result.route.attempts == 2
+        assert engines["e1"].calls == 1 and engines["e2"].calls == 1
+        assert all(s["state"] == "up" and s["failures"] == 0 for s in pool.engine_states().values())
+        stats = pool.stats()
+        assert (stats["request_failures"], stats["post_dispatch_failures"], stats["resends"],
+                stats["marked_down"]) == (1, 0, 0, 0)
+
+    # Exhausting request_retries on repeated Pre-Dispatch failures raises after 1 + request_retries tries
+    pool, engines = _pool(1, 2, health_failures=1, request_retries=2)
+    for engine in engines.values():
+        engine.faults = [EngineUnavailable("ConnectError: refused", status=0, non_delivery=True)] * 5
+    with pytest.raises(EngineUnavailable, match="refused"):
+        pool.generate_tokens(PROMPT, SAMPLING)
+    assert engines["e1"].calls + engines["e2"].calls == 3
+    stats = pool.stats()
+    assert (stats["request_failures"], stats["post_dispatch_failures"], stats["resends"],
+            stats["marked_down"]) == (3, 0, 0, 0)
+    assert all(s["state"] == "up" and s["failures"] == 0 for s in pool.engine_states().values())
+
+
+@pytest.mark.parametrize("error", [
+    EngineUnavailable("HTTP 500: oom", status=500, non_delivery=False),
+    EngineUnavailable("HTTP 502: bad gateway", status=502),
+    EngineUnavailable("HTTP 503: engine overloaded", status=503),
+    EngineUnavailable("ReadTimeout", status=0, non_delivery=False),
+    EngineUnavailable("RemoteProtocolError", status=0),
+])
+def test_non_delivery_quadrant2_healthy_post_dispatch_raises_at_once_without_replay(error):
+    pool, engines = _pool(1, 2, 3, health_failures=1, request_retries=2)
+    events: list[tuple[str, dict]] = []
+    pool.on_event = lambda event, **f: events.append((event, f))
+    engines["e1"].faults = [error]
+    with pytest.raises(EngineUnavailable) as caught:
+        pool.generate_tokens_routed(PROMPT, SAMPLING, affinity="long-262k")
+    assert caught.value is error
+    assert engines["e1"].calls == 1 and engines["e2"].calls == 0 and engines["e3"].calls == 0
+    assert all(s["state"] == "up" and s["failures"] == 0 for s in pool.engine_states().values())
+    stats = pool.stats()
+    assert (stats["request_failures"], stats["post_dispatch_failures"], stats["resends"],
+            stats["marked_down"]) == (1, 1, 0, 0)
+    pool.emit_stats()
+    (stats_event,) = [f for e, f in events if e == "rl_engine_pool_stats"]
+    assert stats_event["post_dispatch_failures"] == 1 and stats_event["request_failures"] == 1
+    for key in ("calls", "affinity_hits", "migrations", "resends", "request_failures",
+                "post_dispatch_failures", "aborted", "waits", "wait_s", "wait_max_s",
+                "held_calls", "held_max_s", "marked_down", "readmitted", "engines_up", "engines"):
+        assert key in stats_event
+
+
+def test_non_delivery_quadrant3_crashed_engine_post_dispatch_triggers_failover_migration():
+    """Engine exits mid-generation (exit 137 -> connection reset, non_delivery=False)
+    and fails health check: marked DOWN, emits rl_engine_pool_down, and migrates via max_resends."""
+    pool, engines = _pool(1, 2, health_failures=1, request_retries=0, max_resends=4)
+    events: list[tuple[str, dict]] = []
+    pool.on_event = lambda event, **f: events.append((event, f))
+    # First turn establishes affinity on e1
+    first = pool.generate_tokens_routed(PROMPT, SAMPLING, affinity="traj-crash")
+    assert first.route.engine_id == "e1" and not first.route.migrated
+    # Second turn: e1 crashes mid-request (Post-Dispatch connection reset + health fails)
+    engines["e1"].faults = [EngineUnavailable("RemoteProtocolError: peer died (exit 137)", status=0, non_delivery=False)]
+    engines["e1"].up = False
+    second = pool.generate_tokens_routed(PROMPT, SAMPLING, affinity="traj-crash")
+    assert second.route.engine_id == "e2" and second.route.migrated and second.route.attempts == 2
+    assert _tokens(second) == (2, 2)
+    assert pool.engine_states()["e1"]["state"] == "down" and pool.engine_states()["e1"]["down_by"] == "call"
+    (down,) = [f for e, f in events if e == "rl_engine_pool_down"]
+    assert down["engine_id"] == "e1" and down["by"] == "call" and down["call_affinity"] == "traj-crash"
+    stats = pool.stats()
+    assert (stats["resends"], stats["migrations"], stats["request_failures"],
+            stats["post_dispatch_failures"], stats["marked_down"]) == (1, 1, 0, 0, 1)
+
+
+def test_non_delivery_quadrant4_mid_call_mark_down_and_epoch_change_migrate():
+    # (a) mark_down while call is in flight voids the attempt and migrates onto e2
+    pool, engines = _pool(1, 2, request_retries=0)
+    assert pool.generate_tokens_routed(PROMPT, SAMPLING, affinity="traj-md").route.engine_id == "e1"
+    engines["e1"].gate = threading.Event()
+    engines["e1"].entered.clear()
+    caller, out = _in_thread(lambda: pool.generate_tokens_routed(PROMPT, SAMPLING, affinity="traj-md"))
+    assert engines["e1"].entered.wait(10)
+    pool.mark_down("e1", "operator drained node")
+    caller.join(10)
+    engines["e1"].gate.set()
+    assert out["value"].route.engine_id == "e2" and out["value"].route.migrated
+    assert pool.stats()["resends"] == 1 and pool.stats()["post_dispatch_failures"] == 0
+
+    # (b) mark_down happened just as the call returned a Post-Dispatch 500 (epoch changed -> _engine_at_fault True)
+    pool2, engines2 = _pool(1, 2, request_retries=0, threaded=False)
+    assert pool2.generate_tokens_routed(PROMPT, SAMPLING, affinity="traj-epoch").route.engine_id == "e1"
+    orig_gen = engines2["e1"].generate_tokens
+
+    def fail_after_mark_down(prompts, sampling, *, stop_token_ids=()):
+        pool2.mark_down("e1", "reclaimed mid-call")
+        raise EngineUnavailable("HTTP 500: server shutting down", status=500, non_delivery=False)
+
+    engines2["e1"].generate_tokens = fail_after_mark_down
+    res = pool2.generate_tokens_routed(PROMPT, SAMPLING, affinity="traj-epoch")
+    engines2["e1"].generate_tokens = orig_gen
+    assert res.route.engine_id == "e2" and res.route.migrated and res.route.attempts == 2
+    stats2 = pool2.stats()
+    assert stats2["resends"] == 1 and stats2["migrations"] == 1 and stats2["post_dispatch_failures"] == 0
 
 
 def test_a_call_in_flight_on_an_engine_taken_out_returns_the_other_engines_answer_only():

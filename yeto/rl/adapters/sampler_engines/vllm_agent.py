@@ -126,7 +126,7 @@ from yeto.rl.engine.sampler_engine import (
     SamplerEngineError,
 )
 
-from .server import ServerConfig
+from .server import ServerConfig, is_non_delivery_data
 from .vllm_remote import R3_LAYERS_FIX, VllmRemoteEngine, VllmRemoteOptions
 
 
@@ -155,7 +155,10 @@ def release_error(answer: Any, *, status: int = 0, what: str = "agent") -> Excep
                 fields[name] = doc[name]
         return ReleaseNotLoaded(message, reason=str(doc.get("reason") or NOT_LOADED), fields=fields)
     if kind == FATAL or status == 0 or status >= 500:
-        return EngineUnavailable(message, status=503 if kind == FATAL else status)
+        non_delivery = (kind != FATAL and is_non_delivery_data(answer)
+                        and (status == 0 or status in (502, 503)))
+        return EngineUnavailable(message, status=503 if kind == FATAL else status,
+                                 non_delivery=non_delivery)
     return SamplerEngineError(f"{message} (HTTP {status})")
 
 
@@ -253,7 +256,7 @@ class AgentEngine(VllmRemoteEngine):
                                  float(timeout_s or self.options.agent_timeout_s), {SECRET_HEADER: self._secret})
         if status == 0:
             raise EngineUnavailable(f"engine agent at {self.agent_url} {method} {path}: no answer: "
-                                    f"{str(data)[:300]}", status=0)
+                                    f"{str(data)[:300]}", status=0, non_delivery=is_non_delivery_data(data))
         if status in (401, 403):
             raise SamplerEngineError(f"engine agent at {self.agent_url} refused the secret (HTTP {status}); "
                                      "the host and the node must read the same secret file")
@@ -395,7 +398,7 @@ class AgentEngine(VllmRemoteEngine):
         except EngineUnavailable as error:
             raise EngineUnavailable(f"engine agent at {self.agent_url} did not finish the attach within {timeout:g} s "
                                     f"(it goes on on the node; the next probe tries again): {error}",
-                                    status=error.status) from None
+                                    status=error.status, non_delivery=error.non_delivery) from None
         finally:
             self._forget_state()
         if status == 202:
@@ -486,9 +489,10 @@ class AgentEngine(VllmRemoteEngine):
                                      "vLLM has no dev-mode routes (server.in_place_reload off on the node); the "
                                      "engine agent needs in_place_reload: true")
         if status != 200:
+            non_delivery = is_non_delivery_data(data) and (status == 0 or status in (502, 503))
             raise EngineUnavailable(f"vllm at {self.config.url}: /resume after the attach failed (the server may "
                                     f"be paused): {'no answer' if status == 0 else f'HTTP {status}'}: "
-                                    f"{str(data)[:300]}", status=int(status))
+                                    f"{str(data)[:300]}", status=int(status), non_delivery=non_delivery)
         return {"resumed_after_attach": True}
 
     def currently_serves(self) -> Path | None:
