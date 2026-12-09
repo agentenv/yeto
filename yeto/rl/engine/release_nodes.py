@@ -141,7 +141,8 @@ def write_hf_shards_by_node(path: str | os.PathLike[str], buckets: Iterable[Sequ
                             save_file: Callable[[dict[str, Any], str], None] | None = None,
                             finish: Callable[[Path], None] | None = None,
                             completion_marker: str | None = COMPLETE_MARKER,
-                            baseline: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                            baseline: Mapping[str, Any] | None = None,
+                            on_shard_written: Callable[[str, Path, int], None] | None = None) -> dict[str, Any]:
     """Write a release into ``path`` on every node (collective; module doc).
 
     ``buckets``: the exporter's HF weight buckets (``[(name, tensor), ...]`` each,
@@ -151,7 +152,9 @@ def write_hf_shards_by_node(path: str | os.PathLike[str], buckets: Iterable[Sequ
     process group of the collectives (default: the world). ``baseline``: the stamp
     (``{"seq", "path"}``) of the published release a writer's baseline under
     ``path.parent`` must hold to stay (``release_baseline.check_current``; None: a writer
-    drops any baseline). Returns this rank's
+    drops any baseline). ``on_shard_written(name, shard_path, size)``: optional
+    per-shard callback invoked on the owning writer immediately after each shard
+    file is saved (default None: no extra work). Returns this rank's
     ``{"rank", "host", "writer", "files", "census"}``: ``files`` is ``{name: size}`` of
     what the writer holds on its node (``{}`` for any other rank), ``census`` the
     ``release_flips`` census of the tensors it wrote (None for any other rank). Raises on every rank
@@ -203,11 +206,17 @@ def write_hf_shards_by_node(path: str | os.PathLike[str], buckets: Iterable[Sequ
             weight_map[tensor_name] = (index, name)
             total_size += tensors[tensor_name].numel() * tensors[tensor_name].element_size()
             census.census(tensor_name, tensors[tensor_name].dtype)
+        shard_path = path / name
         try:
-            save_file(tensors, str(path / name))
+            save_file(tensors, str(shard_path))
         except Exception as exc:  # noqa: BLE001 - the peers finish their gathers first
             error = exc
         del tensors
+        if error is None and on_shard_written is not None:
+            try:
+                on_shard_written(name, shard_path, shard_path.stat().st_size)
+            except Exception as exc:  # noqa: BLE001 - the peers finish their gathers first
+                error = exc
 
     reports = gather({"error": None if error is None else repr(error), "weight_map": weight_map,
                       "total_size": total_size, "buckets": index})
@@ -554,3 +563,246 @@ def publish_node_shares(shares: Sequence[NodeShare], key_prefix: str, objects: A
         + (f"; {modes[release_delta.DELTA]} deltas, {modes[release_delta.FULL_COPY]} whole" if encoded else ""))
     return NodeUpload(files=dict(sorted(files.items())), entries=dict(sorted(entries.items())) if encoded else None,
                       nodes=nodes)
+
+
+# ---------------------------------------------------------------- per-node direct streaming
+
+
+def create_node_stream_pusher(
+    transport: Any,
+    *,
+    peer_id: str,
+    service: str,
+    run_id: str,
+    release_key: Any,
+    staged_dir: str | os.PathLike[str],
+    sender_node_id: str,
+    sender_role: str = "trainer",
+    total_senders: int = 1,
+    chunk_bytes: int | None = None,
+    hash_alg: str = "sha256",
+    ack_window: int | None = None,
+    max_buffer_bytes: int | None = None,
+    encode: Mapping[str, Any] | None = None,
+    encode_workers: int | None = None,
+    timeout_s: float = 30.0,
+    blake3_hasher: Callable[[bytes | bytearray | memoryview], str] | None = None,
+    on_chunk_sent: Callable[[str, int], None] | None = None,
+) -> Any:
+    """Create a per-node :class:`~.weight_stream.NodeStreamPusher` bound to ``staged_dir``."""
+    from .weight_stream import (
+        DEFAULT_ACK_WINDOW,
+        DEFAULT_CHUNK_BYTES,
+        DEFAULT_NODE_PUSHER_ENCODE_WORKERS,
+        DEFAULT_NODE_PUSHER_MAX_BUFFER_BYTES,
+        NodeStreamPusher,
+    )
+
+    return NodeStreamPusher(
+        transport,
+        peer_id=peer_id,
+        service=service,
+        run_id=run_id,
+        release_key=release_key,
+        staged_dir=staged_dir,
+        sender_node_id=sender_node_id,
+        sender_role=sender_role,
+        total_senders=total_senders,
+        chunk_bytes=DEFAULT_CHUNK_BYTES if chunk_bytes is None else int(chunk_bytes),
+        hash_alg=hash_alg,
+        ack_window=DEFAULT_ACK_WINDOW if ack_window is None else int(ack_window),
+        max_buffer_bytes=DEFAULT_NODE_PUSHER_MAX_BUFFER_BYTES if max_buffer_bytes is None else int(max_buffer_bytes),
+        encode=encode,
+        encode_workers=DEFAULT_NODE_PUSHER_ENCODE_WORKERS if encode_workers is None else int(encode_workers),
+        timeout_s=timeout_s,
+        blake3_hasher=blake3_hasher,
+        on_chunk_sent=on_chunk_sent,
+    )
+
+
+def push_node_share(
+    staged: str | os.PathLike[str],
+    files: Mapping[str, int],
+    release_key: Any,
+    pusher: Any,
+    *,
+    remove: bool = True,
+    measure: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """On a trainer node: finish streaming ``files`` of ``staged`` via ``pusher``.
+
+    Mirrors :func:`upload_node_share` for the direct-stream path:
+    * submits any remaining files not already enqueued by ``on_shard_written``
+      (such as rank 0 metadata and ``model.safetensors.index.json``),
+    * runs :func:`release_flips.start_measure` beside the stream without waiting
+      for it to finish (holding an unfinished measurement in ``staged`` for
+      ``settle_node_shares``),
+    * marks ``staged`` as pending (``release_baseline.mark_pending``) when
+      ``remove`` is False so two-phase ``pending -> current`` promotion stays
+      intact, or removes ``staged`` when ``remove`` is True.
+    """
+    staged_path = Path(staged)
+    errors: dict[str, str] = {}
+    running, flips = None, None
+    if measure is not None and not remove:
+        try:
+            found = release_baseline.check_current(staged_path.parent, measure.get("baseline"))
+            running = release_flips.start_measure(
+                staged_path,
+                None if found is None else found[0],
+                list(files),
+                holder=staged_path,
+            )
+            flips = {"status": release_flips.NO_BASELINE, "report": None}
+        except Exception as exc:  # noqa: BLE001 - a measurement never fails a push
+            flips = {"status": release_flips.ERROR, "report": None, "error": f"{type(exc).__name__}: {exc}"}
+
+    push_report = None
+    try:
+        for name, expected in sorted(files.items()):
+            source = staged_path / name
+            if not source.is_file():
+                errors[name] = f"not on this node's disk ({source})"
+                continue
+            size = source.stat().st_size
+            if size != int(expected):
+                errors[name] = f"{size} bytes on this node's disk, the export reported {int(expected)}"
+                continue
+            pusher.submit_file(name, source)
+        if errors:
+            pusher.abort(reason="missing_or_mismatched_local_file")
+        else:
+            push_report = pusher.finish(raise_on_error=False)
+    except BaseException:
+        pusher.abort(reason="push_node_share_error")
+        raise
+    finally:
+        if running is not None:
+            outcome = running.poll(release_flips.UPLOAD_WAIT_S)
+            if outcome is None:
+                try:
+                    running.hold()
+                    flips = {"status": release_flips.PENDING, "report": None}
+                except Exception as exc:  # noqa: BLE001 - a measurement never fails a push
+                    running.stop()
+                    flips = {"status": release_flips.ERROR, "report": None, "error": f"{type(exc).__name__}: {exc}"}
+            else:
+                status, measured, error = outcome
+                flips = {"status": status, "report": measured, **({"error": error} if error else {})}
+        if not remove:
+            release_baseline.mark_pending(
+                staged_path,
+                release_baseline.BaselineStamp(int(release_key.seq), str(release_key.path)),
+            )
+        elif files:
+            shutil.rmtree(staged_path, ignore_errors=True)
+
+    if push_report is None:
+        return {"sizes": {}, "errors": errors, "flips": flips, "upload_s": 0.0, "push_s": 0.0}
+    result = push_report.to_node_result(flips=flips)
+    if errors:
+        result["errors"] = {**result.get("errors", {}), **errors}
+        for name in errors:
+            result["sizes"].pop(name, None)
+    return result
+
+
+def publish_direct_node_shares(
+    shares: Sequence[NodeShare],
+    release_key: Any,
+    run_on_node: Callable[[Sequence[NodeShare]], list[Any]],
+    *,
+    index_path: str | os.PathLike[str] | None = None,
+    log: Callable[[str], None] | None = None,
+    on_results: Callable[[list[Any]], None] | None = None,
+    encoded: bool = False,
+) -> NodeUpload:
+    """Aggregate per-node direct-stream push results into a :class:`NodeUpload`.
+
+    Mirrors :func:`publish_node_shares` without requiring an object-store HEAD
+    pass: each node has already verified chunk ACKs and whole-file SHA-256 on
+    the receiver via :class:`~.weight_stream.NodeStreamPusher`. Raises
+    :class:`NodeUploadError` if any node failed, missed an entry, or left an
+    index-referenced shard unpushed.
+    """
+    say = log or (lambda line: print(line, flush=True))
+    results = run_on_node(shares)
+    if on_results is not None:
+        try:
+            on_results(list(results))
+        except Exception as exc:  # noqa: BLE001 - flips never fail a release
+            say(f"[yeto-release] direct stream {release_key.path}: flips not read: {type(exc).__name__}: {exc}")
+
+    problems: list[str] = []
+    files: dict[str, int] = {}
+    entries: dict[str, release_delta.FileEntry] = {}
+    nodes: dict[str, dict[str, Any]] = {}
+    for share, result in zip(shares, results, strict=True):
+        if isinstance(result, BaseException):
+            problems.append(f"node {share.host}: direct stream failed: {type(result).__name__}: {result}")
+            continue
+        for name, message in sorted((result.get("errors") or {}).items()):
+            problems.append(f"node {share.host}: file {name}: {message}")
+        for name, size in (result.get("sizes") or {}).items():
+            files[name] = int(size)
+        mine = _share_entries(share, result, problems) if encoded else {}
+        entries.update(mine)
+        node: dict[str, Any] = {
+            "files": len(share.files),
+            "upload_s": result.get("upload_s"),
+            "push_s": result.get("push_s", result.get("upload_s")),
+            "bytes": sum(int(v) for v in (result.get("sizes") or {}).values()),
+        }
+        if result.get("stream_stats") is not None:
+            node["stream_stats"] = dict(result["stream_stats"])
+        if encoded:
+            modes = release_delta.delta_files(mine)
+            node.update(
+                delta=modes[release_delta.DELTA],
+                full=modes[release_delta.FULL_COPY],
+                reasons=dict(result.get("reasons") or {}),
+                encode_s=result.get("encode_s"),
+            )
+        nodes[share.host] = node
+
+    if not problems:
+        for share in shares:
+            for name, size in sorted(share.files.items()):
+                entry = entries.get(name)
+                wire_name = (
+                    name + release_delta.DELTA_SUFFIX
+                    if entry is not None and entry.mode == release_delta.DELTA
+                    else name
+                )
+                if wire_name not in files:
+                    problems.append(f"node {share.host}: file {wire_name}: not streamed")
+                elif wire_name == name and files[wire_name] != int(size):
+                    problems.append(
+                        f"node {share.host}: file {wire_name}: streamed {files[wire_name]} bytes of {int(size)}"
+                    )
+
+    released = set(entries) if encoded else set(files)
+    if not problems and index_path is not None:
+        idx_file = Path(index_path)
+        if idx_file.is_file():
+            named = set(json.loads(idx_file.read_text(encoding="utf-8"))["weight_map"].values())
+            missing = sorted(named - released)
+            if missing:
+                problems.append(f"{INDEX_FILE} names {len(missing)} file(s) no node streamed (first: {missing[0]})")
+
+    if problems:
+        for line in problems:
+            say(f"[yeto-release] direct stream {release_key.path}: {line}")
+        raise NodeUploadError(f"direct stream release {release_key.path} failed: " + "; ".join(problems))
+
+    modes = release_delta.delta_files(entries)
+    say(
+        f"[yeto-release] {release_key.path}: {len(files)} files streamed directly from {len(shares)} node(s) "
+        f"({', '.join(f'{s.host}: {len(s.files)}' for s in shares)})"
+        + (f"; {modes[release_delta.DELTA]} deltas, {modes[release_delta.FULL_COPY]} whole" if encoded else "")
+    )
+    return NodeUpload(
+        files=dict(sorted(files.items())),
+        entries=dict(sorted(entries.items())) if encoded else None,
+        nodes=nodes,
+    )
