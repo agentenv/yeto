@@ -101,7 +101,7 @@
     "registry_login": false,
     "retries": 10,
     "run_script": "[ -f ~/.cache/huggingface/token ] && [ -n \"$HF_HOME\" ] && mkdir -p $HF_HOME && cp -n ~/.cache/huggingface/token $HF_HOME/token || true\nif [ -f /mnt/yeto-models/hf/Kimi-K3.1-Pro/aaaaaaaa/MANIFEST.json ...<7607 bytes, sha256 52c7a0d00d8636583976279311c74f287a11534d38edb5b7b3cbd05c750ef8a6>",
-    "setup_script": "rm -rf \"$HOME/.yeto-start-phases\" >/dev/null 2>&1 || true\n{ mkdir -p \"$HOME/.yeto-start-phases\" && date +%s.%N > \"$HOME/.yeto-start-phases/container_ready\"; } >/dev/null 2>&1 || true\nsudo modprobe tcp...<8601 bytes, sha256 50adca81b42adeefad332e88a22d644917cf168c477c0f534104133fce429a08>",
+    "setup_script": "rm -rf \"$HOME/.yeto-start-phases\" >/dev/null 2>&1 || true\n{ mkdir -p \"$HOME/.yeto-start-phases\" && date +%s.%N > \"$HOME/.yeto-start-phases/container_ready\"; } >/dev/null 2>&1 || true\nsudo modprobe tcp...<8675 bytes, sha256 3f9c2697c6c941297c3457a763f1f041a1918bf733444d5b5b38e9e6f7302ab7>",
     "tape_subdir": null,
     "tape_volume_name": null,
     "timeout_s": 86400,
@@ -168,7 +168,7 @@
     "secrets": {
      "YETO_ISLAND_HMAC_KEY": "<HMAC>"
     },
-    "setup": "rm -rf \"$HOME/.yeto-start-phases\" >/dev/null 2>&1 || true\n{ mkdir -p \"$HOME/.yeto-start-phases\" && date +%s.%N > \"$HOME/.yeto-start-phases/container_ready\"; } >/dev/null 2>&1 || true\nsudo modprobe tcp...<7248 bytes, sha256 3d0c2bdc2e0e368ee52b5675ca97d641b29642ec0a101973c2ca71f73634fa0d>",
+    "setup": "rm -rf \"$HOME/.yeto-start-phases\" >/dev/null 2>&1 || true\n{ mkdir -p \"$HOME/.yeto-start-phases\" && date +%s.%N > \"$HOME/.yeto-start-phases/container_ready\"; } >/dev/null 2>&1 || true\nsudo modprobe tcp...<7322 bytes, sha256 392104d0ddb9130bd9a14e1fb7052fab9977551e93162c0feb078fbecfc0209f>",
     "storage_mounts": {
      "~/yeto-rl": {
       "mode": "mount",
@@ -233,7 +233,7 @@
     "registry_login": false,
     "retries": 10,
     "run_script": "[ -f ~/.cache/huggingface/token ] && [ -n \"$HF_HOME\" ] && mkdir -p $HF_HOME && cp -n ~/.cache/huggingface/token $HF_HOME/token || true\nset -e\ncd ~/sky_workdir\nMASTER_ADDR=$(echo \"$SKYPILOT_NODE_IPS\" |...<3048 bytes, sha256 33a7b5126552ee2324a43204a918f5d5adc535293f2627cdebcc219e7c9d4c49>",
-    "setup_script": "rm -rf \"$HOME/.yeto-start-phases\" >/dev/null 2>&1 || true\n{ mkdir -p \"$HOME/.yeto-start-phases\" && date +%s.%N > \"$HOME/.yeto-start-phases/container_ready\"; } >/dev/null 2>&1 || true\nsudo modprobe tcp...<7248 bytes, sha256 3d0c2bdc2e0e368ee52b5675ca97d641b29642ec0a101973c2ca71f73634fa0d>",
+    "setup_script": "rm -rf \"$HOME/.yeto-start-phases\" >/dev/null 2>&1 || true\n{ mkdir -p \"$HOME/.yeto-start-phases\" && date +%s.%N > \"$HOME/.yeto-start-phases/container_ready\"; } >/dev/null 2>&1 || true\nsudo modprobe tcp...<7322 bytes, sha256 392104d0ddb9130bd9a14e1fb7052fab9977551e93162c0feb078fbecfc0209f>",
     "tape_subdir": null,
     "tape_volume_name": null,
     "timeout_s": 86400,
@@ -310,7 +310,7 @@
     "registry_login": false,
     "retries": 10,
     "run_script": "[ -f ~/.cache/huggingface/token ] && [ -n \"$HF_HOME\" ] && mkdir -p $HF_HOME && cp -n ~/.cache/huggingface/token $HF_HOME/token || true\nset -e\ncd ~/sky_workdir\nMASTER_ADDR=$(echo \"$SKYPILOT_NODE_IPS\" |...<3048 bytes, sha256 33a7b5126552ee2324a43204a918f5d5adc535293f2627cdebcc219e7c9d4c49>",
-    "setup_script": "rm -rf \"$HOME/.yeto-start-phases\" >/dev/null 2>&1 || true\n{ mkdir -p \"$HOME/.yeto-start-phases\" && date +%s.%N > \"$HOME/.yeto-start-phases/container_ready\"; } >/dev/null 2>&1 || true\nsudo modprobe tcp...<7248 bytes, sha256 3d0c2bdc2e0e368ee52b5675ca97d641b29642ec0a101973c2ca71f73634fa0d>",
+    "setup_script": "rm -rf \"$HOME/.yeto-start-phases\" >/dev/null 2>&1 || true\n{ mkdir -p \"$HOME/.yeto-start-phases\" && date +%s.%N > \"$HOME/.yeto-start-phases/container_ready\"; } >/dev/null 2>&1 || true\nsudo modprobe tcp...<7322 bytes, sha256 392104d0ddb9130bd9a14e1fb7052fab9977551e93162c0feb078fbecfc0209f>",
     "tape_subdir": null,
     "tape_volume_name": null,
     "timeout_s": 86400,
@@ -368,7 +368,7 @@
     "registry_login": false,
     "retries": 10,
     "run_script": "[ -f ~/.cache/huggingface/token ] && [ -n \"$HF_HOME\" ] && mkdir -p $HF_HOME && cp -n ~/.cache/huggingface/token $HF_HOME/token || true\nset -e\ncd ~/sky_workdir\nexport NCCL_IB_DISABLE=${NCCL_IB_DISABLE:...<3585 bytes, sha256 18467f61284ba55a1b057f6887116bf983c0dcebac809fd2f47507be7263de49>",
-    "setup_script": "rm -rf \"$HOME/.yeto-start-phases\" >/dev/null 2>&1 || true\n{ mkdir -p \"$HOME/.yeto-start-phases\" && date +%s.%N > \"$HOME/.yeto-start-phases/container_ready\"; } >/dev/null 2>&1 || true\nsudo modprobe tcp...<7248 bytes, sha256 3d0c2bdc2e0e368ee52b5675ca97d641b29642ec0a101973c2ca71f73634fa0d>",
+    "setup_script": "rm -rf \"$HOME/.yeto-start-phases\" >/dev/null 2>&1 || true\n{ mkdir -p \"$HOME/.yeto-start-phases\" && date +%s.%N > \"$HOME/.yeto-start-phases/container_ready\"; } >/dev/null 2>&1 || true\nsudo modprobe tcp...<7322 bytes, sha256 392104d0ddb9130bd9a14e1fb7052fab9977551e93162c0feb078fbecfc0209f>",
     "tape_subdir": null,
     "tape_volume_name": null,
     "timeout_s": 86400,
@@ -438,7 +438,7 @@
     "secrets": {
      "YETO_ISLAND_HMAC_KEY": "<HMAC>"
     },
-    "setup": "rm -rf \"$HOME/.yeto-start-phases\" >/dev/null 2>&1 || true\n{ mkdir -p \"$HOME/.yeto-start-phases\" && date +%s.%N > \"$HOME/.yeto-start-phases/container_ready\"; } >/dev/null 2>&1 || true\nsudo modprobe tcp...<7248 bytes, sha256 3d0c2bdc2e0e368ee52b5675ca97d641b29642ec0a101973c2ca71f73634fa0d>",
+    "setup": "rm -rf \"$HOME/.yeto-start-phases\" >/dev/null 2>&1 || true\n{ mkdir -p \"$HOME/.yeto-start-phases\" && date +%s.%N > \"$HOME/.yeto-start-phases/container_ready\"; } >/dev/null 2>&1 || true\nsudo modprobe tcp...<7322 bytes, sha256 392104d0ddb9130bd9a14e1fb7052fab9977551e93162c0feb078fbecfc0209f>",
     "storage_mounts": {
      "~/yeto-rl": {
       "mode": "mount",
@@ -494,7 +494,7 @@
     "secrets": {
      "YETO_ISLAND_HMAC_KEY": "<HMAC>"
     },
-    "setup": "rm -rf \"$HOME/.yeto-start-phases\" >/dev/null 2>&1 || true\n{ mkdir -p \"$HOME/.yeto-start-phases\" && date +%s.%N > \"$HOME/.yeto-start-phases/container_ready\"; } >/dev/null 2>&1 || true\nsudo modprobe tcp...<7248 bytes, sha256 3d0c2bdc2e0e368ee52b5675ca97d641b29642ec0a101973c2ca71f73634fa0d>",
+    "setup": "rm -rf \"$HOME/.yeto-start-phases\" >/dev/null 2>&1 || true\n{ mkdir -p \"$HOME/.yeto-start-phases\" && date +%s.%N > \"$HOME/.yeto-start-phases/container_ready\"; } >/dev/null 2>&1 || true\nsudo modprobe tcp...<7322 bytes, sha256 392104d0ddb9130bd9a14e1fb7052fab9977551e93162c0feb078fbecfc0209f>",
     "storage_mounts": {
      "~/yeto-rl": {
       "mode": "mount",
