@@ -143,13 +143,22 @@ def test_the_dry_run_plans_two_loopback_reverse_forwards_per_engine_shard(tmp_pa
     code = pool_run.dry_run(cfg, path)
     out = capsys.readouterr().out
     tunnels = [line for line in out.splitlines() if line.startswith("engine-tunnel ")]
-    assert len(tunnels) == 2, out
-    for k, line in enumerate(tunnels):
-        argv = shlex.split(line.split(": ", 1)[1].rpartition("): ")[2])
-        assert argv.count("-R") == 2, line
-        assert argv[argv.index("-R") + 1] == f"127.0.0.1:{31000 + k}:127.0.0.1:30000"  # vLLM: the data plane
-        assert argv[len(argv) - 2] == f"127.0.0.1:{32000 + k}:127.0.0.1:18200"  # the agent: the control plane
-        assert "to yeto-tunnel@192.0.2.11:22" in line and engine_role.TUNNEL_CONTAINER in line
+    assert len(tunnels) == 4, out
+    for k in range(2):
+        vllm_line, agent_line = tunnels[2 * k], tunnels[2 * k + 1]
+        assert f"engine-tunnel nc-{k} [vllm]:" in vllm_line
+        assert "(vLLM data plane)" in vllm_line
+        assert "to yeto-tunnel@192.0.2.11:22" in vllm_line and engine_role.VLLM_TUNNEL_CONTAINER in vllm_line
+        vllm_argv = shlex.split(vllm_line.split(": ", 1)[1].rpartition("): ")[2])
+        assert vllm_argv.count("-R") == 1, vllm_line
+        assert vllm_argv[vllm_argv.index("-R") + 1] == f"127.0.0.1:{31000 + k}:127.0.0.1:30000"
+
+        assert f"engine-tunnel nc-{k} [agent]:" in agent_line
+        assert "(engine agent control plane)" in agent_line
+        assert "to yeto-tunnel@192.0.2.11:22" in agent_line and engine_role.AGENT_TUNNEL_CONTAINER in agent_line
+        agent_argv = shlex.split(agent_line.split(": ", 1)[1].rpartition("): ")[2])
+        assert agent_argv.count("-R") == 1, agent_line
+        assert agent_argv[agent_argv.index("-R") + 1] == f"127.0.0.1:{32000 + k}:127.0.0.1:18200"
     assert "engine role: replacing an engine node fences no shard" in out
     assert "engine agent nc-1: yeto-engine-nc-1" in out and "registers http://127.0.0.1:31001" in out
     assert "the-agent-secret-value" not in out and "fake-tunnel-key-material" not in out
@@ -270,7 +279,7 @@ class FakeNode:
     def __init__(self):
         self.calls: list[tuple[list[str], str | None]] = []
         self.files: dict[str, str] = {}
-        self.events = ""
+        self.events: dict[str, str] = {"vllm": "", "agent": ""}
 
     def __call__(self, argv, **kw):
         from types import SimpleNamespace
@@ -281,10 +290,14 @@ class FakeNode:
         out = ""
         if "cat > " in command and kw.get("input") is not None:
             self.files[re.search(r"cat > (\S+)\.tmp", command).group(1).strip("'")] = kw["input"]
-        elif "docker run -d --name yeto-engine-tunnel" in command:
-            self.events += json.dumps({"event": "rl_agentic_tunnel", "state": "up"}) + "\n"  # the helper appends
-        elif command.startswith("sudo cat ") and "tunnel.jsonl" in command:
-            out = self.events
+        elif f"docker run -d --name {engine_role.VLLM_TUNNEL_CONTAINER}" in command:
+            self.events["vllm"] += json.dumps({"event": "rl_agentic_tunnel", "state": "up"}) + "\n"
+        elif f"docker run -d --name {engine_role.AGENT_TUNNEL_CONTAINER}" in command:
+            self.events["agent"] += json.dumps({"event": "rl_agentic_tunnel", "state": "up"}) + "\n"
+        elif command.startswith("sudo cat ") and "tunnel-vllm.jsonl" in command:
+            out = self.events["vllm"]
+        elif command.startswith("sudo cat ") and "tunnel-agent.jsonl" in command:
+            out = self.events["agent"]
         elif "wc -l" in command:
             out = "0\n"
         return SimpleNamespace(returncode=0, stdout=out, stderr="")
@@ -305,27 +318,48 @@ def test_an_engine_node_starts_its_tunnel_then_its_agent_and_no_secret_rides_an_
                                           slot=1)
     assert name == "yeto-engine-nc-1"
     commands = [argv[-1] for argv, _ in node.calls if argv[0] == "ssh"]
-    tunnel = next(c for c in commands if "docker run -d --name yeto-engine-tunnel" in c)
-    run_tunnel = shlex.split(tunnel.split("; ", 1)[1])
-    ssh_argv = run_tunnel[run_tunnel.index("--") + 1:]
-    assert ssh_argv == ["ssh", "-N", "-F", "/tunnel/config", "-R", "127.0.0.1:31001:127.0.0.1:30000",
-                        "-R", "127.0.0.1:32001:127.0.0.1:18200", "yeto-session-host"]
-    assert "yeto.launch.agentic_node_agent" in run_tunnel and "--restart" in run_tunnel
+    legacy_rm = next(c for c in commands if f"docker rm -f {engine_role.TUNNEL_CONTAINER} " in c)
+    vllm_tunnel = next(c for c in commands if f"docker run -d --name {engine_role.VLLM_TUNNEL_CONTAINER}" in c)
+    agent_tunnel = next(c for c in commands if f"docker run -d --name {engine_role.AGENT_TUNNEL_CONTAINER}" in c)
+    assert commands.index(legacy_rm) < commands.index(vllm_tunnel)
+    assert commands.index(legacy_rm) < commands.index(agent_tunnel)
+
+    run_vllm = shlex.split(vllm_tunnel.split("; ", 1)[1])
+    vllm_ssh = run_vllm[run_vllm.index("--") + 1:]
+    assert vllm_ssh == ["ssh", "-N", "-F", "/tunnel/config", "-R", "127.0.0.1:31001:127.0.0.1:30000",
+                        "yeto-session-host"]
+    assert engine_role.tunnel_role(run_vllm) == "vllm"
+    assert engine_role.VLLM_TUNNEL_EVENTS in run_vllm
+    assert "yeto.launch.agentic_node_agent" in run_vllm and "--restart" in run_vllm
+
+    run_agent = shlex.split(agent_tunnel.split("; ", 1)[1])
+    agent_ssh = run_agent[run_agent.index("--") + 1:]
+    assert agent_ssh == ["ssh", "-N", "-F", "/tunnel/config", "-R", "127.0.0.1:32001:127.0.0.1:18200",
+                         "yeto-session-host"]
+    assert engine_role.tunnel_role(run_agent) == "agent"
+    assert engine_role.AGENT_TUNNEL_EVENTS in run_agent
+    assert "yeto.launch.agentic_node_agent" in run_agent and "--restart" in run_agent
+
     agent = next(c for c in commands if "docker run -d --name yeto-engine-nc-1" in c)
-    assert commands.index(tunnel) < commands.index(agent) and "engine_agent_entry" in agent
+    assert commands.index(vllm_tunnel) < commands.index(agent)
+    assert commands.index(agent_tunnel) < commands.index(agent) and "engine_agent_entry" in agent
     spec = json.loads(node.files["/mnt/nvme/work/engine/nc-1.json"])
     assert "continues_shard" not in spec and spec["engine_agent"]["register"]["vllm"] == "http://127.0.0.1:31001"
     assert node.files["/mnt/nvme/work/engine/nc-1.secret"] == "the-agent-secret-value\n"
     assert "User yeto-tunnel" in node.files["/mnt/nvme/engine-tunnel/config"]
     every_argv = " ".join(" ".join(argv) for argv, _ in node.calls)
     assert "the-agent-secret-value" not in every_argv and "fake-tunnel-key-material" not in every_argv  # stdin only
-    # a second start with nothing changed keeps the running tunnel (its digest label matches, its forward is up)
+    # a second start with nothing changed keeps both running tunnels (digest + role labels match, both forwards up)
     node.calls.clear()
-    digest = engine_role.tunnel_digest(run_tunnel)
+    vllm_digest = engine_role.tunnel_digest(run_vllm)
+    agent_digest = engine_role.tunnel_digest(run_agent)
 
     def running(argv, **kw):
-        if argv[0] == "ssh" and "docker inspect" in argv[-1] and engine_role.TUNNEL_CONTAINER in argv[-1]:
-            return SimpleNamespace(returncode=0, stdout=f"true nc-1 {digest}\n", stderr="")
+        if argv[0] == "ssh" and "docker inspect" in argv[-1]:
+            if engine_role.VLLM_TUNNEL_CONTAINER in argv[-1]:
+                return SimpleNamespace(returncode=0, stdout=f"true nc-1 vllm {vllm_digest}\n", stderr="")
+            if engine_role.AGENT_TUNNEL_CONTAINER in argv[-1]:
+                return SimpleNamespace(returncode=0, stdout=f"true nc-1 agent {agent_digest}\n", stderr="")
         if argv[0] == "ssh" and "sha256sum" in argv[-1]:
             path = shlex.split(argv[-1])[2]
             import hashlib
@@ -457,8 +491,10 @@ def test_the_engine_tunnel_probes_no_remote_shell():
     t = engine_role.EngineTunnel(user="yeto-tunnel", host="192.0.2.11", port=22, key=None, known_hosts=None,
                                  settle_s=5, retry_s=2, max_backoff_s=60, ready_timeout_s=90)
     shard = engine_role.EngineShard("nc-0", 0, 31000, 32000, 30000, 18200)
-    argv = engine_role.tunnel_run_argv(t, shard, nvme="/mnt/nvme", yeto_dir="/y", image="img", python="python3")
-    assert argv[argv.index("--remote-port-probe") + 1] == "off"
+    for kind in ("vllm", "agent"):
+        argv = engine_role.tunnel_run_argv(t, shard, kind=kind, nvme="/mnt/nvme", yeto_dir="/y", image="img",
+                                           python="python3")
+        assert argv[argv.index("--remote-port-probe") + 1] == "off"
     from yeto.launch import agentic_node_agent as node_agent
 
     calls = []
@@ -606,7 +642,10 @@ def test_nc_engine_ops_drain_stops_the_agent_and_the_tunnel_before_the_release(t
     ops.drain(Member(1, "t9", "nc-1"))
     assert [kind for kind, _ in order] == ["ssh", "release"]
     command = order[0][1]
-    assert "docker stop -t 30 yeto-engine-nc-1" in command and engine_role.TUNNEL_CONTAINER in command
+    assert "docker stop -t 30 yeto-engine-nc-1" in command
+    assert engine_role.VLLM_TUNNEL_CONTAINER in command
+    assert engine_role.AGENT_TUNNEL_CONTAINER in command
+    assert engine_role.TUNNEL_CONTAINER in command
 
 
 def test_stop_engine_node_is_best_effort_and_skips_a_member_without_a_shard():
@@ -871,20 +910,35 @@ def test_the_dry_run_refuses_a_session_host_spec_without_its_own_sampler_id(tmp_
 
 
 class TunnelNode(FakeNode):
-    """FakeNode whose tunnel container runs with a given label and whose events file
-    holds given tunnel states."""
+    """FakeNode whose dual tunnel containers run with given labels and whose event
+    files hold given tunnel states per role (``vllm`` / ``agent``)."""
 
     def __init__(self, inspect, states):
         super().__init__()
-        self.inspect = inspect
-        self.events = "".join(json.dumps({"event": "rl_agentic_tunnel", "state": st}) + "\n" for st in states)
+        if isinstance(inspect, str):
+            self.inspect = {"vllm": inspect, "agent": inspect}
+        else:
+            self.inspect = {"vllm": inspect.get("vllm", ""), "agent": inspect.get("agent", "")}
+        if isinstance(states, dict):
+            self.events = {
+                role: "".join(json.dumps({"event": "rl_agentic_tunnel", "state": st}) + "\n"
+                              for st in states.get(role, ()))
+                for role in ("vllm", "agent")
+            }
+        else:
+            rendered = "".join(json.dumps({"event": "rl_agentic_tunnel", "state": st}) + "\n" for st in states)
+            self.events = {"vllm": rendered, "agent": rendered}
 
     def __call__(self, argv, **kw):
         from types import SimpleNamespace
 
-        if argv[0] == "ssh" and "docker inspect" in argv[-1] and engine_role.TUNNEL_CONTAINER in argv[-1]:
-            self.calls.append((list(argv), None))
-            return SimpleNamespace(returncode=0, stdout=self.inspect, stderr="")
+        if argv[0] == "ssh" and "docker inspect" in argv[-1]:
+            if engine_role.VLLM_TUNNEL_CONTAINER in argv[-1]:
+                self.calls.append((list(argv), None))
+                return SimpleNamespace(returncode=0, stdout=self.inspect["vllm"], stderr="")
+            if engine_role.AGENT_TUNNEL_CONTAINER in argv[-1]:
+                self.calls.append((list(argv), None))
+                return SimpleNamespace(returncode=0, stdout=self.inspect["agent"], stderr="")
         return super().__call__(argv, **kw)
 
 
@@ -903,17 +957,20 @@ def _start(tmp_path, monkeypatch, node, *, slot=1, clock=None):
 
 
 def _tunnel_runs(node):
-    return [argv[-1] for argv, _ in node.calls if argv[0] == "ssh" and "docker run -d --name yeto-engine-tunnel"
+    return [argv[-1] for argv, _ in node.calls if argv[0] == "ssh" and "docker run -d --name yeto-engine-tunnel-"
             in argv[-1]]
 
 
 def test_a_running_tunnel_with_other_forwards_is_replaced(tmp_path, monkeypatch):
-    """Regression: the tunnel of slot 0 kept running when the member restarted on slot 1
+    """Regression: the tunnels of slot 0 kept running when the member restarted on slot 1
     (its agent registered the slot-1 ports while the forwards stayed on slot 0)."""
     first = TunnelNode("", ["up"])
     _start(tmp_path, monkeypatch, first, slot=0)
-    old = engine_role.tunnel_digest(shlex.split(_tunnel_runs(first)[0].split("; ", 1)[1]))
-    node = TunnelNode(f"true nc-1 {old}\n", ["up"])
+    first_runs = _tunnel_runs(first)
+    assert len(first_runs) == 2
+    old_vllm = engine_role.tunnel_digest(shlex.split(first_runs[0].split("; ", 1)[1]))
+    old_agent = engine_role.tunnel_digest(shlex.split(first_runs[1].split("; ", 1)[1]))
+    node = TunnelNode({"vllm": f"true nc-1 vllm {old_vllm}\n", "agent": f"true nc-1 agent {old_agent}\n"}, ["up"])
     node.files = dict(first.files)  # nothing else changed on the node
 
     def same_files(argv, **kw):
@@ -938,27 +995,29 @@ def test_a_running_tunnel_with_other_forwards_is_replaced(tmp_path, monkeypatch)
     engine_role.start_engine_node(cfg, SimpleNamespace(ticket="t9", user="ubuntu", ip="192.0.2.50", gpus=8),
                                   Member(1, "t9", "nc-1"), ["nc-1"], run=same_files, sleep=lambda s: None, slot=1)
     runs = _tunnel_runs(node)
-    assert len(runs) == 1 and "127.0.0.1:31001:127.0.0.1:30000" in runs[0]
+    assert len(runs) == 2
+    assert "127.0.0.1:31001:127.0.0.1:30000" in runs[0]
+    assert "127.0.0.1:32001:127.0.0.1:18200" in runs[1]
 
 
 def test_a_kept_tunnel_must_have_its_forward_up(tmp_path, monkeypatch):
-    first = TunnelNode("", ["up"])
-    _start(tmp_path, monkeypatch, first, slot=1)
-    digest = engine_role.tunnel_digest(shlex.split(_tunnel_runs(first)[0].split("; ", 1)[1]))
-    # running with the right label, but its last event says the forward is down
-    node = TunnelNode(f"true nc-1 {digest}\n", ["up", "down", "port_busy", "down"])
-    node.files = dict(first.files)
-    t = [0.0]
-
-    def clock():
-        t[0] += 10.0
-        return t[0]
-
     from yeto.launch.nc import engine_role as er
 
     shard = er.EngineShard("nc-1", 1, 31001, 32001, 30000, 18200)
     tunnel = er.EngineTunnel(user="yeto-tunnel", host="192.0.2.11", port=22, key=None, known_hosts=None, settle_s=5,
                              retry_s=2, max_backoff_s=60, ready_timeout_s=90)
+    vllm_spec, agent_spec = er.tunnel_specs(tunnel, shard, nvme="/mnt/nvme", yeto_dir="/mnt/nvme/yeto/abc",
+                                            image="img", python="python3")
+    # both running with matching labels, but vllm's last event says its forward is down
+    node = TunnelNode(
+        {"vllm": f"true nc-1 vllm {vllm_spec.digest}\n", "agent": f"true nc-1 agent {agent_spec.digest}\n"},
+        {"vllm": ["up", "down", "port_busy", "down"], "agent": ["up"]},
+    )
+    t = [0.0]
+
+    def clock():
+        t[0] += 10.0
+        return t[0]
 
     class Node:
         nvme, yeto_dir = "/mnt/nvme", "/mnt/nvme/yeto/abc"
@@ -969,10 +1028,6 @@ def test_a_kept_tunnel_must_have_its_forward_up(tmp_path, monkeypatch):
         def sh(self, command, timeout=None):
             return node(["ssh", "-T", "alias", command])
 
-    argv = er.tunnel_run_argv(tunnel, shard, nvme="/mnt/nvme", yeto_dir="/mnt/nvme/yeto/abc", image="img",
-                              python="python3")
-    node.inspect = f"true nc-1 {er.tunnel_digest(argv)}\n"
-
     class Ref:
         def read(self, env):
             return "k"
@@ -980,9 +1035,214 @@ def test_a_kept_tunnel_must_have_its_forward_up(tmp_path, monkeypatch):
     tunnel = dataclasses_replace(tunnel, key=Ref())
     with pytest.raises(RuntimeError, match="did not come up"):
         er._start_tunnel(Node(), tunnel, shard, image="img", python="python3", clock=clock, sleep=lambda s: None)
-    assert not _tunnel_runs(node)  # kept (same digest), but not taken for ready
-    node.events += json.dumps({"event": "rl_agentic_tunnel", "state": "up"}) + "\n"
+    assert not _tunnel_runs(node)  # kept (same digests), but not taken for ready
+    node.events["vllm"] += json.dumps({"event": "rl_agentic_tunnel", "state": "up"}) + "\n"
     er._start_tunnel(Node(), tunnel, shard, image="img", python="python3", clock=clock, sleep=lambda s: None)
+
+
+def test_dual_tunnel_argv_single_forward_and_independent_digests():
+    from yeto.launch.nc import engine_role as er
+
+    t = er.EngineTunnel(user="yeto-tunnel", host="192.0.2.11", port=22, key=None, known_hosts=None, settle_s=5,
+                        retry_s=2, max_backoff_s=60, ready_timeout_s=90)
+    base = er.EngineShard("nc-0", 0, 31000, 32000, 30000, 18200)
+    vllm_ssh = er.vllm_tunnel_ssh_argv(base)
+    agent_ssh = er.agent_tunnel_ssh_argv(base)
+    assert vllm_ssh.count("-R") == 1 and agent_ssh.count("-R") == 1
+    assert vllm_ssh == ["ssh", "-N", "-F", "/tunnel/config", "-R", "127.0.0.1:31000:127.0.0.1:30000",
+                        er.TUNNEL_ALIAS]
+    assert agent_ssh == ["ssh", "-N", "-F", "/tunnel/config", "-R", "127.0.0.1:32000:127.0.0.1:18200",
+                         er.TUNNEL_ALIAS]
+    assert er.tunnel_ssh_argv(base, "vllm") == vllm_ssh
+    assert er.tunnel_ssh_argv(base, "agent") == agent_ssh
+    with pytest.raises(ValueError, match="unknown engine tunnel kind"):
+        er.tunnel_ssh_argv(base, "other")  # type: ignore[arg-type]
+
+    kw = {"nvme": "/mnt/nvme", "yeto_dir": "/y", "image": "img", "python": "python3"}
+    v0, a0 = er.tunnel_specs(t, base, **kw)
+    assert v0.container == er.VLLM_TUNNEL_CONTAINER == "yeto-engine-tunnel-vllm"
+    assert a0.container == er.AGENT_TUNNEL_CONTAINER == "yeto-engine-tunnel-agent"
+    assert v0.events == er.VLLM_TUNNEL_EVENTS == "/events/tunnel-vllm.jsonl"
+    assert a0.events == er.AGENT_TUNNEL_EVENTS == "/events/tunnel-agent.jsonl"
+    assert er.tunnel_role(v0.run_argv) == "vllm" and er.tunnel_role(a0.run_argv) == "agent"
+    assert v0.digest != a0.digest
+
+    # changing only vLLM port changes only the vLLM digest
+    vllm_changed = er.EngineShard("nc-0", 0, 31005, 32000, 30001, 18200)
+    v1, a1 = er.tunnel_specs(t, vllm_changed, **kw)
+    assert v1.digest != v0.digest and a1.digest == a0.digest
+
+    # changing only agent port changes only the agent digest
+    agent_changed = er.EngineShard("nc-0", 0, 31000, 32005, 30000, 18201)
+    v2, a2 = er.tunnel_specs(t, agent_changed, **kw)
+    assert v2.digest == v0.digest and a2.digest != a0.digest
+
+
+def test_single_tunnel_change_rebuilds_only_that_container():
+    from yeto.launch.nc import engine_role as er
+
+    class Ref:
+        def read(self, env):
+            return "k"
+
+    t = er.EngineTunnel(user="yeto-tunnel", host="192.0.2.11", port=22, key=Ref(), known_hosts=None, settle_s=5,
+                        retry_s=2, max_backoff_s=60, ready_timeout_s=90)
+    shard = er.EngineShard("nc-1", 1, 31001, 32001, 30000, 18200)
+    v_spec, a_spec = er.tunnel_specs(t, shard, nvme="/mnt/nvme", yeto_dir="/mnt/nvme/yeto/abc", image="img",
+                                     python="python3")
+
+    def run_with_inspect(inspect_map):
+        fake = TunnelNode(inspect_map, {"vllm": ["up"], "agent": ["up"]})
+
+        class Node:
+            nvme, yeto_dir = "/mnt/nvme", "/mnt/nvme/yeto/abc"
+
+            def put(self, text, path, mode="600"):
+                return False
+
+            def sh(self, command, timeout=None):
+                return fake(["ssh", "-T", "alias", command])
+
+        er._start_tunnel(Node(), t, shard, image="img", python="python3", clock=lambda: 0.0, sleep=lambda s: None)
+        return _tunnel_runs(fake)
+
+    # only vllm digest drifted -> rebuilds only yeto-engine-tunnel-vllm
+    runs_vllm = run_with_inspect({"vllm": "true nc-1 vllm stale00000000000\n",
+                                  "agent": f"true nc-1 agent {a_spec.digest}\n"})
+    assert len(runs_vllm) == 1
+    assert f"--name {er.VLLM_TUNNEL_CONTAINER}" in runs_vllm[0]
+    assert er.AGENT_TUNNEL_CONTAINER not in runs_vllm[0]
+
+    # only agent digest drifted -> rebuilds only yeto-engine-tunnel-agent
+    runs_agent = run_with_inspect({"vllm": f"true nc-1 vllm {v_spec.digest}\n",
+                                   "agent": "true nc-1 agent stale00000000000\n"})
+    assert len(runs_agent) == 1
+    assert f"--name {er.AGENT_TUNNEL_CONTAINER}" in runs_agent[0]
+    assert er.VLLM_TUNNEL_CONTAINER not in runs_agent[0]
+
+
+def test_only_data_plane_failure_names_vllm_and_never_blames_control_plane():
+    from yeto.launch.nc import engine_role as er
+
+    class Ref:
+        def read(self, env):
+            return "k"
+
+    t = er.EngineTunnel(user="yeto-tunnel", host="192.0.2.11", port=22, key=Ref(), known_hosts=None, settle_s=5,
+                        retry_s=2, max_backoff_s=60, ready_timeout_s=30)
+    shard = er.EngineShard("nc-1", 1, 31001, 32001, 30000, 18200)
+
+    class VllmDownNode(FakeNode):
+        def __init__(self, vllm_states):
+            super().__init__()
+            self._vllm_states = vllm_states
+
+        def __call__(self, argv, **kw):
+            from types import SimpleNamespace
+
+            argv = list(argv)
+            self.calls.append((argv, kw.get("input")))
+            command = argv[-1] if argv and argv[0] == "ssh" else ""
+            out = ""
+            if f"docker run -d --name {er.VLLM_TUNNEL_CONTAINER}" in command:
+                self.events["vllm"] += "".join(
+                    json.dumps({"event": "rl_agentic_tunnel", "state": st, "stderr": "bind failed"}) + "\n"
+                    for st in self._vllm_states
+                )
+            elif f"docker run -d --name {er.AGENT_TUNNEL_CONTAINER}" in command:
+                self.events["agent"] += json.dumps({"event": "rl_agentic_tunnel", "state": "up"}) + "\n"
+            elif command.startswith("sudo cat ") and "tunnel-vllm.jsonl" in command:
+                out = self.events["vllm"]
+            elif command.startswith("sudo cat ") and "tunnel-agent.jsonl" in command:
+                out = self.events["agent"]
+            return SimpleNamespace(returncode=0, stdout=out, stderr="")
+
+    def wrap(fake):
+        class Node:
+            nvme, yeto_dir = "/mnt/nvme", "/mnt/nvme/yeto/abc"
+
+            def put(self, text, path, mode="600"):
+                return False
+
+            def sh(self, command, timeout=None):
+                return fake(["ssh", "-T", "alias", command])
+
+        return Node()
+
+    # Case 1: vLLM hits 3 down/port_busy events while agent is up
+    fake_downs = VllmDownNode(["down", "port_busy", "down"])
+    with pytest.raises(RuntimeError) as exc1:
+        er._start_tunnel(wrap(fake_downs), t, shard, image="img", python="python3",
+                         clock=lambda: 0.0, sleep=lambda s: None)
+    msg1 = str(exc1.value)
+    assert "vllm" in msg1 and er.VLLM_TUNNEL_CONTAINER in msg1 and "127.0.0.1:31001" in msg1
+    assert er.AGENT_TUNNEL_CONTAINER not in msg1 and "32001" not in msg1
+
+    # Case 2: vLLM never emits up before shared ready_timeout_s while agent came up cleanly
+    fake_timeout = VllmDownNode([])
+    now = [0.0]
+
+    def clock():
+        now[0] += 20.0
+        return now[0]
+
+    with pytest.raises(RuntimeError) as exc2:
+        er._start_tunnel(wrap(fake_timeout), t, shard, image="img", python="python3",
+                         clock=clock, sleep=lambda s: None)
+    msg2 = str(exc2.value)
+    assert "vllm" in msg2 and er.VLLM_TUNNEL_CONTAINER in msg2 and "127.0.0.1:31001" in msg2
+    assert er.AGENT_TUNNEL_CONTAINER not in msg2 and "32001" not in msg2
+
+
+def test_legacy_single_container_is_removed_on_start_and_stop():
+    from yeto.launch.nc import engine_role as er
+    from yeto.launch.pool.island_pool import Member
+
+    class Ref:
+        def read(self, env):
+            return "k"
+
+    t = er.EngineTunnel(user="yeto-tunnel", host="192.0.2.11", port=22, key=Ref(), known_hosts=None, settle_s=5,
+                        retry_s=2, max_backoff_s=60, ready_timeout_s=90)
+    shard = er.EngineShard("nc-1", 1, 31001, 32001, 30000, 18200)
+    fake = FakeNode()
+
+    class Node:
+        nvme, yeto_dir = "/mnt/nvme", "/mnt/nvme/yeto/abc"
+
+        def put(self, text, path, mode="600"):
+            return False
+
+        def sh(self, command, timeout=None):
+            return fake(["ssh", "-T", "alias", command])
+
+    er._start_tunnel(Node(), t, shard, image="img", python="python3", clock=lambda: 0.0, sleep=lambda s: None)
+    cmds = [argv[-1] for argv, _ in fake.calls if argv[0] == "ssh"]
+    rm_legacy_idx = next(i for i, c in enumerate(cmds) if f"docker rm -f {er.TUNNEL_CONTAINER} " in c)
+    run_vllm_idx = next(i for i, c in enumerate(cmds) if f"docker run -d --name {er.VLLM_TUNNEL_CONTAINER}" in c)
+    run_agent_idx = next(i for i, c in enumerate(cmds) if f"docker run -d --name {er.AGENT_TUNNEL_CONTAINER}" in c)
+    assert rm_legacy_idx < run_vllm_idx and rm_legacy_idx < run_agent_idx
+
+    stop_cmds = []
+    er.stop_engine_node({}, Member(1, "t9", "nc-1"),
+                        run=lambda argv, **kw: stop_cmds.append(argv[-1]))
+    assert len(stop_cmds) == 1
+    expected_rm = (f"docker rm -f yeto-engine-nc-1 {er.VLLM_TUNNEL_CONTAINER} "
+                   f"{er.AGENT_TUNNEL_CONTAINER} {er.TUNNEL_CONTAINER}")
+    assert expected_rm in stop_cmds[0]
+
+
+def test_non_engine_sampler_pool_tunnel_path_is_untouched(tmp_path, capsys):
+    from yeto.launch import agentic_setup
+
+    assert agentic_setup.TUNNEL_CONTAINER == "yeto-agentic-tunnel"
+    cfg, path = _cfg(tmp_path)
+    assert pool_run.dry_run(cfg, path) == 0
+    out = capsys.readouterr().out
+    assert engine_role.VLLM_TUNNEL_CONTAINER not in out
+    assert engine_role.AGENT_TUNNEL_CONTAINER not in out
+    assert "engine-tunnel" not in out
+    assert type(cli.pool_ops(cfg)) is cli.NcSshOps
 
 
 def dataclasses_replace(obj, **kw):

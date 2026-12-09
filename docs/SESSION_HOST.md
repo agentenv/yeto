@@ -286,8 +286,11 @@ config says `"role": "engine"`. Its nodes keep the pool's whole machine
 lifecycle (orders, lease-end replacement, probes, restarts, budget), but a
 node is an engine, not a buffer shard: replacing or losing one fences no shard,
 writes no handoff and no `continues_shard`, and sweeps no sandbox. Each node
-runs the engine agent (container `yeto-engine-<shard>`) and a tunnel helper
-(container `yeto-engine-tunnel`) with the two reverse forwards; the agent
+runs the engine agent (container `yeto-engine-<shard>`) and two physically
+isolated tunnel helper containers (`yeto-engine-tunnel-vllm` for the vLLM data
+plane and `yeto-engine-tunnel-agent` for the engine agent control plane), each
+holding a single reverse forward so large prompts or R3 responses cannot
+head-of-line block control-plane heartbeats or `/pause?mode=abort`; the agent
 registers its engine in the run store and the session host adds and takes out
 engines from there.
 
@@ -357,16 +360,21 @@ Shard numbers only grow with each order, but slots are reused, so the ports
 never cap how many replacements the pool orders. `pool-scale` refuses a target
 that leaves no free slot.
 
-What each engine node runs:
+What each engine node runs (two independent `ssh -N -R` processes, one per container):
 
 ```
-ssh -N -R 127.0.0.1:<vllm port of slot k>:127.0.0.1:<engine.server.port>
-       -R 127.0.0.1:<agent port of slot k>:127.0.0.1:<engine_agent.port>  <tunnel user>@<session host>
+# container yeto-engine-tunnel-vllm (events: /events/tunnel-vllm.jsonl)
+ssh -N -R 127.0.0.1:<vllm port of slot k>:127.0.0.1:<engine.server.port> <tunnel user>@<session host>
+
+# container yeto-engine-tunnel-agent (events: /events/tunnel-agent.jsonl)
+ssh -N -R 127.0.0.1:<agent port of slot k>:127.0.0.1:<engine_agent.port> <tunnel user>@<session host>
 ```
 
-The tunnel helper (`python -m yeto.launch.agentic_node_agent tunnel` with
+Each tunnel helper (`python -m yeto.launch.agentic_node_agent tunnel` with
 `--remote-port-probe off`, since the tunnel key runs no command on the host)
-restarts the forward when it drops. The agent's spec is the sampler spec
+restarts its forward independently when it drops; node start and stop also
+remove any legacy single-container `yeto-engine-tunnel` left from an earlier
+version. The agent's spec is the sampler spec
 without `session_host` and `agentic.setup`, with its own tape and an
 `engine_agent` section that includes `register` (`vllm`, `agent`: the host
 ends of its two forwards; `heartbeat_s`).
@@ -469,12 +477,15 @@ engines that come up later are added. A practical order:
    `--pip-install`. Exit codes: 0 stopped, 1 the agent went fatal (replace the
    node), 2 spec refused, 64 unknown arguments, 66 a file is missing, 69 a
    module is missing, 77 a credentials or secret file is not mode 0600.
-2. On each engine node, open the two reverse forwards to the session host
+2. On each engine node, open two separate reverse forwards to the session host
    (ports of its `engines.static` entry; the vLLM port is
-   `engine.server.port`, the agent port `engine_agent.port`), for example
-   with `ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15
-   -R 127.0.0.1:31000:127.0.0.1:30000 -R 127.0.0.1:32000:127.0.0.1:18200
-   <tunnel user>@<session host>` under a supervisor that restarts it.
+   `engine.server.port`, the agent port `engine_agent.port`) so data-plane
+   traffic cannot stall control-plane probes, for example
+   `ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15
+   -R 127.0.0.1:31000:127.0.0.1:30000 <tunnel user>@<session host>` and
+   `ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15
+   -R 127.0.0.1:32000:127.0.0.1:18200 <tunnel user>@<session host>`, each
+   under a supervisor that restarts it.
 3. On the session host, start the host with the **full** sampler spec (the one
    with `agentic.setup`, as the launcher holds it):
 
@@ -772,7 +783,7 @@ its whole stream once, wherever it runs.
 
 A lease end or a lost node is replaced as in any NC pool. The replacement
 takes a free port slot (never the slot of a node that is still leaving),
-starts its agent and tunnel, and registers once its engine is checked. The
+starts its agent and tunnels, and registers once its engine is checked. The
 session host admits it; meanwhile the calls run on the other engines or wait.
 The pool fences no shard and writes no handoff for an engine node, and the
 host keeps its sandboxes, leases and positions.
@@ -846,8 +857,10 @@ run end records it counts).
 `rl_engine_agent_engine_stalled` (the watchdog), `rl_engine_agent_mark_served`,
 `rl_engine_agent_fatal`, `rl_engine_agent_start_failed`, `rl_engine_agent_debug_kill`;
 with an engine pool also `rl_engine_agent_registered`,
-`rl_engine_agent_register_failed` and `rl_engine_agent_deregistered`. The engine
-tunnel helper writes `rl_agentic_tunnel` up / down events on the node.
+`rl_engine_agent_register_failed` and `rl_engine_agent_deregistered`. The two
+engine tunnel helpers (`yeto-engine-tunnel-vllm` and `yeto-engine-tunnel-agent`)
+write independent `rl_agentic_tunnel` up / down events on the node
+(`/events/tunnel-vllm.jsonl` and `/events/tunnel-agent.jsonl`).
 
 `GET /agent/state` on an agent (with the secret header) shows what it serves
 (`served`: `seq`, `version`, `policy_hash`), `checked`, `on_disk`,
