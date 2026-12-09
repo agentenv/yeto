@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import shlex
 import sys
 import threading
@@ -65,6 +66,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ..names import check_name
 from .node_inventory import Node
 from .node_quarantine import (  # noqa: F401 - the shared names here too
     JOURNAL_SUFFIX,
@@ -81,10 +83,33 @@ from .node_quarantine import (  # noqa: F401 - the shared names here too
 
 NODES_DIR = RUN_NODES_DIR  # under the run store
 CLAIM_NAME = "claim.json"
+RECLAIM_NAME = "reclaim.json"  # atomic preemptible-spare handoff record (fleet/nodes/<name>/reclaim.json)
 RELEASED_NAME = "released.json"  # release-node's record of the release (fleet/nodes/<name>/; nothing reads it)
 SETTLED_DIR = "settled"  # fleet/nodes/<name>/settled/<marker>.json (settled_key): a stop owed no more
 CLAIM_SCHEMA = "yeto.fleet.node-claim/v1"
 QUARANTINE_SCHEMA = "yeto.fleet.node-quarantine/v1"
+RECLAIM_SCHEMA = "yeto.fleet.spare-reclaim/v1"
+RECLAIM_REQUESTED = "requested"
+RECLAIM_HANDED_OFF = "handed_off"
+RECLAIM_TIMED_OUT = "timed_out"
+RECLAIM_CANCELLED = "cancelled"
+RECLAIM_STATES = (RECLAIM_REQUESTED, RECLAIM_HANDED_OFF, RECLAIM_TIMED_OUT, RECLAIM_CANCELLED)
+RECLAIM_TERMINAL_STATES = frozenset({RECLAIM_HANDED_OFF, RECLAIM_TIMED_OUT, RECLAIM_CANCELLED})
+RECLAIM_TRANSITIONS: Mapping[str, frozenset[str]] = {
+    RECLAIM_REQUESTED: frozenset({RECLAIM_HANDED_OFF, RECLAIM_TIMED_OUT, RECLAIM_CANCELLED}),
+    RECLAIM_TIMED_OUT: frozenset({RECLAIM_CANCELLED}),
+}
+RECLAIM_MODE_TURN_CUT = "turn_cut"
+RECLAIM_MODE_GRACEFUL = "graceful_drain"
+RECLAIM_MODES = (RECLAIM_MODE_TURN_CUT, RECLAIM_MODE_GRACEFUL)
+DEFAULT_RECLAIM_MODE = RECLAIM_MODE_TURN_CUT
+DEFAULT_DRAIN_TIMEOUT_S = 30.0
+DEFAULT_RECLAIM_TIMEOUT_S = 120.0
+DEFAULT_RECLAIM_POLL_S = 2.0
+RECLAIM_CLEANUP_MARK = "yeto-reclaim-cleanup"
+GPU_IDLE_MARK = "yeto-gpu-idle"
+GPU_IDLE_MAX_MIB = 512.0  # driver/fabric-manager baseline slack; compute apps must be empty
+_ENGINE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 WAIT_FIRST_S = 60.0
 WAIT_MAX_S = 900.0
 MAX_REPLACEMENTS = 3
@@ -101,6 +126,7 @@ NODE_LOST = "island_node_lost"
 NODE_REPLACED = "island_node_replaced"
 WAITING_SPARE = "island_waiting_spare"
 REPLACEMENT_LIMIT = "island_replacement_limit"
+SPARE_RECLAIMED_FROM_ROLLOUT = "island_spare_reclaimed_from_rollout"
 
 
 class SpareError(RuntimeError):
@@ -337,15 +363,397 @@ def node_check(node: Node, ops: Any, *, multi: bool, timeout: float = 120.0,
     return False, "unhealthy: " + ("; ".join(result.reasons) or "check failed")
 
 
+# -- atomic preemptible-spare reclaim protocol (fleet/nodes/<name>/reclaim.json) -----------
+def reclaim_key(name: str) -> str:
+    """Object key of ``name``'s atomic reclaim record in the run store."""
+    return f"{NODES_DIR}/{name}/{RECLAIM_NAME}"
+
+
+def _parse_reclaim(raw: bytes | None) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    try:
+        doc = json.loads(raw)
+    except ValueError:
+        doc = None
+    return doc if isinstance(doc, dict) else {"unreadable": True,
+                                              "reason": "reclaim record unreadable: not a JSON object"}
+
+
+def _atomic_create_object(objects: Any, key: str, data: bytes) -> bool:
+    """Exclusive create on ``objects`` (S3/R2 ``If-None-Match: *`` or directory hard link);
+    raises :class:`SpareError` when the store does not guarantee atomic creation."""
+    from yeto.rl.engine.object_store import atomic_create  # noqa: PLC0415
+
+    refused = SpareError("the run store has no atomic exclusive create (a check-then-write store such as "
+                         "the OSS relay, or an endpoint that refuses If-None-Match): two islands could "
+                         "claim or reclaim one spare node there; use an s3:// / r2:// store or a local directory")
+    if not atomic_create(objects):
+        raise refused
+    created = bool(objects.create(key, data))
+    if created and not atomic_create(objects):  # the store found out on this create
+        objects.delete(key)
+        raise refused
+    return created
+
+
+def _validate_reclaim_args(mode: str, drain_timeout_s: float, reclaim_timeout_s: float) -> tuple[str, float, float]:
+    mode_s = str(mode)
+    if mode_s not in RECLAIM_MODES:
+        raise SpareError(f"reclaim mode must be one of {RECLAIM_MODES}, got {mode!r}")
+    drain_s = float(drain_timeout_s)
+    reclaim_s = float(reclaim_timeout_s)
+    if drain_s <= 0:
+        raise SpareError(f"drain_timeout_s must be positive, got {drain_timeout_s!r}")
+    if reclaim_s <= 0:
+        raise SpareError(f"reclaim_timeout_s must be positive, got {reclaim_timeout_s!r}")
+    return mode_s, drain_s, reclaim_s
+
+
+def _build_reclaim_doc(name: str, *, run_id: str, requested_by: str, engine_id: str | None = None,
+                       lease_holder: str | None = None, mode: str = DEFAULT_RECLAIM_MODE,
+                       drain_timeout_s: float = DEFAULT_DRAIN_TIMEOUT_S,
+                       reclaim_timeout_s: float = DEFAULT_RECLAIM_TIMEOUT_S,
+                       requested_at: float) -> dict[str, Any]:
+    mode_s, drain_s, reclaim_s = _validate_reclaim_args(mode, drain_timeout_s, reclaim_timeout_s)
+    return {
+        "schema": RECLAIM_SCHEMA,
+        "node": str(name),
+        "run_id": str(run_id),
+        "requested_by": str(requested_by),
+        "engine_id": None if not engine_id else str(engine_id),
+        "lease_holder": None if not lease_holder else str(lease_holder),
+        "mode": mode_s,
+        "drain_timeout_s": drain_s,
+        "reclaim_timeout_s": reclaim_s,
+        "requested_at": float(requested_at),
+        "state": RECLAIM_REQUESTED,
+    }
+
+
+def _transition_reclaim_doc(doc: Mapping[str, Any] | None, new_state: str, *,
+                            expected_states: Sequence[str] = (RECLAIM_REQUESTED,),
+                            run_id: str | None = None, requested_by: str | None = None,
+                            by: str | None = None, reason: str | None = None,
+                            at: float) -> dict[str, Any] | None:
+    if new_state not in RECLAIM_STATES:
+        raise SpareError(f"reclaim state must be one of {RECLAIM_STATES}, got {new_state!r}")
+    if doc is None or doc.get("unreadable"):
+        return None
+    cur = str(doc.get("state") or "")
+    if cur not in expected_states:
+        return None
+    allowed = RECLAIM_TRANSITIONS.get(cur, frozenset())
+    if new_state not in allowed:
+        raise SpareError(f"invalid reclaim state transition {cur!r} -> {new_state!r}")
+    if run_id is not None and str(doc.get("run_id") or "") != str(run_id):
+        return None
+    if requested_by is not None and str(doc.get("requested_by") or "") != str(requested_by):
+        return None
+    updated = dict(doc)
+    updated["state"] = new_state
+    updated["updated_at"] = float(at)
+    updated[f"{new_state}_at"] = float(at)
+    if by is not None:
+        updated["updated_by"] = str(by)
+    if reason is not None:
+        updated["reason"] = str(reason)[:500]
+    return updated
+
+
+def read_reclaim(objects: Any, name: str) -> dict[str, Any] | None:
+    """Read ``fleet/nodes/<name>/reclaim.json`` from ``objects`` (None when absent)."""
+    return _parse_reclaim(objects.read(reclaim_key(name)))
+
+
+def list_reclaims(objects: Any, *, run_id: str | None = None,
+                  state: str | None = None) -> list[dict[str, Any]]:
+    """List reclaim records under ``fleet/nodes/*/reclaim.json``, optionally filtered by
+    ``run_id`` and ``state`` (used by the engine pool / registry watchers)."""
+    prefix = f"{NODES_DIR}/"
+    suffix = f"/{RECLAIM_NAME}"
+    out: list[dict[str, Any]] = []
+    for key in sorted(objects.list(prefix)):
+        if not key.endswith(suffix):
+            continue
+        doc = _parse_reclaim(objects.read(key))
+        if doc is None or doc.get("unreadable"):
+            continue
+        if run_id is not None and str(doc.get("run_id") or "") != str(run_id):
+            continue
+        if state is not None and str(doc.get("state") or "") != str(state):
+            continue
+        out.append(doc)
+    return out
+
+
+def request_reclaim(objects: Any, name: str, *, run_id: str, requested_by: str,
+                    engine_id: str | None = None, lease_holder: str | None = None,
+                    mode: str = DEFAULT_RECLAIM_MODE,
+                    drain_timeout_s: float = DEFAULT_DRAIN_TIMEOUT_S,
+                    reclaim_timeout_s: float = DEFAULT_RECLAIM_TIMEOUT_S,
+                    wall: Callable[[], float] = time.time) -> tuple[bool, dict[str, Any] | None]:
+    """Atomically create ``fleet/nodes/<name>/reclaim.json`` (``If-None-Match`` / exclusive
+    store create) so two trainer islands cannot reclaim the same spare node concurrently.
+
+    Returns ``(True, doc)`` when this caller won the exclusive create, or ``(False, existing)``
+    when a reclaim record already existed."""
+    doc = _build_reclaim_doc(name, run_id=run_id, requested_by=requested_by, engine_id=engine_id,
+                             lease_holder=lease_holder, mode=mode, drain_timeout_s=drain_timeout_s,
+                             reclaim_timeout_s=reclaim_timeout_s, requested_at=wall())
+    data = json.dumps(doc, sort_keys=True).encode()
+    if _atomic_create_object(objects, reclaim_key(name), data):
+        return True, doc
+    return False, read_reclaim(objects, name)
+
+
+def advance_reclaim(objects: Any, name: str, new_state: str, *,
+                    expected_states: Sequence[str] = (RECLAIM_REQUESTED,),
+                    run_id: str | None = None, requested_by: str | None = None,
+                    by: str | None = None, reason: str | None = None,
+                    wall: Callable[[], float] = time.time) -> dict[str, Any] | None:
+    """Advance ``fleet/nodes/<name>/reclaim.json`` along the reclaim state machine
+    (``requested`` -> ``handed_off`` / ``timed_out`` / ``cancelled``, ``timed_out`` ->
+    ``cancelled``). Returns the updated record, or None when absent or preconditions fail."""
+    current = read_reclaim(objects, name)
+    updated = _transition_reclaim_doc(current, new_state, expected_states=expected_states,
+                                      run_id=run_id, requested_by=requested_by, by=by,
+                                      reason=reason, at=wall())
+    if updated is None:
+        return None
+    objects.write(reclaim_key(name), json.dumps(updated, sort_keys=True).encode())
+    return updated
+
+
+def clear_reclaim(objects: Any, name: str, *, requested_by: str | None = None,
+                  run_id: str | None = None) -> bool:
+    """Remove ``fleet/nodes/<name>/reclaim.json`` (when ``requested_by`` / ``run_id`` is
+    given, only when the current record matches so another island's reclaim is never removed)."""
+    if requested_by is not None or run_id is not None:
+        doc = read_reclaim(objects, name)
+        if doc is None:
+            return False
+        if doc.get("unreadable"):
+            return False
+        if requested_by is not None and str(doc.get("requested_by") or "") != str(requested_by):
+            return False
+        if run_id is not None and str(doc.get("run_id") or "") != str(run_id):
+            return False
+    objects.delete(reclaim_key(name))
+    return True
+
+
+# -- deterministic timeout cleanup & GPU idle verification ---------------------------------
+def reclaim_cleanup_script(run_id: str, engine_id: str | None = None, *, grace_s: int = 10) -> str:
+    """Deterministic shell script to stop and remove only this run's engine-role containers
+    on a spare node after a reclaim timeout (``yeto-engine-*``, ``yeto-engine-tunnel-vllm``,
+    ``yeto-engine-tunnel-agent``, and legacy ``yeto-engine-tunnel``).
+
+    Never uses fuzzy process matching (no ``pkill`` / ``pgrep`` / ``killall``). Containers
+    labelled with another run's ``yeto.run`` are never touched."""
+    from .nc import engine_role  # noqa: PLC0415
+    from .node_lease import RUN_LABEL  # noqa: PLC0415
+
+    check_name(run_id, "run", error=SpareError)
+    eng = None if not engine_id else str(engine_id)
+    if eng is not None and not _ENGINE_ID_RE.fullmatch(eng):
+        raise SpareError(f"invalid engine_id for deterministic cleanup: {engine_id!r}")
+    grace = max(1, int(grace_s))
+    exact_engine = engine_role.container_name(eng) if eng is not None else ""
+    tunnels = " ".join((*engine_role.TUNNEL_CONTAINERS, engine_role.TUNNEL_CONTAINER))
+    q_run = shlex.quote(str(run_id))
+    q_eng = shlex.quote(exact_engine)
+    return (
+        f"run_id={q_run}\n"
+        f"exact_engine={q_eng}\n"
+        f"tunnels={shlex.quote(tunnels)}\n"
+        "seen=' '\n"
+        "stop_one() {\n"
+        "  c=\"$1\"; shift\n"
+        "  case \"$c\" in '') return;; esac\n"
+        "  # Never touch a container labelled for a different run.\n"
+        f"  lbl=$(\"$@\" inspect --format '{{{{index .Config.Labels \"{RUN_LABEL}\"}}}}' \"$c\" 2>/dev/null || true)\n"
+        "  if [ -n \"$lbl\" ] && [ \"$lbl\" != \"<no value>\" ] && [ \"$lbl\" != \"$run_id\" ]; then return; fi\n"
+        f"  \"$@\" stop -t {grace} \"$c\" >/dev/null 2>&1 || true\n"
+        "  \"$@\" rm -f \"$c\" >/dev/null 2>&1 || true\n"
+        "  case \"$seen\" in *\" $c \"*) ;; *) seen=\"$seen$c \"; "
+        f"echo \"{RECLAIM_CLEANUP_MARK} stopped=$c\";; esac\n"
+        "}\n"
+        "clean_view() {\n"
+        f"  labelled=$(\"$@\" ps -a --filter label={RUN_LABEL}={run_id} --format '{{{{.Names}}}}' 2>/dev/null) || return 0\n"
+        "  for n in $labelled; do\n"
+        "    case \"$n\" in\n"
+        f"      {engine_role.ENGINE_CONTAINER_PREFIX}*|{engine_role.VLLM_TUNNEL_CONTAINER}"
+        f"|{engine_role.AGENT_TUNNEL_CONTAINER}|{engine_role.TUNNEL_CONTAINER})\n"
+        "        stop_one \"$n\" \"$@\";;\n"
+        "    esac\n"
+        "  done\n"
+        "  if [ -n \"$exact_engine\" ]; then\n"
+        "    for n in \"$exact_engine\" $tunnels; do\n"
+        "      \"$@\" inspect \"$n\" >/dev/null 2>&1 && stop_one \"$n\" \"$@\"\n"
+        "    done\n"
+        "  fi\n"
+        "}\n"
+        "sudo_ok=0; command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null && sudo_ok=1\n"
+        "for e in docker podman; do\n"
+        "  command -v \"$e\" >/dev/null 2>&1 || continue\n"
+        "  clean_view \"$e\"\n"
+        "  if [ \"$sudo_ok\" = 1 ]; then clean_view sudo -n \"$e\"; fi\n"
+        "done\n"
+        f"echo \"{RECLAIM_CLEANUP_MARK} done\"\n"
+    )
+
+
+def parse_reclaim_cleanup(stdout: str, returncode: int) -> tuple[bool, list[str], str]:
+    """Parse :func:`reclaim_cleanup_script` output into ``(ok, stopped_containers, detail)``."""
+    if returncode != 0:
+        return False, [], f"cleanup exited rc {returncode}"
+    stopped: list[str] = []
+    done = False
+    for line in str(stdout or "").splitlines():
+        if line.startswith(f"{RECLAIM_CLEANUP_MARK} stopped="):
+            name = line.split("=", 1)[1].strip()
+            if name:
+                stopped.append(name)
+        elif line.strip() == f"{RECLAIM_CLEANUP_MARK} done":
+            done = True
+    if not done:
+        return False, sorted(set(stopped)), "cleanup did not complete (missing done marker)"
+    return True, sorted(set(stopped)), "ok"
+
+
+def gpu_idle_check_script(device_family: str = "cuda") -> str:
+    """Shell script verifying that no GPU compute processes remain and GPU memory is idle."""
+    family = str(device_family or "cuda").lower()
+    if family == "cuda":
+        return (
+            "out=$(nvidia-smi --query-compute-apps=pid,process_name,used_memory "
+            "--format=csv,noheader 2>&1)\n"
+            "rc=$?\n"
+            f"echo \"{GPU_IDLE_MARK} rc=$rc\"\n"
+            "if [ \"$rc\" -eq 0 ]; then\n"
+            "  printf '%s\\n' \"$out\" | sed '/^[[:space:]]*$/d' | while IFS= read -r line; do\n"
+            f"    echo \"{GPU_IDLE_MARK} proc=$line\"\n"
+            "  done\n"
+            "  mem=$(nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits 2>&1)\n"
+            "  mrc=$?\n"
+            f"  echo \"{GPU_IDLE_MARK} mem_rc=$mrc\"\n"
+            "  if [ \"$mrc\" -eq 0 ]; then\n"
+            "    printf '%s\\n' \"$mem\" | sed '/^[[:space:]]*$/d' | while IFS= read -r line; do\n"
+            f"      echo \"{GPU_IDLE_MARK} mem=$line\"\n"
+            "    done\n"
+            "  else\n"
+            f"    echo \"{GPU_IDLE_MARK} mem_err=$mem\"\n"
+            "  fi\n"
+            "else\n"
+            f"  echo \"{GPU_IDLE_MARK} err=$out\"\n"
+            "fi\n"
+            f"echo \"{GPU_IDLE_MARK} done\"\n"
+        )
+    if family == "rocm":
+        return (
+            "out=$(rocm-smi --showpids 2>&1)\n"
+            "rc=$?\n"
+            f"echo \"{GPU_IDLE_MARK} rc=$rc\"\n"
+            "if [ \"$rc\" -eq 0 ]; then\n"
+            "  printf '%s\\n' \"$out\" | awk '/^[[:space:]]*[0-9]+[[:space:]]+/ {print}' | "
+            "while IFS= read -r line; do\n"
+            f"    echo \"{GPU_IDLE_MARK} proc=$line\"\n"
+            "  done\n"
+            "else\n"
+            f"  echo \"{GPU_IDLE_MARK} err=$out\"\n"
+            "fi\n"
+            f"echo \"{GPU_IDLE_MARK} done\"\n"
+        )
+    raise SpareError(f"GPU idle verification is not supported for device family {device_family!r}")
+
+
+def parse_gpu_idle_check(stdout: str, returncode: int, *,
+                         max_mib: float = GPU_IDLE_MAX_MIB) -> tuple[bool, str]:
+    """Parse :func:`gpu_idle_check_script` output into ``(idle, detail)``."""
+    if returncode != 0:
+        return False, f"GPU idle check SSH/command failed (rc {returncode})"
+    rc: int | None = None
+    mem_rc: int | None = None
+    procs: list[str] = []
+    mem_busy: list[str] = []
+    err: list[str] = []
+    done = False
+    for raw in str(stdout or "").splitlines():
+        line = raw.strip()
+        if line == f"{GPU_IDLE_MARK} done":
+            done = True
+        elif line.startswith(f"{GPU_IDLE_MARK} rc="):
+            try:
+                rc = int(line.split("=", 1)[1].strip())
+            except ValueError:
+                rc = -1
+        elif line.startswith(f"{GPU_IDLE_MARK} mem_rc="):
+            try:
+                mem_rc = int(line.split("=", 1)[1].strip())
+            except ValueError:
+                mem_rc = -1
+        elif line.startswith(f"{GPU_IDLE_MARK} proc="):
+            entry = line.split("=", 1)[1].strip()
+            if entry and "no running processes found" not in entry.lower():
+                procs.append(entry)
+        elif line.startswith(f"{GPU_IDLE_MARK} mem="):
+            entry = line.split("=", 1)[1].strip()
+            parts = [p.strip() for p in entry.split(",")]
+            if len(parts) >= 2:
+                try:
+                    used = float(parts[1].split()[0])
+                except ValueError:
+                    mem_busy.append(entry)
+                else:
+                    if used > float(max_mib):
+                        mem_busy.append(f"gpu{parts[0]}={used:.0f}MiB")
+        elif line.startswith(f"{GPU_IDLE_MARK} err=") or line.startswith(f"{GPU_IDLE_MARK} mem_err="):
+            err.append(line.split("=", 1)[1].strip())
+    if not done:
+        return False, "GPU idle check did not complete (missing done marker)"
+    if rc != 0:
+        detail = "; ".join(err) if err else f"rc={rc}"
+        return False, f"GPU idle check failed ({detail})"
+    if procs:
+        return False, f"residual GPU compute process(es): {'; '.join(procs[:8])}"
+    if mem_rc is not None and mem_rc != 0:
+        detail = "; ".join(err) if err else f"mem_rc={mem_rc}"
+        return False, f"GPU memory idle check failed ({detail})"
+    if mem_busy:
+        return False, f"residual GPU memory in use (>{max_mib:g} MiB): {', '.join(mem_busy[:8])}"
+    return True, "GPU idle (0 compute processes)"
+
+
+def verify_gpu_idle(node: Node, ops: Any, *, timeout: float = 60.0,
+                    max_mib: float = GPU_IDLE_MAX_MIB) -> tuple[bool, str]:
+    """Run :func:`gpu_idle_check_script` on ``node`` over ``ops`` and confirm 0 compute
+    processes and idle GPU memory before allowing trainer takeover."""
+    try:
+        script = gpu_idle_check_script(node.device_family)
+    except SpareError as error:
+        return False, str(error)
+    try:
+        done = ops.run(node, script, timeout=timeout)
+    except Exception as error:  # noqa: BLE001 - unconfirmed GPU state blocks takeover
+        return False, f"GPU idle check unreachable ({type(error).__name__}: {error})"
+    if getattr(done, "returncode", None) == SSH_FAILED:
+        return False, f"GPU idle check unreachable (rc {SSH_FAILED})"
+    return parse_gpu_idle_check(getattr(done, "stdout", "") or "", int(getattr(done, "returncode", 0)),
+                                max_mib=max_mib)
+
+
 # -- the run store's node records ---------------------------------------------------------
 class NodeRecords:
-    """Claims and quarantine records of nodes in the run store (``fleet/nodes/<name>/``).
+    """Claims, reclaim requests and quarantine records of nodes in the run store
+    (``fleet/nodes/<name>/``).
 
     A claim says which island of the run holds the node (an exclusive create, so two islands
     of one run never take one spare; a store whose create is check-then-write, e.g. the OSS
-    relay, is refused); a quarantine record keeps a lost node out of every pick until
-    :func:`release_node`. ``objects``: the run store's object API; None keeps the records in
-    this process only (said once). ``shared``: the object API of the inventory's
+    relay, is refused); a reclaim record coordinates atomic handoff of a same-run preemptible
+    spare engine back to a trainer island; a quarantine record keeps a lost node out of every
+    pick until :func:`release_node`. ``objects``: the run store's object API; None keeps the
+    records in this process only (said once). ``shared``: the object API of the inventory's
     ``lease_store``, where a quarantine is written too (``nodes/<name>/quarantine.json``),
     so another run's pick skips the node."""
 
@@ -357,6 +765,7 @@ class NodeRecords:
         self.log = log or (lambda m: print(m, file=sys.stderr, flush=True))
         self.wall = wall
         self._memory: dict[str, bytes] = {}
+        self._mem_lock = threading.Lock()
         if objects is None:
             self.log("[launcher] spare nodes: the run store has no object API here; node claims and "
                      "quarantine records are kept by this launcher only")
@@ -382,38 +791,35 @@ class NodeRecords:
                                                   "reason": "quarantine record unreadable: not a JSON object"}
 
     def _read(self, key: str) -> dict[str, Any] | None:
-        return self._parse(self._memory.get(key) if self.objects is None else self.objects.read(key))
+        if self.objects is None:
+            with self._mem_lock:
+                raw = self._memory.get(key)
+        else:
+            raw = self.objects.read(key)
+        return self._parse(raw)
 
     def _write(self, key: str, doc: Mapping[str, Any]) -> None:
         data = json.dumps(dict(doc), sort_keys=True).encode()
         if self.objects is None:
-            self._memory[key] = data
+            with self._mem_lock:
+                self._memory[key] = data
         else:
             self.objects.write(key, data)
 
     def _create(self, key: str, doc: Mapping[str, Any]) -> bool:
         data = json.dumps(dict(doc), sort_keys=True).encode()
         if self.objects is None:
-            if key in self._memory:
-                return False
-            self._memory[key] = data
-            return True
-        from yeto.rl.engine.object_store import atomic_create  # noqa: PLC0415
-
-        refused = SpareError("the run store has no atomic exclusive create (a check-then-write store such as "
-                             "the OSS relay, or an endpoint that refuses If-None-Match): two islands could "
-                             "claim one spare node there; use an s3:// / r2:// store or a local directory")
-        if not atomic_create(self.objects):
-            raise refused
-        created = bool(self.objects.create(key, data))
-        if created and not atomic_create(self.objects):  # the store found out on this create
-            self.objects.delete(key)
-            raise refused
-        return created
+            with self._mem_lock:
+                if key in self._memory:
+                    return False
+                self._memory[key] = data
+                return True
+        return _atomic_create_object(self.objects, key, data)
 
     def _delete(self, key: str) -> None:
         if self.objects is None:
-            self._memory.pop(key, None)
+            with self._mem_lock:
+                self._memory.pop(key, None)
         else:
             self.objects.delete(key)
 
@@ -437,6 +843,82 @@ class NodeRecords:
     def unclaim(self, name: str, island: str) -> None:
         if self.holder(name) == island:
             self._delete(self.key(name, CLAIM_NAME))
+
+    # -- atomic reclaim records (fleet/nodes/<name>/reclaim.json)
+    def reclaim_record(self, name: str) -> dict[str, Any] | None:
+        """Current reclaim record for ``name`` (None when absent)."""
+        if self.objects is None:
+            with self._mem_lock:
+                return _parse_reclaim(self._memory.get(reclaim_key(name)))
+        return read_reclaim(self.objects, name)
+
+    def request_reclaim(self, name: str, *, island: str, engine_id: str | None = None,
+                        lease_holder: str | None = None, mode: str = DEFAULT_RECLAIM_MODE,
+                        drain_timeout_s: float = DEFAULT_DRAIN_TIMEOUT_S,
+                        reclaim_timeout_s: float = DEFAULT_RECLAIM_TIMEOUT_S) -> tuple[bool, dict[str, Any] | None]:
+        """Atomically create ``fleet/nodes/<name>/reclaim.json`` for ``island``."""
+        if self.objects is None:
+            doc = _build_reclaim_doc(name, run_id=self.run_id, requested_by=island, engine_id=engine_id,
+                                     lease_holder=lease_holder, mode=mode, drain_timeout_s=drain_timeout_s,
+                                     reclaim_timeout_s=reclaim_timeout_s, requested_at=self.wall())
+            if self._create(reclaim_key(name), doc):
+                return True, doc
+            return False, self.reclaim_record(name)
+        return request_reclaim(self.objects, name, run_id=self.run_id, requested_by=island,
+                               engine_id=engine_id, lease_holder=lease_holder, mode=mode,
+                               drain_timeout_s=drain_timeout_s, reclaim_timeout_s=reclaim_timeout_s,
+                               wall=self.wall)
+
+    def advance_reclaim(self, name: str, new_state: str, *,
+                        expected_states: Sequence[str] = (RECLAIM_REQUESTED,),
+                        requested_by: str | None = None, by: str | None = None,
+                        reason: str | None = None) -> dict[str, Any] | None:
+        """Advance ``name``'s reclaim record to ``new_state``."""
+        if self.objects is None:
+            with self._mem_lock:
+                cur = _parse_reclaim(self._memory.get(reclaim_key(name)))
+                updated = _transition_reclaim_doc(cur, new_state, expected_states=expected_states,
+                                                  run_id=self.run_id, requested_by=requested_by,
+                                                  by=by, reason=reason, at=self.wall())
+                if updated is None:
+                    return None
+                self._memory[reclaim_key(name)] = json.dumps(updated, sort_keys=True).encode()
+                return updated
+        return advance_reclaim(self.objects, name, new_state, expected_states=expected_states,
+                               run_id=self.run_id, requested_by=requested_by, by=by,
+                               reason=reason, wall=self.wall)
+
+    def clear_reclaim(self, name: str, *, island: str | None = None) -> bool:
+        """Delete ``name``'s reclaim record (when ``island`` is set, only if requested by it)."""
+        if self.objects is None:
+            with self._mem_lock:
+                if island is not None:
+                    doc = _parse_reclaim(self._memory.get(reclaim_key(name)))
+                    if doc is None or doc.get("unreadable") or str(doc.get("requested_by") or "") != str(island):
+                        return False
+                return self._memory.pop(reclaim_key(name), None) is not None
+        return clear_reclaim(self.objects, name, requested_by=island, run_id=self.run_id)
+
+    def list_reclaims(self, *, state: str | None = None) -> list[dict[str, Any]]:
+        """List this run's reclaim records (optionally filtered by ``state``)."""
+        if self.objects is None:
+            prefix = f"{NODES_DIR}/"
+            suffix = f"/{RECLAIM_NAME}"
+            out: list[dict[str, Any]] = []
+            with self._mem_lock:
+                items = sorted((k, v) for k, v in self._memory.items()
+                               if k.startswith(prefix) and k.endswith(suffix))
+            for _k, raw in items:
+                doc = _parse_reclaim(raw)
+                if doc is None or doc.get("unreadable"):
+                    continue
+                if str(doc.get("run_id") or "") != self.run_id:
+                    continue
+                if state is not None and str(doc.get("state") or "") != str(state):
+                    continue
+                out.append(doc)
+            return out
+        return list_reclaims(self.objects, run_id=self.run_id, state=state)
 
     # -- quarantine
     def shared_quarantined(self, name: str) -> dict[str, Any] | None:
@@ -895,6 +1377,10 @@ class IslandSpares:
     window_s: float = REPLACEMENT_WINDOW_S
     max_wait_s: float = MAX_WAIT_S  # --spare-max-wait-s (wall clock: a launcher restart keeps it)
     report_every_s: float = WAIT_REPORT_S
+    reclaim_mode: str = DEFAULT_RECLAIM_MODE
+    drain_timeout_s: float = DEFAULT_DRAIN_TIMEOUT_S
+    reclaim_timeout_s: float = DEFAULT_RECLAIM_TIMEOUT_S
+    reclaim_poll_s: float = DEFAULT_RECLAIM_POLL_S
     # runtime
     journal: Path | None = None
     lost: dict[int, str] = field(default_factory=dict)  # rank -> why it is lost
@@ -1018,6 +1504,9 @@ class Pick:
     skipped: dict[str, str]
     unchecked: tuple[str, ...] = ()  # candidates left that were not health checked (check them, pick again)
     placement: str = ""  # why fabric_groups.pick_placement placed no spare (its PlacementError)
+    preemptible: bool = False  # True when a Tier-2 same-run preemptible spare was selected & reclaimed
+    lease_info: Any = None  # LeaseInfo of the preemptible lease when preemptible is True
+    reclaim: dict[str, Any] | None = None  # atomic reclaim record created when preemptible is True
 
     def why_none(self) -> str:
         where = f"fabric group {self.group}" if self.group else "the inventory"
@@ -1026,16 +1515,56 @@ class Pick:
                 + (f"; placement: {self.placement}" if self.placement else ""))
 
 
-def spare_candidates(spares: IslandSpares, island: str, current: Sequence[Node], lost: Iterable[int], *,
-                     chosen: Sequence[Node] = ()) -> tuple[list[Node], str | None, dict[str, str], bool, list[Node]]:
-    """``(candidates, group, skipped, multi, keep)`` of a pick for the ``lost`` ranks of ``current``:
-    the pool's nodes that are neither the island's other nodes nor ``chosen`` (spares picked
-    for other lost ranks), in the island's fabric group (a multi-node island never takes a
-    node of the reserved group ``unavailable``). ``skipped``: node name -> why it is out:
-    another fabric group (not a candidate), or quarantined (in this run or, with a
-    ``lease_store``, any run), held by another island of the run, leased by another run (a
-    candidate, in ``pick_placement``'s ``excluded`` with that reason). ``keep``: the
-    island's nodes that stay (``required``). No SSH."""
+@dataclass(frozen=True)
+class SpareCandidates:
+    """Two-tier spare candidate view for a trainer island:
+
+    * Tier 1 (``idle``): completely free same-fabric-group ``trainer-spare`` nodes
+      (strictly preferred so rollout engines are never interrupted unnecessarily).
+    * Tier 2 (``preemptible``): same-fabric-group ``trainer-spare`` nodes held by a
+      same-run preemptible lease (``lease.preemptible is True`` and ``run_of(holder) == run``)
+      with no competing active reclaim request. Cross-run leases and non-preemptible leases
+      are placed in ``skipped`` and never appear in either tier."""
+
+    candidates: list[Node]
+    idle: list[Node]
+    preemptible: dict[str, Any]  # node name -> LeaseInfo
+    group: str | None
+    skipped: dict[str, str]  # unavailable nodes (excludes Tier-2 preemptible nodes)
+    multi: bool
+    keep: list[Node]
+
+
+def _spare_run_id(spares: IslandSpares) -> str | None:
+    """Run name owning ``spares`` (used to verify same-run preemptibility)."""
+    from .node_lease import run_of  # noqa: PLC0415
+
+    holder = lease_holder_id(spares.leases) if spares.leases is not None else None
+    return run_of(holder) or run_of(spares.records.run_id) or (spares.records.run_id or None)
+
+
+def _preemptible_lease_info(spares: IslandSpares, node: Node, holder: str) -> Any | None:
+    """Return active ``LeaseInfo`` if ``node``'s lease is a same-run preemptible spare
+    lease, else None (cross-run or non-preemptible leases always return None)."""
+    from .node_lease import is_same_run_preemptible  # noqa: PLC0415
+
+    lease_meta = getattr(spares.leases, "lease_meta", None)
+    if not callable(lease_meta):
+        return None
+    info = lease_meta(node)
+    if info is None or info.holder != holder:
+        return None
+    target_run = _spare_run_id(spares)
+    if not is_same_run_preemptible(info, target_run):
+        return None
+    return info
+
+
+def tiered_spare_candidates(spares: IslandSpares, island: str, current: Sequence[Node], lost: Iterable[int], *,
+                            chosen: Sequence[Node] = ()) -> SpareCandidates:
+    """Classify spare candidates in the island's fabric group into Tier 1 (idle) and Tier 2
+    (same-run ``preemptible_spare``). Cross-run leases and non-preemptible leases are always
+    excluded in ``skipped`` and never eligible for preemption. No SSH."""
     lost = sorted(set(lost))
     keep = [n for r, n in enumerate(current) if r not in lost] + list(chosen)
     group = (next((fabric_group(n) for n in keep if fabric_group(n)), None)
@@ -1045,6 +1574,8 @@ def spare_candidates(spares: IslandSpares, island: str, current: Sequence[Node],
     taken = {n.name for n in keep}
     skipped: dict[str, str] = {}
     candidates: list[Node] = []
+    idle: list[Node] = []
+    preemptible: dict[str, Any] = {}
     for node in sorted(spares.pool, key=lambda n: n.name):
         if node.name in taken:
             continue
@@ -1066,8 +1597,40 @@ def spare_candidates(spares: IslandSpares, island: str, current: Sequence[Node],
                 skipped[node.name] = f"held by island {held}"
             elif spares.leases is not None and (holder := spares.leases.holder(node)) is not None \
                     and holder != lease_holder_id(spares.leases):
-                skipped[node.name] = f"leased by run {holder}"
-    return candidates, group, skipped, multi, keep
+                info = _preemptible_lease_info(spares, node, holder)
+                if info is None:
+                    skipped[node.name] = f"leased by run {holder}"
+                else:
+                    existing = spares.records.reclaim_record(node.name)
+                    if existing is not None and existing.get("unreadable"):
+                        skipped[node.name] = "reclaim record unreadable"
+                    elif existing is not None and existing.get("state") == RECLAIM_REQUESTED \
+                            and str(existing.get("requested_by") or "") != str(island):
+                        skipped[node.name] = f"reclaim requested by island {existing.get('requested_by')}"
+                    else:
+                        preemptible[node.name] = info
+            else:
+                idle.append(node)
+    return SpareCandidates(candidates=candidates, idle=idle, preemptible=preemptible,
+                           group=group, skipped=skipped, multi=multi, keep=keep)
+
+
+def spare_candidates(spares: IslandSpares, island: str, current: Sequence[Node], lost: Iterable[int], *,
+                     chosen: Sequence[Node] = ()) -> tuple[list[Node], str | None, dict[str, str], bool, list[Node]]:
+    """``(candidates, group, skipped, multi, keep)`` of a pick for the ``lost`` ranks of ``current``:
+    the pool's nodes that are neither the island's other nodes nor ``chosen`` (spares picked
+    for other lost ranks), in the island's fabric group (a multi-node island never takes a
+    node of the reserved group ``unavailable``). ``skipped``: node name -> why it is out:
+    another fabric group (not a candidate), or quarantined (in this run or, with a
+    ``lease_store``, any run), held by another island of the run, leased by another run or
+    currently serving as a Tier-2 preemptible spare (use :func:`tiered_spare_candidates` to
+    inspect Tier 1 idle and Tier 2 preemptible spares separately). ``keep``: the island's
+    nodes that stay (``required``). No SSH."""
+    tiered = tiered_spare_candidates(spares, island, current, lost, chosen=chosen)
+    skipped = dict(tiered.skipped)
+    for name, info in tiered.preemptible.items():
+        skipped[name] = f"leased by run {info.holder} (preemptible spare)"
+    return tiered.candidates, tiered.group, skipped, tiered.multi, tiered.keep
 
 
 def _place(spares: IslandSpares, candidates: Sequence[Node], keep: Sequence[Node],
@@ -1083,10 +1646,11 @@ def _place(spares: IslandSpares, candidates: Sequence[Node], keep: Sequence[Node
 def check_candidates(spares: IslandSpares, island: str, current: Sequence[Node], lost: Iterable[int], *,
                      ops: Any, need: int = 1, known: Iterable[str] = ()) -> dict[str, tuple[bool, str]]:
     """The health checks of a pick, run before it (outside ``SshIslandOps``' lock: each is
-    an SSH call): the candidates in ``fabric_groups.pick_placement`` order, but ``known``
-    (checked before), until ``need`` pass. Node name -> ``(ok, why)`` (:func:`node_check`).
-    A healthy candidate's open owed stops (:func:`close_owed_elsewhere`) run here too; one
-    whose stop fails is not a candidate this round (``why`` says so)."""
+    an SSH call): Tier 1 (idle) candidates in ``fabric_groups.pick_placement`` order, except
+    ``known`` (checked before), until ``need`` pass. Tier 2 (preemptible rollout spares) are
+    checked only after reclaim handoff and GPU idle verification. Node name -> ``(ok, why)``
+    (:func:`node_check`). A healthy candidate's open owed stops (:func:`close_owed_elsewhere`)
+    run here too; one whose stop fails is not a candidate this round (``why`` says so)."""
     candidates, _group, skipped, multi, keep = spare_candidates(spares, island, current, lost)
     checked: dict[str, tuple[bool, str]] = {}
     out = {**skipped, **{k: "health checked before" for k in known}}
@@ -1106,58 +1670,134 @@ def check_candidates(spares: IslandSpares, island: str, current: Sequence[Node],
 
 def pick_spare(spares: IslandSpares, island: str, current: Sequence[Node], lost: Iterable[int], *,
                ops: Any = None, chosen: Sequence[Node] = (),
-               health: Mapping[str, tuple[bool, str]] | None = None) -> Pick:
-    """A spare for one of the ``lost`` ranks of ``current``: :func:`spare_candidates` (read
-    again now: a node may have been claimed, quarantined or leased since the checks), then
-    ``fabric_groups.pick_placement`` (need 1) names the spare, by node name. One whose
-    health check (``health``: :func:`check_candidates`' results; a node not checked there is
-    passed over this time; None: checked here over ``ops``), claim or lease fails is
-    excluded and the pick runs again. A lost node itself is a candidate again once released
-    from its quarantine. The pick is claimed (and its lease taken) before it is returned;
-    :func:`unpick` gives it back. A claim whose lease step fails (refused, or the lease store
-    raised) is given back before the next candidate is tried. The stops a candidate still
-    owes from a release elsewhere ran in :func:`check_candidates`, outside the ops lock."""
-    candidates, group, skipped, multi, keep = spare_candidates(spares, island, current, lost, chosen=chosen)
+               health: Mapping[str, tuple[bool, str]] | None = None,
+               exclude: Mapping[str, str] | None = None) -> Pick:
+    """A spare for one of the ``lost`` ranks of ``current`` with two-tier priority:
+
+    1. **Tier 1 (idle ``trainer-spare``)** in the same fabric group: health checked, claimed,
+       and cross-run lease acquired before returning ``Pick(node, ..., preemptible=False)``.
+       If any Tier-1 candidate still lacks a health verdict (``unchecked``), return early so
+       the caller checks every idle spare before ever interrupting a Tier-2 rollout spare.
+    2. **Tier 2 (same-run ``preemptible_spare``)** in the same fabric group: tried only after
+       all Tier-1 spares are exhausted or unavailable. Atomically creates
+       ``fleet/nodes/<name>/reclaim.json`` (``If-None-Match`` / exclusive store create) and
+       takes the node's island claim, then returns ``Pick(node, ..., preemptible=True,
+       lease_info=..., reclaim=...)`` for the caller to complete handoff, GPU idle check,
+       lease takeover, and post-reclaim ``node_check`` outside the ops lock.
+
+    Cross-run leases and non-preemptible leases are never eligible."""
+    tiered = tiered_spare_candidates(spares, island, current, lost, chosen=chosen)
+    candidates, group, multi, keep = tiered.candidates, tiered.group, tiered.multi, tiered.keep
+    base_skipped = dict(tiered.skipped)
+    for name, why in (exclude or {}).items():
+        base_skipped.setdefault(str(name), str(why))
+
+    # Tier 1: idle spares strictly first (Tier-2 nodes excluded during Tier-1 placement)
+    tier1_excluded = dict(base_skipped)
+    for name, info in tiered.preemptible.items():
+        tier1_excluded.setdefault(name, f"leased by run {info.holder} (preemptible spare)")
     unchecked: list[str] = []
+    tier1_placement = ""
     while True:
-        node, why = _place(spares, candidates, keep, skipped)  # every node tried below is in skipped, with why
+        node, why = _place(spares, candidates, keep, tier1_excluded)
         if node is None:
-            return Pick(None, group, skipped, tuple(unchecked), placement=why)
-        skipped[node.name] = "tried"
+            tier1_placement = why
+            break
+        tier1_excluded[node.name] = "tried"
         verdict = node_check(node, ops, multi=multi, env=spares.job_env) if health is None else health.get(node.name)
         if verdict is None:
             unchecked.append(node.name)
-            skipped[node.name] = "health not checked yet"
+            tier1_excluded[node.name] = "health not checked yet"
             continue
         healthy, why = verdict
         if not healthy:
-            skipped[node.name] = why
+            tier1_excluded[node.name] = why
+            base_skipped[node.name] = why
             continue
         try:
             held = spares.records.claim(node.name, island)
         except SpareError as error:
-            skipped[node.name] = f"not claimed: {error}"
+            reason = f"not claimed: {error}"
+            tier1_excluded[node.name] = reason
+            base_skipped[node.name] = reason
             continue
         if held is not None:
-            skipped[node.name] = f"held by island {held}"
+            reason = f"held by island {held}"
+            tier1_excluded[node.name] = reason
+            base_skipped[node.name] = reason
             continue
         if spares.leases is not None:
             try:
                 lease = spares.leases.acquire(node)
             except Exception as error:  # noqa: BLE001 - its claim given back, the next candidate tried
                 spares.records.unclaim(node.name, island)
-                skipped[node.name] = f"lease not taken ({type(error).__name__}: {error})"[:300]
+                reason = f"lease not taken ({type(error).__name__}: {error})"[:300]
+                tier1_excluded[node.name] = reason
+                base_skipped[node.name] = reason
                 continue
             if not getattr(lease, "ok", False) or getattr(lease, "blocked", False):
                 spares.records.unclaim(node.name, island)
-                skipped[node.name] = (f"lease of run {getattr(lease, 'previous', None) or 'unknown'} not taken over "
-                                      "(its run may still run there)" if getattr(lease, "blocked", False)
-                                      else f"leased by run {getattr(lease, 'holder', None) or 'unknown'}")
+                reason = (f"lease of run {getattr(lease, 'previous', None) or 'unknown'} not taken over "
+                          "(its run may still run there)" if getattr(lease, "blocked", False)
+                          else f"leased by run {getattr(lease, 'holder', None) or 'unknown'}")
+                tier1_excluded[node.name] = reason
+                base_skipped[node.name] = reason
                 continue
-        skipped.pop(node.name, None)
+        tier1_excluded.pop(node.name, None)
         with spares.owed_lock:  # picked again: a loss of its new incarnation owes its stop again
             spares.stopped -= {k for k in spares.stopped if k[0] == node.name}
-        return Pick(node, group, skipped)
+        return Pick(node, group, tier1_excluded)
+
+    # Unchecked Tier-1 spares must be health-checked before considering Tier-2 preemption
+    if unchecked or not tiered.preemptible:
+        return Pick(None, group, tier1_excluded, tuple(unchecked), placement=tier1_placement)
+
+    # Tier 2: same-run preemptible spares (only after Tier 1 is completely exhausted)
+    tier2_excluded = dict(base_skipped)
+    for node in candidates:
+        if node.name not in tiered.preemptible:
+            tier2_excluded.setdefault(node.name, tier1_excluded.get(node.name, "not preemptible"))
+    tier2_placement = ""
+    while True:
+        node, why = _place(spares, candidates, keep, tier2_excluded)
+        if node is None:
+            tier2_placement = why
+            break
+        info = tiered.preemptible[node.name]
+        tier2_excluded[node.name] = "tried"
+        try:
+            won, reclaim_doc = spares.records.request_reclaim(
+                node.name, island=island, engine_id=info.engine_id, lease_holder=info.holder,
+                mode=spares.reclaim_mode, drain_timeout_s=spares.drain_timeout_s,
+                reclaim_timeout_s=spares.reclaim_timeout_s,
+            )
+        except SpareError as error:
+            tier2_excluded[node.name] = f"reclaim not requested: {error}"
+            continue
+        if not won:
+            other = (reclaim_doc or {}).get("requested_by") or "another island"
+            tier2_excluded[node.name] = f"reclaim requested by island {other}"
+            continue
+        try:
+            held = spares.records.claim(node.name, island)
+        except SpareError as error:
+            spares.records.advance_reclaim(node.name, RECLAIM_CANCELLED, requested_by=island,
+                                           by=island, reason=f"claim failed: {error}")
+            spares.records.clear_reclaim(node.name, island=island)
+            tier2_excluded[node.name] = f"not claimed: {error}"
+            continue
+        if held is not None:
+            spares.records.advance_reclaim(node.name, RECLAIM_CANCELLED, requested_by=island,
+                                           by=island, reason=f"held by island {held}")
+            spares.records.clear_reclaim(node.name, island=island)
+            tier2_excluded[node.name] = f"held by island {held}"
+            continue
+        tier2_excluded.pop(node.name, None)
+        with spares.owed_lock:
+            spares.stopped -= {k for k in spares.stopped if k[0] == node.name}
+        return Pick(node, group, tier2_excluded, preemptible=True, lease_info=info, reclaim=reclaim_doc)
+
+    return Pick(None, group, tier2_excluded, placement=tier2_placement or tier1_placement)
 
 
 _OWED_LOCKS: dict[tuple[str, str], threading.Lock] = {}  # (run, node): one owed stop at a time
@@ -1205,7 +1845,12 @@ def close_owed_elsewhere(spares: IslandSpares, node: Node, ops: Any) -> tuple[bo
 
 
 def unpick(spares: IslandSpares, island: str, node: Node) -> None:
-    """Give a pick back (its start failed): its claim and lease."""
+    """Give a pick back (its start failed): its reclaim record (if requested by this island),
+    its claim and its trainer lease."""
+    try:
+        spares.records.clear_reclaim(node.name, island=island)
+    except Exception:  # noqa: BLE001 - best effort cleanup on rollback
+        pass
     spares.records.unclaim(node.name, island)
     if spares.leases is not None:
         try:

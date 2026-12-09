@@ -214,6 +214,14 @@ class _Island:
 _RECHECK = object()  # _replace: a candidate is not health checked yet (check it outside the lock)
 
 
+@dataclass(frozen=True)
+class _PendingReclaim:
+    """Internal sentinel returned by :meth:`SshIslandOps._replace` when one or more Tier-2
+    preemptible spares were claimed and need off-lock handoff/cleanup/GPU-idle verification."""
+
+    targets: tuple[tuple[Any, Any, dict[str, Any]], ...]  # (node, lease_info, reclaim_doc)
+
+
 class SshIslandOps:
     """The fleet controller's ops for resident ``ssh:`` islands (module doc).
 
@@ -228,6 +236,7 @@ class SshIslandOps:
                  health_every_s: float = HEALTH_EVERY_S, worker_exit_grace_s: float = WORKER_EXIT_GRACE_S,
                  unreachable_polls: int = UNREACHABLE_POLLS, max_refollows: int = MAX_REFOLLOWS,
                  log: Callable[[str], None] | None = None, wall: Callable[[], float] = time.time,
+                 sleep: Callable[[float], None] = time.sleep,
                  reattach_only: frozenset[str] | set[str] = frozenset(),
                  taken_over: frozenset[str] | set[str] = frozenset(),
                  spare_max_wait_s: float | None = None) -> None:
@@ -255,6 +264,7 @@ class SshIslandOps:
         self.max_refollows = int(max_refollows)
         self.log = log or (lambda m: print(m, file=sys.stderr, flush=True))
         self.wall = wall  # wall clock of the replacement limit (a launcher restart keeps the count)
+        self.sleep = sleep
         self.islands: dict[str, _Island] = {}
         # reentrant: the node health watch may call _node_health_lost from inside job_status's
         # watch or from outside it; either way the hook takes this lock itself
@@ -1276,20 +1286,216 @@ class SshIslandOps:
         return self._replace_checked(rec)
 
     def _replace_checked(self, rec: _Island) -> int | None:
-        """:meth:`_replace` with the spares' health checks outside the ops lock: check, pick
-        under the lock, and check the next candidates when a checked one was taken meanwhile."""
+        """:meth:`_replace` with the spares' health checks and preemptible-spare reclaim
+        handoffs outside the ops lock: check idle spares, pick under the lock, run any
+        Tier-2 reclaim wait / timeout cleanup / GPU idle check off-lock, and re-enter to
+        launch once ready."""
+        from . import island_spares as isp  # noqa: PLC0415
+
         with self._lock:
             self._flush_pending(rec)  # quarantines the store refused before
         if rec.spares.waiting:  # a backoff check: a lost node back (a network partition) gets its owed stop
             self._retry_owed_stops(rec)
         health: dict[str, tuple[bool, str]] = {}
-        for _ in range(len(rec.spares.pool) + 1):  # each round checks at least one more candidate
-            health.update(self._precheck(rec, known=health))
-            with self._lock:
-                job_id = self._replace(rec, health)
-            if job_id is not _RECHECK:
-                return job_id
-        return None
+        reclaim_failed: dict[str, str] = {}
+        reclaimed: dict[str, tuple[Any, dict[str, Any]]] = {}  # node name -> (node, reclaim meta)
+        multi = len(rec.spec.nodes) > 1
+        try:
+            for _ in range(len(rec.spares.pool) * 2 + 2):
+                health.update(self._precheck(rec, known=health))
+                with self._lock:
+                    result = self._replace(rec, health, reclaim_failed=reclaim_failed,
+                                           reclaimed=reclaimed, defer_reclaim=True)
+                if isinstance(result, _PendingReclaim):
+                    for node, info, reclaim_doc in result.targets:
+                        ok, why, meta = self._complete_reclaim(rec, node, info, reclaim_doc, multi=multi)
+                        if ok:
+                            reclaimed[node.name] = (node, meta)
+                            health[node.name] = (True, "healthy")
+                        else:
+                            reclaim_failed[node.name] = why
+                    continue
+                if result is not _RECHECK:
+                    return result
+            return None
+        finally:
+            # Release any reclaimed spare that was not consumed by a successful launch
+            for node, _meta in list(reclaimed.values()):
+                isp.unpick(rec.spares, rec.name, node)
+
+    def _abort_reclaim(self, rec: _Island, node: Any, *, reason: str, release_lease: bool = False) -> None:
+        """Cancel and clear a failed preemptible-spare reclaim and release its island claim
+        (and trainer lease if already acquired)."""
+        from . import island_spares as isp  # noqa: PLC0415
+
+        sp = rec.spares
+        try:
+            sp.records.advance_reclaim(
+                node.name, isp.RECLAIM_CANCELLED,
+                expected_states=(isp.RECLAIM_REQUESTED, isp.RECLAIM_TIMED_OUT),
+                requested_by=rec.name, by=rec.name, reason=reason,
+            )
+        except Exception:  # noqa: BLE001 - best effort transition before clear
+            pass
+        try:
+            sp.records.clear_reclaim(node.name, island=rec.name)
+        except Exception:  # noqa: BLE001 - best effort cleanup
+            pass
+        sp.records.unclaim(node.name, rec.name)
+        if release_lease and sp.leases is not None:
+            try:
+                sp.leases.release(node)
+            except Exception:  # noqa: BLE001 - lease expires on its own
+                pass
+
+    def _complete_reclaim(self, rec: _Island, node: Any, info: Any, reclaim_doc: dict[str, Any], *,
+                          multi: bool) -> tuple[bool, str, dict[str, Any]]:
+        """Execute Steps 2-3 of the four-step preemptible-spare reclaim state machine
+        (off the ops lock):
+
+        1. Wait for ``fleet/nodes/<name>/reclaim.json`` to reach ``handed_off`` and the
+           preemptible lease to be released, up to ``reclaim_timeout_s``.
+        2. On timeout, transition the reclaim record to ``timed_out`` and run deterministic
+           container cleanup over SSH for this run's engine-role containers only (never
+           fuzzy ``pkill``).
+        3. Unconditionally verify GPU compute processes and memory are idle before takeover;
+           any residual GPU process or unconfirmed state blocks takeover.
+        4. Re-verify same-run preemptibility before force-releasing a lingering engine lease,
+           acquire the trainer lease, and run ``node_check`` (plus ``close_owed_elsewhere``)."""
+        from . import island_spares as isp  # noqa: PLC0415
+
+        sp = rec.spares
+        timeout = float(reclaim_doc.get("reclaim_timeout_s") or sp.reclaim_timeout_s)
+        poll_s = max(0.0, float(sp.reclaim_poll_s))
+        started = self.clock()
+        deadline = started + timeout
+        handed_off = False
+        forced = False
+        cancel_reason: str | None = None
+        my_holder = isp.lease_holder_id(sp.leases) if sp.leases is not None else None
+
+        self.log(f"[launcher] {rec.name}: reclaiming preemptible rollout spare {node.name} "
+                 f"(engine={info.engine_id or 'unknown'}, mode={reclaim_doc.get('mode', sp.reclaim_mode)}, "
+                 f"timeout={timeout:g}s)")
+
+        while True:
+            doc = sp.records.reclaim_record(node.name)
+            state = None if (doc is None or doc.get("unreadable")) else doc.get("state")
+            if state == isp.RECLAIM_HANDED_OFF:
+                holder_now = sp.leases.holder(node) if sp.leases is not None else None
+                if holder_now in (None, my_holder):
+                    handed_off = True
+                    break
+            elif state == isp.RECLAIM_CANCELLED:
+                cancel_reason = str((doc or {}).get("reason") or "reclaim cancelled")
+                break
+            elif doc is None:
+                holder_now = sp.leases.holder(node) if sp.leases is not None else None
+                if holder_now in (None, my_holder):
+                    handed_off = True
+                    break
+            now = self.clock()
+            if now >= deadline:
+                forced = True
+                break
+            step = min(poll_s, max(0.0, deadline - now)) if poll_s > 0 else 0.0
+            self.sleep(step)
+            if step == 0.0 and self.clock() <= now:
+                forced = True
+                break
+
+        if cancel_reason is not None:
+            self._abort_reclaim(rec, node, reason=cancel_reason)
+            return False, f"reclaim cancelled: {cancel_reason}", {}
+
+        stopped_containers: list[str] = []
+        if forced:
+            why_to = f"reclaim timed out after {timeout:g}s without handed_off"
+            self.log(f"[launcher] WARN: {rec.name}: {node.name}: {why_to}; running deterministic "
+                     "engine container cleanup over SSH")
+            try:
+                sp.records.advance_reclaim(node.name, isp.RECLAIM_TIMED_OUT,
+                                           requested_by=rec.name, by=rec.name, reason=why_to)
+            except Exception as error:  # noqa: BLE001 - still proceed with deterministic cleanup
+                self.log(f"[launcher] WARN: {rec.name}: {node.name}: reclaim timed_out update failed ({error})")
+            this_run = isp._spare_run_id(sp) or self.run_id  # noqa: SLF001
+            cleanup_script = isp.reclaim_cleanup_script(this_run, engine_id=info.engine_id)
+            try:
+                done = self.ops.run(node, cleanup_script, timeout=120.0)
+            except Exception as error:  # noqa: BLE001 - unconfirmed cleanup blocks takeover
+                ok_clean, stopped_containers, why_clean = (
+                    False, [], f"cleanup SSH error ({type(error).__name__}: {error})")
+            else:
+                ok_clean, stopped_containers, why_clean = isp.parse_reclaim_cleanup(
+                    getattr(done, "stdout", "") or "", int(getattr(done, "returncode", 0)))
+            if not ok_clean:
+                self._abort_reclaim(rec, node, reason=why_clean)
+                self.log(f"[launcher] ERROR: {rec.name}: deterministic cleanup on {node.name} failed ({why_clean}); "
+                         "blocking takeover")
+                return False, f"reclaim timeout cleanup failed: {why_clean}", {}
+
+        # Mandatory GPU idle verification before taking over lease or launching training
+        gpu_ok, gpu_why = isp.verify_gpu_idle(node, self.ops)
+        if not gpu_ok:
+            self._abort_reclaim(rec, node, reason=gpu_why)
+            self.log(f"[launcher] ERROR: {rec.name}: blocking takeover of reclaimed spare {node.name}: {gpu_why}")
+            return False, f"GPU not idle before takeover: {gpu_why}", {}
+
+        # Take over the same-run preemptible lease safely
+        if sp.leases is not None:
+            cur_holder = sp.leases.holder(node)
+            if cur_holder not in (None, my_holder):
+                cur_info = isp._preemptible_lease_info(sp, node, cur_holder)  # noqa: SLF001
+                if cur_info is None or cur_info.holder != info.holder:
+                    why = f"lease changed to non-preemptible or foreign holder {cur_holder}"
+                    self._abort_reclaim(rec, node, reason=why)
+                    self.log(f"[launcher] ERROR: {rec.name}: blocking takeover of {node.name}: {why}")
+                    return False, why, {}
+                try:
+                    released = sp.leases.force_release(node, holder=cur_info.holder, force=True)
+                except Exception as error:  # noqa: BLE001 - unconfirmed lease release blocks takeover
+                    why = f"preemptible lease force_release failed ({type(error).__name__}: {error})"
+                    self._abort_reclaim(rec, node, reason=why)
+                    return False, why, {}
+                if not released:
+                    why = f"preemptible lease of {cur_info.holder} could not be released"
+                    self._abort_reclaim(rec, node, reason=why)
+                    return False, why, {}
+            try:
+                lease = sp.leases.acquire(node)
+            except Exception as error:  # noqa: BLE001 - unconfirmed trainer lease blocks takeover
+                why = f"trainer lease not taken ({type(error).__name__}: {error})"[:300]
+                self._abort_reclaim(rec, node, reason=why)
+                return False, why, {}
+            if not getattr(lease, "ok", False) or getattr(lease, "blocked", False):
+                why = (f"trainer lease takeover blocked ({getattr(lease, 'blocked', None)})"
+                       if getattr(lease, "blocked", False)
+                       else f"trainer lease refused (held by {getattr(lease, 'holder', None) or 'unknown'})")
+                self._abort_reclaim(rec, node, reason=why)
+                return False, why, {}
+
+        # Standard post-reclaim node_check (GPU health, XID, IB ports) + owed stops
+        healthy, check_why = isp.node_check(node, self.ops, multi=multi, env=sp.job_env)
+        if healthy:
+            healthy, owed_why = isp.close_owed_elsewhere(sp, node, self.ops)
+            if not healthy:
+                check_why = owed_why
+        if not healthy:
+            self._abort_reclaim(rec, node, reason=check_why, release_lease=True)
+            self.log(f"[launcher] WARN: {rec.name}: post-reclaim node_check failed on {node.name}: {check_why}")
+            return False, f"post-reclaim node_check failed: {check_why}", {}
+
+        meta = {
+            "node": node.name,
+            "engine_id": info.engine_id,
+            "previous_holder": info.holder,
+            "mode": reclaim_doc.get("mode", sp.reclaim_mode),
+            "forced": forced,
+            "handed_off": handed_off,
+            "stopped_containers": stopped_containers,
+            "elapsed_s": round(max(0.0, self.clock() - started), 2),
+        }
+        return True, "reclaimed", meta
 
     def _precheck(self, rec: _Island, known: Any = ()) -> dict[str, tuple[bool, str]]:
         """The health checks of the spares a replacement would pick, but ``known`` (SSH; no
@@ -1337,13 +1543,20 @@ class SshIslandOps:
                     next_check_s=round(max(0.0, sp.next_check - now)))
         return not (sp.waiting and now < sp.next_check)
 
-    def _replace(self, rec: _Island, health: dict[str, tuple[bool, str]] | None = None) -> int | None:
+    def _replace(self, rec: _Island, health: dict[str, tuple[bool, str]] | None = None, *,
+                 reclaim_failed: dict[str, str] | None = None,
+                 reclaimed: dict[str, tuple[Any, dict[str, Any]]] | None = None,
+                 defer_reclaim: bool = False) -> int | None:
         """Spares in the lost nodes' places and the next incarnation on them; None while no
         spare is there (``waiting_spare``, checked again after the backoff) or the start on
         it failed. ``health``: the candidates' checks (:meth:`_precheck`); the claims, leases
         and records are read again here, and :data:`_RECHECK` when a candidate left is not
-        checked yet (the caller checks it outside the lock and asks again). Past the
-        replacement limit or the longest wait the relaunch is refused (the island stops)."""
+        checked yet (the caller checks it outside the lock and asks again). When Tier-1 idle
+        spares are exhausted and a Tier-2 same-run preemptible spare is claimed, returns
+        :class:`_PendingReclaim` if ``defer_reclaim`` is True (so :meth:`_replace_checked`
+        runs the handoff wait / timeout cleanup / GPU idle check off-lock) or completes the
+        reclaim inline otherwise. Past the replacement limit or the longest wait the relaunch
+        is refused (the island stops)."""
         import dataclasses  # noqa: PLC0415
 
         from . import island_spares as isp  # noqa: PLC0415
@@ -1353,35 +1566,76 @@ class SshIslandOps:
         sp = rec.spares
         now, wall = self.clock(), self.wall()
         current = list(rec.spec.nodes)
+        multi = len(current) > 1
+        local_exclude: dict[str, str] = dict(reclaim_failed or {})
+        reclaimed_map = reclaimed if reclaimed is not None else {}
+        reclaimed_here: dict[str, tuple[Any, dict[str, Any]]] = {}
         picks: dict[int, Any] = {}
+        pending_reclaims: list[tuple[Any, Any, dict[str, Any]]] = []
+
+        def release_transient(keep_names: set[str] = frozenset()) -> None:
+            for node in picks.values():
+                if node.name not in keep_names and node.name not in reclaimed_map:
+                    isp.unpick(sp, rec.name, node)
+
         for rank in sorted(sp.lost):
-            try:
-                pick = isp.pick_spare(sp, rec.name, current, sp.lost, ops=self.ops, chosen=list(picks.values()),
-                                      health=health)
-            except BaseException:  # the picks so far are not taken: their claims and leases go back
-                for node in picks.values():
-                    isp.unpick(sp, rec.name, node)
-                raise
-            if pick.node is None:
-                for node in picks.values():
-                    isp.unpick(sp, rec.name, node)
-                if pick.unchecked and health is not None:
-                    return _RECHECK  # type: ignore[return-value]
-                reason = pick.why_none()
-                if sp.wait(now, reason, wall=wall):
-                    sp.emit(isp.WAITING_SPARE, max_wait_s=float(sp.max_wait_s), lost=sorted(self._lost_names(rec)),
-                            reason=reason[:500],
-                            group=pick.group, next_check_s=sp.wait_s, elapsed_s=round(sp.waited_s(wall)))
-                self.log(f"[launcher] {rec.name}: waiting for a spare node ({reason}); next check in "
-                         f"{sp.wait_s:.0f} s")
-                return None
-            picks[rank] = pick.node
+            while True:
+                try:
+                    pick = isp.pick_spare(sp, rec.name, current, sp.lost, ops=self.ops,
+                                          chosen=list(picks.values()), health=health, exclude=local_exclude)
+                except BaseException:  # the picks so far are not taken: their claims and leases go back
+                    release_transient()
+                    for node, _m in reclaimed_here.values():
+                        isp.unpick(sp, rec.name, node)
+                    raise
+                if pick.node is None:
+                    if pending_reclaims:
+                        # Finish reclaiming the Tier-2 node(s) already selected before giving up
+                        keep = {n.name for n, _i, _r in pending_reclaims}
+                        release_transient(keep_names=keep)
+                        return _PendingReclaim(tuple(pending_reclaims))  # type: ignore[return-value]
+                    release_transient()
+                    for node, _m in reclaimed_here.values():
+                        isp.unpick(sp, rec.name, node)
+                    if pick.unchecked and health is not None:
+                        return _RECHECK  # type: ignore[return-value]
+                    reason = pick.why_none()
+                    if sp.wait(now, reason, wall=wall):
+                        sp.emit(isp.WAITING_SPARE, max_wait_s=float(sp.max_wait_s), lost=sorted(self._lost_names(rec)),
+                                reason=reason[:500],
+                                group=pick.group, next_check_s=sp.wait_s, elapsed_s=round(sp.waited_s(wall)))
+                    self.log(f"[launcher] {rec.name}: waiting for a spare node ({reason}); next check in "
+                             f"{sp.wait_s:.0f} s")
+                    return None
+                if pick.preemptible:
+                    if defer_reclaim:
+                        pending_reclaims.append((pick.node, pick.lease_info, pick.reclaim or {}))
+                        picks[rank] = pick.node
+                        break
+                    ok, why, meta = self._complete_reclaim(rec, pick.node, pick.lease_info,
+                                                           pick.reclaim or {}, multi=multi)
+                    if not ok:
+                        local_exclude[pick.node.name] = why
+                        continue
+                    reclaimed_here[pick.node.name] = (pick.node, meta)
+                    picks[rank] = pick.node
+                    break
+                picks[rank] = pick.node
+                break
+
+        if pending_reclaims:
+            keep = {n.name for n, _i, _r in pending_reclaims}
+            release_transient(keep_names=keep)
+            return _PendingReclaim(tuple(pending_reclaims))  # type: ignore[return-value]
+
+        all_reclaimed = {**reclaimed_map, **reclaimed_here}
         nxt = self._next_incarnation(rec)  # never one a failed start used (its dirs, its ledger row)
         old_spec, old_islands = rec.spec, rec.islands
         try:
             new_spec = dataclasses.replace(old_spec, nodes=tuple(picks.get(r, n) for r, n in enumerate(current)))
         except SshIslandError as error:  # e.g. a spare without a rendezvous address
             for node in picks.values():
+                reclaimed_map.pop(node.name, None)
                 isp.unpick(sp, rec.name, node)
                 self._quarantine(rec, node, reason=f"cannot take a node's place: {error}",
                                  lease_holder=self._lease_holder(sp))
@@ -1403,6 +1657,8 @@ class SshIslandOps:
         except Exception as error:  # noqa: BLE001 - back to the old nodes; checked again after the backoff
             self.log(f"[launcher] {rec.name}: start of incarnation {nxt} on spare(s) "
                      f"{[n.name for n in picks.values()]} failed: {error}")
+            for node in picks.values():
+                reclaimed_map.pop(node.name, None)
             self._roll_back(rec, picks, nxt, error, old_spec, old_islands, old_health)
             sp.nodes.pop(str(nxt), None)
             sp.save()
@@ -1411,6 +1667,28 @@ class SshIslandOps:
         resume = sp.resume_probe() if sp.resume_probe is not None else None
         step = None if resume is None else resume.get("step")
         for rank, node in sorted(picks.items()):
+            reclaimed_map.pop(node.name, None)
+            reclaim_entry = all_reclaimed.get(node.name)
+            if reclaim_entry is not None:
+                _rnode, rmeta = reclaim_entry
+                try:
+                    sp.records.clear_reclaim(node.name, island=rec.name)
+                except Exception as error:  # noqa: BLE001 - trainer already launched; best effort cleanup
+                    self.log(f"[launcher] WARN: {rec.name}: reclaim record of {node.name} not cleared ({error})")
+                sp.emit(
+                    isp.SPARE_RECLAIMED_FROM_ROLLOUT,
+                    island=rec.name,
+                    rank=int(rank),
+                    lost=current[rank].name,
+                    node=node.name,
+                    incarnation=int(nxt),
+                    engine_id=rmeta.get("engine_id"),
+                    previous_holder=rmeta.get("previous_holder"),
+                    mode=rmeta.get("mode"),
+                    forced=bool(rmeta.get("forced")),
+                    elapsed_s=rmeta.get("elapsed_s"),
+                    group=isp.fabric_group(node),
+                )
             row = {"at": wall, "island": rec.name, "rank": int(rank), "lost": current[rank].name, "spare": node.name,
                    "incarnation": int(nxt), "reason": sp.lost[rank][:300], "resume_step": step}
             sp.replacements.append(row)

@@ -924,3 +924,110 @@ def test_island_env_reaches_every_island_and_modal_env_still_comes_last():
     with pytest.raises(ValueError, match="not an environment variable name"):
         parse_island_env(SimpleNamespace(island_env=["BAD-NAME=1"]))
     assert parse_modal_env(["A=1"]) == {"A": "1"}
+
+
+def test_relaunch_with_spares_mixed_idle_and_preemptible_and_unhealthy_fallback(tmp_path, monkeypatch):
+    """When two nodes are lost, _relaunch_with_spares takes the idle Tier-1 spare first and
+    reclaims a same-run Tier-2 preemptible spare for the second rank; if a reclaimed node
+    fails post-reclaim node_check, it releases its trainer lease and falls back cleanly."""
+    import dataclasses
+
+    from yeto.launch import island_spares as isp
+    from yeto.launch.island_spares import IslandSpares, NodeRecords
+    from yeto.launch.node_lease import NodeLeases
+    from yeto.rl.engine.object_store import DirectoryObjectStore
+
+    class _Checker:
+        def script(self, hcas):
+            return f"echo fake-health {','.join(hcas)}"
+
+        def parse(self, text, hcas, prev):
+            bad = "bad" in text
+            return SimpleNamespace(checked=True, ok_single=not bad, ok_multi=not bad,
+                                   reasons=["XID 79"] if bad else [], facts={})
+
+    monkeypatch.setattr(isp, "_checker_for", lambda family, **kw: _Checker())
+    monkeypatch.setattr("yeto.runs.RUNS_DIR", tmp_path / "runs")
+
+    class _Cluster(FakeCluster):
+        def __init__(self, names):
+            super().__init__(names)
+            self.sick: set[str] = set()
+
+        def run(self, node, script, *, timeout=300.0):
+            if node.name in self.unreachable:
+                return subprocess.CompletedProcess([], 255, stdout="", stderr="timed out")
+            if isp.GPU_IDLE_MARK in script:
+                return subprocess.CompletedProcess(
+                    [], 0, stdout=f"{isp.GPU_IDLE_MARK} rc=0\n{isp.GPU_IDLE_MARK} mem_rc=0\n"
+                    f"{isp.GPU_IDLE_MARK} mem=0, 0\n{isp.GPU_IDLE_MARK} done\n", stderr="")
+            if "fake-health" in script:
+                return subprocess.CompletedProcess([], 0, stdout="bad\n" if node.name in self.sick else "ok\n",
+                                                   stderr="")
+            return super().run(node, script, timeout=timeout)
+
+    trainers = [b300(i) for i in range(3)]
+    s3_bad_reclaim = b300(3, roles=(isp.SPARE_ROLE,))
+    s4_good_reclaim = b300(4, roles=(isp.SPARE_ROLE,))
+    s5_idle = b300(5, roles=(isp.SPARE_ROLE,))
+    for n in (*trainers, s3_bad_reclaim, s4_good_reclaim, s5_idle):
+        object.__setattr__(n, "fabric_group", "g0")
+
+    run_store = DirectoryObjectStore(tmp_path / "run-store")
+    lease_store = DirectoryObjectStore(tmp_path / "lease-store")
+    clk = Clock()
+    cluster = _Cluster([n.name for n in (*trainers, s3_bad_reclaim, s4_good_reclaim, s5_idle)])
+    cluster.sick.add("b300-3")  # fails post-reclaim node_check -> must release lease & fall back to b300-4
+
+    tr_leases = NodeLeases(str(lease_store.root), "run1/trainer", identity="tr", objects=lease_store,
+                           clock=clk, on_event=lambda *_a, **_kw: None)
+    pool_leases = NodeLeases(str(lease_store.root), "run1/pool", identity="pl", objects=lease_store,
+                             clock=clk, on_event=lambda *_a, **_kw: None)
+    for n in trainers:
+        assert tr_leases.acquire(n).ok
+    for idx, n in ((3, s3_bad_reclaim), (4, s4_good_reclaim)):
+        assert pool_leases.acquire(n, metadata={"preemptible": True, "purpose": "spare-engine",
+                                                "engine_id": f"eng-{idx}", "run_id": "run1"}).ok
+
+    spares = IslandSpares(
+        pool=(*trainers, s3_bad_reclaim, s4_good_reclaim, s5_idle),
+        records=NodeRecords(run_store, run_id="run1", wall=clk, shared=lease_store),
+        leases=tr_leases, reclaim_timeout_s=15.0, reclaim_poll_s=5.0,
+    )
+
+    def sleep_and_handoff(dt: float) -> None:
+        clk.t += dt
+        for node in (s3_bad_reclaim, s4_good_reclaim):
+            doc = isp.read_reclaim(run_store, node.name)
+            if doc is not None and doc["state"] == isp.RECLAIM_REQUESTED:
+                pool_leases.release(node)
+                isp.advance_reclaim(run_store, node.name, isp.RECLAIM_HANDED_OFF, run_id="run1",
+                                    by=doc.get("engine_id"), wall=clk)
+
+    ops = SshIslandOps(run_id="run1", journal_dir=tmp_path / "journals", ops=cluster,
+                       clock=clk, wall=clk, sleep=sleep_and_handoff, log=lambda _m: None)
+    ops.add("isl", dataclasses.replace(spec(3), nodes=tuple(trainers)), spares=spares)
+    ops.start("isl")
+
+    # Lose two ranks at once: b300-1 and b300-2
+    for dead in ("b300-1", "b300-2"):
+        cluster.unreachable.add(dead)
+        cluster.drop(dead)
+    for _ in range(ops.unreachable_polls):
+        ops.job_status("isl", 0)
+
+    new_inc = ops.relaunch(None, "isl")
+    assert new_inc == 1
+    assert [n.name for n in ops.islands["isl"].spec.nodes] == ["b300-0", "b300-4", "b300-5"]
+    # b300-3 failed post-reclaim node_check: its lease, claim, and reclaim record were cleanly released
+    assert tr_leases.holder(s3_bad_reclaim) is None
+    assert spares.records.holder("b300-3") is None
+    assert isp.read_reclaim(run_store, "b300-3") is None
+    assert isp.read_reclaim(run_store, "b300-4") is None
+    assert tr_leases.holder(s4_good_reclaim) == tr_leases.holder_id
+    assert tr_leases.holder(s5_idle) == tr_leases.holder_id
+    events = ops.island_events("isl")
+    reclaimed_events = [e for e in events if e["kind"] == isp.SPARE_RECLAIMED_FROM_ROLLOUT]
+    assert [e["node"] for e in reclaimed_events] == ["b300-4"]
+    assert reclaimed_events[0]["forced"] is False
+
