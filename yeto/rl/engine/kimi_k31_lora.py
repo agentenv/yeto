@@ -100,6 +100,7 @@ def adapts_routed_experts(lora_targets: str | None) -> bool:
 
 
 def check_tuning(tuning: str, *, expert_selection: Any = None, routed_expert_qat: Any = None,
+                 mxfp4_rounding: Any = None, mxfp4_sr_scope: Any = None,
                  lora_targets: str | None = None, policy_sync: bool = False,
                  sync_preset: str | None = None) -> str:
     """Validate one K3.1 request; returns the tuning. The full form keeps its own
@@ -117,6 +118,9 @@ def check_tuning(tuning: str, *, expert_selection: Any = None, routed_expert_qat
     if routed_expert_qat:
         raise KimiK31LoraError("--rl-routed-expert-qat belongs to the full-parameter kimi_k31 form "
                                "(--tuning full); a LoRA run never trains the MXFP4 experts")
+    if mxfp4_rounding == "sr" or mxfp4_sr_scope:
+        raise KimiK31LoraError("--rl-mxfp4-rounding sr / --rl-mxfp4-sr-scope belong to the full-parameter "
+                               "kimi_k31 form (--tuning full); a LoRA run never trains the MXFP4 experts")
     target_modules(lora_targets)
     if policy_sync:
         check_sync(lora_targets, sync_preset)

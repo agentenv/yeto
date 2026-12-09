@@ -126,6 +126,23 @@ _MODEL = (
         "computes with the weights the MXFP4 release carries to the sampler",
     ),
     shared_flag(
+        "--rl-mxfp4-rounding",
+        choices=["rtn", "sr"],
+        default=None,
+        help="kimi_k31 recipe: MXFP4 rounding mode for trainable routed experts (default: rtn, "
+        "bit-identical to existing RTN exports; sr enables unbiased stochastic rounding with "
+        "deterministic step-bound seeds; requires a Miles pin with feature 'mxfp4_sr')",
+    ),
+    shared_flag(
+        "--rl-mxfp4-sr-scope",
+        choices=["qat_and_export", "export_only"],
+        default=None,
+        help="kimi_k31 recipe with --rl-mxfp4-rounding sr: where stochastic rounding applies "
+        "(default: qat_and_export, keeping QAT forward and release export on the same SR grid "
+        "and requiring --rl-routed-expert-qat mxfp4; export_only applies SR at release export "
+        "only for A/B train-vs-rollout drift experiments)",
+    ),
+    shared_flag(
         "--rl-release-tag",
         action="append",
         default=None,

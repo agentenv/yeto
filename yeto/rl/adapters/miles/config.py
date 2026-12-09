@@ -319,6 +319,8 @@ LEAF_POLICY: dict[str, _Check] = {
     "model_recipe.model_flags": _ok,
     "model_recipe.expert_selection": _ok,  # kimi_k31: --partial-experts-selection
     "model_recipe.routed_expert_qat": _ok,  # kimi_k31: --routed-expert-qat
+    "model_recipe.mxfp4_rounding": _ok,  # kimi_k31: --mxfp4-rounding (sr opt-in)
+    "model_recipe.mxfp4_sr_scope": _ok,  # kimi_k31: --mxfp4-sr-scope (with sr)
     **{f"geometry.{name}": _ok for name in _GEOMETRY_FIELDS},
     **{
         f"geometry.moe.{name}": _ok
@@ -1417,6 +1419,13 @@ def translate_run_config(
             raise MilesConfigError("the kimi_k31 recipe needs --rl-expert-selection PATH")
         if lora:
             values = _kimi_k31_lora_values(values, trainable, recipe)
+        mxfp4_rounding = getattr(recipe, "mxfp4_rounding", "rtn") or "rtn"
+        mxfp4_sr_scope = getattr(recipe, "mxfp4_sr_scope", None)
+        if mxfp4_rounding == "sr":
+            from yeto.rl.adapters.miles import pins
+
+            if error := pins.mxfp4_sr_pin_error(MILES_NEXT_COMMIT):
+                raise MilesConfigError(error)
         try:
             values = kimi_k31_recipe.apply_recipe(values, kimi_k31_recipe.recipe_argv(
                 selection_path=None if lora else recipe.expert_selection, ep_size=parallel.expert_parallel,
@@ -1425,6 +1434,8 @@ def translate_run_config(
                 num_layers=geometry.num_layers,
                 first_k_dense_replace=_leading_dense_layers(geometry.moe),
                 routed_expert_qat=getattr(recipe, "routed_expert_qat", None),
+                mxfp4_rounding=mxfp4_rounding,
+                mxfp4_sr_scope=mxfp4_sr_scope,
                 hf_model_type=kimi_hf_model_type,
                 num_experts=getattr(geometry.moe, "num_experts", None)))
         except kimi_k31_recipe.KimiK31RecipeError as error:
@@ -1606,6 +1617,8 @@ def _kimi_k31_lora_values(values: list[str], trainable: Any, recipe: Any) -> lis
     try:
         kimi_k31_lora.check_tuning("lora", expert_selection=getattr(recipe, "expert_selection", None),
                                    routed_expert_qat=getattr(recipe, "routed_expert_qat", None),
+                                   mxfp4_rounding=getattr(recipe, "mxfp4_rounding", "rtn"),
+                                   mxfp4_sr_scope=getattr(recipe, "mxfp4_sr_scope", None),
                                    lora_targets=trainable.lora_targets)
     except kimi_k31_lora.KimiK31LoraError as error:
         raise MilesConfigError(f"kimi_k31 recipe: {error}") from None

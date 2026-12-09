@@ -585,6 +585,14 @@ K31_FEATURES: Mapping[str, str] = {
     "workers_lost": MILES_K31_B8_COMMIT,
 }
 
+# Feature tag for Miles fork commits supporting --mxfp4-rounding sr / --mxfp4-sr-scope
+# (in miles/utils/mxfp4.py, miles/utils/mxfp4_fake_qat.py, and
+# miles/backends/megatron_utils/megatron_to_hf/processors/quantizer_compressed_tensors.py).
+# Neither MILES_K31_FULL_D_COMMIT nor MILES_K31_NEXT9_COMMIT implements these CLI flags yet;
+# once a k31 fork commit adds them and its image is pinned, register MXFP4_SR_FEATURE in
+# K31_FEATURES so launch checks permit --rl-mxfp4-rounding sr on that commit and later.
+MXFP4_SR_FEATURE = "mxfp4_sr"
+
 MILES_LINEAGES: Mapping[str, MilesLineage] = {
     "ports-v1": MilesLineage("ports-v1", MILES_PORTS_V1_UPSTREAM_COMMIT, MILES_FORK_LINEAGE, PORTS_V1_FEATURES),
     "k31": MilesLineage("k31", MILES_K31_UPSTREAM_COMMIT,
@@ -644,6 +652,29 @@ def commits_with(feature: str) -> frozenset[str]:
     return frozenset().union(*(
         lineage.from_commit(lineage.features[feature])
         for lineage in MILES_LINEAGES.values() if feature in lineage.features))
+
+
+def miles_commit_for_image(image_ref: str | None) -> str | None:
+    """The Miles commit inside a pinned image digest (:data:`IMAGE_MILES_COMMITS`), or None."""
+    _head, sep, digest = str(image_ref or "").rpartition("@sha256:")
+    return IMAGE_MILES_COMMITS.get(digest) if sep else None
+
+
+def mxfp4_sr_pin_error(commit: str | None = None, *, image_ref: str | None = None) -> str | None:
+    """Return a clear launch-check error when ``commit`` (or ``image_ref``) lacks
+    :data:`MXFP4_SR_FEATURE`, else None."""
+    resolved = commit or miles_commit_for_image(image_ref) or current_miles_commit()
+    if pin_has(MXFP4_SR_FEATURE, resolved):
+        return None
+    short = str(resolved)[:9]
+    return (
+        f"--rl-mxfp4-rounding sr requires a Miles k31 fork pin carrying feature "
+        f"'{MXFP4_SR_FEATURE}' (--mxfp4-rounding / --mxfp4-sr-scope); pinned Miles "
+        f"commit {short} does not support it yet. Upgrade the Miles fork commit and "
+        f"trainer image pin (register '{MXFP4_SR_FEATURE}' in K31_FEATURES) before "
+        f"launching with SR, or use yeto.rl.quant.mxfp4.quantize_mxfp4(..., "
+        f"rounding='sr') for offline requantization and CPU numerical validation"
+    )
 
 
 # Critic family (--policy-objective sao_dis, the categorical value head,

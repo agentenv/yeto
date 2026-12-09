@@ -687,6 +687,9 @@ injection and are omitted here.
 | `--rl-lora-dropout` | — | LoRA dropout during RL training (default 0) |
 | `--rl-initial-adapter` | — | local PEFT adapter to start a fresh RL phase from |
 | `--rl-deterministic-trainer`, `--deterministic` | off | deterministic trainer kernels |
+| `--rl-routed-expert-qat` | off | `kimi_k31` (`--tuning full`): `mxfp4` enables straight-through MXFP4 fake QAT on trainable routed experts (Miles `--routed-expert-qat mxfp4`) |
+| `--rl-mxfp4-rounding` | `rtn` | `kimi_k31` (`--tuning full`): MXFP4 rounding mode for trainable routed experts (`rtn` default, bit-identical to existing exports and emits no extra Miles flag; `sr` opts into unbiased stochastic rounding with deterministic `(seed, step, tensor_name, rank)` seeds and `-0.0 -> +0.0` canonicalization to prevent small-LR grid freezing, requiring a Miles pin carrying feature `mxfp4_sr`; see bandwidth trade-off under `--rl-release-delta-full-every`) |
+| `--rl-mxfp4-sr-scope` | `qat_and_export` | with `--rl-mxfp4-rounding sr`: `qat_and_export` (default; requires `--rl-routed-expert-qat mxfp4` so QAT forward and release export share the same SR grid) or `export_only` (apply SR at release export only for A/B train-vs-rollout logprob drift experiments) |
 
 **Multi-island sync**
 
@@ -724,7 +727,7 @@ injection and are omitted here.
 | `--rl-sample-role` | `both` | `both`, `sampler`, `trainer`, `convertible` |
 | `--rl-sample-relay` | off | the syncer relays spot sampler groups to the trainer |
 | `--rl-spot-subscribers` | `0` | receive-only spot sampler subscribers on the syncer |
-| `--rl-release-delta-full-every` | `0` | upload releases as bf16 deltas, with a full release every N |
+| `--rl-release-delta-full-every` | `0` | upload releases as bf16/MXFP4 deltas, with a full release every N (per-file fallback to full upload when a `.ydelta` exceeds 50% of the shard, recorded as `over_ratio`; enabling `--rl-mxfp4-rounding sr` introduces unbiased per-step code flips that raise delta ratios and can trigger `over_ratio` full-file fallbacks—watch `fp4_value_changed_frac`, `e8m0_scale_up_frac`, `over_ratio`, and `train_rollout_logprob_abs_diff`) |
 | `--rl-release-no-node-delta` | off | trainer on several nodes with a delta chain: rank 0 writes each release and node 0 encodes and uploads it (default: each node encodes and uploads the delta of its own files) |
 | `--rl-release-encode-mbps` | — | Kimi-K3.1 release lag estimate of a delta release: MB/s at which one writing node reads and encodes its share before it uploads it (default 1770 for delta format v1, 520 for v2; measured on CPU, 8 threads) |
 | `--rl-sample-wait-s` | — | trainer: max seconds without a new group while a round fills (default 3600) |
