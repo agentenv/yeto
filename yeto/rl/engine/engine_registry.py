@@ -49,17 +49,25 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import math
 import re
 import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 ENGINE_MEMBERS_DIR = "sample-buffer/engine-members"
-UP, LEFT = "up", "left"
+UP, DRAINING, LEFT = "up", "draining", "left"
+RECLAIM_LEAVE_REASON = "reclaimed_for_trainer"
+RECLAIM_NODES_DIR = "fleet/nodes"
+RECLAIM_NAME = "reclaim.json"
+RECLAIM_REQUESTED = "requested"
+DEFAULT_DRAIN_MODE = "turn_cut"
+DEFAULT_DRAIN_TIMEOUT_S = 30.0
 LOOPBACK = "127.0.0.1"
 DEFAULT_HEARTBEAT_S = 30.0
 DEFAULT_POLL_S = 15.0
@@ -78,16 +86,27 @@ MAX_FANOUT_ENDPOINT_LEN = 256
 # the agent's events (its tape) and the host's
 AGENT_REGISTERED_EVENT = "rl_engine_agent_registered"
 AGENT_REGISTER_FAILED_EVENT = "rl_engine_agent_register_failed"
+AGENT_DRAINING_EVENT = "rl_engine_agent_draining"
 AGENT_DEREGISTERED_EVENT = "rl_engine_agent_deregistered"
 HOST_ADDED_EVENT = "rl_session_host_engine_added"
 HOST_ADD_FAILED_EVENT = "rl_session_host_engine_add_failed"
+HOST_DRAINED_EVENT = "rl_session_host_engine_drained"
 HOST_DOWN_EVENT = "rl_session_host_engine_down"
 HOST_REFUSED_EVENT = "rl_session_host_engine_record_refused"
 HOST_READ_FAILED_EVENT = "rl_session_host_engine_records_unread"
+HOST_RECLAIM_READ_FAILED_EVENT = "rl_session_host_reclaim_unread"
 HOST_EXPIRED_EVENT = "rl_session_host_engine_record_expired"
 HOST_PORT_EXPOSED_EVENT = "rl_session_host_engine_port_exposed"
 HOST_LISTEN_UNREAD_EVENT = "rl_session_host_listeners_unread"
 AGENT_STATE_PATH = "/agent/state"
+
+
+def is_reclaim_reason(reason: str | None) -> bool:
+    """Whether ``reason`` identifies a trainer-spare reclaim leave or drain."""
+    if not reason:
+        return False
+    text = str(reason)
+    return text == RECLAIM_LEAVE_REASON or text.startswith(RECLAIM_LEAVE_REASON + ":")
 
 
 class RegistrationError(ValueError):
@@ -190,6 +209,9 @@ class EngineRecord:
     pool_zone: str | None = None
     fanout_endpoint: str | None = None
     direct_stream_capable: bool = False
+    node: str | None = None
+    drain_mode: str | None = None
+    drain_timeout_s: float | None = None
 
     @property
     def key(self) -> str:
@@ -204,16 +226,24 @@ class EngineRecord:
         return EngineEntry(id=self.engine_id, vllm=self.vllm, agent=self.agent)
 
     def as_dict(self) -> dict[str, Any]:
-        doc: dict[str, Any] = {"engine_id": self.engine_id, "incarnation": self.incarnation, "vllm": self.vllm,
-                               "agent": self.agent, "state": self.state, "joined_at": self.joined_at,
-                               "heartbeat_at": self.heartbeat_at, "beat": self.beat, "heartbeat_s": self.heartbeat_s,
-                               "left_at": self.left_at, "leave_reason": self.leave_reason}
+        doc: dict[str, Any] = {
+            "engine_id": self.engine_id, "incarnation": self.incarnation, "vllm": self.vllm,
+            "agent": self.agent, "state": self.state, "joined_at": self.joined_at,
+            "heartbeat_at": self.heartbeat_at, "beat": self.beat, "heartbeat_s": self.heartbeat_s,
+            "left_at": self.left_at, "leave_reason": self.leave_reason,
+        }
         if self.pool_zone is not None:
             doc["pool_zone"] = self.pool_zone
         if self.fanout_endpoint is not None:
             doc["fanout_endpoint"] = self.fanout_endpoint
         if self.direct_stream_capable:
             doc["direct_stream_capable"] = True
+        if self.node is not None:
+            doc["node"] = self.node
+        if self.drain_mode is not None:
+            doc["drain_mode"] = self.drain_mode
+        if self.drain_timeout_s is not None:
+            doc["drain_timeout_s"] = self.drain_timeout_s
         return doc
 
     def ports(self) -> tuple[int, int]:
@@ -253,8 +283,8 @@ class EngineRecord:
                                         f"{vllm_port} (session_host.engines.pool slot {vllm_port - lo}: agent port "
                                         f"{alo + vllm_port - lo})")
         state = doc.get("state")
-        if state not in (UP, LEFT):
-            raise RegistrationError(f"state must be {UP!r} or {LEFT!r}, got {state!r}")
+        if state not in (UP, DRAINING, LEFT):
+            raise RegistrationError(f"state must be {UP!r}, {DRAINING!r} or {LEFT!r}, got {state!r}")
         try:
             joined_at, heartbeat_at, beat = float(doc["joined_at"]), float(doc["heartbeat_at"]), int(doc["beat"])
             heartbeat_s = float(doc["heartbeat_s"])
@@ -267,12 +297,24 @@ class EngineRecord:
         pool_zone = validate_pool_zone(doc.get("pool_zone"), "pool_zone")
         fanout_endpoint = mtls_fanout_endpoint(doc.get("fanout_endpoint"), "fanout_endpoint")
         direct_stream_capable = _parse_bool_flag(doc.get("direct_stream_capable"), "direct_stream_capable")
+        raw_node = doc.get("node")
+        node = None if raw_node is None else str(raw_node).strip() or None
+        raw_mode = doc.get("drain_mode")
+        drain_mode = None if raw_mode is None else str(raw_mode).strip() or None
+        raw_timeout = doc.get("drain_timeout_s")
+        drain_timeout_s: float | None = None
+        if raw_timeout is not None:
+            if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)) \
+                    or not math.isfinite(float(raw_timeout)) or float(raw_timeout) < 0:
+                raise RegistrationError(f"drain_timeout_s must be a finite number >= 0, got {raw_timeout!r}")
+            drain_timeout_s = float(raw_timeout)
         return cls(engine_id=engine_id, incarnation=incarnation, vllm=vllm, agent=agent, state=state,
                    joined_at=joined_at, heartbeat_at=heartbeat_at, beat=beat, heartbeat_s=heartbeat_s,
                    left_at=None if left_at is None else float(left_at),
                    leave_reason=None if reason is None else str(reason)[:300],
                    pool_zone=pool_zone, fanout_endpoint=fanout_endpoint,
-                   direct_stream_capable=direct_stream_capable)
+                   direct_stream_capable=direct_stream_capable,
+                   node=node, drain_mode=drain_mode, drain_timeout_s=drain_timeout_s)
 
 
 # -- the store ---------------------------------------------------------------------------
@@ -308,6 +350,80 @@ def delete_record(store: Any, key: str) -> None:
     _delete_record(store, key)
     if getattr(store, "objects", None) is None and callable(getattr(store, "commit", None)):
         store.commit()
+
+
+def read_reclaim_requests(store: Any, *, run_id: str) -> list[dict[str, Any]]:
+    """Read active same-run ``fleet/nodes/<name>/reclaim.json`` records (``state == 'requested'``)
+    from ``store`` (an object store, a store with ``.objects``, or a local directory store
+    with ``.root``). Records for any other ``run_id`` or unreadable JSON are strictly ignored."""
+    want = str(run_id or "").strip()
+    if not want:
+        return []
+    prefix = f"{RECLAIM_NODES_DIR}/"
+    suffix = f"/{RECLAIM_NAME}"
+    objects = store if (callable(getattr(store, "list", None)) and callable(getattr(store, "read", None))) \
+        else getattr(store, "objects", None)
+    raws: list[bytes | None] = []
+    if objects is not None:
+        for key in sorted(objects.list(prefix)):
+            if key.endswith(suffix):
+                raws.append(objects.read(key))
+    else:
+        root_attr = getattr(store, "root", None)
+        if root_attr is None:
+            return []
+        base = Path(root_attr) / RECLAIM_NODES_DIR
+        if base.is_dir():
+            for path in sorted(base.glob(f"*/{RECLAIM_NAME}")):
+                if path.is_file():
+                    raws.append(path.read_bytes())
+    out: list[dict[str, Any]] = []
+    for raw in raws:
+        if raw is None:
+            continue
+        try:
+            doc = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(doc, Mapping):
+            continue
+        if str(doc.get("run_id") or "") != want:
+            continue
+        if str(doc.get("state") or "") != RECLAIM_REQUESTED:
+            continue
+        out.append(dict(doc))
+    return out
+
+
+def mark_engine_left(store: Any, engine_id: str, reason: str = RECLAIM_LEAVE_REASON, *,
+                     wall: Callable[[], float] = time.time) -> list[str]:
+    """Mark every active (``up`` or ``draining``) registration record for ``engine_id`` in
+    ``store`` as ``left`` with ``reason`` (idempotent when already ``left``). Returns the
+    updated record keys."""
+    updated: list[str] = []
+    target = str(engine_id)
+    now = float(wall())
+    reason_str = str(reason)[:300]
+    for _key, doc in read_records(store):
+        if not isinstance(doc, Mapping):
+            continue
+        try:
+            record = EngineRecord.parse(doc)
+        except RegistrationError:
+            continue
+        if record.engine_id != target or record.state not in (UP, DRAINING):
+            continue
+        left = EngineRecord(**{
+            **record.as_dict(),
+            "state": LEFT,
+            "heartbeat_at": now,
+            "beat": record.beat + 1,
+            "left_at": now,
+            "leave_reason": reason_str,
+        })
+        write_record(store, left)
+        updated.append(left.key)
+    return updated
 
 
 def is_loopback(address: str) -> bool:
@@ -371,7 +487,7 @@ def local_listeners(*, run: Callable[..., Any] = subprocess.run) -> list[tuple[s
 @dataclass(frozen=True)
 class RegisterSettings:
     """``engine_agent.register``: the engine's endpoints on the session host (the host
-    ends of the node's reverse tunnels) and the beat."""
+    ends of the node's reverse tunnels), the beat, and the optional inventory node name."""
 
     vllm: str
     agent: str
@@ -379,6 +495,7 @@ class RegisterSettings:
     pool_zone: str | None = None
     fanout_endpoint: str | None = None
     direct_stream_capable: bool = False
+    node: str | None = None
 
 
 REGISTER_KEYS = frozenset({
@@ -388,6 +505,7 @@ REGISTER_KEYS = frozenset({
     "pool_zone",
     "fanout_endpoint",
     "direct_stream_capable",
+    "node",
 })
 
 
@@ -396,7 +514,7 @@ def register_settings(section: Any) -> RegisterSettings | None:
     if section is None:
         return None
     if not isinstance(section, Mapping):
-        raise RegistrationError('engine_agent.register must be {"vllm", "agent", "heartbeat_s"?}')
+        raise RegistrationError('engine_agent.register must be {"vllm", "agent", "heartbeat_s"?, "node"?}')
     unknown = sorted(set(section) - REGISTER_KEYS)
     if unknown:
         raise RegistrationError(f"engine_agent.register: unknown keys {unknown} (known: {sorted(REGISTER_KEYS)})")
@@ -417,6 +535,10 @@ def register_settings(section: Any) -> RegisterSettings | None:
         section.get("direct_stream_capable"),
         "engine_agent.register.direct_stream_capable",
     )
+    raw_node = section.get("node")
+    if raw_node is not None and (not isinstance(raw_node, str) or not raw_node.strip()):
+        raise RegistrationError(f"engine_agent.register.node must be a non-empty string, got {raw_node!r}")
+    node = None if raw_node is None else raw_node.strip()
     return RegisterSettings(
         vllm=vllm,
         agent=agent,
@@ -424,6 +546,7 @@ def register_settings(section: Any) -> RegisterSettings | None:
         pool_zone=pool_zone,
         fanout_endpoint=fanout_endpoint,
         direct_stream_capable=direct_stream_capable,
+        node=node,
     )
 
 
@@ -435,9 +558,11 @@ class EngineRegistration:
     (a beat never lands after the leave)."""
 
     def __init__(self, store: Any, settings: RegisterSettings, *, engine_id: str, incarnation: str,
-                 emit: Callable[..., None], wall: Callable[[], float] = time.time) -> None:
+                 emit: Callable[..., None], wall: Callable[[], float] = time.time,
+                 node: str | None = None) -> None:
         self.store, self.settings, self.emit, self.wall = store, settings, emit, wall
         self.engine_id, self.incarnation = str(engine_id), str(incarnation)
+        self.node = settings.node if node is None else (str(node).strip() or None)
         self._lock = threading.Lock()
         self._write_lock = threading.Lock()
         self._stop = threading.Event()
@@ -473,11 +598,12 @@ class EngineRegistration:
                     agent=self.settings.agent, state=UP, joined_at=now, heartbeat_at=now, beat=0,
                     heartbeat_s=self.settings.heartbeat_s, pool_zone=self.settings.pool_zone,
                     fanout_endpoint=self.settings.fanout_endpoint,
-                    direct_stream_capable=self.settings.direct_stream_capable)
+                    direct_stream_capable=self.settings.direct_stream_capable, node=self.node)
             ok = self._write(record)
         if ok:
             self.emit(AGENT_REGISTERED_EVENT, engine_id=self.engine_id, incarnation=self.incarnation,
-                      vllm=self.settings.vllm, agent=self.settings.agent, key=record.key)
+                      vllm=self.settings.vllm, agent=self.settings.agent, key=record.key,
+                      **({"node": self.node} if self.node else {}))
         if beat_thread and self._thread is None:
             self._thread = threading.Thread(target=self._loop, name="engine-registration", daemon=True)
             self._thread.start()
@@ -486,22 +612,52 @@ class EngineRegistration:
     def beat(self) -> bool:
         with self._write_lock:
             with self._lock:
-                if self._record is None or self._record.state != UP:
+                if self._record is None or self._record.state not in (UP, DRAINING):
                     return False
                 prev = self._record
                 record = self._record = EngineRecord(**{**prev.as_dict(), "heartbeat_at": self.wall(),
                                                         "beat": prev.beat + 1})
             return self._write(record)
 
+    def drain(self, reason: str = RECLAIM_LEAVE_REASON, *, mode: str | None = None,
+              timeout_s: float | None = None) -> bool:
+        """Mark the record ``draining`` so the session host drains the engine via
+        ``EnginePool.drain_engine`` before removal (idempotent while draining; False
+        when not joined or already left)."""
+        with self._write_lock:
+            with self._lock:
+                if self._record is None or self._record.state not in (UP, DRAINING):
+                    return False
+                now = self.wall()
+                updates: dict[str, Any] = {
+                    **self._record.as_dict(),
+                    "state": DRAINING,
+                    "heartbeat_at": now,
+                    "beat": self._record.beat + 1,
+                    "leave_reason": str(reason)[:300],
+                }
+                if mode is not None:
+                    updates["drain_mode"] = str(mode)
+                if timeout_s is not None:
+                    updates["drain_timeout_s"] = float(timeout_s)
+                record = self._record = EngineRecord(**updates)
+            ok = self._write(record)
+        self.emit(AGENT_DRAINING_EVENT, engine_id=self.engine_id, incarnation=self.incarnation,
+                  reason=str(reason)[:300], written=ok,
+                  **({"mode": str(mode)} if mode is not None else {}),
+                  **({"timeout_s": float(timeout_s)} if timeout_s is not None else {}))
+        return ok
+
     def leave(self, reason: str) -> bool:
-        """Stop the beat and write the record ``left`` (once; False when it never joined)."""
+        """Stop the beat and write the record ``left`` (once; False when it never joined
+        or already left)."""
         self._stop.set()
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(STOP_JOIN_S)
         with self._write_lock:
             with self._lock:
-                if self._record is None or self._record.state != UP:
+                if self._record is None or self._record.state not in (UP, DRAINING):
                     return False
                 now = self.wall()
                 record = self._record = EngineRecord(**{**self._record.as_dict(), "state": LEFT, "heartbeat_at": now,
@@ -566,17 +722,30 @@ class EngineRegistry:
                  expire_s: float = DEFAULT_EXPIRE_S,
                  listeners: Callable[[], list[tuple[str, int]] | None] | None = local_listeners,
                  clock: Callable[[], float] = time.monotonic, wall: Callable[[], float] = time.time,
-                 threaded: bool = True) -> None:
+                 threaded: bool = True, run_id: str | None = None, reclaim_store: Any = None,
+                 on_reclaim: Callable[[str, Mapping[str, Any]], None] | None = None,
+                 drain_mode: str = DEFAULT_DRAIN_MODE,
+                 drain_timeout_s: float = DEFAULT_DRAIN_TIMEOUT_S) -> None:
         if ports is None:
             raise ValueError("engine registry: ports (the host's session_host.engines.pool) are required")
         if float(poll_s) <= 0 or float(stale_s) <= 0 or float(retry_s) < 0 or float(expire_s) < float(stale_s):
             raise ValueError("engine registry: poll_s > 0, stale_s > 0, retry_s >= 0 and expire_s >= stale_s")
+        if reclaim_store is not None and not str(run_id or "").strip():
+            raise ValueError("engine registry: run_id is required when reclaim_store is set")
+        if isinstance(drain_timeout_s, bool) or not isinstance(drain_timeout_s, (int, float)) \
+                or not math.isfinite(float(drain_timeout_s)) or float(drain_timeout_s) < 0:
+            raise ValueError(f"engine registry: drain_timeout_s must be a finite number >= 0, got {drain_timeout_s!r}")
         self.store, self.build, self.ports, self.verify = store, build, ports, verify
         self.emit = emit or (lambda event, **fields: None)
         self.poll_s, self.stale_s, self.retry_s = float(poll_s), float(stale_s), float(retry_s)
         self.expire_s = float(expire_s)
         self.listeners = listeners
         self.clock, self.wall, self.threaded = clock, wall, threaded
+        self.run_id = None if not str(run_id or "").strip() else str(run_id).strip()
+        self._reclaim_store = reclaim_store
+        self.on_reclaim = on_reclaim
+        self.drain_mode = str(drain_mode)
+        self.drain_timeout_s = float(drain_timeout_s)
         self.pool: Any = None
         self._lock = threading.Lock()
         self._seen: dict[str, _Seen] = {}  # record key -> its beat (only keys still listed)
@@ -586,6 +755,8 @@ class EngineRegistry:
         self._records: dict[str, EngineRecord] = {}  # engine id -> the record it was admitted by
         self._adders: set[threading.Thread] = set()  # admissions in flight (joined by stop)
         self._adding: set[str] = set()
+        self._drainers: set[threading.Thread] = set()  # graceful drains in flight (joined by stop)
+        self._draining: set[str] = set()
         self._retry_at: dict[str, float] = {}  # engine id -> host clock (only ids with a record)
         self._refused: dict[str, str] = {}  # record key -> why it does not parse (only keys still listed)
         self._claims: dict[str, str] = {}  # record key -> why its port slot is refused (only keys still listed)
@@ -593,6 +764,7 @@ class EngineRegistry:
         self._exposed: set[tuple[str, int]] = set()  # (address, port) reported, while it lasts
         self._listen_unread = False
         self._read_failures = 0
+        self._reclaim_read_failures = 0
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -618,7 +790,10 @@ class EngineRegistry:
         pause = sleep or (lambda s: self._stop.wait(s))
         while True:
             records = self._read()
-            live = self._admissible(self._live(records), self._exposed_ports())
+            by_engine, by_node = self._index_reclaims(self._read_reclaims())
+            live = {eid: rec for eid, rec in self._live(records).items()
+                    if self._reclaim_for(eid, rec, None, by_engine, by_node) is None}
+            live = self._admissible(live, self._exposed_ports())
             out: list[tuple[str, Any]] = []
             for record in live.values():
                 try:
@@ -648,13 +823,13 @@ class EngineRegistry:
             self._thread.start()
 
     def stop(self) -> None:
-        """End the poll and wait (up to ``STOP_JOIN_S`` each) for the admissions in flight."""
+        """End the poll and wait (up to ``STOP_JOIN_S`` each) for admissions and drains in flight."""
         self._stop.set()
         if self._thread is not None:
             self._thread.join(STOP_JOIN_S)
         with self._lock:
-            adders = list(self._adders)
-        for thread in adders:
+            workers = [*self._adders, *self._drainers]
+        for thread in workers:
             thread.join(STOP_JOIN_S)
 
     def identity_changed(self, engine_id: str) -> str | None:
@@ -811,6 +986,49 @@ class EngineRegistry:
             out[record.engine_id] = record
         return out
 
+    def _read_reclaims(self) -> list[dict[str, Any]]:
+        """Read active same-run ``fleet/nodes/*/reclaim.json`` records (empty when ``run_id`` is unset)."""
+        if self.run_id is None:
+            return []
+        source = self._reclaim_store if self._reclaim_store is not None else self.store
+        try:
+            docs = read_reclaim_requests(source, run_id=self.run_id)
+        except Exception as error:  # noqa: BLE001 - best effort; next poll retries
+            self._reclaim_read_failures += 1
+            if self._reclaim_read_failures == 1 or self._reclaim_read_failures % 10 == 0:
+                self.emit(HOST_RECLAIM_READ_FAILED_EVENT, failures=self._reclaim_read_failures,
+                          error=f"{type(error).__name__}: {error}"[:300])
+            return []
+        self._reclaim_read_failures = 0
+        return docs
+
+    @staticmethod
+    def _index_reclaims(docs: Iterable[Mapping[str, Any]]) -> tuple[
+        dict[str, dict[str, Any]], dict[str, dict[str, Any]]
+    ]:
+        by_engine: dict[str, dict[str, Any]] = {}
+        by_node: dict[str, dict[str, Any]] = {}
+        for doc in docs:
+            entry = dict(doc)
+            eid = entry.get("engine_id")
+            if isinstance(eid, str) and eid:
+                by_engine[eid] = entry
+            node = entry.get("node")
+            if isinstance(node, str) and node:
+                by_node[node] = entry
+        return by_engine, by_node
+
+    @staticmethod
+    def _reclaim_for(engine_id: str, record: EngineRecord | None, admitted_record: EngineRecord | None,
+                     by_engine: Mapping[str, dict[str, Any]],
+                     by_node: Mapping[str, dict[str, Any]]) -> dict[str, Any] | None:
+        if engine_id in by_engine:
+            return by_engine[engine_id]
+        for rec in (record, admitted_record):
+            if rec is not None and rec.node and rec.node in by_node:
+                return by_node[rec.node]
+        return None
+
     def poll(self) -> dict[str, str]:
         """One look at the records: ``{engine_id: action}`` (``add`` / ``down:<why>``)."""
         if self.pool is None:
@@ -820,20 +1038,53 @@ class EngineRegistry:
             return {}
         live = self._live(records)
         exposed = self._exposed_ports()
+        by_engine, by_node = self._index_reclaims(self._read_reclaims())
         by_key = {r.key: r for r in records}
         actions: dict[str, str] = {}
         with self._lock:
             admitted = dict(self._admitted)
+            admitted_records = dict(self._records)
             adding = set(self._adding)
+            draining = set(self._draining)
         holders: dict[int, str] = {}
         for engine_id, incarnation in admitted.items():
             record = by_key.get(record_key(engine_id, incarnation))
+            admitted_record = admitted_records.get(engine_id)
             newer = live.get(engine_id)
-            if engine_id in adding:
-                continue  # an admission in flight decides (class doc)
-            if newer is not None and newer.incarnation != incarnation:
+            if engine_id in adding or engine_id in draining:
+                continue  # an admission or graceful drain in flight decides (class doc)
+            reclaim_doc = self._reclaim_for(engine_id, record, admitted_record, by_engine, by_node)
+            if reclaim_doc is not None:
+                mode = str(reclaim_doc.get("mode") or self.drain_mode)
+                raw_timeout = reclaim_doc.get("drain_timeout_s")
+                timeout_s = self.drain_timeout_s if raw_timeout is None else float(raw_timeout)
+                node = reclaim_doc.get("node") or (admitted_record.node if admitted_record is not None else None)
+                self._start_drain(engine_id, incarnation, why="reclaimed", reason=RECLAIM_LEAVE_REASON,
+                                  mode=mode, timeout_s=timeout_s, node=node, reclaim=reclaim_doc)
+                actions[engine_id] = "down:reclaimed"
+                continue
+            if newer is not None and newer.incarnation != incarnation \
+                    and self._reclaim_for(engine_id, newer, admitted_record, by_engine, by_node) is None:
                 holders[newer.slot(self.ports)] = engine_id
                 continue  # a new incarnation replaces it below (pool.add under the same id)
+            if record is not None and record.state == DRAINING:
+                reclaimed = is_reclaim_reason(record.leave_reason)
+                why = "reclaimed" if reclaimed else "draining"
+                reason = record.leave_reason or RECLAIM_LEAVE_REASON
+                mode = record.drain_mode or self.drain_mode
+                timeout_s = self.drain_timeout_s if record.drain_timeout_s is None else float(record.drain_timeout_s)
+                self._start_drain(engine_id, incarnation, why=why, reason=reason, mode=mode,
+                                  timeout_s=timeout_s, node=record.node, reclaim=None)
+                actions[engine_id] = f"down:{why}"
+                continue
+            if record is not None and record.state == LEFT and is_reclaim_reason(record.leave_reason):
+                reason = record.leave_reason or RECLAIM_LEAVE_REASON
+                mode = record.drain_mode or self.drain_mode
+                timeout_s = self.drain_timeout_s if record.drain_timeout_s is None else float(record.drain_timeout_s)
+                self._start_drain(engine_id, incarnation, why="reclaimed", reason=reason, mode=mode,
+                                  timeout_s=timeout_s, node=record.node, reclaim=None)
+                actions[engine_id] = "down:reclaimed"
+                continue
             final = False
             if record is None:
                 why, reason, final = "gone", "its registration record is gone", True
@@ -849,10 +1100,13 @@ class EngineRegistry:
                 continue
             self._take_out(engine_id, incarnation, why, reason, final=final)
             actions[engine_id] = f"down:{why}"
+        admissible_live = {eid: rec for eid, rec in live.items()
+                           if self._reclaim_for(eid, rec, None, by_engine, by_node) is None}
         now = self.clock()
-        for engine_id, record in self._admissible(live, exposed, holders).items():
+        for engine_id, record in self._admissible(admissible_live, exposed, holders).items():
             with self._lock:
                 if self._admitted.get(engine_id) == record.incarnation or engine_id in self._adding \
+                        or engine_id in self._draining \
                         or now < self._retry_at.get(engine_id, float("-inf")):
                     continue
                 self._adding.add(engine_id)
@@ -871,6 +1125,83 @@ class EngineRegistry:
                 self._add(record)
         self._expire(records, admitted)
         return actions
+
+    def _start_drain(self, engine_id: str, incarnation: str, *, why: str, reason: str, mode: str,
+                     timeout_s: float, node: str | None, reclaim: Mapping[str, Any] | None) -> None:
+        """Begin graceful drain + removal of ``engine_id`` (inline when ``threaded=False``,
+        else on a dedicated drain thread tracked in ``_drainers``)."""
+        with self._lock:
+            if self._admitted.get(engine_id) != incarnation or engine_id in self._adding \
+                    or engine_id in self._draining:
+                return
+            self._draining.add(engine_id)
+        if self.threaded:
+            thread = threading.Thread(
+                target=self._drain_and_take_out,
+                args=(engine_id, incarnation, why, reason, mode, timeout_s, node, reclaim),
+                name=f"engine-drain-{engine_id}",
+                daemon=True,
+            )
+            with self._lock:
+                self._drainers = {t for t in self._drainers if t.is_alive()} | {thread}
+            thread.start()
+        else:
+            self._drain_and_take_out(engine_id, incarnation, why, reason, mode, timeout_s, node, reclaim)
+
+    def _drain_and_take_out(self, engine_id: str, incarnation: str, why: str, reason: str, mode: str,
+                            timeout_s: float, node: str | None, reclaim: Mapping[str, Any] | None) -> None:
+        """Execute ``EnginePool.drain_engine`` (when supported) before ``pool.remove``, emit
+        :data:`HOST_DRAINED_EVENT` and :data:`HOST_DOWN_EVENT`, and invoke ``on_reclaim``."""
+        report: Any = None
+        drain_error: str | None = None
+        try:
+            drain_fn = getattr(self.pool, "drain_engine", None)
+            if callable(drain_fn):
+                try:
+                    report = drain_fn(engine_id, mode=mode, timeout_s=timeout_s, reason=reason)
+                except Exception as error:  # noqa: BLE001 - still remove the engine cleanly
+                    drain_error = f"{type(error).__name__}: {error}"[:300]
+            drained_fields: dict[str, Any] = {
+                "engine_id": engine_id, "incarnation": incarnation, "why": why,
+                "reason": str(reason)[:300], "mode": mode,
+            }
+            if node:
+                drained_fields["node"] = str(node)
+            if report is not None:
+                for attr in ("drained_clean", "aborted_calls", "waited_s",
+                             "last_engine_reclaimed", "already_down"):
+                    if hasattr(report, attr):
+                        drained_fields[attr] = getattr(report, attr)
+            if drain_error is not None:
+                drained_fields["error"] = drain_error
+            self.emit(HOST_DRAINED_EVENT, **drained_fields)
+
+            with self._lock:
+                still_ours = self._admitted.get(engine_id) == incarnation and engine_id not in self._adding
+                if still_ours:
+                    del self._admitted[engine_id]
+                    self._records.pop(engine_id, None)
+            if still_ours:
+                down_reason = str(reason)
+                try:
+                    self.pool.remove(engine_id)
+                except Exception as error:  # noqa: BLE001 - an id the pool no longer has
+                    down_reason = f"{down_reason} (remove: {type(error).__name__}: {error})"
+                self.emit(HOST_DOWN_EVENT, engine_id=engine_id, incarnation=incarnation, why=why,
+                          reason=down_reason[:300], removed=True)
+            if self.on_reclaim is not None:
+                try:
+                    self.on_reclaim(engine_id, {
+                        "engine_id": engine_id, "incarnation": incarnation, "why": why,
+                        "reason": str(reason)[:300], "mode": mode, "timeout_s": timeout_s,
+                        "node": node, "reclaim": dict(reclaim) if reclaim is not None else None,
+                        "report": report,
+                    })
+                except Exception:  # noqa: BLE001 - hook errors never break registry state
+                    pass
+        finally:
+            with self._lock:
+                self._draining.discard(engine_id)
 
     def _expire(self, records: list[EngineRecord], admitted: Mapping[str, str]) -> None:
         """Delete the records nobody uses ``expire_s`` after they stopped moving (left, or

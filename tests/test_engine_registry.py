@@ -597,6 +597,98 @@ def test_a_loopback_listener_passes_and_an_exposed_engine_port_is_refused(tmp_pa
     clock.now += 5
     _put(store, _record(beat=2))
     assert registry.poll() == {} and len([e for e in events if e["event"] == reg.HOST_PORT_EXPOSED_EVENT]) == 1
+
+
+# ------------------------------------------------------------------ graceful reclaim & drain
+class DrainableFakePool(FakePool):
+    """FakePool implementing ``drain_engine`` to assert drain runs strictly before remove."""
+
+    def drain_engine(self, engine_id, *, mode="turn_cut", timeout_s=30.0, reason="reclaimed_for_trainer"):
+        self.calls.append(("drain_engine", engine_id, mode, timeout_s, reason))
+        return type("Report", (), {
+            "drained_clean": True, "aborted_calls": 0, "waited_s": 0.0,
+            "last_engine_reclaimed": False, "already_down": False,
+        })()
+
+
+def test_registration_drain_beats_and_leaves_reclaimed_for_trainer(tmp_path):
+    store = _store(tmp_path)
+    events = []
+    settings = reg.register_settings({
+        "vllm": "http://127.0.0.1:31002", "agent": "http://127.0.0.1:32002",
+        "heartbeat_s": 10.0, "node": "spare-2",
+    })
+    registration = reg.EngineRegistration(
+        store, settings, engine_id="eng-2", incarnation="inc2",
+        emit=lambda ev, **f: events.append({"event": ev, **f}),
+    )
+    assert registration.join(beat_thread=False) is True
+    assert registration.record.node == "spare-2"
+    assert registration.drain(reg.RECLAIM_LEAVE_REASON, mode="graceful_drain", timeout_s=15.0) is True
+    assert registration.record.state == reg.DRAINING
+    assert registration.record.drain_mode == "graceful_drain"
+    assert registration.record.drain_timeout_s == 15.0
+    assert registration.beat() is True and registration.record.state == reg.DRAINING
+    assert registration.leave(reg.RECLAIM_LEAVE_REASON) is True
+    assert registration.record.state == reg.LEFT and registration.record.leave_reason == reg.RECLAIM_LEAVE_REASON
+    assert registration.drain("again") is False
+    assert [e["event"] for e in events] == [
+        reg.AGENT_REGISTERED_EVENT, reg.AGENT_DRAINING_EVENT, reg.AGENT_DEREGISTERED_EVENT,
+    ]
+    # Legacy records without optional fields keep exact backward-compatible keys
+    legacy = reg.EngineRecord.parse(_record(k=1, engine_id="nc-1"), ports=PORTS)
+    assert legacy.node is None and "node" not in legacy.as_dict() and "drain_mode" not in legacy.as_dict()
+
+
+def test_registry_drains_before_removing_on_reclaimed_leave_draining_and_same_run_reclaim(tmp_path):
+    store, pool = _store(tmp_path), DrainableFakePool()
+    reclaimed: list[tuple[str, dict]] = []
+    registry, clock, wall, events = _registry(
+        store, pool, run_id="run-1", on_reclaim=lambda eid, info: reclaimed.append((eid, dict(info))),
+    )
+    # 1. leave("reclaimed_for_trainer") triggers drain_engine strictly before remove
+    _put(store, _record(k=0, engine_id="nc-0"))
+    assert registry.poll() == {"nc-0": "add"}
+    _put(store, _record(k=0, engine_id="nc-0", beat=1, state=reg.LEFT, leave_reason=reg.RECLAIM_LEAVE_REASON))
+    assert registry.poll() == {"nc-0": "down:reclaimed"}
+    assert [c[0] for c in pool.calls] == ["add", "drain_engine", "remove"]
+    assert any(e["event"] == reg.HOST_DRAINED_EVENT and e["engine_id"] == "nc-0" for e in events)
+    assert len(reclaimed) == 1 and reclaimed[0][0] == "nc-0"
+
+    # 2. state="draining" triggers drain_engine with record's drain_mode/drain_timeout_s before remove
+    pool.calls.clear()
+    _put(store, _record(k=1, engine_id="nc-1", node="spare-1"))
+    assert registry.poll() == {"nc-1": "add"}
+    _put(store, _record(k=1, engine_id="nc-1", beat=1, state=reg.DRAINING, node="spare-1",
+                        leave_reason=reg.RECLAIM_LEAVE_REASON, drain_mode="graceful_drain", drain_timeout_s=12.0))
+    assert registry.poll() == {"nc-1": "down:reclaimed"}
+    assert pool.calls[1] == ("drain_engine", "nc-1", "graceful_drain", 12.0, reg.RECLAIM_LEAVE_REASON)
+    assert pool.calls[2] == ("remove", "nc-1")
+
+    # 3. Same-run fleet/nodes/<name>/reclaim.json evicts matching node; cross-run is strictly ignored
+    pool.calls.clear()
+    _put(store, _record(k=2, engine_id="nc-2", node="spare-2"))
+    assert registry.poll() == {"nc-2": "add"}
+    reclaim_path = Path(store.root) / "fleet" / "nodes" / "spare-2" / "reclaim.json"
+    reclaim_path.parent.mkdir(parents=True, exist_ok=True)
+    reclaim_path.write_text(json.dumps({
+        "node": "spare-2", "run_id": "other-run", "engine_id": "nc-2",
+        "state": "requested", "mode": "turn_cut", "drain_timeout_s": 5.0,
+    }))
+    assert registry.poll() == {}  # cross-run ignored
+
+    reclaim_path.write_text(json.dumps({
+        "node": "spare-2", "run_id": "run-1", "engine_id": "nc-2",
+        "state": "requested", "mode": "turn_cut", "drain_timeout_s": 7.0,
+    }))
+    assert registry.poll() == {"nc-2": "down:reclaimed"}
+    assert pool.calls[1] == ("drain_engine", "nc-2", "turn_cut", 7.0, reg.RECLAIM_LEAVE_REASON)
+    assert pool.calls[2] == ("remove", "nc-2")
+    # While same-run reclaim.json stays requested, nc-2 is not re-admitted
+    _put(store, _record(k=2, engine_id="nc-2", incarnation="bb22", at=wall.t + 1, node="spare-2"))
+    assert registry.poll() == {}
+    reclaim_path.unlink()
+    assert registry.poll() == {"nc-2": "add"}
     unread, _, _, unread_events = _registry(_store(tmp_path / "u"), FakePool(), listeners=lambda: None)
     _put(unread.store, _record())
     assert unread.poll() == {"nc-0": "add"}  # no ss here: an event, the check is skipped
