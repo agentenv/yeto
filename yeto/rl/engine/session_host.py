@@ -92,9 +92,9 @@ AGENT_ADAPTER = "vllm-agent"  # the adapter of each engine the host drives (an e
 SECTION_KEYS = frozenset({"host", "docker_host", "proxy_listen", "tokenizer", "engines", "durable"})
 ENGINES_KEYS = frozenset({"static", "pool", "agent_secret", "wait_limit_s", "health_failures",
                           "prefetch_quorum_s", "group_affinity", "group_overflow_inflight",
-                          "group_overflow_slack", "group_overflow_tokens"})
+                          "group_overflow_slack", "group_overflow_tokens", "direct_stream"})
 DURABLE_KEYS = frozenset({"enabled", "wal_dir", "reattach_timeout_s", "max_recovery_age_s", "checkpoint_interval_s"})
-STATIC_KEYS = frozenset({"id", "vllm", "agent"})
+STATIC_KEYS = frozenset({"id", "vllm", "agent", "pool_zone", "fanout_endpoint"})
 POOL_KEYS = frozenset({"vllm_ports", "agent_ports"})
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}")
 _RANGE = re.compile(r"(\d+)-(\d+)")
@@ -112,6 +112,8 @@ class EngineEntry:
     id: str
     vllm: str
     agent: str
+    pool_zone: str | None = None
+    fanout_endpoint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -156,6 +158,7 @@ class SessionHostSpec:
     group_overflow_slack: int = DEFAULT_GROUP_OVERFLOW_SLACK
     group_overflow_tokens: int | None = None
     durable: DurableConfig | None = None
+    direct_stream: Any = None  # engine_agent_entry.DirectStreamSettings | None
 
     @property
     def proxy_listen(self) -> str:
@@ -208,6 +211,7 @@ def parse_session_host(spec: Mapping[str, Any]) -> SessionHostSpec | None:
                                  if _loopback(urlsplit(u).hostname)}:
         raise SessionHostError(f"session_host.proxy_listen port {proxy_port} is also an engine port of "
                                "engines.static; give the records proxy its own port")
+    direct_stream = _direct_stream(engines.get("direct_stream"), "session_host.engines.direct_stream")
     return SessionHostSpec(
         host=host.strip(), docker_host=docker_host.rstrip("/"), proxy_host=proxy_host, proxy_port=proxy_port,
         tokenizer=tokenizer.rstrip("/") or "/", static=static, pool=pool,
@@ -220,7 +224,8 @@ def parse_session_host(spec: Mapping[str, Any]) -> SessionHostSpec | None:
         group_overflow_slack=int(_positive(engines, "group_overflow_slack", DEFAULT_GROUP_OVERFLOW_SLACK,
                                            integer=True)),
         group_overflow_tokens=_optional_positive_int(engines, "group_overflow_tokens"),
-        durable=_durable(doc.get("durable")))
+        durable=_durable(doc.get("durable")),
+        direct_stream=direct_stream)
 
 
 def check_session_host_static(spec: Mapping[str, Any], *, pool_config: Mapping[str, Any] | None = None,
@@ -234,6 +239,9 @@ def check_session_host_static(spec: Mapping[str, Any], *, pool_config: Mapping[s
     parsed = parse_session_host(spec)
     if parsed is None:
         return None
+    agent_section = spec.get("engine_agent")
+    if isinstance(agent_section, Mapping) and agent_section.get("direct_stream") is not None:
+        _direct_stream(agent_section.get("direct_stream"), "engine_agent.direct_stream")
     agentic = spec.get("agentic")
     if not isinstance(agentic, Mapping) or not agentic:
         raise SessionHostError("session_host hosts agentic sessions: the spec has no agentic section "
@@ -489,10 +497,23 @@ def _loopback(host: str | None) -> bool:
     return host in ("127.0.0.1", "localhost", "::1")
 
 
+def _direct_stream(raw: Any, where: str) -> Any:
+    if raw is None:
+        return None
+    from .engine_agent_entry import AgentSpecError, parse_direct_stream  # noqa: PLC0415
+
+    try:
+        return parse_direct_stream(raw, where=where)
+    except AgentSpecError as error:
+        raise SessionHostError(str(error)) from None
+
+
 def _static(rows: Any) -> tuple[EngineEntry, ...]:
     if not isinstance(rows, list) or not rows:
         raise SessionHostError("session_host.engines.static must be a non-empty list of "
                                '{"id", "vllm", "agent"}')
+    from .engine_agent_entry import AgentSpecError, validate_fanout_endpoint, validate_pool_zone  # noqa: PLC0415
+
     out: list[EngineEntry] = []
     for i, row in enumerate(rows):
         where = f"session_host.engines.static[{i}]"
@@ -502,8 +523,21 @@ def _static(rows: Any) -> tuple[EngineEntry, ...]:
         eid = row.get("id")
         if not isinstance(eid, str) or not _ID.fullmatch(eid):
             raise SessionHostError(f"{where}.id must be a label of [A-Za-z0-9_.-], got {eid!r}")
+        pool_zone = None
+        if row.get("pool_zone") is not None:
+            try:
+                pool_zone = validate_pool_zone(row["pool_zone"], where=f"{where}.pool_zone")
+            except AgentSpecError as error:
+                raise SessionHostError(str(error)) from None
+        fanout_endpoint = None
+        if row.get("fanout_endpoint") is not None:
+            try:
+                fanout_endpoint = validate_fanout_endpoint(row["fanout_endpoint"], where=f"{where}.fanout_endpoint")
+            except AgentSpecError as error:
+                raise SessionHostError(str(error)) from None
         entry = EngineEntry(id=eid, vllm=_url(row.get("vllm"), f"{where}.vllm"),
-                            agent=_url(row.get("agent"), f"{where}.agent"))
+                            agent=_url(row.get("agent"), f"{where}.agent"),
+                            pool_zone=pool_zone, fanout_endpoint=fanout_endpoint)
         if entry.vllm == entry.agent:
             raise SessionHostError(f"{where}: vllm and agent are the same endpoint {entry.vllm}")
         out.append(entry)
@@ -515,6 +549,10 @@ def _static(rows: Any) -> tuple[EngineEntry, ...]:
     if len(set(endpoints)) != len(endpoints):
         raise SessionHostError("session_host.engines.static: two engines share an endpoint "
                                f"{sorted({u for u in endpoints if endpoints.count(u) > 1})}")
+    fanout_eps = [e.fanout_endpoint for e in out if e.fanout_endpoint is not None]
+    if len(set(fanout_eps)) != len(fanout_eps):
+        raise SessionHostError("session_host.engines.static: two engines share a fanout_endpoint "
+                               f"{sorted({u for u in fanout_eps if fanout_eps.count(u) > 1})}")
     return tuple(out)
 
 
