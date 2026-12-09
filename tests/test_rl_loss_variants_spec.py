@@ -558,6 +558,66 @@ def test_gmpo_with_per_token_loss_rejected_before_launch(tmp_path):
     with pytest.raises(CapabilityMismatch, match="loss_variant_gmpo_per_token"):
         driver.run()
     assert engine.calls == []
+
+
+# -- k31 CISPO preflight checks (fp4-sr-and-cispo-recipes 2.1) ------------------------
+
+
+@pytest.mark.parametrize("aggregation", ["default", "constant"])
+def test_cispo_requires_token_aggregation_before_launch(tmp_path, aggregation):
+    loss = {"policy_loss_variant": "cispo", "eps_clip": 0.2, "eps_clip_high": 0.28,
+            "aggregation": aggregation}
+    if aggregation == "constant":
+        loss["reducer"] = alg.PluginRef.from_path(
+            "yeto.rl.engine.algorithm.plugin_source_sha256").to_dict()
+    s = AlgorithmSpec.from_dict({"schema": alg.ALGORITHM_SPEC_SCHEMA_V2, "loss": loss})
+    assert "[loss_variant_cispo_aggregation]" in "; ".join(s.rejections())
+    caps = fake_capabilities(loss_aggregations={"default", "token", "constant"},
+                             features={"eps_clip", "clip_higher", "custom_pg_loss_reducer"})
+    engine, driver = _driver(tmp_path, s, caps)
+    with pytest.raises(CapabilityMismatch, match="loss_variant_cispo_aggregation"):
+        driver.run()
+    assert engine.calls == []
+
+
+def test_cispo_with_score_centering_rejected_before_launch(tmp_path):
+    s = AlgorithmSpec.from_dict({
+        "schema": alg.ALGORITHM_SPEC_SCHEMA_V2,
+        "advantage": {"estimator": "grpo", "std_normalization": False},
+        "correction": {"use_rollout_logprobs": True},
+        "loss": {
+            "variant": "score_centering",
+            "policy_loss_variant": "cispo",
+            "eps_clip": 0.2,
+            "eps_clip_high": 0.28,
+            "aggregation": "token",
+        },
+    })
+    text = "; ".join(s.rejections())
+    assert "[loss_variant_custom_loss]" in text
+    assert "[score_centering_ppo_knobs]" in text
+    caps = fake_capabilities(losses={"policy_loss", "cispo", "score_centering"},
+                             loss_aggregations={"default", "token"},
+                             features={"eps_clip", "clip_higher", "no_grpo_std_normalization",
+                                       "rollout_logprobs_as_old"})
+    engine, driver = _driver(tmp_path, s, caps)
+    with pytest.raises(CapabilityMismatch, match="loss_variant_custom_loss|score_centering_ppo_knobs"):
+        driver.run()
+    assert engine.calls == []
+
+
+def test_k31_b8_plus_fork_commits_cover_default_and_customer_pins():
+    from yeto.rl.adapters.miles import pins
+
+    for commit in (pins.MILES_K31_B8_COMMIT, pins.MILES_K31_FULL_D_COMMIT,
+                   pins.MILES_K31_FULL_E_COMMIT, pins.MILES_K31_NEXT9_COMMIT):
+        assert commit in lv.FORK_COMMITS, commit
+        assert lv.fork_supports_variants(commit), commit
+    for old_commit in (pins.MILES_K31_F1_COMMIT, pins.MILES_K31_B2_COMMIT,
+                       pins.MILES_K31_B3B7_COMMIT, pins.MILES_K31_B4_COMMIT):
+        assert old_commit not in lv.FORK_COMMITS, old_commit
+        assert not lv.fork_supports_variants(old_commit), old_commit
+
     for name in ("cispo", "sapo"):
         assert spec(name, aggregation="token").rejections() == []
 

@@ -78,3 +78,62 @@ def test_a_misspelled_allowance_is_still_refused(monkeypatch):
     with pytest.raises((CapabilityMismatch, ValueError)):
         entry.miles_capabilities("sha256:" + "0" * 64,
                                  unverified_mechanisms=(*CUSTOMER, "losses:score_centring"))
+
+
+def test_cispo_is_declared_on_k31_full_d_and_customer_pin_but_not_earlier_pins(monkeypatch):
+    from yeto.rl.engine import algorithm as alg
+    from yeto.rl.engine.algorithm import AlgorithmSpec, load_extensions
+    from yeto.rl.engine.capabilities import CapabilityMismatch
+
+    load_extensions()
+    # EvidenceRef covers k31 FULL_D, FULL_E, NEXT9, and leaves earlier k31 pins (B8, FULL_C) protected
+    refs = entry.MILES_DECLARED_EVIDENCE["losses:cispo"]
+    k31_refs = [ref for ref in refs if ref.lineage == "k31"]
+    assert len(k31_refs) == 1
+    k31_ref = k31_refs[0]
+    assert k31_ref.from_commit == pins.MILES_K31_FULL_D_COMMIT
+    assert "outside the repo" in k31_ref.judgment_path
+
+    for covered in (pins.MILES_K31_FULL_D_COMMIT, pins.MILES_K31_FULL_E_COMMIT, pins.MILES_K31_NEXT9_COMMIT):
+        assert entry.evidence_covers(k31_ref, covered), covered
+        assert "cispo" in entry.declared_by_dimension(covered)["losses"], covered
+        assert "losses:cispo" not in entry.needs_k31_reverification(covered), covered
+        assert entry.undeclared_allowance(["losses:cispo"], covered) == (), covered
+        # sapo / gmpo stay in K31_REVERIFY until separately GPU-verified on k31
+        assert {"losses:sapo", "losses:gmpo"} <= set(entry.needs_k31_reverification(covered))
+
+    for uncovered in (pins.MILES_K31_B8_COMMIT, pins.MILES_K31_FULL_C_COMMIT):
+        assert not entry.evidence_covers(k31_ref, uncovered), uncovered
+        assert "cispo" not in entry.declared_by_dimension(uncovered).get("losses", set()), uncovered
+        assert "losses:cispo" in entry.needs_k31_reverification(uncovered), uncovered
+        assert entry.undeclared_allowance(["losses:cispo"], uncovered) == ("losses:cispo",), uncovered
+
+    cispo_spec = AlgorithmSpec.from_dict({
+        "schema": alg.ALGORITHM_SPEC_SCHEMA_V2,
+        "loss": {
+            "policy_loss_variant": "cispo",
+            "eps_clip": 0.2,
+            "eps_clip_high": 0.28,
+            "aggregation": "token",
+        },
+    })
+    assert cispo_spec.rejections() == []
+
+    # On FULL_D / NEXT9, CISPO passes without --rl-allow-unverified-mechanism losses:cispo
+    # (only the still-unverified companions loss_aggregations:token and features:clip_higher need allowance)
+    companions = ("loss_aggregations:token", "features:clip_higher")
+    for covered in (pins.MILES_K31_FULL_D_COMMIT, pins.MILES_K31_NEXT9_COMMIT):
+        monkeypatch.setattr(pins, "MILES_NEXT_COMMIT", covered)
+        caps = entry.miles_capabilities("sha256:" + "0" * 64, unverified_mechanisms=companions)
+        assert "cispo" in caps.losses
+        assert "losses:cispo" not in caps.unverified_mechanisms
+        caps.check(layout="lora", placement="colocated", execution_mode="colocated-serial",
+                   algorithm=cispo_spec)
+
+    # On an uncovered older k31 pin (FULL_C), CISPO is refused without losses:cispo allowance
+    monkeypatch.setattr(pins, "MILES_NEXT_COMMIT", pins.MILES_K31_FULL_C_COMMIT)
+    old_caps = entry.miles_capabilities("sha256:" + "0" * 64, unverified_mechanisms=companions)
+    with pytest.raises(CapabilityMismatch, match="cispo"):
+        old_caps.check(layout="lora", placement="colocated", execution_mode="colocated-serial",
+                       algorithm=cispo_spec)
+

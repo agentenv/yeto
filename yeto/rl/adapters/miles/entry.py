@@ -121,8 +121,15 @@ MILES_DECLARED: dict[str, str] = {
         "0394715; the diff to 0af62f4d leaves the loss and clip path unchanged. Miles "
         "0af62f4d only"
     ),
-    # Small LoRA GPU run (3 rounds x 2 steps); Miles 64b591a4b only (see MILES_DECLARED_PINS).
-    "losses:cispo": "GPU run: round-1 step-2 pg_loss -0.0324 vs GRPO 0.000166",
+    # Small LoRA GPU run (3 rounds x 2 steps): ports-v1 64b591a4b for all three;
+    # k31 FULL_D 9fa600b9 additionally re-verified losses:cispo (see MILES_DECLARED_EVIDENCE).
+    "losses:cispo": (
+        "GPU run: ports-v1 64b591a4b round-1 step-2 pg_loss -0.0324 vs GRPO 0.000166; "
+        "k31 FULL_D 9fa600b9 (Qwen3-0.6B LoRA 1xH100, 3 rounds x 2 steps): identical rollout-0 batch "
+        "step-0 pg_loss +0.027165 vs GRPO -0.147380 (on-policy grad_norm 0.974292 equal), "
+        "step-1 pg_clipfrac 0.0110 vs GRPO 0.00367 (grad_norm 0.3467 vs 0.3579), "
+        "and tightened [0.001, 0.002] clip raises pg_clipfrac to 0.2889/0.3396/0.2778"
+    ),
     "losses:sapo": "GPU run: round-1 step-2 pg_loss -0.0148 vs GRPO 0.000166",
     "losses:gmpo": "GPU run: clip_fraction equals the gmpo num/den ratio",
     "features:dual_clip": (
@@ -197,6 +204,11 @@ _K31_NEXT9_X9 = EvidenceRef(
     "k31-mfu16-x9 (2026-11-19, 16-layer K3.1 on 2x8 B300, TP8 CP2 EP16, replayed rollouts)",
     "kimi-k31-rl-handoff ops/mfu-16l/runs/x9.log (archived outside the repo)",
 )
+_K31_FULL_D_CISPO = EvidenceRef(
+    "k31", "9fa600b9ae9d8c4024f3c2e4cd23a8ed433b2b54",
+    "k31-cispo-verify (2026-12-09, Qwen3-0.6B LoRA 1xH100, Miles FULL_D 9fa600b9, 3 rounds x 2 steps, 3 arms)",
+    "fp4-sr-and-cispo-recipes/cispo-2.2 (archived outside the repo)",
+)
 K31_SCORE_CENTERING_EVIDENCE = (_K31_FULL_D_RL5, _K31_NEXT9_X9)
 
 MILES_DECLARED_EVIDENCE: dict[str, tuple[EvidenceRef, ...]] = {
@@ -206,8 +218,10 @@ MILES_DECLARED_EVIDENCE: dict[str, tuple[EvidenceRef, ...]] = {
     "features:over_sampling": (_PORTS_V1_0AF62F4D,),
     "features:overlong_filter": (_PORTS_V1_0AF62F4D,),
     "features:clip_higher": (_PORTS_V1_0AF62F4D,),
+    # losses:cispo re-verified on k31 FULL_D (covers FULL_D, FULL_E, NEXT9) in addition to ports-v1 64b591a4b
+    "losses:cispo": (_PORTS_V1_64B591A4B, _K31_FULL_D_CISPO),
     # the loss-supplement GPU smoke ran on 64b591a4b; clip_higher was re-run there too.
-    **{m: (_PORTS_V1_64B591A4B,) for m in ("losses:cispo", "losses:sapo", "losses:gmpo", "features:dual_clip",
+    **{m: (_PORTS_V1_64B591A4B,) for m in ("losses:sapo", "losses:gmpo", "features:dual_clip",
                                             "features:kl_unbiased", "corrections:opsm_rollout",
                                             "features:rollout_logprobs_as_old")},
     # the loss exists on the k31 lineage only; FULL_D on (the customer pin NEXT9 included)
