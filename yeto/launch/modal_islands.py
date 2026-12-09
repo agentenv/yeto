@@ -16,7 +16,13 @@ from ..gpu_spec import ClusterSpec
 from . import REPO_ROOT
 from .code_pack import code_workdir
 from .remote_setup import HF_TOKEN_PATH
-from .syncer import critic_syncer_address, island_hmac_secret, rl_dense_sweep
+from .syncer import (
+    critic_syncer_address,
+    island_hmac_secret,
+    rl_dense_sweep,
+    syncer_tls_client_envs,
+    syncer_tls_client_secrets,
+)
 from .credentials import SECRET_ENV_NAMES, _secret_value, registry_login_for
 from .storage import (
     MODAL_CHECKPOINT_STORE_MOUNT, MODEL_STORE_MOUNT, _rl_checkpoint_mount,
@@ -106,6 +112,8 @@ def build_modal_island_config(args, spec: ClusterSpec, learner_id: int, task, sy
     envs.update(parse_modal_env(getattr(args, "modal_env", None) or []))
     if rl:  # 0.20: Modal ships cfg.envs as a modal.Secret
         envs.update(island_hmac_secret(args))
+    envs.update(syncer_tls_client_envs(args))
+    envs.update(syncer_tls_client_secrets(args, role="learner", member_id=learner_id))
     harbor = rl and is_harbor_agent(args)
     port_env = base_env = secret_env = None
     if harbor:  # boat token and the callback port (tunnelled by rank 0)

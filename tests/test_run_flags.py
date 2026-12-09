@@ -340,6 +340,8 @@ _NON_RL_LITERALS = frozenset({
     "--attempts", "--chunk-mb", "--hash", "--headroom", "--pp", "--pp-first", "--pp-last", "--procs",
     "--progress-s", "--rehash", "--revision", "--root", "--source", "--stages", "--workers", "--user",
     "--decoder-first", "--decoder-first-pipeline-num-layers", "--decoder-last-pipeline-num-layers",
+    # syncer mTLS CLI flags forwarded by launch/local_syncer.py & launch/syncer.py
+    "--tls-ca", "--tls-cert", "--tls-key", "--tls-mode", "--tls-run-id",
 })
 
 

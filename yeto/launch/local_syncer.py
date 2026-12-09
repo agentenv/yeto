@@ -9,7 +9,18 @@ import subprocess
 import threading
 import time
 
-from .syncer import syncer_command, syncer_event_tape
+from ..protocol import (
+    SYNCER_TLS_CA_PEM_B64_ENV,
+    SYNCER_TLS_CERT_PEM_B64_ENV,
+    SYNCER_TLS_KEY_PEM_B64_ENV,
+)
+from .syncer import (
+    materialize_syncer_tls_files,
+    syncer_command,
+    syncer_event_tape,
+    syncer_tls_dir,
+    syncer_tls_enabled,
+)
 from .fleet import _RlStrictFailure
 
 # a LocalSyncer's process and its reaped flag change together (start, and a stop from another
@@ -51,6 +62,17 @@ class LocalSyncer:
         self.env = None if env is None else dict(env)
         self.stop_grace_s = None if stop_grace_s is None else float(stop_grace_s)
         self.home = home
+        self.tls_files = None
+        if syncer_tls_enabled(args):
+            tls_dir = self._expand(syncer_tls_dir(args))
+            self.tls_files = materialize_syncer_tls_files(args, tls_dir, env=self.env)
+            if self.env is not None:
+                for key in (
+                    SYNCER_TLS_CA_PEM_B64_ENV,
+                    SYNCER_TLS_CERT_PEM_B64_ENV,
+                    SYNCER_TLS_KEY_PEM_B64_ENV,
+                ):
+                    self.env.pop(key, None)
         self.command = syncer_command(args, num_learners, binary=binary)
         self.binary = self._expand(binary)
         self.log_file = self._expand(log_file)

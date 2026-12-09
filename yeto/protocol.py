@@ -26,18 +26,26 @@ check_health only raises once reconnection has been given up for good.
 
 from __future__ import annotations
 
+import base64
+import errno
 import hashlib
 import itertools
+import math
 import os
+from pathlib import Path
 import queue
 import re
 import secrets
+import select
+import selectors
 import socket
+import ssl
 import struct
 import sys
+import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -1383,6 +1391,7 @@ class SyncerClient:
     # Transport defaults; __init__ overrides them per client.
     stream_schedule: str = "rr"
     stream_stall_timeout: float | None = None
+    tls_config: "SyncerTlsConfig | None" = None
 
     def __init__(
         self,
@@ -1408,6 +1417,7 @@ class SyncerClient:
         owned_fragments: range | None = None,
         expert_tokens: bool = False,
         accept_rewound_catch_up: bool = False,
+        tls_config: "SyncerTlsConfig | None" = None,
     ):
         """``accept_rewound_catch_up``: after a redial, take the first
         broadcast of a fragment even when its version is older than (or equal
@@ -1516,6 +1526,7 @@ class SyncerClient:
         # secret-handling-hardening: HELLO carries an HMAC when the island has
         # the key (the launcher ships it as a secret env).
         self.hmac_key = hmac_key if hmac_key is not None else island_hmac_key_from_env()
+        self.tls_config = tls_config if tls_config is not None else syncer_tls_config_from_env()
         self.compat_group = compat_group
         rp.encode_hello_ext(syncer_epoch, False)  # validates the epoch
         self.syncer_epoch = syncer_epoch
@@ -1609,11 +1620,13 @@ class SyncerClient:
     # -- lifecycle -------------------------------------------------------------
 
     def _dial(self, timeout: float) -> socket.socket:
-        sock = socket.create_connection(self.addr, timeout=timeout)
+        sock = connect_syncer_socket(
+            self.addr,
+            timeout=timeout,
+            tls_config=getattr(self, "tls_config", None),
+            resolve_env=False,
+        )
         sock.settimeout(None)
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        enable_tcp_keepalive(sock)
-        set_tcp_notsent_lowat(sock)
         if self.stream_stall_timeout is not None and self._initial_cut_received.is_set():
             set_tcp_user_timeout(sock, self.stream_stall_timeout)
         return sock
@@ -1632,6 +1645,8 @@ class SyncerClient:
                 _connect_log(f"connected to syncer {self.addr[0]}:{self.addr[1]} after "
                              f"{attempts} attempt(s), {time.monotonic() - t0:.1f}s")
                 return sock
+            except ssl.SSLCertVerificationError:
+                raise
             except OSError as e:  # syncer may not be up yet
                 last = e
                 waited = time.monotonic() - t0
@@ -3509,9 +3524,530 @@ def set_tcp_user_timeout(sock: socket.socket, seconds: float) -> None:
         sock.setsockopt(socket.IPPROTO_TCP, option, max(1, int(seconds * 1000)))
 
 
-def _close_socket(sock: socket.socket) -> None:
+SYNCER_TLS_CA_ENV = "YETO_SYNCER_TLS_CA"
+SYNCER_TLS_CERT_ENV = "YETO_SYNCER_TLS_CERT"
+SYNCER_TLS_KEY_ENV = "YETO_SYNCER_TLS_KEY"
+SYNCER_TLS_SERVER_NAME_ENV = "YETO_SYNCER_TLS_SERVER_NAME"
+SYNCER_TLS_CA_PEM_B64_ENV = "YETO_SYNCER_TLS_CA_PEM_B64"
+SYNCER_TLS_CERT_PEM_B64_ENV = "YETO_SYNCER_TLS_CERT_PEM_B64"
+SYNCER_TLS_KEY_PEM_B64_ENV = "YETO_SYNCER_TLS_KEY_PEM_B64"
+
+_TLS_WRITE_CHUNK = 65536
+
+
+def _write_temp_secret(directory: Path, filename: str, data: bytes) -> Path:
+    path = directory / filename
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags, 0o600)
     try:
-        sock.shutdown(socket.SHUT_RDWR)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+    except BaseException:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    os.chmod(path, 0o600)
+    return path
+
+
+@dataclass(frozen=True)
+class SyncerTlsConfig:
+    """Client-side TLS 1.3 mutual-TLS dial configuration for syncer sockets.
+
+    Accepts either on-disk PEM paths (``ca_path``, ``cert_path``, ``key_path``)
+    or in-memory PEM bytes (``ca_cert_pem``, ``cert_pem``, ``key_pem``). When
+    ``server_name`` is set, it overrides the SNI / hostname verified against
+    the server certificate's SANs so floating public IPs do not invalidate
+    per-run certificates.
+    """
+
+    ca_path: str | os.PathLike[str] | None = None
+    cert_path: str | os.PathLike[str] | None = None
+    key_path: str | os.PathLike[str] | None = None
+    ca_cert_pem: bytes | None = None
+    cert_pem: bytes | None = None
+    key_pem: bytes | None = None
+    server_name: str | None = None
+    check_hostname: bool = True
+    _cached_ctx: ssl.SSLContext | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        has_ca = self.ca_path is not None or self.ca_cert_pem is not None
+        has_cert = self.cert_path is not None or self.cert_pem is not None
+        has_key = self.key_path is not None or self.key_pem is not None
+        if not has_ca:
+            raise ValueError("SyncerTlsConfig requires ca_path or ca_cert_pem")
+        if not (has_cert and has_key):
+            raise ValueError("SyncerTlsConfig requires both client certificate and private key")
+        if self.server_name is not None and not str(self.server_name).strip():
+            raise ValueError("SyncerTlsConfig.server_name must be non-empty when provided")
+
+    def __repr__(self) -> str:
+        return (
+            f"SyncerTlsConfig(ca_path={self.ca_path!r}, cert_path={self.cert_path!r}, "
+            f"key_path={self.key_path!r}, server_name={self.server_name!r}, "
+            f"check_hostname={self.check_hostname!r}, key_redacted=True)"
+        )
+
+    @classmethod
+    def from_env(cls, environ: Mapping[str, str] | None = None) -> "SyncerTlsConfig | None":
+        """Resolve mTLS client config from ``YETO_SYNCER_TLS_*`` env vars, or None."""
+        env = os.environ if environ is None else environ
+        server_name = (env.get(SYNCER_TLS_SERVER_NAME_ENV) or "").strip() or None
+
+        ca = (env.get(SYNCER_TLS_CA_ENV) or "").strip()
+        cert = (env.get(SYNCER_TLS_CERT_ENV) or "").strip()
+        key = (env.get(SYNCER_TLS_KEY_ENV) or "").strip()
+        if ca or cert or key:
+            if not (ca and cert and key):
+                missing = [
+                    name
+                    for name, value in (
+                        (SYNCER_TLS_CA_ENV, ca),
+                        (SYNCER_TLS_CERT_ENV, cert),
+                        (SYNCER_TLS_KEY_ENV, key),
+                    )
+                    if not value
+                ]
+                raise ValueError(
+                    f"incomplete syncer mTLS file configuration; missing {', '.join(missing)}"
+                )
+            return cls(
+                ca_path=os.path.expanduser(ca),
+                cert_path=os.path.expanduser(cert),
+                key_path=os.path.expanduser(key),
+                server_name=server_name,
+            )
+
+        ca_b64 = (env.get(SYNCER_TLS_CA_PEM_B64_ENV) or "").strip()
+        cert_b64 = (env.get(SYNCER_TLS_CERT_PEM_B64_ENV) or "").strip()
+        key_b64 = (env.get(SYNCER_TLS_KEY_PEM_B64_ENV) or "").strip()
+        if ca_b64 or cert_b64 or key_b64:
+            if not (ca_b64 and cert_b64 and key_b64):
+                missing = [
+                    name
+                    for name, value in (
+                        (SYNCER_TLS_CA_PEM_B64_ENV, ca_b64),
+                        (SYNCER_TLS_CERT_PEM_B64_ENV, cert_b64),
+                        (SYNCER_TLS_KEY_PEM_B64_ENV, key_b64),
+                    )
+                    if not value
+                ]
+                raise ValueError(
+                    f"incomplete syncer mTLS secret configuration; missing {', '.join(missing)}"
+                )
+            return cls(
+                ca_cert_pem=base64.b64decode(ca_b64.encode("ascii"), validate=True),
+                cert_pem=base64.b64decode(cert_b64.encode("ascii"), validate=True),
+                key_pem=base64.b64decode(key_b64.encode("ascii"), validate=True),
+                server_name=server_name,
+            )
+        return None
+
+    @classmethod
+    def from_material(
+        cls,
+        material: Any,
+        *,
+        server_name: str | None = None,
+        check_hostname: bool = True,
+    ) -> "SyncerTlsConfig":
+        """Build a SyncerTlsConfig from a ``TlsMaterial`` or ``WrittenTlsFiles``."""
+        if (
+            hasattr(material, "ca_path")
+            and hasattr(material, "cert_path")
+            and hasattr(material, "key_path")
+        ):
+            return cls(
+                ca_path=material.ca_path,
+                cert_path=material.cert_path,
+                key_path=material.key_path,
+                server_name=server_name,
+                check_hostname=check_hostname,
+            )
+        return cls(
+            ca_cert_pem=material.ca_cert_pem,
+            cert_pem=material.cert_pem,
+            key_pem=material.key_pem,
+            server_name=server_name,
+            check_hostname=check_hostname,
+        )
+
+    def build_ssl_context(self) -> ssl.SSLContext:
+        """Build a fresh TLS 1.3 mutual-TLS client ``ssl.SSLContext``."""
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.check_hostname = bool(self.check_hostname)
+        no_reneg = getattr(ssl, "OP_NO_RENEGOTIATION", 0)
+        if no_reneg:
+            ctx.options |= no_reneg
+
+        if self.ca_path is not None:
+            ctx.load_verify_locations(cafile=str(self.ca_path))
+        else:
+            assert self.ca_cert_pem is not None
+            ctx.load_verify_locations(cadata=self.ca_cert_pem.decode("ascii"))
+
+        if self.cert_path is not None and self.key_path is not None:
+            ctx.load_cert_chain(certfile=str(self.cert_path), keyfile=str(self.key_path))
+        else:
+            assert self.cert_pem is not None and self.key_pem is not None
+            with tempfile.TemporaryDirectory(prefix="yeto-syncer-tls-") as tmp_dir:
+                os.chmod(tmp_dir, 0o700)
+                root = Path(tmp_dir)
+                c_path = _write_temp_secret(root, "client.crt", self.cert_pem)
+                k_path = _write_temp_secret(root, "client.key", self.key_pem)
+                ctx.load_cert_chain(certfile=str(c_path), keyfile=str(k_path))
+        return ctx
+
+    def ssl_context(self, *, reload: bool = False) -> ssl.SSLContext:
+        """Return a cached TLS 1.3 client context (or rebuild when ``reload=True``)."""
+        if reload or self._cached_ctx is None:
+            ctx = self.build_ssl_context()
+            object.__setattr__(self, "_cached_ctx", ctx)
+        assert self._cached_ctx is not None
+        return self._cached_ctx
+
+
+def syncer_tls_config_from_env(
+    environ: Mapping[str, str] | None = None,
+) -> SyncerTlsConfig | None:
+    """Return ``SyncerTlsConfig`` from ``YETO_SYNCER_TLS_*`` env vars, or None."""
+    return SyncerTlsConfig.from_env(environ)
+
+
+class _DuplexTlsSocket:
+    """Thread-safe full-duplex wrapper over a non-blocking ``ssl.SSLSocket``.
+
+    OpenSSL ``SSL`` objects are not safe for concurrent ``SSL_read`` and
+    ``SSL_write`` across threads, whereas ``SyncerClient`` drives dedicated
+    sender and receiver threads per socket and closes sockets from a third
+    (supervisor, watchdog, or main) thread.
+
+    Every OpenSSL call runs non-blocking under ``_ssl_lock`` so reads and
+    writes never race inside OpenSSL and never block each other. When OpenSSL
+    requests socket I/O (``SSLWantReadError`` / ``SSLWantWriteError``), the
+    lock is released and the thread waits on both the socket fd and an internal
+    wakeup pipe so ``shutdown()`` / ``close()`` unblocks every waiter at once
+    without deadlocking or closing an fd out from under an active poll.
+    """
+
+    def __init__(self, ssl_sock: ssl.SSLSocket, *, timeout: float | None = None) -> None:
+        self._sock = ssl_sock
+        self._sock.setblocking(False)
+        self._timeout: float | None = None if timeout is None else float(timeout)
+        self._ssl_lock = threading.Lock()
+        self._read_lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._active_io = 0
+        self._close_requested = False
+        self._fds_closed = False
+        self._closed = threading.Event()
+        wake_r, wake_w = os.pipe()
+        os.set_blocking(wake_r, False)
+        os.set_blocking(wake_w, False)
+        self._wake_r = wake_r
+        self._wake_w = wake_w
+        self._fd = ssl_sock.fileno()
+
+    def _enter_io(self) -> None:
+        with self._state_lock:
+            if self._closed.is_set() or self._fds_closed:
+                raise OSError(errno.ECONNABORTED, "TLS socket closed")
+            self._active_io += 1
+
+    def _exit_io(self) -> None:
+        with self._state_lock:
+            self._active_io -= 1
+            if self._active_io == 0 and self._close_requested and not self._fds_closed:
+                self._close_fds_locked()
+
+    def _wake(self) -> None:
+        try:
+            os.write(self._wake_w, b"\x01")
+        except OSError:
+            pass
+
+    def _close_fds_locked(self) -> None:
+        self._fds_closed = True
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        for fd in (self._wake_r, self._wake_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def _wait_io(self, want_write: bool, deadline: float | None) -> None:
+        if self._closed.is_set():
+            raise OSError(errno.ECONNABORTED, "TLS socket closed")
+        if deadline is None:
+            timeout_s: float | None = None
+        else:
+            timeout_s = deadline - time.monotonic()
+            if timeout_s <= 0:
+                raise TimeoutError("timed out")
+        if hasattr(select, "poll"):
+            poller = select.poll()
+            poller.register(self._fd, select.POLLOUT if want_write else select.POLLIN)
+            poller.register(self._wake_r, select.POLLIN)
+            timeout_ms = -1 if timeout_s is None else max(1, int(math.ceil(timeout_s * 1000.0)))
+            ready = poller.poll(timeout_ms)
+            if not ready:
+                raise TimeoutError("timed out")
+            if self._closed.is_set() or any(fd == self._wake_r for fd, _ in ready):
+                raise OSError(errno.ECONNABORTED, "TLS socket closed")
+            return
+        with selectors.DefaultSelector() as selector:
+            selector.register(
+                self._fd, selectors.EVENT_WRITE if want_write else selectors.EVENT_READ
+            )
+            selector.register(self._wake_r, selectors.EVENT_READ)
+            ready = selector.select(timeout_s)
+            if not ready:
+                raise TimeoutError("timed out")
+            if self._closed.is_set() or any(key.fd == self._wake_r for key, _ in ready):
+                raise OSError(errno.ECONNABORTED, "TLS socket closed")
+
+    def settimeout(self, value: float | None) -> None:
+        if value is not None and value < 0:
+            raise ValueError("Timeout value out of range")
+        self._timeout = None if value is None else float(value)
+
+    def gettimeout(self) -> float | None:
+        return self._timeout
+
+    def setsockopt(self, *args: Any) -> None:
+        with self._state_lock:
+            if self._fds_closed:
+                raise OSError(errno.EBADF, "TLS socket closed")
+            self._sock.setsockopt(*args)
+
+    def getsockopt(self, *args: Any) -> Any:
+        with self._state_lock:
+            if self._fds_closed:
+                raise OSError(errno.EBADF, "TLS socket closed")
+            return self._sock.getsockopt(*args)
+
+    def fileno(self) -> int:
+        with self._state_lock:
+            return -1 if self._fds_closed else self._sock.fileno()
+
+    def version(self) -> str | None:
+        with self._ssl_lock:
+            return None if self._fds_closed else self._sock.version()
+
+    def cipher(self) -> tuple[str, str, int] | None:
+        with self._ssl_lock:
+            return None if self._fds_closed else self._sock.cipher()
+
+    def getpeercert(self, binary_form: bool = False) -> Any:
+        with self._ssl_lock:
+            return None if self._fds_closed else self._sock.getpeercert(binary_form=binary_form)
+
+    def recv_into(self, buffer: Any, nbytes: int = 0, flags: int = 0) -> int:
+        if flags != 0:
+            raise ValueError("non-zero flags are not supported on TLS sockets")
+        view = memoryview(buffer)
+        try:
+            target_n = int(nbytes) if nbytes else view.nbytes
+            if target_n <= 0:
+                return 0
+        finally:
+            view.release()
+        self._enter_io()
+        try:
+            with self._read_lock:
+                deadline = (
+                    None if self._timeout is None else (time.monotonic() + self._timeout)
+                )
+                while True:
+                    if self._closed.is_set():
+                        raise OSError(errno.ECONNABORTED, "TLS socket closed")
+                    want_write = False
+                    with self._ssl_lock:
+                        if self._closed.is_set():
+                            raise OSError(errno.ECONNABORTED, "TLS socket closed")
+                        try:
+                            return self._sock.recv_into(buffer, target_n)
+                        except ssl.SSLWantReadError:
+                            want_write = False
+                        except ssl.SSLWantWriteError:
+                            want_write = True
+                        except ssl.SSLEOFError:
+                            return 0
+                    self._wait_io(want_write, deadline)
+        finally:
+            self._exit_io()
+
+    def recv(self, bufsize: int, flags: int = 0) -> bytes:
+        if bufsize <= 0:
+            return b""
+        buf = bytearray(bufsize)
+        got = self.recv_into(buf, bufsize, flags)
+        return bytes(buf[:got])
+
+    def send(self, data: Any, flags: int = 0) -> int:
+        if flags != 0:
+            raise ValueError("non-zero flags are not supported on TLS sockets")
+        raw_view = memoryview(data)
+        view = raw_view.cast("B")
+        if view.nbytes == 0:
+            view.release()
+            raw_view.release()
+            return 0
+        # Cap each TLS write to keep StreamMeter responsive, prevent receiver
+        # starvation on _ssl_lock, and retry the exact same slice on WANT_WRITE.
+        chunk = view[:_TLS_WRITE_CHUNK]
+        self._enter_io()
+        try:
+            with self._write_lock:
+                deadline = (
+                    None if self._timeout is None else (time.monotonic() + self._timeout)
+                )
+                while True:
+                    if self._closed.is_set():
+                        raise OSError(errno.ECONNABORTED, "TLS socket closed")
+                    want_write = True
+                    with self._ssl_lock:
+                        if self._closed.is_set():
+                            raise OSError(errno.ECONNABORTED, "TLS socket closed")
+                        try:
+                            return self._sock.send(chunk)
+                        except ssl.SSLWantWriteError:
+                            want_write = True
+                        except ssl.SSLWantReadError:
+                            want_write = False
+                    self._wait_io(want_write, deadline)
+        finally:
+            self._exit_io()
+            chunk.release()
+            view.release()
+            raw_view.release()
+
+    def sendall(self, data: Any, flags: int = 0) -> None:
+        raw_view = memoryview(data)
+        view = raw_view.cast("B")
+        try:
+            offset = 0
+            total = view.nbytes
+            while offset < total:
+                sent = self.send(view[offset:], flags)
+                if sent <= 0:
+                    raise ConnectionError("TLS socket closed during sendall")
+                offset += sent
+        finally:
+            view.release()
+            raw_view.release()
+
+    def shutdown(self, how: int) -> None:
+        self._closed.set()
+        self._wake()
+        with self._state_lock:
+            if not self._fds_closed:
+                try:
+                    # Call OS shutdown without clobbering SSLSocket._sslobj
+                    # while another thread may still be unwinding _ssl_lock.
+                    socket.socket.shutdown(self._sock, how)
+                except OSError:
+                    pass
+
+    def close(self) -> None:
+        self._closed.set()
+        self._wake()
+        with self._state_lock:
+            self._close_requested = True
+            if not self._fds_closed:
+                try:
+                    socket.socket.shutdown(self._sock, socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                if self._active_io == 0:
+                    self._close_fds_locked()
+
+    def __enter__(self) -> "_DuplexTlsSocket":
+        return self
+
+    def __exit__(self, *_exc: object) -> bool:
+        self.close()
+        return False
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def connect_syncer_socket(
+    addr: tuple[str, int],
+    *,
+    timeout: float | None = None,
+    tls_config: SyncerTlsConfig | None = None,
+    resolve_env: bool = True,
+    nodelay: bool = True,
+    keepalive: bool = True,
+    notsent_lowat: int | None = None,
+) -> socket.socket | _DuplexTlsSocket:
+    """Dial a syncer TCP socket with optional TLS 1.3 mutual-TLS wrapping.
+
+    When ``tls_config`` is None (and no ``YETO_SYNCER_TLS_*`` env vars are set
+    when ``resolve_env=True``), this returns the plain ``socket.socket`` from
+    ``socket.create_connection`` with identical wire bytes and socket tuning.
+    When mTLS is active, TCP socket options are applied before the TLS 1.3
+    handshake and the connected ``ssl.SSLSocket`` is wrapped in
+    :class:`_DuplexTlsSocket` for thread-safe full-duplex I/O and shutdown.
+    """
+    effective_tls = tls_config
+    if effective_tls is None and resolve_env:
+        effective_tls = syncer_tls_config_from_env()
+
+    raw = socket.create_connection(addr, timeout=timeout)
+    try:
+        if nodelay:
+            raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        if keepalive:
+            enable_tcp_keepalive(raw)
+        set_tcp_notsent_lowat(raw, notsent_lowat)
+        if effective_tls is None:
+            return raw
+        ctx = effective_tls.ssl_context()
+        server_hostname = (
+            effective_tls.server_name
+            if effective_tls.server_name is not None
+            else str(addr[0])
+        )
+        tls_sock = ctx.wrap_socket(raw, server_hostname=server_hostname)
+    except BaseException:
+        try:
+            raw.close()
+        except OSError:
+            pass
+        raise
+    return _DuplexTlsSocket(tls_sock, timeout=timeout)
+
+
+def _close_socket(sock: socket.socket | _DuplexTlsSocket) -> None:
+    try:
+        if isinstance(sock, ssl.SSLSocket):
+            # Avoid SSLSocket.shutdown() clobbering _sslobj across threads.
+            socket.socket.shutdown(sock, socket.SHUT_RDWR)
+        else:
+            sock.shutdown(socket.SHUT_RDWR)
     except OSError:
         pass
-    sock.close()
+    try:
+        sock.close()
+    except OSError:
+        pass

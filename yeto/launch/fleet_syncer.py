@@ -197,6 +197,23 @@ _LISTEN_SCRIPT = ("import socket, sys\n"
                   "for port in sys.argv[1:]:\n"
                   "    socket.create_connection(('127.0.0.1', int(port)), 3).close()\n")
 
+_LISTEN_MTLS_SCRIPT = (
+    "import os, socket, ssl, sys\n"
+    "tls_dir = os.path.expanduser(sys.argv[1])\n"
+    "sni = sys.argv[2]\n"
+    "ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)\n"
+    "ctx.minimum_version = ssl.TLSVersion.TLSv1_3\n"
+    "ctx.verify_mode = ssl.CERT_REQUIRED\n"
+    "ctx.check_hostname = True\n"
+    "ctx.load_verify_locations(cafile=os.path.join(tls_dir, 'ca.crt'))\n"
+    "ctx.load_cert_chain(certfile=os.path.join(tls_dir, 'syncer.crt'), "
+    "keyfile=os.path.join(tls_dir, 'syncer.key'))\n"
+    "for port in sys.argv[3:]:\n"
+    "    with socket.create_connection(('127.0.0.1', int(port)), 3) as raw:\n"
+    "        with ctx.wrap_socket(raw, server_hostname=sni):\n"
+    "            pass\n"
+)
+
 
 # ssh exit codes that say nothing about the syncer: ssh itself failed (255: no host entry,
 # host key, auth), or the shell found no python3 (127).
@@ -213,11 +230,19 @@ def _ssh_config(cluster: str) -> list[str]:
     return ["-F", path] if os.path.isfile(path) else []
 
 
-def _ssh_listening(cluster: str, ports: list[int], run: Callable[..., Any] | None) -> bool | str:
+def _ssh_listening(cluster: str, ports: list[int], run: Callable[..., Any] | None, *,
+                   mtls_dir: str | None = None, mtls_sni: str | None = None) -> bool | str:
     import shlex
     import subprocess
 
-    command = f"python3 -c {shlex.quote(_LISTEN_SCRIPT)} " + " ".join(str(port) for port in ports)
+    if mtls_dir is not None:
+        command = (
+            f"python3 -c {shlex.quote(_LISTEN_MTLS_SCRIPT)} "
+            f"{shlex.quote(mtls_dir)} {shlex.quote(mtls_sni or 'localhost')} "
+            + " ".join(str(port) for port in ports)
+        )
+    else:
+        command = f"python3 -c {shlex.quote(_LISTEN_SCRIPT)} " + " ".join(str(port) for port in ports)
     try:
         out = (run or subprocess.run)(["ssh", *_ssh_config(cluster), "-o", "BatchMode=yes",
                                        "-o", "ConnectTimeout=10", cluster, command],
@@ -231,22 +256,45 @@ def _ssh_listening(cluster: str, ports: list[int], run: Callable[..., Any] | Non
 
 
 def syncer_listening(args: Any, *, head_mode: bool, syncer_cluster: str | None, syncer_job: Any = None,
-                     ops: Any = None, run: Callable[..., Any] | None = None) -> bool | str:
+                     ops: Any = None, run: Callable[..., Any] | None = None,
+                     tls_config: Any = None) -> bool | str:
     """Whether every syncer port is bound on the syncer's own machine: this host under
-    ``--controller head`` (a connect to 127.0.0.1), else the syncer job's log (its
+    ``--controller head`` (a connect to 127.0.0.1, or a TLS 1.3 mTLS handshake when
+    ``--syncer-tls mtls``), else the syncer job's log (its
     ``syncer listening port=N`` lines, read through sky: no ssh), else ``ssh <syncer
     cluster>`` and a connect to 127.0.0.1 there. A probe from this machine to the public
     address cannot tell: a local proxy accepts any connection. A string: why it cannot be
     checked from here (the log unreadable and ssh failed, or no python3 there)."""
     import socket
 
-    from .syncer import _head_ports
+    from ..protocol import connect_syncer_socket
+    from .syncer import (
+        _head_ports,
+        syncer_tls_dir,
+        syncer_tls_enabled,
+        syncer_tls_probe_config,
+        syncer_tls_run_id,
+    )
 
     ports = [int(port) for port in _head_ports(args)]
+    mtls = syncer_tls_enabled(args)
     if head_mode:
+        effective_tls = tls_config if tls_config is not None else (
+            syncer_tls_probe_config(args) if mtls else None
+        )
         try:
             for port in ports:
-                socket.create_connection(("127.0.0.1", port), 3).close()
+                if effective_tls is not None:
+                    with connect_syncer_socket(
+                        ("127.0.0.1", port),
+                        timeout=3.0,
+                        tls_config=effective_tls,
+                        resolve_env=False,
+                        keepalive=False,
+                    ):
+                        pass
+                else:
+                    socket.create_connection(("127.0.0.1", port), 3).close()
         except OSError:
             return False
         return True
@@ -263,7 +311,15 @@ def syncer_listening(args: Any, *, head_mode: bool, syncer_cluster: str | None, 
         else:
             if set(ports) <= bound:
                 return True
-    state = _ssh_listening(syncer_cluster, ports, run)
+    mtls_kwargs: dict[str, Any] = {}
+    if mtls:
+        from ..tls_pki import default_syncer_server_name
+
+        mtls_kwargs = {
+            "mtls_dir": syncer_tls_dir(args),
+            "mtls_sni": default_syncer_server_name(syncer_tls_run_id(args)),
+        }
+    state = _ssh_listening(syncer_cluster, ports, run, **mtls_kwargs)
     if isinstance(state, str):
         # a readable log that has no line yet: not listening (ssh is only the second witness)
         return f"{log_read}; {state}" if log_read else (False if callable(lines) and syncer_job is not None
