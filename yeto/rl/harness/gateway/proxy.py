@@ -119,6 +119,8 @@ Message = dict[str, Any]
 TOKEN_BYTES = 32
 # Request body limit of the model routes (module doc); about 4M tokens of history.
 MAX_REQUEST_BYTES = 64 * 1024**2
+# Bodies larger than this (256 KiB) decode JSON on ``render_executor`` when configured.
+OFFLOAD_JSON_BYTES = 256 * 1024
 _READ_CHUNK = 1 << 20
 KEEPALIVE_S = 30.0  # SSE comment interval of a long streamed call with compaction (module doc)
 PING_S = 15.0  # ping interval of a long streamed Messages call (module doc)
@@ -141,11 +143,19 @@ class RequestTooLarge(GatewayError):
     """A request body over the model routes' limit (HTTP 413)."""
 
 
-async def read_json_body(request: Any, limit: int) -> Any:
+def _decode_json_bytes(raw: bytes, charset: str) -> Any:
+    return json.loads(raw.decode(charset))
+
+
+async def read_json_body(request: Any, limit: int, *, executor: Any = None,
+                         offload_bytes: int = OFFLOAD_JSON_BYTES) -> Any:
     """The request body as JSON, at most ``limit`` bytes (module doc: request size).
 
     Reads the payload stream itself, so the limit holds however the app is
-    mounted; a declared length over the limit is refused before reading."""
+    mounted; a declared length over the limit is refused before reading. When
+    ``executor`` is provided and the payload exceeds ``offload_bytes``, UTF-8
+    decoding and ``json.loads`` run on ``executor`` so multi-megabyte histories
+    do not stall the event loop."""
     if request.content_length is not None and request.content_length > limit:
         raise RequestTooLarge(f"request body of {request.content_length} bytes exceeds {limit}")
     chunks, size = [], 0
@@ -154,7 +164,11 @@ async def read_json_body(request: Any, limit: int) -> Any:
         if size > limit:
             raise RequestTooLarge(f"request body exceeds {limit} bytes")
         chunks.append(chunk)
-    return json.loads(b"".join(chunks).decode(request.charset or "utf-8"))
+    raw = b"".join(chunks)
+    charset = request.charset or "utf-8"
+    if executor is not None and size > offload_bytes:
+        return await asyncio.get_running_loop().run_in_executor(executor, _decode_json_bytes, raw, charset)
+    return _decode_json_bytes(raw, charset)
 
 
 def chat_tools(entry: str, body: dict[str, Any]) -> list[Message]:
@@ -184,9 +198,12 @@ class RecordsProxy:
                  signed_sampling: dict[str, Any], sampler_id: str = "records-proxy",
                  compaction: CompactionConfig | None = None, max_chains: int | None = None,
                  harness_board: Any = None, member: str | None = None,
-                 r3_response_len: int | None = None, engine_executor: Any = None) -> None:
+                 r3_response_len: int | None = None, engine_executor: Any = None,
+                 render_executor: Any = None) -> None:
+        self.render_executor = render_executor
         self.backend = RecordingBackend(engine, template, sampler_id=sampler_id, compaction=compaction,
-                                        r3_response_len=r3_response_len, executor=engine_executor)
+                                        r3_response_len=r3_response_len, executor=engine_executor,
+                                        render_executor=render_executor)
         self.gateway = Gateway(GatewayConfig(
             model=model, signed_sampling=dict(signed_sampling), max_chains=max_chains,
             keeps_history_reasoning=template.spec.keeps_history_reasoning,
@@ -358,7 +375,7 @@ class RecordsProxy:
                 except TrajectoryForbidden as exc:
                     return _error(403, exc, entry)
                 try:
-                    body = await read_json_body(request, self.max_request_bytes)
+                    body = await read_json_body(request, self.max_request_bytes, executor=self.render_executor)
                     if not self.authorized(trajectory_id, request.match_info["token"]):
                         return _error(403, TrajectoryForbidden("forbidden"), entry)  # forgotten while the body arrived
                     if not isinstance(body, dict):
@@ -393,7 +410,11 @@ class RecordsProxy:
                 trajectory_id = check(request, control_route=True)
             except TrajectoryForbidden as exc:
                 return _error(403, exc)
-            return web.json_response(self.records(trajectory_id), dumps=_records_dumps)
+            data = self.records(trajectory_id)
+            if self.render_executor is not None:
+                text = await asyncio.get_running_loop().run_in_executor(self.render_executor, _records_dumps, data)
+                return web.Response(text=text, content_type="application/json")
+            return web.json_response(data, dumps=_records_dumps)
 
         async def close(request: web.Request) -> web.Response:
             try:

@@ -253,7 +253,25 @@ from it.
 | `session_host.engines.group_overflow_inflight` | Explicit in-flight call watermark for prompt-group routing: when a group's primary engine reaches this many calls in flight and a lighter healthy peer is available, new trials spill over without changing the group's primary binding. | `null` (adaptive) |
 | `session_host.engines.group_overflow_slack` | Adaptive overflow slack used when `group_overflow_inflight` is unset: overflow when the primary engine's in-flight calls reach `max(min_inflight + group_overflow_slack, 1)`. | `8` |
 | `session_host.engines.group_overflow_tokens` | Optional in-flight prompt-token watermark for prompt-group routing: when a group's primary engine already has calls in flight and adding a new trial's prompt tokens would exceed this limit (or its in-flight prompt tokens already reach it), the new trial spills over to a lighter healthy peer. | `null` (off) |
+| `agentic.proxy.render_workers` | Thread count of the records proxy's isolated CPU worker pool (`records-cpu`) for template rendering, tokenization/drift checks, parsing, compaction rebuilds, > 256 KiB JSON body decoding, and `/records` JSON serialization. `0` disables offloading (inline on the event loop). Optional on both session hosts and plain agentic samplers. | `min(cpu_count, 8)` on a session host (inline without `session_host`) |
 | `agentic.envs.hosts[].preemptible` | `true`: the cloud may reclaim this host; no session host may run on it. | `false` |
+
+**Records proxy thread pools.** A session host isolates blocking work in two
+separate bounded thread pools owned by the round's event loop and shut down
+together on `AgenticRound.close()`:
+
+- `engine_executor` (`records-engine`, `max_in_flight + 4` threads): runs
+  blocking engine generation calls and engine-pool waits, which can hold a
+  thread for minutes during an outage or switch.
+- `render_executor` (`records-cpu`, `agentic.proxy.render_workers` threads,
+  default `min(cpu_count, 8)`): runs CPU-bound chat-template rendering,
+  tokenization (including drift checks), completion decoding/parsing,
+  CompactionRL context rebuilds, request-body JSON decoding above 256 KiB, and
+  control-route `/records` JSON serialization. Keeping this pool physically
+  separate from `engine_executor` ensures that 262k-1M template renders never
+  stall the `aiohttp` event loop's keep-alive heartbeats or concurrent small
+  requests, and that an engine outage saturating `engine_executor` never
+  starves `render_executor`.
 
 Also required, and refused at the spec check (`pool --dry-run` and the
 sampler's start) when missing:
@@ -676,8 +694,11 @@ engines that come up later are added. A practical order:
   reason `engine_unavailable`, so the island ends in bounded time.
 - The sampler loop writes `rl_sampler_waiting` with `reason` `engines` while it
   waits.
-- The records proxy runs its engine calls on an executor of its own, so calls
-  that wait for minutes do not take the threads the trials' other work needs.
+- The records proxy runs its engine calls on `engine_executor`
+  (`records-engine`), physically isolated from both the event loop's default
+  executor and `render_executor` (`records-cpu`), so calls waiting for an
+  engine for minutes never starve trials' other blocking work or CPU-bound
+  request validation, rendering, and shutdown.
 - The host keeps renewing its dispenser leases and keeps its sandboxes the
   whole time, however long the outage lasts.
 - A release load with no engine up is not counted as a failed load; the
