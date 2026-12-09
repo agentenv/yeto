@@ -849,6 +849,7 @@ def translate_run_config(
     async_buffer_rounds: int | None = None,
     full_parameter_sync: bool = True,
     rollout_ahead: int = 0,
+    miles_commit: str | None = None,
 ) -> MilesLaunchArgs:
     """Pure translation of an ``RLRunConfig`` into upstream Miles argv.
 
@@ -1427,7 +1428,7 @@ def translate_run_config(
         if mxfp4_rounding == "sr":
             from yeto.rl.adapters.miles import pins
 
-            if error := pins.mxfp4_sr_pin_error(MILES_NEXT_COMMIT):
+            if error := pins.mxfp4_sr_pin_error(miles_commit or MILES_NEXT_COMMIT):
                 raise MilesConfigError(error)
         try:
             values = kimi_k31_recipe.apply_recipe(values, kimi_k31_recipe.recipe_argv(

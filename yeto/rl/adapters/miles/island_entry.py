@@ -183,7 +183,8 @@ def build_ports_launch(args, run_config, extra_argv=()):
                                 max_policy_age=int(getattr(args, "rl_max_policy_age", 0) or 0),
                                 async_buffer_rounds=getattr(args, "rl_async_buffer_rounds", None),
                                 full_parameter_sync=not _no_sync_island(args),
-                                rollout_ahead=int(getattr(args, "rl_rollout_ahead", 0) or 0))
+                                rollout_ahead=int(getattr(args, "rl_rollout_ahead", 0) or 0),
+                                miles_commit=getattr(args, "miles_commit", None))
 
 
 def _emit_adam_eps_advisory(run_config: Any, miles_args: Any) -> str | None:

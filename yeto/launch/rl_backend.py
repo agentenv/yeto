@@ -65,7 +65,11 @@ def _builtin_rl_image(args) -> str:
         return flags.DEFAULT_RL_IMAGE
     from ..rl import default_rl_image
 
-    return default_rl_image(recipe=getattr(args, "rl_model_recipe", None), tuning=getattr(args, "tuning", None))
+    return default_rl_image(
+        recipe=getattr(args, "rl_model_recipe", None),
+        tuning=getattr(args, "tuning", None),
+        mxfp4_rounding=getattr(args, "rl_mxfp4_rounding", None),
+    )
 
 
 MIXED_FLEET = ("the --gpu fleet mixes ssh: and cloud islands: the site image catalog is read only when every "
