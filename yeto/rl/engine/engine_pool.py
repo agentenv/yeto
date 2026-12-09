@@ -6,12 +6,19 @@ generation can be served by any engine that serves the same weights. The pool
 routes each call, takes engines out of the routing when they fail and sends the
 same call again elsewhere:
 
-* affinity: ``generate_tokens(..., affinity=<trajectory id>)`` stays on the engine
-  that served the trajectory last (its prefix cache holds the trajectory); without
-  an affinity, or when that engine is out, the call goes to the engine with the
-  fewest calls in flight, and a call served by another engine than the one that
-  last served its trajectory counts as a migration (an attempt that failed or was
-  aborted served nothing: a trajectory never served before does not migrate);
+* affinity: ``generate_tokens(..., affinity=<trajectory id>, group_key=<group key>)``
+  uses two-tier routing: once a trajectory has been bound to an engine, its later
+  turns stay on that engine (its prefix cache holds the trajectory; never evicted by
+  watermarks). For a new trajectory with ``group_key`` (when ``group_affinity`` is
+  enabled), the pool prefers that prompt group's primary engine while it is healthy
+  and below the in-flight call / prompt-token overflow watermarks, spilling over to
+  the least-loaded healthy engine without overwriting the group's primary binding.
+  Without ``group_key`` (or with ``group_affinity=False``), a new trajectory goes to
+  the engine with the fewest calls in flight. A call served by another engine than the
+  one that last served its trajectory counts as a migration (an attempt that failed or
+  was aborted served nothing: a trajectory never served before does not migrate, and
+  sibling trials of a group served by different engines due to overflow do not count
+  as migrations);
 * a failed call: when a call gets no answer, a timeout or an HTTP 5xx
   (:class:`~.sampler_engine.EngineUnavailable`), the pool checks the engine's health
   at once. A healthy engine means the request failed, not the engine: nothing is
@@ -140,6 +147,8 @@ DEFAULT_HEALTH_FAILURES = 3
 DEFAULT_MAX_RESENDS = 8
 DEFAULT_REQUEST_RETRIES = 2
 DEFAULT_AFFINITY_CAPACITY = 100_000
+DEFAULT_GROUP_AFFINITY = True
+DEFAULT_GROUP_OVERFLOW_SLACK = 8
 DEFAULT_ABORT_TIMEOUT_S = 30.0
 STOP_JOIN_S = 60.0
 DEFAULT_STATS_INTERVAL_S = 60.0  # the probe loop's rl_engine_pool_stats cadence (with on_event)
@@ -222,6 +231,8 @@ class _Entry:
     down_reason: str | None = None
     failures: int = 0  # consecutive failed health checks
     inflight: int = 0
+    inflight_tokens: int = 0
+    last_group_seq: int = 0  # monotonic sequence of the last prompt group bound here
     epoch: int = 0  # moves on every take-out: an attempt sent before it is void
     readmitting: bool = False
     workers: int = 0  # attempt threads still running on the engine (abandoned ones included)
@@ -294,6 +305,10 @@ class EnginePool:
                  request_retries: int = DEFAULT_REQUEST_RETRIES,
                  abort_timeout_s: float = DEFAULT_ABORT_TIMEOUT_S, stop_wait_s: float = DEFAULT_STOP_WAIT_S,
                  affinity_capacity: int = DEFAULT_AFFINITY_CAPACITY,
+                 group_affinity: bool = DEFAULT_GROUP_AFFINITY,
+                 group_overflow_inflight: int | None = None,
+                 group_overflow_slack: int = DEFAULT_GROUP_OVERFLOW_SLACK,
+                 group_overflow_tokens: int | None = None,
                  clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] | None = None,
                  threaded: bool = True) -> None:
         pairs = list(engines.items() if isinstance(engines, Mapping) else engines)
@@ -302,10 +317,16 @@ class EnginePool:
         if (int(health_failures) < 1 or int(max_resends) < 0 or int(request_retries) < 0
                 or float(wait_limit_s) < 0 or float(poll_s) <= 0
                 or (probe_interval_s is not None and float(probe_interval_s) <= 0) or float(abort_timeout_s) <= 0
-                or float(stop_wait_s) < 0):
+                or float(stop_wait_s) < 0
+                or isinstance(group_overflow_slack, bool) or int(group_overflow_slack) < 1
+                or (group_overflow_inflight is not None
+                    and (isinstance(group_overflow_inflight, bool) or int(group_overflow_inflight) < 1))
+                or (group_overflow_tokens is not None
+                    and (isinstance(group_overflow_tokens, bool) or int(group_overflow_tokens) < 1))):
             raise SamplerEngineError("engine pool: health_failures >= 1, max_resends >= 0, request_retries >= 0, "
-                                     "wait_limit_s >= 0, poll_s > 0, abort_timeout_s > 0, stop_wait_s >= 0 and "
-                                     "probe_interval_s > 0 or None")
+                                     "wait_limit_s >= 0, poll_s > 0, abort_timeout_s > 0, stop_wait_s >= 0, "
+                                     "group_overflow_slack >= 1, group_overflow_inflight >= 1 or None, "
+                                     "group_overflow_tokens >= 1 or None and probe_interval_s > 0 or None")
         self.wait_limit_s = float(wait_limit_s)
         self.poll_s = float(poll_s)
         self.probe_interval_s = None if probe_interval_s is None else float(probe_interval_s)
@@ -314,6 +335,10 @@ class EnginePool:
         self.request_retries = int(request_retries)
         self.abort_timeout_s = float(abort_timeout_s)
         self.stop_wait_s = float(stop_wait_s)
+        self.group_affinity = bool(group_affinity)
+        self.group_overflow_inflight = None if group_overflow_inflight is None else int(group_overflow_inflight)
+        self.group_overflow_slack = int(group_overflow_slack)
+        self.group_overflow_tokens = None if group_overflow_tokens is None else int(group_overflow_tokens)
         self._clock = clock
         self._sleep = sleep
         self._threaded = threaded
@@ -322,6 +347,8 @@ class EnginePool:
         self._order = 0
         self._caps: dict[str, Any] | None = None
         self._affinity: OrderedDict[str, str] = OrderedDict()
+        self._group_affinity: OrderedDict[str, str] = OrderedDict()
+        self._group_seq = 0
         self._affinity_capacity = max(1, int(affinity_capacity))
         self._last_route: OrderedDict[str, Route] = OrderedDict()
         # key -> forget() count (bounded like the affinities): a call compares it at its end
@@ -340,9 +367,10 @@ class EnginePool:
         # stop_waiting(): the owner stops: a call with no engine up ends as at the wait limit (module doc).
         # Read without the lock on every wait poll: keep it cheap
         self.stop_waiting: Callable[[], bool] = lambda: False
-        self._stats = {"calls": 0, "affinity_hits": 0, "migrations": 0, "resends": 0, "request_failures": 0,
-                       "post_dispatch_failures": 0, "aborted": 0, "waits": 0, "wait_s": 0.0, "wait_max_s": 0.0,
-                       "marked_down": 0, "readmitted": 0}
+        self._stats = {"calls": 0, "affinity_hits": 0, "group_affinity_hits": 0, "group_overflows": 0,
+                       "migrations": 0, "resends": 0, "request_failures": 0, "post_dispatch_failures": 0,
+                       "aborted": 0, "waits": 0, "wait_s": 0.0, "wait_max_s": 0.0, "marked_down": 0,
+                       "readmitted": 0}
         # the calls waiting for an engine now: their token -> when the wait began (clock())
         self._held: dict[_HeldCall, float] = {}
         for engine_id, engine in pairs:
@@ -935,20 +963,25 @@ class EnginePool:
         return self._dispatch(lambda engine: engine.generate(prompts, sampling), None).completions
 
     def generate_tokens(self, prompts: Sequence[Sequence[int]], sampling: SamplingParams, *,
-                        stop_token_ids: Sequence[int] = (), affinity: str | None = None) -> list[list[Completion]]:
+                        stop_token_ids: Sequence[int] = (), affinity: str | None = None,
+                        group_key: str | None = None) -> list[list[Completion]]:
         """``TokenSamplerEngine.generate_tokens`` on one engine of the pool (module
-        doc); ``affinity``: the trajectory id the call belongs to."""
+        doc); ``affinity``: the trajectory id the call belongs to; ``group_key``:
+        optional prompt-group key used to concentrate sibling trials on a primary engine."""
         return self.generate_tokens_routed(prompts, sampling, stop_token_ids=stop_token_ids,
-                                           affinity=affinity).completions
+                                           affinity=affinity, group_key=group_key).completions
 
     def generate_tokens_routed(self, prompts: Sequence[Sequence[int]], sampling: SamplingParams, *,
                                stop_token_ids: Sequence[int] = (),
-                               affinity: str | None = None) -> RoutedCompletions:
+                               affinity: str | None = None,
+                               group_key: str | None = None) -> RoutedCompletions:
         """:meth:`generate_tokens` with the :class:`Route` of the call."""
+        prompt_tokens = sum(len(p) for p in prompts)
+
         def call(engine: Any) -> Any:
             return engine.generate_tokens(prompts, sampling, stop_token_ids=stop_token_ids)
 
-        return self._dispatch(call, affinity)
+        return self._dispatch(call, affinity, group_key=group_key, prompt_tokens=prompt_tokens)
 
     def score(self, prompt: str, continuation: str) -> list[float]:
         return self._dispatch(lambda engine: engine.score(prompt, continuation), None).completions
@@ -969,6 +1002,12 @@ class EnginePool:
             self._forgotten.move_to_end(key)
             while len(self._forgotten) > self._affinity_capacity:
                 self._forgotten.popitem(last=False)
+
+    def forget_group(self, group_key: str) -> None:
+        """Drop a finished prompt group's primary engine binding."""
+        key = str(group_key)
+        with self._cond:
+            self._group_affinity.pop(key, None)
 
     def _common(self, name: str) -> Any:
         with self._cond:
@@ -1028,16 +1067,74 @@ class EnginePool:
             print(f"[engine-pool] stop of {engine_id} failed: {error}", flush=True)
 
     # ------------------------------------------------------------------ routing
-    def _pick(self, affinity: str | None, avoid: set[str]) -> str | None:
+    def _bind_group_locked(self, group_key: str, engine_id: str) -> None:
+        """Under the lock: bind ``group_key`` to ``engine_id`` with bounded LRU eviction."""
+        self._group_seq += 1
+        self._entries[engine_id].last_group_seq = self._group_seq
+        self._group_affinity[group_key] = engine_id
+        self._group_affinity.move_to_end(group_key)
+        while len(self._group_affinity) > self._affinity_capacity:
+            self._group_affinity.popitem(last=False)
+
+    def _overloaded(self, entry: _Entry, candidates: Sequence[tuple[str, _Entry]],
+                    prompt_tokens: int = 0) -> bool:
+        """Under the lock: whether ``entry`` crossed a group overflow watermark while
+        another healthy candidate engine is available."""
+        if len(candidates) <= 1:
+            return False
+        if self.group_overflow_inflight is not None:
+            if entry.inflight >= self.group_overflow_inflight:
+                return True
+        else:
+            min_inflight = min(e.inflight for _, e in candidates)
+            if entry.inflight >= max(min_inflight + self.group_overflow_slack, 1):
+                return True
+        if self.group_overflow_tokens is not None and entry.inflight_tokens > 0:
+            if (entry.inflight_tokens >= self.group_overflow_tokens
+                    or entry.inflight_tokens + prompt_tokens > self.group_overflow_tokens):
+                return True
+        return False
+
+    def _pick(self, affinity: str | None, avoid: set[str], *,
+              group_key: str | None = None, prompt_tokens: int = 0) -> str | None:
         """Under the lock: the engine for the next attempt (None: no engine up)."""
         up = [(eid, e) for eid, e in self._entries.items() if e.state == UP]
         if not up:
             return None
+        up_map = dict(up)
         if affinity is not None:
             mapped = self._affinity.get(affinity)
-            if mapped is not None and mapped not in avoid and any(eid == mapped for eid, _ in up):
+            if mapped is not None and mapped not in avoid and mapped in up_map:
                 return mapped
         fresh = [(eid, e) for eid, e in up if eid not in avoid] or up
+        if self.group_affinity and group_key is not None:
+            primary = self._group_affinity.get(group_key)
+            primary_up = primary is not None and primary in up_map
+            if primary_up and primary not in avoid:
+                assert primary is not None
+                if not self._overloaded(up_map[primary], fresh, prompt_tokens):
+                    self._group_affinity.move_to_end(group_key)
+                    self._stats["group_affinity_hits"] += 1
+                    return primary
+                # Temporary watermark overflow: spill to a lighter healthy peer without
+                # overwriting the group's primary engine binding.
+                candidates = [(eid, e) for eid, e in fresh
+                              if eid != primary and not self._overloaded(e, fresh, prompt_tokens)]
+                if candidates:
+                    chosen = min(candidates, key=lambda kv: (kv[1].inflight, kv[1].inflight_tokens, kv[1].order))[0]
+                    self._stats["group_overflows"] += 1
+                    return chosen
+                chosen = min(fresh, key=lambda kv: (kv[1].inflight, kv[1].inflight_tokens, kv[1].order))[0]
+                if chosen != primary:
+                    self._stats["group_overflows"] += 1
+                return chosen
+            chosen = min(
+                fresh,
+                key=lambda kv: (kv[1].inflight, kv[1].inflight_tokens, kv[1].last_group_seq, kv[1].order),
+            )[0]
+            if not primary_up:
+                self._bind_group_locked(group_key, chosen)
+            return chosen
         return min(fresh, key=lambda kv: (kv[1].inflight, kv[1].order))[0]
 
     def _pause(self, seconds: float) -> None:
@@ -1058,17 +1155,21 @@ class EnginePool:
         return CallAborted("engine pool: abort_generations ended the call (finish_reason abort); "
                            "nothing of it is returned")
 
-    def _dispatch(self, call: Callable[[Any], Any], affinity: str | None) -> RoutedCompletions:
+    def _dispatch(self, call: Callable[[Any], Any], affinity: str | None, *,
+                  group_key: str | None = None, prompt_tokens: int = 0) -> RoutedCompletions:
         held = _HeldCall()
         try:
-            return self._route_call(call, affinity, held)
+            return self._route_call(call, affinity, held, group_key=group_key, prompt_tokens=prompt_tokens)
         finally:
             if held.waiting:  # it ended while it waited (an abort, a stop, its trajectory ended)
                 with self._cond:
                     self._held.pop(held, None)
 
-    def _route_call(self, call: Callable[[Any], Any], affinity: str | None, held: _HeldCall) -> RoutedCompletions:
+    def _route_call(self, call: Callable[[Any], Any], affinity: str | None, held: _HeldCall, *,
+                    group_key: str | None = None, prompt_tokens: int = 0) -> RoutedCompletions:
         key = None if affinity is None else str(affinity)
+        gkey = str(group_key) if group_key else None
+        tokens = max(0, int(prompt_tokens))
         avoid: set[str] = set()
         attempts = resends = request_failures = 0
         waited = 0.0  # seconds this call waited for an engine, over all its waits
@@ -1083,10 +1184,11 @@ class EnginePool:
                 aborted = self._aborted(abort_epoch)
                 if aborted is not None:
                     raise aborted
-                engine_id = self._pick(key, avoid)
+                engine_id = self._pick(key, avoid, group_key=gkey, prompt_tokens=tokens)
                 if engine_id is not None:
                     entry = self._entries[engine_id]
                     entry.inflight += 1
+                    entry.inflight_tokens += tokens
                     if key is not None:
                         entry.keys[key] += 1
                     epoch = entry.epoch
@@ -1135,7 +1237,7 @@ class EnginePool:
             with self._cond:  # the pool's release: no per-call engine request (an RPC for some adapters)
                 version = None if self._current is None else int(self._current[1])
             try:
-                attempt = self._run(entry, epoch, abort_epoch, call)
+                attempt = self._run(entry, epoch, abort_epoch, call, prompt_tokens=tokens)
             finally:
                 if key is not None:
                     with self._cond:
@@ -1231,7 +1333,8 @@ class EnginePool:
                        entry=entry, call=key)
         return True
 
-    def _run(self, entry: _Entry, epoch: int, abort_epoch: int, call: Callable[[Any], Any]) -> _Attempt:
+    def _run(self, entry: _Entry, epoch: int, abort_epoch: int, call: Callable[[Any], Any], *,
+             prompt_tokens: int = 0) -> _Attempt:
         """One attempt; returns when it finished, its engine was taken out or the
         pool aborted (then ``done`` is False and its answer, whenever it comes, is
         dropped)."""
@@ -1261,6 +1364,7 @@ class EnginePool:
             self._cond.wait_for(lambda: attempt.done or entry.epoch != epoch or self._abort_epoch != abort_epoch
                                 or self._stopping.is_set())
             entry.inflight -= 1
+            entry.inflight_tokens = max(0, entry.inflight_tokens - prompt_tokens)
             if not attempt.done:
                 return _Attempt()  # a snapshot: the answer that may still come is not looked at
             error = attempt.error

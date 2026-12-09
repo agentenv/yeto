@@ -187,7 +187,7 @@ class TurnSwitch:
     def generate_tokens(self, prompts: Sequence[Sequence[int]], sampling: Any, *,
                         stop_token_ids: Sequence[int] = (), **routing: Any) -> list[list[Any]]:
         """The engine's ``generate_tokens`` behind the gate (module doc). Other
-        keywords (an engine pool's ``affinity``) go to the engine unchanged."""
+        keywords (an engine pool's ``affinity`` / ``group_key``) go to the engine unchanged."""
         out, version = self._gated(prompts, lambda: self.engine.generate_tokens(
             prompts, sampling, stop_token_ids=stop_token_ids, **routing))
         return self._stamp(out, version)
@@ -197,7 +197,8 @@ class TurnSwitch:
         """An engine pool's ``generate_tokens_routed`` behind the gate: its
         completions stamped as :meth:`generate_tokens` stamps them, with the route
         of the call that returned them (a call aborted at a switch and sent again
-        has the route of the last send). Only for an engine that routes calls
+        has the route of the last send). Routing keywords (``affinity``, ``group_key``)
+        are forwarded unchanged. Only for an engine that routes calls
         (``sampler_engine.routes_calls``)."""
         routed, version = self._gated(prompts, lambda: self.engine.generate_tokens_routed(
             prompts, sampling, stop_token_ids=stop_token_ids, **routing))

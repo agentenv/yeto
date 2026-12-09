@@ -201,11 +201,12 @@ class RecordsProxy:
         self._tokens: dict[str, str] = {}
         self._tokens_lock = threading.Lock()  # open/forget run on several event loops
 
-    def open(self, trajectory_id: str | None = None) -> str:
+    def open(self, trajectory_id: str | None = None, *, group_key: str | None = None) -> str:
         """Register a trajectory and give it a fresh random token (module doc); returns its id.
 
         An id that is already open is refused: a second opener would otherwise
-        learn nothing but could still race the first one's state."""
+        learn nothing but could still race the first one's state. ``group_key``
+        optionally binds the trajectory to a prompt group for pooled routing."""
         trajectory_id = trajectory_id or f"traj-{secrets.token_hex(8)}"
         if "/" in trajectory_id or not trajectory_id:
             raise TrajectoryForbidden(f"bad trajectory id {trajectory_id!r}")
@@ -215,6 +216,8 @@ class RecordsProxy:
                 raise TrajectoryForbidden(f"trajectory {trajectory_id!r} is already open")
             self._tokens[trajectory_id] = token
             self._forgotten.pop(trajectory_id, None)
+        if group_key is not None:
+            self.backend.register_group(trajectory_id, group_key)
         return trajectory_id
 
     def token(self, trajectory_id: str) -> str:
@@ -276,6 +279,10 @@ class RecordsProxy:
             self._forgotten.move_to_end(trajectory_id)
             while len(self._forgotten) > FORGOTTEN_KEPT:
                 self._forgotten.popitem(last=False)
+
+    def forget_group(self, group_key: str) -> None:
+        """Drop a finished prompt group's routing state in the backend and engine pool."""
+        self.backend.forget_group(group_key)
 
     # ------------------------------------------------------------------ HTTP
     def app(self, *, public_url: str = "", control: bool = False,

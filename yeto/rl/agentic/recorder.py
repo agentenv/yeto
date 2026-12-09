@@ -19,11 +19,14 @@ from .types import TokenTurn
 
 
 class TokenRecorder(Protocol):
-    async def open(self, trajectory_id: str, sampling_params: Mapping[str, Any]) -> str:
+    async def open(self, trajectory_id: str, sampling_params: Mapping[str, Any], *,
+                   group_key: str | None = None) -> str:
         """Start a session; return the OpenAI base URL the agent must call.
 
         The recorder applies ``sampling_params`` to every call of the session,
         whatever the agent sends, so the trainer's sampling settings hold.
+        ``group_key`` optionally identifies the prompt group the trajectory
+        belongs to so a pooled engine can route trials of one group together.
         """
 
     async def close(self, trajectory_id: str) -> Sequence[TokenTurn]:
