@@ -688,6 +688,38 @@ class SdkAgentenvClient:
 
         return list_live(get, metadata)
 
+    def get_sandbox(self, sandbox_id: str) -> Any:
+        """Look up one microVM by ``sandbox_id`` as :class:`agentenv_labels.Listed`, or
+        ``None`` when the gateway returns HTTP 404."""
+        import httpx
+
+        from .agentenv_labels import Listed, _unix_seconds
+
+        base = self._api_url
+        if not base:
+            raise AgentenvError(f"agentenv get_sandbox needs {API_URL_ENV} (the control-plane base URL)")
+        try:
+            resp = httpx.get(f"{base.rstrip('/')}/sandboxes/{sandbox_id}",
+                             headers={"X-API-Key": self._api_key},
+                             timeout=self._request_timeout_s, trust_env=False)
+            if resp.status_code == 404:
+                return None
+            resp.raise_for_status()
+            row = resp.json()
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            if status == 404:
+                return None
+            raise _status_error(status)(f"agentenv get_sandbox failed: HTTP {status}", status=status) from None
+        except (httpx.HTTPError, json.JSONDecodeError) as exc:
+            raise call_error("get_sandbox", exc) from None
+        if not isinstance(row, Mapping):
+            return None
+        sid = row.get("sandboxID") or row.get("sandbox_id") or row.get("id") or sandbox_id
+        meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
+        return Listed(str(sid), dict(meta), str(row.get("state") or ""),
+                      _unix_seconds(row.get("startedAt") or row.get("started_at")))
+
     def set_network(self, sandbox_id: str, *, allow_internet_access: bool,
                     allow_out: Sequence[str] = (), deny_out: Sequence[str] = ()) -> None:
         """Replace a sandbox's egress policy (AgentENV ``PUT /sandboxes/{id}/network``).

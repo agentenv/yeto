@@ -407,8 +407,12 @@ class HostStopped(RuntimeError):
 
 def host_docker_host(parsed: Any, env: MutableMapping[str, str]) -> str | None:
     """``DOCKER_HOST`` of a session host: its own daemon (``session_host.docker_host``),
-    so the trials' docker calls stay on this machine. Unset: set to it (returned);
-    the same: nothing (None); another daemon: :class:`SamplerSpecError`."""
+    so the trials' docker calls stay on this machine. For providers that do not use a
+    local Docker daemon (``agentenv``, ``boat`` with ``docker_host`` unset), returns
+    None without touching ``DOCKER_HOST``. Otherwise: unset -> set to it (returned);
+    the same -> nothing (None); another daemon -> :class:`SamplerSpecError`."""
+    if not parsed.docker_host:
+        return None
     have = str(env.get(DOCKER_HOST_ENV) or "").strip()
     if not have:
         env[DOCKER_HOST_ENV] = parsed.docker_host
@@ -1404,7 +1408,8 @@ def _member_incarnation_env(env: Any, incarnation: str, *, shard: Any = None):
                 env[k] = v
 
 
-def sweep_agentenv_orphans(spec: Mapping[str, Any], env: Any, emit: Callable[..., None]) -> list[str]:
+def sweep_agentenv_orphans(spec: Mapping[str, Any], env: Any, emit: Callable[..., None], *,
+                           exclude_ids: Any = ()) -> list[str]:
     """Delete the AgentENV microVMs an earlier incarnation of this shard left (a killed
     sampler deletes none): only those whose metadata names this run, this shard and
     another incarnation (:mod:`yeto.rl.harness.harbor.agentenv_labels`). Only on an
@@ -1422,6 +1427,8 @@ def sweep_agentenv_orphans(spec: Mapping[str, Any], env: Any, emit: Callable[...
             print("[engine-sampler] agentenv orphan sweep skipped: no run label (YETO_SANDBOX_RUN_LABEL / "
                   "YETO_NC_RUN_PREFIX) or shard", flush=True)
             return []
+        if exclude_ids:
+            return sweep_stale(process_client(), owner, emit=emit, exclude_ids=exclude_ids)
         return sweep_stale(process_client(), owner, emit=emit)
     except Exception as error:  # noqa: BLE001 - orphans only cost room until their TTL
         print(f"[engine-sampler] agentenv orphan sweep failed: {type(error).__name__}: {error}"[:300], flush=True)

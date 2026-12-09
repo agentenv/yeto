@@ -160,7 +160,8 @@ class BoatSandboxPool:
         self._leased.discard(sandbox)
         if sandbox.sandbox_id is None:
             return  # already deleted (a failed start or reuse)
-        if (not reusable or self._closed or sandbox.reuse_count >= self._max_reuses
+        if (not reusable or self._closed or getattr(sandbox, "_reattached", False)
+                or sandbox.reuse_count >= self._max_reuses
                 or len(self._idle) >= self._max_idle):
             await sandbox.close()
             self._counts["discarded"] += 1

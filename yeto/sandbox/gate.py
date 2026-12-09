@@ -60,7 +60,7 @@ import json
 import logging
 import os
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -350,12 +350,16 @@ class SandboxGate:
                            "removed": removed, "foreign": len(rows) - ours}
         return running
 
-    def sweep_stale(self) -> int:
+    def sweep_stale(self, *, exclude_ids: Collection[str] = (),
+                    exclude_projects: Collection[str] = ()) -> int:
         """Remove this shard's trial containers of earlier incarnations (sampler start)."""
         if self.docker is None or self.owner is None or not hasattr(self.docker, "labelled_containers"):
             return 0
         try:
-            n = sweep_stale(self.docker, self.owner)
+            if exclude_ids or exclude_projects:
+                n = sweep_stale(self.docker, self.owner, exclude_ids=exclude_ids, exclude_projects=exclude_projects)
+            else:
+                n = sweep_stale(self.docker, self.owner)
         except Exception as error:  # noqa: BLE001 - the probe retries it
             logger.warning("sandbox gate: stale sweep failed: %r", error)
             return 0
@@ -519,7 +523,8 @@ def gate_from_spec(spec: Mapping[str, Any], objects: Any, *, environ: Mapping[st
         return None
     env = os.environ if environ is None else environ
     cfg = parse_envs(section, run=str(section.get("run") or spec.get("run_prefix") or "run"))
-    provider = ((agentic.get("task_defaults") or {}).get("provider")
+    provider = ((agentic.get("setup") or {}).get("provider")
+                or (agentic.get("task_defaults") or {}).get("provider")
                 or str(env.get("HARBOR_ENV_TYPE", "") or "").strip().lower() or None)
     n = int((spec.get("sampling") or {}).get("n") or 1)
     gateway = _gateway_of(cfg, env, provider)
@@ -545,7 +550,7 @@ def gate_from_spec(spec: Mapping[str, Any], objects: Any, *, environ: Mapping[st
         parsed = parse_session_host(spec)
         local_docker = parsed.docker_host
         if not env.get(HOST_ENV):
-            entry = resolve_host(spec, parsed)  # None: "setup" on a sampler spec (the launcher resolved it)
+            entry = resolve_host(spec, parsed)  # None: "setup" on a sampler spec or "local" for agentenv/boat
             if entry is not None:
                 host = next((h for h in cfg.hosts if h.name == entry.name), None) or cfg.host_of_docker(
                     entry.docker_host)
@@ -562,7 +567,7 @@ def gate_from_spec(spec: Mapping[str, Any], objects: Any, *, environ: Mapping[st
             host = cfg.hosts[0]
     owner = owner_from_env(env)
     docker = None
-    if host is not None and (host.max_sandboxes is not None or owner is not None):
+    if host is not None and provider not in ("agentenv", "boat") and (host.max_sandboxes is not None or owner is not None):
         reach = host if local_docker is None else dataclasses.replace(host, docker_host=local_docker)
         docker = (docker_factory or (lambda h: DockerHost(h.docker_host)))(reach)
     return SandboxGate(objects, cfg, host=host, group_size=n, provider=provider, docker=docker,

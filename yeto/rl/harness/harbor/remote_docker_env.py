@@ -49,6 +49,14 @@ from harbor.environments.docker.docker import DockerEnvironment
 
 from yeto.rl.agentic import HarnessConfigError
 from yeto.rl.harness.harbor.trial import COMPOSE_INTERPOLATION_ENV
+from yeto.sandbox.docker import DockerHost
+from yeto.sandbox.handle import (
+    ProbeResult,
+    SandboxHandle,
+    capture_docker_handle,
+    probe_docker_handle,
+    teardown_docker_handle,
+)
 
 DOCKER_HOST_ENV = "DOCKER_HOST"
 # A run label on every sandbox container (``docker ps --filter label=ai.yeto.run=<run>``):
@@ -79,6 +87,8 @@ class RemoteDockerEnvironment(DockerEnvironment):
         if not os.environ.get(DOCKER_HOST_ENV, "").strip():
             raise HarnessConfigError(f"provider remote-docker needs {DOCKER_HOST_ENV} (e.g. ssh://sbxdock@sandbox-host: a non-root user with rootless docker)")
         super().__init__(*args, **kwargs)
+        self._reattached = False
+        self._captured_container_id: str | None = None
 
     def _compose_env_vars(self, include_os_env: bool = True) -> dict[str, str]:
         """Compose CLI env, including per-trial interpolation vars.
@@ -118,6 +128,57 @@ class RemoteDockerEnvironment(DockerEnvironment):
             doc["services"]["main"]["labels"] = labels
             path.write_text(json.dumps(doc, indent=2))
         return path
+
+    async def start(self, force_build: bool) -> None:
+        if self._reattached:
+            return
+        await super().start(force_build)
+
+    def capture_handle(self, *, trajectory_id: str = "", docker: Any = None) -> SandboxHandle | None:
+        """Capture a serializable :class:`SandboxHandle` for this running trial container."""
+        endpoint = os.environ.get(DOCKER_HOST_ENV, "").strip() or None
+        host = docker if docker is not None else (DockerHost(endpoint) if endpoint else None)
+        handle = capture_docker_handle(
+            host,
+            compose_project=str(getattr(self, "session_id", "") or ""),
+            trajectory_id=trajectory_id or str(getattr(self, "session_id", "") or ""),
+            endpoint=endpoint,
+            workdir=getattr(getattr(self, "task_env_config", None), "workdir", None),
+            container_id=self._captured_container_id,
+        )
+        if handle is not None:
+            self._captured_container_id = handle.sandbox_id
+        return handle
+
+    @classmethod
+    async def probe(cls, handle: SandboxHandle, *, timeout_s: float = 15.0,
+                    docker: Any = None) -> ProbeResult:
+        """Verify the container exists, is running, and matches run/shard/project ownership."""
+        return await probe_docker_handle(handle, docker=docker, timeout_s=timeout_s)
+
+    @classmethod
+    async def reattach(cls, handle: SandboxHandle, *, verify: bool = True, timeout_s: float = 15.0,
+                       docker: Any = None, **kwargs: Any) -> RemoteDockerEnvironment:
+        """Reattach to an existing ``remote-docker`` trial container without running ``compose up``."""
+        if handle.provider != "remote-docker":
+            raise ValueError(f"RemoteDockerEnvironment.reattach expects remote-docker, got {handle.provider!r}")
+        if verify:
+            result = await cls.probe(handle, timeout_s=timeout_s, docker=docker)
+            if not result.alive:
+                raise RuntimeError(f"cannot reattach remote-docker sandbox {handle.sandbox_id}: {result.reason}")
+        if handle.compose_project and "session_id" not in kwargs:
+            kwargs["session_id"] = handle.compose_project
+        if handle.endpoint and "docker_host" not in kwargs:
+            kwargs["docker_host"] = handle.endpoint
+        env = cls(**kwargs)
+        env._reattached = True
+        env._captured_container_id = handle.sandbox_id
+        return env
+
+    @classmethod
+    async def teardown_handle(cls, handle: SandboxHandle, *, docker: Any = None) -> None:
+        """Idempotently remove the trial container(s) and compose networks for ``handle``."""
+        await teardown_docker_handle(handle, docker=docker)
 
     async def prepare_logs_for_host(self) -> None:
         """Nothing to chown: the trial host has no view of the container's files."""

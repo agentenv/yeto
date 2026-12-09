@@ -33,7 +33,7 @@ import re
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -102,14 +102,18 @@ def parse_labels(name: str | None) -> Labels | None:
 
 
 def select(sandboxes: Iterable[SandboxInfo], *, run: str, island: str | None = None,
-           keep_inc: str | None = None, only_inc: str | None = None) -> list[SandboxInfo]:
+           keep_inc: str | None = None, only_inc: str | None = None,
+           exclude_ids: Collection[str] = ()) -> list[SandboxInfo]:
     """The running sandboxes of ``run`` (and ``island``) whose incarnation is not
-    ``keep_inc`` (and is ``only_inc`` when given)."""
+    ``keep_inc`` (and is ``only_inc`` when given), excluding ``exclude_ids``."""
     run = clean(run)
     if not run:
         raise ValueError("a sweep needs a run id")
+    excluded = {str(x).strip() for x in exclude_ids if str(x).strip()}
     out = []
     for box in sandboxes:
+        if box.sandbox_id in excluded:
+            continue
         labels = parse_labels(box.name)
         if labels is None or labels.run != run:
             continue
@@ -126,10 +130,12 @@ def select(sandboxes: Iterable[SandboxInfo], *, run: str, island: str | None = N
 
 
 def sweep(client: Any, *, run: str, island: str | None = None, keep_inc: str | None = None,
-          only_inc: str | None = None, reason: str = "") -> list[str]:
+          only_inc: str | None = None, reason: str = "",
+          exclude_ids: Collection[str] = ()) -> list[str]:
     """Delete the selected sandboxes (:func:`select`); returns the deleted ids.
     A failed delete is logged and skipped (the TTL still stops it)."""
-    victims = select(client.list_sandboxes(), run=run, island=island, keep_inc=keep_inc, only_inc=only_inc)
+    victims = select(client.list_sandboxes(), run=run, island=island, keep_inc=keep_inc,
+                     only_inc=only_inc, exclude_ids=exclude_ids)
     deleted = []
     for box in victims:
         try:
@@ -145,7 +151,8 @@ def sweep(client: Any, *, run: str, island: str | None = None, keep_inc: str | N
 
 
 def sweep_stale_incarnations(environ: Mapping[str, str] | None = None, *,
-                             client_factory: Callable[[], Any] | None = None) -> list[str]:
+                             client_factory: Callable[[], Any] | None = None,
+                             exclude_ids: Collection[str] = ()) -> list[str]:
     """Sampler start: delete this island's sandboxes of every other incarnation
     of this run.  No-op without a run id, an island or an incarnation; errors
     are logged (a sweep never stops a sampler)."""
@@ -155,7 +162,7 @@ def sweep_stale_incarnations(environ: Mapping[str, str] | None = None, *,
     try:
         client = client_factory() if client_factory is not None else _default_client()
         return sweep(client, run=labels.run, island=labels.island, keep_inc=labels.inc,
-                     reason="sampler start")
+                     reason="sampler start", exclude_ids=exclude_ids)
     except Exception:  # noqa: BLE001
         logger.warning("boat sweep at sampler start failed", exc_info=True)
         return []

@@ -142,11 +142,13 @@ def test_a_tunnel_is_refused():
         entry.check_spec_static(_spec(_section(), tunnel=True))
 
 
-def test_a_provider_other_than_remote_docker_is_refused():
-    spec = _spec(_section())
-    spec["agentic"]["task_defaults"]["provider"] = "agentenv"
-    with pytest.raises(entry.SamplerSpecError, match="sandbox provider is 'agentenv'.*Use provider remote-docker"):
-        entry.check_spec_static(spec)
+def test_an_unsupported_provider_is_refused():
+    for bad in ("daytona", "modal", "docker"):
+        spec = _spec(_section())
+        spec["agentic"]["task_defaults"]["provider"] = bad
+        with pytest.raises(entry.SamplerSpecError,
+                           match=f"sandbox provider is {bad!r}.*Use provider remote-docker, agentenv or boat"):
+            entry.check_spec_static(spec)
 
 
 def test_in_place_reload_off_is_refused():

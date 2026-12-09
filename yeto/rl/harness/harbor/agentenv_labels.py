@@ -35,7 +35,7 @@ from __future__ import annotations
 import logging
 import os
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -135,17 +135,22 @@ def stale(rows: Iterable[Listed], owner: Owner) -> list[Listed]:
     return [r for r in rows if owner.is_stale(r.metadata)]
 
 
-def sweep_stale(client: Any, owner: Owner | None, *, emit: Callable[..., None] | None = None) -> list[str]:
+def sweep_stale(client: Any, owner: Owner | None, *, emit: Callable[..., None] | None = None,
+                exclude_ids: Collection[str] = ()) -> list[str]:
     """Delete ``owner``'s shard's microVMs of other incarnations; returns their ids.
     Needs ``client.list_sandboxes(metadata)``; best effort: a failed list or delete is
-    logged (an orphan then waits for its TTL), never raised."""
+    logged (an orphan then waits for its TTL), never raised.
+
+    Any sandbox id in ``exclude_ids`` is skipped (durable recovery whitelist)."""
     if owner is None or not owner.inc:
         return []
     lister = getattr(client, "list_sandboxes", None)
     if lister is None:
         return []
+    excluded = {str(x).strip() for x in exclude_ids if str(x).strip()}
     try:
-        rows = stale(lister({RUN_KEY: owner.run, SHARD_KEY: owner.shard}), owner)
+        rows = [r for r in stale(lister({RUN_KEY: owner.run, SHARD_KEY: owner.shard}), owner)
+                if r.sandbox_id not in excluded]
     except Exception as error:  # noqa: BLE001 - orphans only cost room until their TTL
         logger.warning("agentenv orphan sweep: listing failed (%s); orphans wait for their TTL",
                        type(error).__name__)
