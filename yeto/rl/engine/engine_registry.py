@@ -70,6 +70,10 @@ MAX_HEARTBEAT_S = DEFAULT_STALE_S / 3  # a beat at least three times within the 
 STOP_JOIN_S = 10.0
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}")
 _INCARNATION = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_ZONE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}")
+_HOSTNAME_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9])?")
+MTLS_SCHEME = "mtls"
+MAX_FANOUT_ENDPOINT_LEN = 256
 
 # the agent's events (its tape) and the host's
 AGENT_REGISTERED_EVENT = "rl_engine_agent_registered"
@@ -109,6 +113,65 @@ def loopback_url(value: Any, what: str) -> tuple[str, int]:
     return text, int(port)
 
 
+def validate_pool_zone(value: Any, what: str) -> str | None:
+    """Validate an optional ``pool_zone`` label; None stays None."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not _ZONE.fullmatch(value):
+        raise RegistrationError(f"{what} must be a label of [A-Za-z0-9_.-] (1-63 chars), got {value!r}")
+    return value
+
+
+def mtls_fanout_endpoint(value: Any, what: str) -> str | None:
+    """Validate an optional authenticated ``mtls://<host>:<port>`` fanout endpoint.
+
+    Plaintext schemes (``http://``, ``tcp://``), wildcard/unspecified bind addresses
+    (``0.0.0.0``, ``::``, ``*``), out-of-range ports (outside 1..65535), credentials,
+    paths, queries, and fragments are rejected with :class:`RegistrationError`.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise RegistrationError(f"{what} must be an mtls://<host>:<port> string, got {value!r}")
+    text = value.strip()
+    if not text or len(text) > MAX_FANOUT_ENDPOINT_LEN or any(c.isspace() or ord(c) < 32 for c in text):
+        raise RegistrationError(f"{what} must be a valid mtls://<host>:<port> endpoint, got {value!r}")
+    if not text.startswith(f"{MTLS_SCHEME}://"):
+        raise RegistrationError(f"{what} must use the {MTLS_SCHEME}:// scheme (plaintext endpoints are forbidden), "
+                                f"got {value!r}")
+    try:
+        url = urlsplit(text)
+        port = url.port
+    except ValueError:
+        raise RegistrationError(f"{what} has an invalid host or out-of-range port, got {value!r}") from None
+    if (url.scheme != MTLS_SCHEME or not url.hostname or port is None or not 1 <= int(port) <= 65535
+            or url.path or url.query or url.fragment or "?" in text or "#" in text
+            or url.username or url.password or "@" in text):
+        raise RegistrationError(f"{what} must be mtls://<host>:<port> (port 1-65535, no path/query/fragment/"
+                                f"credentials), got {value!r}")
+    host = url.hostname
+    if host in ("0.0.0.0", "::", "*"):
+        raise RegistrationError(f"{what} must not name a wildcard host {host!r}")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        labels = host.split(".")
+        if len(host) > 253 or any(not _HOSTNAME_LABEL.fullmatch(label) for label in labels):
+            raise RegistrationError(f"{what} has an invalid hostname {host!r}")
+    else:
+        if ip.is_unspecified or ip.is_multicast:
+            raise RegistrationError(f"{what} must not name an unspecified or multicast address {host!r}")
+    return text
+
+
+def _parse_bool_flag(value: Any, what: str, *, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        raise RegistrationError(f"{what} must be a boolean, got {value!r}")
+    return value
+
+
 @dataclass(frozen=True)
 class EngineRecord:
     """One engine incarnation's record (module doc)."""
@@ -124,6 +187,9 @@ class EngineRecord:
     heartbeat_s: float = DEFAULT_HEARTBEAT_S
     left_at: float | None = None
     leave_reason: str | None = None
+    pool_zone: str | None = None
+    fanout_endpoint: str | None = None
+    direct_stream_capable: bool = False
 
     @property
     def key(self) -> str:
@@ -138,10 +204,17 @@ class EngineRecord:
         return EngineEntry(id=self.engine_id, vllm=self.vllm, agent=self.agent)
 
     def as_dict(self) -> dict[str, Any]:
-        return {"engine_id": self.engine_id, "incarnation": self.incarnation, "vllm": self.vllm,
-                "agent": self.agent, "state": self.state, "joined_at": self.joined_at,
-                "heartbeat_at": self.heartbeat_at, "beat": self.beat, "heartbeat_s": self.heartbeat_s,
-                "left_at": self.left_at, "leave_reason": self.leave_reason}
+        doc: dict[str, Any] = {"engine_id": self.engine_id, "incarnation": self.incarnation, "vllm": self.vllm,
+                               "agent": self.agent, "state": self.state, "joined_at": self.joined_at,
+                               "heartbeat_at": self.heartbeat_at, "beat": self.beat, "heartbeat_s": self.heartbeat_s,
+                               "left_at": self.left_at, "leave_reason": self.leave_reason}
+        if self.pool_zone is not None:
+            doc["pool_zone"] = self.pool_zone
+        if self.fanout_endpoint is not None:
+            doc["fanout_endpoint"] = self.fanout_endpoint
+        if self.direct_stream_capable:
+            doc["direct_stream_capable"] = True
+        return doc
 
     def ports(self) -> tuple[int, int]:
         return int(urlsplit(self.vllm).port or 0), int(urlsplit(self.agent).port or 0)
@@ -191,10 +264,15 @@ class EngineRecord:
             raise RegistrationError(f"heartbeat_s must be > 0, got {heartbeat_s!r}")
         left_at = doc.get("left_at")
         reason = doc.get("leave_reason")
+        pool_zone = validate_pool_zone(doc.get("pool_zone"), "pool_zone")
+        fanout_endpoint = mtls_fanout_endpoint(doc.get("fanout_endpoint"), "fanout_endpoint")
+        direct_stream_capable = _parse_bool_flag(doc.get("direct_stream_capable"), "direct_stream_capable")
         return cls(engine_id=engine_id, incarnation=incarnation, vllm=vllm, agent=agent, state=state,
                    joined_at=joined_at, heartbeat_at=heartbeat_at, beat=beat, heartbeat_s=heartbeat_s,
                    left_at=None if left_at is None else float(left_at),
-                   leave_reason=None if reason is None else str(reason)[:300])
+                   leave_reason=None if reason is None else str(reason)[:300],
+                   pool_zone=pool_zone, fanout_endpoint=fanout_endpoint,
+                   direct_stream_capable=direct_stream_capable)
 
 
 # -- the store ---------------------------------------------------------------------------
@@ -298,9 +376,19 @@ class RegisterSettings:
     vllm: str
     agent: str
     heartbeat_s: float = DEFAULT_HEARTBEAT_S
+    pool_zone: str | None = None
+    fanout_endpoint: str | None = None
+    direct_stream_capable: bool = False
 
 
-REGISTER_KEYS = frozenset({"vllm", "agent", "heartbeat_s"})
+REGISTER_KEYS = frozenset({
+    "vllm",
+    "agent",
+    "heartbeat_s",
+    "pool_zone",
+    "fanout_endpoint",
+    "direct_stream_capable",
+})
 
 
 def register_settings(section: Any) -> RegisterSettings | None:
@@ -323,7 +411,20 @@ def register_settings(section: Any) -> RegisterSettings | None:
         raise RegistrationError(f"engine_agent.register.heartbeat_s {beat:g} is more than a third of the session "
                                 f"host's stale_s {DEFAULT_STALE_S:g}: the host would take a live engine out between "
                                 f"two beats (at most {MAX_HEARTBEAT_S:g})")
-    return RegisterSettings(vllm=vllm, agent=agent, heartbeat_s=float(beat))
+    pool_zone = validate_pool_zone(section.get("pool_zone"), "engine_agent.register.pool_zone")
+    fanout_endpoint = mtls_fanout_endpoint(section.get("fanout_endpoint"), "engine_agent.register.fanout_endpoint")
+    direct_stream_capable = _parse_bool_flag(
+        section.get("direct_stream_capable"),
+        "engine_agent.register.direct_stream_capable",
+    )
+    return RegisterSettings(
+        vllm=vllm,
+        agent=agent,
+        heartbeat_s=float(beat),
+        pool_zone=pool_zone,
+        fanout_endpoint=fanout_endpoint,
+        direct_stream_capable=direct_stream_capable,
+    )
 
 
 class EngineRegistration:
@@ -370,7 +471,9 @@ class EngineRegistration:
                 record = self._record = EngineRecord(
                     engine_id=self.engine_id, incarnation=self.incarnation, vllm=self.settings.vllm,
                     agent=self.settings.agent, state=UP, joined_at=now, heartbeat_at=now, beat=0,
-                    heartbeat_s=self.settings.heartbeat_s)
+                    heartbeat_s=self.settings.heartbeat_s, pool_zone=self.settings.pool_zone,
+                    fanout_endpoint=self.settings.fanout_endpoint,
+                    direct_stream_capable=self.settings.direct_stream_capable)
             ok = self._write(record)
         if ok:
             self.emit(AGENT_REGISTERED_EVENT, engine_id=self.engine_id, incarnation=self.incarnation,
@@ -500,6 +603,11 @@ class EngineRegistry:
     def admitted(self) -> dict[str, str]:
         with self._lock:
             return dict(self._admitted)
+
+    def admitted_records(self) -> dict[str, EngineRecord]:
+        """Current admitted :class:`EngineRecord` per engine id."""
+        with self._lock:
+            return dict(self._records)
 
     def first_engines(self, *, wait_s: float, should_stop: Callable[[], bool] = lambda: False,
                       sleep: Callable[[float], None] | None = None) -> list[tuple[str, Any]]:
