@@ -660,3 +660,99 @@ def test_a_node_one_pool_names_and_the_other_may_take_is_counted(tmp_path):
     b = _pool(tmp_path, "b", inventory=inv, slots=[0, 1, 2])
     (found,) = checks.findings([a, b])
     assert found.level == checks.NOTE and found.text.startswith("pools a and b may both take node(s) own-0")
+
+
+# -- preemptible trainer-spare overlap matrix (own_node_checks) -------------------------
+
+def _spare_pool(tmp_path, name, *, inventory, role="engine", allow_trainer_spares=True,
+                spare_reclaim_mode="turn_cut", nodes=None, slots=None, target=1):
+    provider = {
+        "kind": "ssh", "inventory": str(inventory), "workdir": f"/srv/yeto/{name}",
+        "runtime": "container", "container": {"engine": "docker", "image": "img:1"},
+        "allow_trainer_spares": allow_trainer_spares, "spare_reclaim_mode": spare_reclaim_mode,
+    }
+    if nodes is not None:
+        provider["nodes"] = nodes
+    cfg = {"role": role, "provider": provider, "target": target}
+    if slots is not None:
+        cfg["slots"] = slots
+    return name, cfg
+
+
+def test_engine_pool_with_allow_trainer_spares_and_shared_lease_store_is_a_note(tmp_path):
+    nodes = [
+        _raw("t-0", "ops@t-0", roles=["trainer"]),
+        _raw("s-0", "ops@s-0", roles=["trainer-spare"]),
+    ]
+    inv = _leased(tmp_path, nodes, store="/srv/leases")
+    (side,) = checks.trainer_sides(["ssh:1x8xh100"], str(inv))
+    pool = _spare_pool(tmp_path, "eng", inventory=inv, role="engine", allow_trainer_spares=True,
+                       spare_reclaim_mode="turn_cut", nodes=["s-0"])
+    (found,) = checks.findings([pool], [side], quarantined=lambda s: set())
+    assert found.level == checks.NOTE
+    assert "allow_trainer_spares" in found.text and "s-0" in found.text and "turn_cut" in found.text
+    assert "/srv/leases" in found.text
+
+
+def test_engine_pool_borrowing_spares_without_shared_lease_store_is_an_error(tmp_path):
+    # Case 1: different lease_store between pool and trainer
+    t_inv = _leased(tmp_path, [_raw("t-0", "ops@t-0", roles=["trainer"]),
+                               _raw("s-0", "ops@s-0", roles=["trainer-spare"])], store="/srv/leases-trainer")
+    p_inv = tmp_path / "pool-other-lease.yaml"
+    p_inv.write_text(json.dumps({"lease_store": "/srv/leases-pool",
+                                 "nodes": [_raw("s-0", "ops@s-0", roles=["trainer-spare"])]}))
+    (side,) = checks.trainer_sides(["ssh:1x8xh100"], str(t_inv))
+    pool = _spare_pool(tmp_path, "eng", inventory=p_inv, role="engine", allow_trainer_spares=True, nodes=["s-0"])
+    (found,) = checks.findings([pool], [side], quarantined=lambda s: set())
+    assert found.level == checks.ERROR and "trainer-spare" in found.text
+
+    # Case 2: pool inventory has NO lease_store at all with allow_trainer_spares=True
+    unleased_inv = tmp_path / "unleased.yaml"
+    unleased_inv.write_text(json.dumps({"nodes": [_raw("s-0", "ops@s-0", roles=["trainer-spare"])]}))
+    pool_no_lease = _spare_pool(tmp_path, "eng", inventory=unleased_inv, role="engine",
+                                allow_trainer_spares=True, nodes=["s-0"])
+    (found_no_lease,) = checks.findings([pool_no_lease], [side], quarantined=lambda s: set())
+    assert found_no_lease.level == checks.ERROR and "lease_store" in found_no_lease.text
+
+
+def test_non_preemptible_or_sampler_role_spare_overlap_keeps_warn(tmp_path):
+    nodes = [
+        _raw("t-0", "ops@t-0", roles=["trainer"]),
+        _raw("s-0", "ops@s-0", roles=["sampler", "trainer-spare"]),
+    ]
+    inv = _leased(tmp_path, nodes, store="/srv/leases")
+    (side,) = checks.trainer_sides(["ssh:1x8xh100"], str(inv))
+
+    # role: sampler + allow_trainer_spares: False -> WARN (original behavior)
+    p_plain = _spare_pool(tmp_path, "samp", inventory=inv, role="sampler", allow_trainer_spares=False, nodes=["s-0"])
+    (f1,) = checks.findings([p_plain], [side], quarantined=lambda s: set())
+    assert f1.level == checks.WARN and "cannot replace a lost trainer node" in f1.text
+
+    # role: engine + allow_trainer_spares: False -> WARN (not marked preemptible)
+    p_eng_off = _spare_pool(tmp_path, "eng", inventory=inv, role="engine", allow_trainer_spares=False, nodes=["s-0"])
+    (f2,) = checks.findings([p_eng_off], [side], quarantined=lambda s: set())
+    assert f2.level == checks.WARN and "cannot replace a lost trainer node" in f2.text
+
+    # role: sampler + allow_trainer_spares: True -> WARN (only role: engine has preemptible drain path)
+    p_samp_on = _spare_pool(tmp_path, "samp", inventory=inv, role="sampler", allow_trainer_spares=True, nodes=["s-0"])
+    (f3,) = checks.findings([p_samp_on], [side], quarantined=lambda s: set())
+    assert f3.level == checks.WARN and "cannot replace a lost trainer node" in f3.text
+
+
+def test_engine_pool_with_allow_trainer_spares_on_active_trainer_node_keeps_trainer_rules(tmp_path):
+    nodes = [
+        _raw("t-0", "ops@t-0", roles=["trainer", "sampler"]),
+        _raw("t-1", "ops@t-1", roles=["trainer", "sampler"]),
+        _raw("s-0", "ops@s-0", roles=["trainer-spare"]),
+    ]
+    inv = _leased(tmp_path, nodes, store="/srv/leases")
+    (side,) = checks.trainer_sides(["ssh:2x8xh100"], str(inv))
+    # engine pool taking t-1 (active trainer node) leaves only 1 of 2 needed -> ERROR, plus NOTE for s-0
+    pool = _spare_pool(tmp_path, "eng", inventory=inv, role="engine", allow_trainer_spares=True,
+                       nodes=["t-1", "s-0"], target=2, slots=[0, 1])
+    found = checks.findings([pool], [side], quarantined=lambda s: set())
+    assert [(f.level, "s-0" in f.text, "t-1" in f.text) for f in found] == [
+        (checks.NOTE, True, False),
+        (checks.ERROR, False, True),
+    ]
+

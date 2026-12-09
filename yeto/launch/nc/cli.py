@@ -1348,12 +1348,16 @@ def pool_ops(cfg: dict[str, Any]):
     docker route (:class:`NcSshOps`)."""
     from ..pool import provider as providers  # noqa: PLC0415
 
-    if cfg.get("role") == "engine":  # the engine nodes of a session host (no shard, no fence; NC route only)
+    kind = providers.kind_of(cfg)
+    if cfg.get("role") == "engine":  # the engine nodes of a session host (no shard, no fence)
+        removed_route_problem(cfg)
+        if kind == "ssh":
+            from ..ssh_sampler_pool import ssh_engine_ops  # noqa: PLC0415
+
+            return ssh_engine_ops(cfg)
         from .engine_role import nc_engine_ops  # noqa: PLC0415
 
-        removed_route_problem(cfg)
         return nc_engine_ops(cfg)
-    kind = providers.kind_of(cfg)
     entry = providers.registered(kind) if kind is not None else None
     if entry is not None and entry.pool_ops is not None:
         return providers.resolve(entry.pool_ops)(cfg)

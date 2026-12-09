@@ -821,3 +821,131 @@ def test_a_spec_for_another_platform_or_card_is_refused_per_node():
     assert any("B300 cards, the spec's engine.server.card_model is MI355X" in p for p in problems)
     assert sp.spec_node_problems(family_conf(rocm_node(), devices=None), spec) == []  # TP8 on the node's 8 cards
     assert sp.spec_node_problems(family_conf(b300), {"engine": {"server": {"card_model": "<card>"}}}) == []
+
+
+# -- allow_trainer_spares & preemptible lease metadata -----------------------------------
+
+def test_allow_trainer_spares_defaults_off_and_never_touches_spares(tmp_path):
+    from yeto.launch.node_inventory import parse_profiles
+
+    inv_nodes = parse_profiles({
+        "lease_store": str(tmp_path / "leases"),
+        "nodes": [
+            {"name": "samp-0", "host": "ops@192.0.2.10", "device_family": "cuda", "cpu_arch": "x86_64",
+             "card": "B300", "cards_per_node": 8, "hbm_gib": 288, "host_memory_gib": 2048, "roles": ["sampler"]},
+            {"name": "spare-0", "host": "ops@192.0.2.11", "device_family": "cuda", "cpu_arch": "x86_64",
+             "card": "B300", "cards_per_node": 8, "hbm_gib": 288, "host_memory_gib": 2048, "roles": ["trainer-spare"]},
+            {"name": "train-0", "host": "ops@192.0.2.12", "device_family": "cuda", "cpu_arch": "x86_64",
+             "card": "B300", "cards_per_node": 8, "hbm_gib": 288, "host_memory_gib": 2048, "roles": ["trainer"]},
+        ],
+    })
+    base_provider = {"kind": "ssh", "workdir": "/srv/yeto/run0", "runtime": "container",
+                     "container": {"engine": "docker", "image": "img:1"}}
+
+    # default allow_trainer_spares=False skips trainer-spare and refuses naming it
+    c = sp.parse_config({"provider": dict(base_provider)}, inventory=inv_nodes)
+    assert c.allow_trainer_spares is False
+    assert c.spare_reclaim_mode == "turn_cut"
+    assert c.spare_drain_timeout_s == 30.0
+    assert [n.name for n in c.nodes] == ["samp-0"]
+
+    with pytest.raises(ValueError, match="have no sampler role"):
+        sp.parse_config({"provider": {**base_provider, "nodes": ["spare-0"]}}, inventory=inv_nodes)
+
+    # allow_trainer_spares=True includes trainer-spare but still refuses pure trainer nodes
+    c2 = sp.parse_config({"provider": {**base_provider, "allow_trainer_spares": True,
+                                       "spare_reclaim_mode": "graceful_drain", "spare_drain_timeout_s": 45.0}},
+                         inventory=inv_nodes)
+    assert c2.allow_trainer_spares is True
+    assert c2.spare_reclaim_mode == "graceful_drain"
+    assert c2.spare_drain_timeout_s == 45.0
+    assert [n.name for n in c2.nodes] == ["samp-0", "spare-0"]
+
+    with pytest.raises(ValueError, match="neither sampler nor trainer-spare"):
+        sp.parse_config({"provider": {**base_provider, "allow_trainer_spares": True, "nodes": ["train-0"]}},
+                        inventory=inv_nodes)
+
+
+def test_allow_trainer_spares_refuses_missing_lease_store_and_bad_settings(tmp_path):
+    from yeto.launch.node_inventory import parse_profiles
+
+    no_lease_nodes = parse_profiles({
+        "nodes": [
+            {"name": "spare-0", "host": "ops@192.0.2.11", "device_family": "cuda", "cpu_arch": "x86_64",
+             "card": "B300", "cards_per_node": 8, "hbm_gib": 288, "host_memory_gib": 2048, "roles": ["trainer-spare"]},
+        ],
+    })
+    leased_nodes = parse_profiles({
+        "lease_store": str(tmp_path / "leases"),
+        "nodes": [
+            {"name": "spare-0", "host": "ops@192.0.2.11", "device_family": "cuda", "cpu_arch": "x86_64",
+             "card": "B300", "cards_per_node": 8, "hbm_gib": 288, "host_memory_gib": 2048, "roles": ["trainer-spare"]},
+        ],
+    })
+    base = {"kind": "ssh", "workdir": "/srv/yeto/run0", "runtime": "container",
+            "container": {"engine": "docker", "image": "img:1"}}
+
+    with pytest.raises(ValueError, match="allow_trainer_spares requires a top-level lease_store"):
+        sp.parse_config({"provider": {**base, "allow_trainer_spares": True}}, inventory=no_lease_nodes)
+
+    with pytest.raises(ValueError, match="allow_trainer_spares must be true or false"):
+        sp.parse_config({"provider": {**base, "allow_trainer_spares": "yes"}}, inventory=leased_nodes)
+
+    with pytest.raises(ValueError, match="spare_reclaim_mode"):
+        sp.parse_config({"provider": {**base, "allow_trainer_spares": True, "spare_reclaim_mode": "kill"}},
+                        inventory=leased_nodes)
+
+    for bad_timeout in (-1, True, float("inf"), "30"):
+        with pytest.raises(ValueError, match="spare_drain_timeout_s"):
+            sp.parse_config({"provider": {**base, "allow_trainer_spares": True,
+                                          "spare_drain_timeout_s": bad_timeout}}, inventory=leased_nodes)
+
+
+def test_ssh_provider_writes_preemptible_lease_metadata_only_for_spares(tmp_path):
+    from yeto.launch.node_inventory import parse_profiles
+    from yeto.launch.node_lease import NodeLeases
+
+    lease_dir = tmp_path / "leases"
+    lease_dir.mkdir()
+    inv_nodes = parse_profiles({
+        "lease_store": str(lease_dir),
+        "nodes": [
+            {"name": "samp-0", "host": "ops@192.0.2.10", "device_family": "cuda", "cpu_arch": "x86_64",
+             "card": "B300", "cards_per_node": 8, "hbm_gib": 288, "host_memory_gib": 2048, "roles": ["sampler"]},
+            {"name": "spare-0", "host": "ops@192.0.2.11", "device_family": "cuda", "cpu_arch": "x86_64",
+             "card": "B300", "cards_per_node": 8, "hbm_gib": 288, "host_memory_gib": 2048, "roles": ["trainer-spare"]},
+        ],
+    })
+    c = sp.parse_config({"provider": {"kind": "ssh", "workdir": "/srv/yeto/run0", "runtime": "container",
+                                      "container": {"engine": "docker", "image": "img:1"},
+                                      "allow_trainer_spares": True}}, inventory=inv_nodes)
+    prov = sp.SshNodeProvider("run-alpha", c, slots=[0, 1], state_path=tmp_path / "prov.json")
+    t_samp = prov.order(0)
+    t_spare = prov.order(1)
+
+    trainer_view = NodeLeases(str(lease_dir), "run-alpha/trainer")
+    other_run_view = NodeLeases(str(lease_dir), "run-beta/trainer")
+
+    # dedicated sampler node is NOT marked preemptible
+    samp_info = trainer_view.lease_meta("samp-0")
+    assert samp_info is not None and samp_info.preemptible is False
+    assert trainer_view.is_preemptible("samp-0") is False
+
+    # borrowed trainer-spare node carries preemptible metadata from order() and engine_id after note_shard()
+    spare_info = trainer_view.lease_meta("spare-0")
+    assert spare_info is not None
+    assert spare_info.preemptible is True
+    assert spare_info.purpose == "spare-engine"
+    assert spare_info.run_id == "run-alpha"
+    assert spare_info.engine_id is None
+    assert trainer_view.is_preemptible("spare-0") is True
+    assert other_run_view.is_preemptible("spare-0") is False
+
+    prov.note_shard(t_spare, "eng-1")
+    spare_info2 = trainer_view.lease_meta("spare-0")
+    assert spare_info2 is not None and spare_info2.engine_id == "eng-1" and spare_info2.preemptible is True
+
+    prov.release(0, t_samp)
+    prov.release(1, t_spare)
+    assert trainer_view.lease_meta("spare-0") is None
+

@@ -57,7 +57,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -114,12 +114,67 @@ class LeaseResult:
 
 
 @dataclass(frozen=True)
+class LeaseInfo:
+    """Snapshot of a node's active lease (:meth:`NodeLeases.lease_meta`): the holder
+    and optional lease metadata (``preemptible``, ``purpose``, ``engine_id``, ``run_id``)."""
+
+    holder: str
+    preemptible: bool = False
+    purpose: str | None = None
+    engine_id: str | None = None
+    run_id: str | None = None
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def is_preemptible_by(self, run: str | None) -> bool:
+        """Whether ``run`` may preempt this active lease: requires ``preemptible`` to be
+        strictly True and the lease to belong to the same run (both ``run_of(holder)``
+        and, when set, ``metadata.run_id`` match ``run``)."""
+        target = run_of(run)
+        if self.preemptible is not True or not target:
+            return False
+        if run_of(self.holder) != target:
+            return False
+        if self.run_id is not None and run_of(self.run_id) != target:
+            return False
+        return True
+
+
+def is_same_run_preemptible(info: LeaseInfo | None, run: str | None) -> bool:
+    """Whether ``info`` describes an active lease that ``run`` may preempt."""
+    return bool(info is not None and info.is_preemptible_by(run))
+
+
+def _normalize_metadata(metadata: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Validate optional lease metadata (``preemptible``, ``purpose``, ``engine_id``,
+    ``run_id``); returns None when empty."""
+    if metadata is None:
+        return None
+    if not isinstance(metadata, Mapping):
+        raise NodeLeaseError(f"node lease metadata must be a mapping, got {type(metadata).__name__}")
+    out: dict[str, Any] = {}
+    for key, value in metadata.items():
+        if not isinstance(key, str) or not key:
+            raise NodeLeaseError(f"node lease metadata keys must be non-empty strings, got {key!r}")
+        if value is None:
+            continue
+        if key == "preemptible":
+            if not isinstance(value, bool):
+                raise NodeLeaseError(f"node lease metadata.preemptible must be a bool, got {value!r}")
+        elif key in ("purpose", "engine_id", "run_id"):
+            if not isinstance(value, str) or not value.strip():
+                raise NodeLeaseError(f"node lease metadata.{key} must be a non-empty string, got {value!r}")
+        out[key] = value
+    return out or None
+
+
+@dataclass(frozen=True)
 class _State:
     top: int  # the highest token (0: none)
     holder: str | None
     running: bool
     released: bool = False
     kept: bool = False
+    metadata: Mapping[str, Any] = field(default_factory=dict)
 
 
 def node_name(node: Any) -> str:
@@ -283,7 +338,7 @@ def still_runs_script(run: str, *, sudo: bool = False) -> str:
         f"  for n in $mine; do {say}container:$n\"; done\n"
         "  for n in $all; do\n"
         f"    case \"$n\" in {prefix}*) {say}container:$n\";;\n"
-        "      yeto-sampler-*) case \" $(echo $labelled) \" in *\" $n \"*) ;; "
+        "      yeto-sampler-*|yeto-engine-*) case \" $(echo $labelled) \" in *\" $n \"*) ;; "
         f"*) {say}unconfirmed:container:$n\";; esac;;\n"
         "    esac\n  done\n}\n"
         "sudo_ok=0; command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null && sudo_ok=1\n"
@@ -445,17 +500,20 @@ class NodeLeases:
         lease = self._doc(StoreLock.lease_key(prefix, top))
         record = self._doc(StoreLock.record_key(prefix, top)) or {}
         holder = str((lease or {}).get("holder") or record.get("holder") or "") or None
+        rec_meta = record.get("metadata") if isinstance(record.get("metadata"), Mapping) else {}
+        lease_meta = (lease or {}).get("metadata") if isinstance((lease or {}).get("metadata"), Mapping) else {}
+        meta = {**rec_meta, **lease_meta}
         if lease is not None and lease.get("released"):
-            return _State(top, holder, False, released=True)
+            return _State(top, holder, False, released=True, metadata=meta)
         if lease is not None and lease.get("kept"):
-            return _State(top, holder, True, kept=True)
+            return _State(top, holder, True, kept=True, metadata=meta)
         ttl = float(record.get("ttl_s") or _LOCK_TTL_S)
         written = times.get(f"{int(top):08d}.lease" if lease is not None else f"{int(top):08d}.json")
         if store_now is not None and written is not None:  # the store's clock on both sides
-            return _State(top, holder, store_now < written + ttl)
+            return _State(top, holder, store_now < written + ttl, metadata=meta)
         until = (float(lease.get("until") or 0.0) if lease is not None
                  else float(record.get("claimed_at") or 0.0) + ttl)
-        return _State(top, holder, until > self.clock())
+        return _State(top, holder, until > self.clock(), metadata=meta)
 
     def _event(self, event: str, **detail: Any) -> None:
         if self.on_event is not None:
@@ -480,6 +538,26 @@ class NodeLeases:
         state = self._state(node_name(node))
         return state.holder if state.running else None
 
+    def lease_meta(self, node: Any) -> LeaseInfo | None:
+        """Active lease snapshot of ``node`` (holder and optional metadata), or None
+        when ``node`` is free (no lease, released, or expired)."""
+        state = self._state(node_name(node))
+        if not state.running or not state.holder:
+            return None
+        meta = dict(state.metadata)
+        preemptible = meta.get("preemptible") is True
+        purpose = str(meta["purpose"]) if isinstance(meta.get("purpose"), str) and meta["purpose"] else None
+        engine_id = str(meta["engine_id"]) if isinstance(meta.get("engine_id"), str) and meta["engine_id"] else None
+        run_id = str(meta["run_id"]) if isinstance(meta.get("run_id"), str) and meta["run_id"] else None
+        return LeaseInfo(holder=state.holder, preemptible=preemptible, purpose=purpose,
+                         engine_id=engine_id, run_id=run_id, metadata=meta)
+
+    def is_preemptible(self, node: Any, *, run: str | None = None) -> bool:
+        """Whether ``node``'s active lease is marked preemptible and belongs to ``run``
+        (default: this :class:`NodeLeases`'s own run)."""
+        target = run_of(self.holder_id) if run is None else run_of(run)
+        return is_same_run_preemptible(self.lease_meta(node), target)
+
     def held(self) -> list[str]:
         """The nodes this object holds the lease of."""
         with self._mutex:
@@ -497,16 +575,22 @@ class NodeLeases:
             return dict(self._unconfirmed)
 
     # -- claim / renew / release
-    def acquire(self, node: Any) -> LeaseResult:
+    def acquire(self, node: Any, *, metadata: Mapping[str, Any] | None = None) -> LeaseResult:
         """Take ``node``'s lease for this run (held already: renewed). Refused (``ok``
         False) while another holder's lease runs (or is kept); an expired lease of another
         run is taken over (``took_over``, a takeover event) unless the probe finds that run
-        still on the node (``blocked``, a blocked event)."""
+        still on the node (``blocked``, a blocked event). Optional ``metadata`` attaches
+        structured lease attributes (such as ``preemptible``, ``purpose``, ``engine_id``,
+        ``run_id``) to the claim and lease files."""
+        meta = _normalize_metadata(metadata)
         name = node_name(node)
         with self._mutex:
             lock = self._locks.get(name)
-            if lock is not None and self._renew_lock(name, lock):
-                return LeaseResult(True, self.holder_id)
+            if lock is not None:
+                if meta is not None:
+                    lock.metadata = {**(lock.metadata or {}), **meta}
+                if self._renew_lock(name, lock):
+                    return LeaseResult(True, self.holder_id)
             prefix = self.prefix(name)
             state = self._state(name)  # the one LIST of this claim
             if state.running and state.holder != self.holder_id:
@@ -522,7 +606,7 @@ class NodeLeases:
                     return LeaseResult(False, previous, blocked=why)
             try:
                 lock = StoreLock.claim(self.objects, prefix, state.top + 1, holder=self.holder_id, ttl_s=self.ttl_s,
-                                       clock=self.clock)
+                                       clock=self.clock, metadata=meta)
             except StoreLockError as error:
                 raise NodeLeaseError(f"lease store {self.store_uri}: {error}") from None
             except LockLost:  # a higher token appeared right after our create: another claim won
@@ -540,6 +624,20 @@ class NodeLeases:
                 self._event(TAKEOVER_EVENT, node=name, holder=self.holder_id, previous=previous,
                             token=int(lock.token), recorded=recorded)
             return LeaseResult(True, self.holder_id, took, previous if took else None)
+
+    def update_metadata(self, node: Any, metadata: Mapping[str, Any]) -> bool:
+        """Merge ``metadata`` into a lease currently held by this instance and renew its
+        lease file so other readers observe the update immediately. False when ``node``
+        is not held or the renewal fails."""
+        meta = _normalize_metadata(metadata)
+        name = node_name(node)
+        with self._mutex:
+            lock = self._locks.get(name)
+            if lock is None:
+                return False
+            if meta is not None:
+                lock.metadata = {**(lock.metadata or {}), **meta}
+            return self._renew_lock(name, lock)
 
     def same_run_conflict(self, holder: str | None) -> str | None:
         """Why ``holder`` (another holder of a node) is a problem of this very run: the same
@@ -642,9 +740,13 @@ class NodeLeases:
                 self._unconfirmed.pop(name, None)
                 try:
                     lock.check(force=True)
-                    self.objects.write(StoreLock.lease_key(lock.prefix, lock.token), json.dumps(
-                        {"token": lock.token, "holder": lock.holder, "until": None, "released": False,
-                         "kept": True, "kept_at": self.clock()}).encode())
+                    kept_doc: dict[str, Any] = {
+                        "token": lock.token, "holder": lock.holder, "until": None, "released": False,
+                        "kept": True, "kept_at": self.clock(),
+                    }
+                    if lock.metadata:
+                        kept_doc["metadata"] = dict(lock.metadata)
+                    self.objects.write(StoreLock.lease_key(lock.prefix, lock.token), json.dumps(kept_doc).encode())
                     kept.append(name)
                 except BaseException as error:  # noqa: BLE001 - lost already, or the store: the lease runs out
                     _LOG.warning("node lease of %s not kept: %r", name, error)

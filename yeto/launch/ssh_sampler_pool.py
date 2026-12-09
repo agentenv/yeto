@@ -119,6 +119,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import shlex
 import subprocess
@@ -161,7 +162,13 @@ ENGINES = ("podman", "docker")
 PULL_POLICIES = ("missing", "always", "never")
 CONFIG_KEYS = frozenset({"kind", "inventory", "nodes", "workdir", "runtime", "container", "venv", "env",
                          "devices", "store", "preflight", "grace_s", "price_usd_h", "start_timeout_s",
-                         "lost_node_hold_s", "node_runtime", "node_health"})
+                         "lost_node_hold_s", "node_runtime", "node_health", "allow_trainer_spares",
+                         "spare_reclaim_mode", "spare_drain_timeout_s"})
+SPARE_ROLE = "trainer-spare"
+SPARE_LEASE_PURPOSE = "spare-engine"
+SPARE_RECLAIM_MODES = ("turn_cut", "graceful_drain")
+DEFAULT_SPARE_RECLAIM_MODE = "turn_cut"
+DEFAULT_SPARE_DRAIN_TIMEOUT_S = 30.0
 CONTAINER_KEYS = frozenset({"engine", "image", "pull_ref", "pull", "security_opt", "sudo", "args", "python",
                             "shm_size", "mounts"})
 VENV_KEYS = frozenset({"python", "source", "ld_preload", "pythonpath"})
@@ -241,6 +248,10 @@ class SshPoolConf:
     # the site image catalog a ``container.image: auto`` node without an inventory image reads
     # (the inventory's top-level site_images:, else ~/.yeto/site-images.yaml; yeto.launch.site_images)
     site_images: str | None = None
+    # opt-in preemptible borrowing of ``trainer-spare`` nodes (requires inventory lease_store)
+    allow_trainer_spares: bool = False
+    spare_reclaim_mode: str = DEFAULT_SPARE_RECLAIM_MODE
+    spare_drain_timeout_s: float = DEFAULT_SPARE_DRAIN_TIMEOUT_S
 
 
 def _strs(value: Any, key: str) -> tuple[str, ...]:
@@ -269,21 +280,45 @@ def parse_config(cfg: Mapping[str, Any], *, inventory: Sequence[Node] | None = N
     from .site_images import inventory_catalog_path  # noqa: PLC0415
 
     site_catalog = str(inventory_catalog_path(section.get("inventory")))
+    allow_trainer_spares = section.get("allow_trainer_spares", False)
+    if not isinstance(allow_trainer_spares, bool):
+        raise ValueError(f"ssh provider: allow_trainer_spares must be true or false, not {allow_trainer_spares!r}")
+    spare_reclaim_mode = section.get("spare_reclaim_mode", DEFAULT_SPARE_RECLAIM_MODE)
+    if spare_reclaim_mode not in SPARE_RECLAIM_MODES:
+        raise ValueError(f"ssh provider: spare_reclaim_mode {spare_reclaim_mode!r} must be one of "
+                         f"{SPARE_RECLAIM_MODES}")
+    spare_drain_timeout_s = section.get("spare_drain_timeout_s", DEFAULT_SPARE_DRAIN_TIMEOUT_S)
+    if isinstance(spare_drain_timeout_s, bool) or not isinstance(spare_drain_timeout_s, (int, float)) \
+            or not math.isfinite(spare_drain_timeout_s) or spare_drain_timeout_s < 0:
+        raise ValueError("ssh provider: spare_drain_timeout_s must be a finite number of seconds >= 0, "
+                         f"not {spare_drain_timeout_s!r}")
+    if allow_trainer_spares and lease_store is None:
+        raise ValueError("ssh provider: allow_trainer_spares requires a top-level lease_store in the inventory "
+                         "(so trainer islands and the engine pool coordinate preemptible leases)")
+    allowed_roles = {"sampler", SPARE_ROLE} if allow_trainer_spares else {"sampler"}
     inventory = [profile_of(n) for n in inventory]
     by_name = nodes_by_name(list(inventory))
     names = section.get("nodes")
     if names is None:
-        nodes = [n for n in inventory if not n.roles or "sampler" in n.roles]
+        nodes = [n for n in inventory if not n.roles or bool(set(n.roles) & allowed_roles)]
     else:
         missing = [n for n in _strs(names, "nodes") if n not in by_name]
         if missing:
             raise ValueError(f"ssh provider: nodes {missing} are not in the inventory ({sorted(by_name)})")
         nodes = [by_name[n] for n in names]
-        other = [f"{n.name} (roles: {', '.join(n.roles)})" for n in nodes if n.roles and "sampler" not in n.roles]
+        other = [f"{n.name} (roles: {', '.join(n.roles)})" for n in nodes
+                 if n.roles and not (set(n.roles) & allowed_roles)]
         if other:  # a node with roles serves those roles only (no roles: any)
+            if allow_trainer_spares:
+                raise ValueError(f"ssh provider: nodes {'; '.join(other)} have neither sampler nor {SPARE_ROLE} "
+                                 "role in the inventory; add sampler or trainer-spare to their roles, or name "
+                                 "eligible nodes in provider.nodes")
             raise ValueError(f"ssh provider: nodes {'; '.join(other)} have no sampler role in the inventory; add "
                              "sampler to their roles, or name sampler nodes in provider.nodes")
     if not nodes:
+        if allow_trainer_spares:
+            raise ValueError("ssh provider: no eligible node (nodes, or inventory nodes with role sampler or "
+                             f"{SPARE_ROLE})")
         raise ValueError("ssh provider: no sampler node (nodes, or inventory nodes with role sampler)")
     unreachable = [f"{n.name} ({n.reach.mode})" for n in nodes if n.reach is not None and n.reach.mode in
                    ("outbound", "function")]
@@ -370,7 +405,9 @@ def parse_config(cfg: Mapping[str, Any], *, inventory: Sequence[Node] | None = N
                        grace_s=int(section.get("grace_s", 120)),
                        price_usd_h=float(price) if price is not None else None, lost_node_hold_s=float(hold),
                        node_runtime=node_runtime, node_health=health, lease_store=lease_store,
-                       site_images=site_catalog)
+                       site_images=site_catalog, allow_trainer_spares=allow_trainer_spares,
+                       spare_reclaim_mode=str(spare_reclaim_mode),
+                       spare_drain_timeout_s=float(spare_drain_timeout_s))
 
 
 # -- node shell -----------------------------------------------------------------
@@ -1098,6 +1135,20 @@ class SshNodeProvider:
                 self._lease_event("node_leased_elsewhere", node=node.name, holder=other)
         return other is not None
 
+    def _lease_metadata(self, node: Node, *, engine_id: str | None = None) -> dict[str, Any] | None:
+        """Lease metadata for a borrowed ``trainer-spare`` node (None for ordinary nodes
+        or when ``allow_trainer_spares`` is off)."""
+        if not self.conf.allow_trainer_spares or SPARE_ROLE not in node.roles:
+            return None
+        meta: dict[str, Any] = {
+            "preemptible": True,
+            "purpose": SPARE_LEASE_PURPOSE,
+            "run_id": self.run_id,
+        }
+        if engine_id:
+            meta["engine_id"] = str(engine_id)
+        return meta
+
     def _take_lease(self, slot: int) -> bool:
         """Before an order on ``slot``: take its node's lease (no lease_store: nothing).
         Raises ``NodeLeased`` when another run holds the node."""
@@ -1108,8 +1159,9 @@ class SshNodeProvider:
 
         node = self.node_of_slot(slot)
         self._lease_seen.pop(node.name, None)
+        meta = self._lease_metadata(node)
         try:
-            got = leases.acquire(node)
+            got = leases.acquire(node, metadata=meta) if meta is not None else leases.acquire(node)
         except Exception as error:  # noqa: BLE001 - the store: no lease confirmed, a refusal (no failure)
             self._lease_event("node_lease_store_error", node=node.name, error=repr(error)[:200])
             raise NodeLeased(f"ssh inventory: the lease of node {node.name} is not confirmed ({error!r})"[:300],
@@ -1168,12 +1220,23 @@ class SshNodeProvider:
         return until if until > now else None
 
     def note_shard(self, ticket: str, shard: str) -> None:
-        """The shard ``ticket``'s sampler runs (an owed stop names it)."""
+        """The shard ``ticket``'s sampler or engine runs (an owed stop names it; on a
+        borrowed ``trainer-spare`` node, also records ``engine_id`` in the node lease)."""
+        node = None
         with self._lock:
             rows = self._rows()
-            if ticket in rows and rows[ticket].get("shard") != shard:
-                rows[ticket] = dict(rows[ticket], shard=shard)
-                self._save(rows)
+            if ticket in rows:
+                if rows[ticket].get("shard") != shard:
+                    rows[ticket] = dict(rows[ticket], shard=shard)
+                    self._save(rows)
+                node = self.node_of_slot(int(rows[ticket]["slot"]))
+        if node is not None and self._leases is not None:
+            meta = self._lease_metadata(node, engine_id=shard)
+            if meta is not None:
+                try:
+                    self._leases.update_metadata(node, meta)
+                except Exception as error:  # noqa: BLE001 - best effort; next renewal retries
+                    _log(f"ssh pool: lease metadata update for {node.name} failed ({error!r})")
 
     def mark_lost(self, ticket: str, *, stopped: bool) -> None:
         """``ticket``'s node was lost under its sampler: hold its slot (class doc); a stop
@@ -1829,6 +1892,199 @@ class SshSamplerPoolOps:
         self.provider.release(m.account, m.ticket)
 
 
+class _SshEngineNode:
+    """Adapts :class:`SshEngineOps` to the node interface expected by
+    :func:`yeto.launch.nc.engine_role.start_engine_tunnels`."""
+
+    def __init__(self, ops: SshEngineOps, node: Node, yeto_dir: str) -> None:
+        self._ops = ops
+        self._node = node
+        self.nvme = ops.conf.workdir
+        self.yeto_dir = yeto_dir
+
+    def sh(self, command: str, *, timeout: float = 600, input: str | None = None) -> Any:
+        return self._ops.ssh(self._node, command, timeout=timeout, input=input)
+
+    def put(self, text: str, remote: str, *, mode: str = "600") -> bool:
+        import hashlib  # noqa: PLC0415
+
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        q = shlex.quote(remote)
+        out = self.sh(f"sha256sum {q} 2>/dev/null | cut -d' ' -f1; stat -c %a {q} 2>/dev/null", timeout=60)
+        have = _text(out.stdout).split()
+        if have[:2] == [digest, mode]:
+            return False
+        parent = shlex.quote(os.path.dirname(remote))
+        out = self.sh(f"mkdir -p {parent} && (umask 077; cat > {q}.tmp && chmod {mode} {q}.tmp "
+                      f"&& mv -f {q}.tmp {q})", timeout=120, input=text)
+        if out.returncode != 0:
+            raise SshSamplerError(f"upload {remote} to {self._node.name}: {_text(out.stderr)[-300:]}")
+        return True
+
+
+class SshEngineOps(SshSamplerPoolOps):
+    """The own-SSH container route of an engine pool (``provider.kind: ssh`` with
+    ``role: engine``): starts the two physically isolated reverse-tunnel containers
+    (``yeto-engine-tunnel-vllm`` and ``yeto-engine-tunnel-agent``) and the engine agent
+    container (``yeto-engine-<shard>``) on each SSH inventory node, and stops them
+    deterministically on drain."""
+
+    engine_slots: Any = None
+
+    def __init__(self, cfg: dict[str, Any], *, conf: SshPoolConf | None = None,
+                 run: Callable[..., Any] = subprocess.run, state_dir: Path | None = None,
+                 code_ref: str = "HEAD", clock: Callable[[], float] = time.time,
+                 monotonic: Callable[[], float] = time.monotonic,
+                 sleep: Callable[[float], None] = time.sleep):
+        super().__init__(cfg, conf=conf, run=run, state_dir=state_dir, code_ref=code_ref, clock=clock)
+        self._monotonic = monotonic
+        self._sleep = sleep
+
+    def engine_env(self, node: Node) -> dict[str, str]:
+        prefix = str(self.cfg["run_prefix"]).strip("/")
+        env = {
+            "PYTHONUNBUFFERED": "1",
+            "YETO_RL_STORE_IMPL": "yeto.cloud.s3_store:store_from_env",
+            "YETO_RL_STORE_S3_STAGE": f"{self.conf.workdir}/stage",
+            "YETO_RL_STORE_S3_REGION": "auto",
+            "YETO_RL_STORE_S3_CREDENTIALS": "aws-env",
+            "YETO_NC_RUN_PREFIX": prefix,
+        }
+        env.update(device_env(node, self.conf))
+        env.update(self.conf.env)
+        return env
+
+    def start(self, m, shards: list[str]) -> None:
+        from .nc import cli, engine_role  # noqa: PLC0415
+        from yeto.node.store import RELEASE_SPREAD_KEY_ENV  # noqa: PLC0415
+
+        slots = self.engine_slots
+        if slots is None:
+            raise engine_role.EngineRoleError("an SSH engine pool's ops start without port slots "
+                                              "(ssh_engine_ops builds them)")
+        prefix = str(self.cfg["run_prefix"]).strip("/")
+        if prefix in frozenset(self.cfg.get("protected_prefixes", ())):
+            raise ValueError(f"run prefix {prefix!r} is protected (a buffer in use)")
+        c = self.conf.container
+        if self.conf.runtime != "container" or c is None:
+            raise engine_role.EngineRoleError("an SSH engine pool requires provider.runtime 'container'")
+        node = self.provider.node_of_ticket(m.ticket)
+        self._shard_of[m.ticket] = m.shard
+        self.provider.note_shard(m.ticket, m.shard)
+        self._owed_stops(node, m)
+        self._stop_on(node, m.shard)
+        facts = self.preflight(node)
+        _log(f"ssh engine pool: {node.name} preflight ok {facts}")
+        if facts.get("idle"):
+            self.event("ssh_pool_idle_unchecked", node=node.name, shard=m.shard, detail=facts["idle"])
+        self._apply_wan_tuning(node)
+        yeto_dir = self.upload_code(node)
+        agent = engine_role.agent_config(self.cfg)
+        spec = cli.render_spec(dict(self.cfg), engine_role.EngineRoleOps.engine_member(m), shards)
+        host = engine_role.session_host_of(spec)
+        tunnel = engine_role.tunnel_config(self.cfg, spec, host)
+        slot = slots.slot_of(m.shard)
+        if slot is None:
+            slot = slots.assign(m.shard, shards)
+        shard = engine_role.engine_shard(spec, host, m.shard, agent, slot)
+        engine_dir = f"{self.conf.workdir}/engine"
+        node_spec = engine_role.agent_spec(spec, shard, agent, node_dir=engine_dir)
+        image = str(self.image_for(node))
+        pull_out = self.ssh(node, container_pull_command(self.conf, image), timeout=3600)
+        if pull_out.returncode != 0:
+            raise SshSamplerError(f"engine {m.shard} on {node.name}: image pull failed (exit {pull_out.returncode}): "
+                                  f"{(_text(pull_out.stdout) + _text(pull_out.stderr))[-400:]}")
+        labels = None
+        if self.conf.lease_store is not None:
+            from .node_lease import run_labels  # noqa: PLC0415
+
+            labels = run_labels(self.run_id)
+        adapter = _SshEngineNode(self, node, yeto_dir)
+        adapter.put(agent.secret.read(os.environ), f"{engine_dir}/{shard.engine_id}.secret", mode="600")
+        adapter.put(json.dumps(node_spec, indent=1, sort_keys=True), f"{engine_dir}/{shard.engine_id}.json", mode="644")
+        ce = _ce(self.conf)
+        engine_role.start_engine_tunnels(
+            adapter, tunnel, shard, image=image, python=c.python,
+            clock=self._monotonic, sleep=self._sleep,
+            container_cmd=ce, mkdir_cmd="mkdir -p", read_cmd="cat",
+            engine=c.engine, sudo=c.sudo, sudo_noninteractive=True,
+            security_opt=c.security_opt, labels=labels,
+            tunnel_dir=f"{self.conf.workdir}/engine-tunnel",
+            events_dir=f"{engine_dir}/events",
+        )
+        env_file = f"{engine_dir}/.store.env"
+        adapter.put(Path(os.path.expanduser(str(self.cfg["r2_env_file"]))).read_text(), env_file, mode="600")
+        env = self.engine_env(node)
+        env[RELEASE_SPREAD_KEY_ENV] = f"{prefix}/{shard.engine_id}"
+        name = engine_role.container_name(shard.engine_id)
+        exec_line = engine_role.agent_exec_line(c.python, f"{engine_dir}/{shard.engine_id}.json", store_uri=False)
+        engine_labels = {"yeto.engine": shard.engine_id, **(labels or {})}
+        argv = container_run_argv(
+            self.conf, node, name=name, image=image, yeto_dir=yeto_dir,
+            spec_path=f"{engine_dir}/{shard.engine_id}.json", env=env, env_file=env_file,
+            cards=self.cards(node), host_paths=facts.get("host_paths"),
+            command=exec_line, labels=engine_labels,
+        )
+        out = self.ssh(node, f"{{ {ce} rm -f {name} >/dev/null 2>&1; true; }} && "
+                             f"{shlex.join(argv)} && echo YETO_SSH_STARTED container={name}", timeout=900)
+        text = _text(out.stdout)
+        if out.returncode != 0 or "YETO_SSH_STARTED" not in text:
+            raise SshSamplerError(f"engine {m.shard} on {node.name} did not start (exit {out.returncode}): "
+                                  f"{(text + _text(out.stderr))[-800:]}")
+        _log(f"ssh engine pool: {m.shard} on {node.name}: {text.strip().splitlines()[-1]}")
+
+    def state_command(self, shard: str) -> str:
+        from .nc import engine_role  # noqa: PLC0415
+
+        return container_state_command(self.conf, engine_role.container_name(shard))
+
+    def logs_command(self, shard: str, tail: int = 2000) -> str:
+        from .nc import engine_role  # noqa: PLC0415
+
+        return f"{_ce(self.conf)} logs --tail {int(tail)} {engine_role.container_name(shard)} 2>&1"
+
+    def probe(self, m) -> island_status.Probe:
+        from .nc import elastic, engine_role  # noqa: PLC0415
+
+        try:
+            node = self.provider.node_of_ticket(m.ticket)
+        except KeyError:
+            return island_status.Probe(node=island_status.PROBE_UNREACHABLE)
+        name = engine_role.container_name(m.shard)
+        tape_glob = f"{self.conf.workdir}/engine/events-{m.shard}*.jsonl"
+        script = elastic.probe_script(
+            name, tape_glob,
+            join_pattern=engine_role.JOIN_EVENT,
+            state_script=self.state_command(m.shard),
+            logs_script=self.logs_command(m.shard),
+        )
+        try:
+            out = self.ssh(node, script, timeout=float(self.cfg.get("probe_timeout_s", 90)))
+        except subprocess.TimeoutExpired:
+            return island_status.Probe(node=island_status.PROBE_UNREACHABLE)
+        return engine_role.engine_probe(island_status.Probe.parse(_text(out.stdout), out.returncode))
+
+    def _stop_result(self, node: Node, shard: str, grace_s: int | None = None) -> Any:
+        from .nc import engine_role  # noqa: PLC0415
+
+        grace = int(min(30, self.conf.grace_s) if grace_s is None else grace_s)
+        cmd = engine_role.stop_engine_command(
+            shard, container_cmd=_ce(self.conf), logs_dir=f"{self.conf.workdir}/logs", grace_s=grace,
+        )
+        return self.ssh(node, cmd, timeout=grace + 120)
+
+
+def ssh_engine_ops(cfg: Mapping[str, Any], **kw: Any) -> Any:
+    """The pool ops of an own-SSH engine pool (``provider.kind: ssh``, ``role: engine``),
+    wrapped in :class:`yeto.launch.nc.engine_role.EngineRoleOps` with shared port slots
+    and run-end watching."""
+    from .nc import engine_role  # noqa: PLC0415
+
+    engine_role.check_route(cfg)
+    inner = SshEngineOps(dict(cfg), **kw)
+    return engine_role.wrap_engine_ops(cfg, inner, store=inner._fence_store)  # noqa: SLF001
+
+
 def _text(value: Any) -> str:
     if value is None:
         return ""
@@ -1846,7 +2102,9 @@ def registry_factory(cfg: dict[str, Any], run_id: str, section: dict[str, Any]) 
     return pool_ops(cfg).provider
 
 
-def pool_ops(cfg: dict[str, Any]) -> SshSamplerPoolOps:
+def pool_ops(cfg: dict[str, Any]) -> Any:
+    if cfg.get("role") == "engine":
+        return ssh_engine_ops(cfg)
     return SshSamplerPoolOps(cfg)
 
 
@@ -1908,8 +2166,13 @@ def lease_notes(cfg: dict[str, Any]) -> list[str]:
         out: list[str] = []
         no_lease_hint(emit=out.append)
         return out
-    return [f"node leases: lease_store {conf.lease_store}: a node another run holds is skipped; an order takes "
-            "the node's lease first (no SSH or store call in a dry run)"]
+    notes = [f"node leases: lease_store {conf.lease_store}: a node another run holds is skipped; an order takes "
+             "the node's lease first (no SSH or store call in a dry run)"]
+    if conf.allow_trainer_spares:
+        notes.append(f"trainer spares: allow_trainer_spares is on (reclaim mode {conf.spare_reclaim_mode}, "
+                     f"drain timeout {conf.spare_drain_timeout_s:g} s): trainer-spare nodes carry preemptible "
+                     "leases and yield to this run's trainer islands on node loss")
+    return notes
 
 
 def spec_node_problems(conf: SshPoolConf, spec: Mapping[str, Any]) -> list[str]:

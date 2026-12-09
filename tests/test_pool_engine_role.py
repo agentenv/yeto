@@ -190,8 +190,8 @@ def test_a_session_host_spec_on_a_sampler_pool_is_still_refused(tmp_path):
     (None, {"target": 2, "accounts": [1, 4, 5]}, None),  # 4 ports, 2 x target slots: fine
     ({"engines": {"pool": {"vllm_ports": "31000-31001", "agent_ports": "32000-32001"},
                   "agent_secret": {"env": "K"}}}, {"target": 2, "accounts": [1, 4, 5]}, "4 port slots"),
-    (None, {"provider": {"kind": "daytona"}}, "National Compute SSH \\+ docker route only"),
-    (None, {"sampler_route": "process"}, "National Compute SSH \\+ docker route only"),
+    (None, {"provider": {"kind": "daytona"}}, "National Compute SSH \\+ docker route or the own SSH container route only"),
+    (None, {"sampler_route": "process"}, "National Compute SSH \\+ docker route or the own SSH container route only"),
     (None, {"engine_tunnel": {"key": {"path": "/k"}, "listen": "x"}}, "unknown keys"),
     (None, {"engine_agent": {"secret": {"path": "/s"}, "settings": {"engine_id": "x"}}}, "may not set"),
     (None, {"engine_agent": {"port": 18200}}, "needs engine_agent.secret"),
@@ -1350,3 +1350,275 @@ def test_a_shard_base_too_long_for_an_engine_id_is_refused(tmp_path):
     cfg, _ = _engine_cfg(tmp_path, shard_base="e" * 60)
     with pytest.raises(pool_run.ConfigError, match="at most 63 characters"):
         pool_run.check_sampler_spec(cfg)
+
+
+# ------------------------------------------------------------------ own SSH engine pool
+def _ssh_inventory(tmp_path, nodes=None, *, lease_store=None):
+    inv = tmp_path / "own-ssh-inv.yaml"
+    rows = nodes if nodes is not None else [
+        {"name": f"own-{i}", "host": f"ops@192.0.2.{40 + i}", "device_family": "cuda", "cpu_arch": "x86_64",
+         "card": "B300", "cards_per_node": 8, "hbm_gib": 288, "host_memory_gib": 2048, "roles": ["sampler"]}
+        for i in range(2)
+    ]
+    doc = {"nodes": rows}
+    if lease_store is not None:
+        doc["lease_store"] = lease_store
+    inv.write_text(json.dumps(doc))
+    return inv
+
+
+def _ssh_engine_spec(**engines):
+    doc = _engine_spec(**engines)
+    doc["platform"] = "cuda"
+    doc["engine"]["server"]["device_family"] = "cuda"
+    doc["engine"]["server"]["card_model"] = "B300"
+    opts = doc["engine"].setdefault("options", {})
+    opts["platform"] = "cuda"
+    opts.pop("k31_preset", None)
+    return doc
+
+
+def _ssh_engine_cfg(tmp_path, *, inv=None, spec_doc=None, provider_extra=None, **extra):
+    inv = inv if inv is not None else _ssh_inventory(tmp_path)
+    r2 = tmp_path / "r2.env"
+    r2.write_text("R2_BUCKET=test-bucket\nAWS_ACCESS_KEY_ID=k\nAWS_SECRET_ACCESS_KEY=s\n")
+    r2.chmod(0o600)
+    spec_path = tmp_path / "ssh-engine-spec.json"
+    doc = _ssh_engine_spec() if spec_doc is None else spec_doc
+    spec_path.write_text(json.dumps(doc))
+    provider = {
+        "kind": "ssh",
+        "inventory": str(inv),
+        "workdir": "/srv/yeto/eng-run",
+        "runtime": "container",
+        "container": {"engine": "docker", "image": "vllm-b300:test", "sudo": False},
+        **(provider_extra or {}),
+    }
+    cfg = {
+        "role": "engine",
+        "provider": provider,
+        "target": 1,
+        "slots": [0, 1],
+        "shard_base": "ssheng",
+        "run_prefix": "run-ssh-eng",
+        "spec": str(spec_path),
+        "r2_env_file": str(r2),
+        **_keys(tmp_path),
+        **extra,
+    }
+    path = tmp_path / "ssh-engine-pool.json"
+    path.write_text(json.dumps(cfg))
+    return cfg, str(path)
+
+
+def test_ssh_engine_pool_dry_run_plans_isolated_tunnels_and_redacts_secrets(tmp_path, capsys):
+    cfg, path = _ssh_engine_cfg(tmp_path, target=2)
+    code = pool_run.dry_run(cfg, path)
+    out = capsys.readouterr().out
+    assert code == 0, out
+    tunnels = [line for line in out.splitlines() if line.startswith("engine-tunnel ")]
+    assert len(tunnels) == 4, out
+    for k in range(2):
+        vllm_line, agent_line = tunnels[2 * k], tunnels[2 * k + 1]
+        assert f"engine-tunnel ssheng-{k} [vllm]:" in vllm_line
+        assert engine_role.VLLM_TUNNEL_CONTAINER in vllm_line
+        assert f"127.0.0.1:{31000 + k}:127.0.0.1:30000" in vllm_line
+        assert f"engine-tunnel ssheng-{k} [agent]:" in agent_line
+        assert engine_role.AGENT_TUNNEL_CONTAINER in agent_line
+        assert f"127.0.0.1:{32000 + k}:127.0.0.1:18200" in agent_line
+    assert "engine agent ssheng-1: yeto-engine-ssheng-1" in out
+    assert "the-agent-secret-value" not in out and "fake-tunnel-key-material" not in out
+    assert out.rstrip().endswith("pool --dry-run: ok, nothing ordered")
+
+
+def test_ssh_engine_pool_refuses_venv_local_store_syncer_and_explicit_node_runtime(tmp_path):
+    cfg, _ = _ssh_engine_cfg(tmp_path, provider_extra={"runtime": "venv", "container": None,
+                                                       "venv": {"python": "/opt/venv/bin/python"}})
+    with pytest.raises(engine_role.EngineRoleError, match="provider.runtime 'container'"):
+        engine_role.check_route(cfg)
+
+    cfg, _ = _ssh_engine_cfg(tmp_path, provider_extra={"store": "/srv/yeto/eng-run/store"})
+    with pytest.raises(engine_role.EngineRoleError, match="node-local provider.store"):
+        engine_role.check_route(cfg)
+
+    cfg, _ = _ssh_engine_cfg(tmp_path, data_path="syncer", syncer={"address": "192.0.2.5:9000"})
+    with pytest.raises(engine_role.EngineRoleError, match="requires data_path 'r2'"):
+        engine_role.check_route(cfg)
+
+    cfg, _ = _ssh_engine_cfg(tmp_path, node_runtime=True)
+    with pytest.raises(engine_role.EngineRoleError, match="National Compute SSH \\+ docker route or the own SSH"):
+        engine_role.check_route(cfg)
+
+    cfg, _ = _ssh_engine_cfg(tmp_path, provider_extra={"node_runtime": True})
+    with pytest.raises(engine_role.EngineRoleError, match="National Compute SSH \\+ docker route or the own SSH"):
+        engine_role.check_route(cfg)
+
+
+def test_pool_ops_dispatches_ssh_engine_ops_and_keeps_sampler_pool_unchanged(tmp_path, capsys):
+    from yeto.launch import ssh_sampler_pool as sp
+
+    cfg, _ = _ssh_engine_cfg(tmp_path)
+    ops = cli.pool_ops(cfg)
+    assert isinstance(ops, engine_role.EngineRoleOps)
+    assert isinstance(ops.__dict__["_ops"], sp.SshEngineOps)
+    assert ops.__dict__["_ops"].engine_slots is ops.slots
+    assert ops.slots.count == 2
+    for name in engine_role.HIDDEN_OPS:
+        assert getattr(ops, name, None) is None
+    assert isinstance(sp.pool_ops(cfg), engine_role.EngineRoleOps)
+
+    # ordinary SSH sampler pool (default role or explicit role: sampler) stays SshSamplerPoolOps
+    inv = _ssh_inventory(tmp_path)
+    plain_doc = _ssh_engine_spec()
+    plain_doc.pop("session_host", None)
+    plain_doc["agentic"].pop("setup", None)
+    spec_path = tmp_path / "plain-spec.json"
+    spec_path.write_text(json.dumps(plain_doc))
+    r2 = tmp_path / "r2.env"
+    r2.write_text("R2_BUCKET=test-bucket\n")
+    r2.chmod(0o600)
+    base_sampler = {
+        "provider": {"kind": "ssh", "inventory": str(inv), "workdir": "/srv/yeto/s-run", "runtime": "container",
+                     "container": {"engine": "docker", "image": "vllm-b300:test", "sudo": False}},
+        "target": 1, "slots": [0], "shard_base": "sshsamp", "run_prefix": "run-ssh-samp",
+        "spec": str(spec_path), "r2_env_file": str(r2),
+    }
+    p1 = tmp_path / "s1.json"
+    p1.write_text(json.dumps(base_sampler))
+    assert type(cli.pool_ops(base_sampler)) is sp.SshSamplerPoolOps
+    assert type(sp.pool_ops(base_sampler)) is sp.SshSamplerPoolOps
+    assert pool_run.dry_run(base_sampler, str(p1)) == 0
+    before = capsys.readouterr().out
+
+    explicit_sampler = {**base_sampler, "role": "sampler"}
+    p2 = tmp_path / "s2.json"
+    p2.write_text(json.dumps(explicit_sampler))
+    assert type(cli.pool_ops(explicit_sampler)) is sp.SshSamplerPoolOps
+    assert pool_run.dry_run(explicit_sampler, str(p2)) == 0
+    after = capsys.readouterr().out
+    assert after == before.replace(str(p1), str(p2))
+    assert "engine-tunnel" not in before and engine_role.VLLM_TUNNEL_CONTAINER not in before
+
+
+def test_ssh_dual_tunnel_argv_supports_engine_sudo_security_opt_labels_and_workdir():
+    t = engine_role.EngineTunnel(user="yeto-tunnel", host="192.0.2.11", port=22, key=None, known_hosts=None,
+                                 settle_s=5, retry_s=2, max_backoff_s=60, ready_timeout_s=90)
+    shard = engine_role.EngineShard("ssheng-0", 0, 31000, 32000, 30000, 18200)
+    v_spec, a_spec = engine_role.tunnel_specs(
+        t, shard, nvme="/srv/yeto/eng-run", yeto_dir="/srv/yeto/eng-run/yeto/abc", image="img:1",
+        python="python3", engine="podman", sudo=True, sudo_noninteractive=True,
+        security_opt=("seccomp=unconfined",), labels={"yeto.run": "run-ssh-eng"},
+        tunnel_dir="/srv/yeto/eng-run/engine-tunnel", events_dir="/srv/yeto/eng-run/engine/events",
+    )
+    assert v_spec.run_argv[:3] == ["sudo", "-n", "podman"]
+    assert a_spec.run_argv[:3] == ["sudo", "-n", "podman"]
+    assert "--security-opt" in v_spec.run_argv and "seccomp=unconfined" in v_spec.run_argv
+    assert "yeto.run=run-ssh-eng" in v_spec.run_argv and "yeto.run=run-ssh-eng" in a_spec.run_argv
+    assert "/srv/yeto/eng-run/engine-tunnel:/tunnel" in v_spec.run_argv
+    assert "/srv/yeto/eng-run/engine/events:/events" in a_spec.run_argv
+    assert v_spec.host_events == "/srv/yeto/eng-run/engine/events/tunnel-vllm.jsonl"
+    assert a_spec.host_events == "/srv/yeto/eng-run/engine/events/tunnel-agent.jsonl"
+    assert v_spec.digest != a_spec.digest
+
+    # non-sudo docker omits sudo prefix
+    plain_vllm = engine_role.tunnel_run_argv(
+        t, shard, kind="vllm", nvme="/srv/yeto/eng-run", yeto_dir="/y", image="img:1",
+        python="python3", engine="docker", sudo=False,
+    )
+    assert plain_vllm[0] == "docker" and "sudo" not in plain_vllm
+
+
+def test_ssh_engine_ops_start_probe_drain_and_slot_lifecycle(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from yeto.launch import ssh_sampler_pool as sp
+    from yeto.launch.pool.island_pool import Member
+
+    lease_dir = tmp_path / "leases"
+    lease_dir.mkdir()
+    inv = _ssh_inventory(tmp_path, lease_store=str(lease_dir))
+    cfg, _ = _ssh_engine_cfg(tmp_path, inv=inv)
+
+    class FakeSshEngineNode:
+        def __init__(self):
+            self.calls: list[tuple[list[str], str | None]] = []
+            self.files: dict[str, str] = {}
+            self.events = {"vllm": "", "agent": ""}
+
+        def __call__(self, argv, **kw):
+            argv = list(argv)
+            self.calls.append((argv, kw.get("input")))
+            cmd = argv[-1] if argv and argv[0] == "ssh" else ""
+            out = ""
+            if "YETO_SSH_CARDS_BEGIN" in cmd:
+                cards = "\n".join(f"{i}, NVIDIA B300, 294912" for i in range(8))
+                out = (f"YETO_SSH_ARCH x86_64\nYETO_SSH_FREE_GIB 500\n"
+                       f"YETO_SSH_CARDS_BEGIN\n{cards}\nYETO_SSH_CARDS_END rc=0\n")
+            elif "cat > " in cmd and kw.get("input") is not None:
+                path = re.search(r"cat > (\S+)\.tmp", cmd).group(1).strip("'")
+                self.files[path] = kw["input"]
+            elif f"docker run -d --name {engine_role.VLLM_TUNNEL_CONTAINER}" in cmd:
+                self.events["vllm"] += json.dumps({"event": "rl_agentic_tunnel", "state": "up"}) + "\n"
+            elif f"docker run -d --name {engine_role.AGENT_TUNNEL_CONTAINER}" in cmd:
+                self.events["agent"] += json.dumps({"event": "rl_agentic_tunnel", "state": "up"}) + "\n"
+            elif cmd.startswith("cat ") and "tunnel-vllm.jsonl" in cmd:
+                out = self.events["vllm"]
+            elif cmd.startswith("cat ") and "tunnel-agent.jsonl" in cmd:
+                out = self.events["agent"]
+            elif "YETO_SSH_STARTED" in cmd:
+                out = "YETO_SSH_STARTED container=yeto-engine-ssheng-0\n"
+            elif "echo stopped" in cmd:
+                out = "stopped\n"
+            elif "YETO_NC_PROBE" in cmd:
+                out = "YETO_NC_PROBE status=exited exit=0 joined=1\n"
+            return SimpleNamespace(returncode=0, stdout=out, stderr="")
+
+    fake = FakeSshEngineNode()
+    wall = [1000.0]
+    ops = sp.ssh_engine_ops(cfg, run=fake, state_dir=tmp_path, clock=lambda: wall[0],
+                            monotonic=lambda: wall[0], sleep=lambda s: None)
+    inner = ops.__dict__["_ops"]
+    monkeypatch.setattr(inner, "upload_code", lambda node: "/srv/yeto/eng-run/yeto/deadbeef")
+
+    ticket = ops.order(0)
+    member = Member(0, ticket, "ssheng-0", replaces_shard="old-0", predecessor_lost=True)
+    ops.start(member, ["ssheng-0"])
+
+    # slot assigned and kept on the member
+    assert ops.slots.slot_of("ssheng-0") == 0
+    cmds = [argv[-1] for argv, _ in fake.calls if argv[0] == "ssh"]
+    vllm_cmd = next(c for c in cmds if f"docker run -d --name {engine_role.VLLM_TUNNEL_CONTAINER}" in c)
+    agent_tunnel_cmd = next(c for c in cmds if f"docker run -d --name {engine_role.AGENT_TUNNEL_CONTAINER}" in c)
+    agent_cmd = next(c for c in cmds if "docker run -d --name yeto-engine-ssheng-0" in c)
+    assert cmds.index(vllm_cmd) < cmds.index(agent_cmd)
+    assert cmds.index(agent_tunnel_cmd) < cmds.index(agent_cmd)
+    assert "yeto.run=ssheng" in vllm_cmd and "yeto.run=ssheng" in agent_tunnel_cmd and "yeto.run=ssheng" in agent_cmd
+    assert "engine_agent_entry" in agent_cmd
+    # secrets only via stdin, never in argv
+    every_argv = " ".join(" ".join(argv) for argv, _ in fake.calls)
+    assert "the-agent-secret-value" not in every_argv and "fake-tunnel-key-material" not in every_argv
+    # rendered agent spec carries no shard continuity and uses <workdir>/engine
+    node_spec = json.loads(fake.files["/srv/yeto/eng-run/engine/ssheng-0.json"])
+    assert "continues_shard" not in node_spec
+    assert node_spec["event_tape"] == "/srv/yeto/eng-run/engine/events-ssheng-0.jsonl"
+    assert node_spec["engine_agent"]["secret"] == {"path": "/srv/yeto/eng-run/engine/ssheng-0.secret"}
+    assert node_spec["engine_agent"]["register"]["vllm"] == "http://127.0.0.1:31000"
+    assert node_spec["engine_agent"]["register"]["agent"] == "http://127.0.0.1:32000"
+
+    # probe reads engine container and maps exit 0 -> STOPPED_EXIT
+    probe = ops.probe(member)
+    probe_cmd = fake.calls[-1][0][-1]
+    assert "yeto-engine-ssheng-0" in probe_cmd and engine_role.JOIN_EVENT in probe_cmd
+    assert probe.sampler == "exited" and probe.exit_code == engine_role.STOPPED_EXIT
+
+    # drain stops engine + both tunnel containers deterministically, releases lease & port slot
+    ops.drain(member)
+    stop_cmds = [c for c in [argv[-1] for argv, _ in fake.calls if argv[0] == "ssh"] if "echo stopped" in c]
+    last_stop = stop_cmds[-1]
+    assert "docker stop -t 30 yeto-engine-ssheng-0" in last_stop
+    assert (f"docker rm -f yeto-engine-ssheng-0 {engine_role.VLLM_TUNNEL_CONTAINER} "
+            f"{engine_role.AGENT_TUNNEL_CONTAINER} {engine_role.TUNNEL_CONTAINER}") in last_stop
+    assert "pkill" not in last_stop
+    assert ops.slots.slot_of("ssheng-0") is None
+    assert inner.provider.leases.holder("own-0") is None
+
