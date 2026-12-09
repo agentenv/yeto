@@ -53,7 +53,7 @@ import struct
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -900,6 +900,54 @@ class TaskSource:
                 self._cv.wait(timeout=min(0.1, remaining))
             return bool(query["answer"][0]) and position in self._owner
 
+    def holds_batch(self, positions: Sequence[int], *, timeout_s: float = 10.0) -> dict[int, bool]:
+        """Query the dispenser via TASK_HOLDS for ``positions`` without requiring
+        them to be registered in ``_owner`` yet (used during durable host recovery
+        when reconnecting under a continued incarnation)."""
+        unique = sorted({int(p) for p in positions})
+        if not unique:
+            return {}
+        out: dict[int, bool] = {}
+        deadline = self._clock() + float(timeout_s)
+        for i in range(0, len(unique), MAX_TASK_HOLDS):
+            chunk = unique[i : i + MAX_TASK_HOLDS]
+            query: dict[str, Any] = {"positions": chunk, "answer": None}
+            with self._cv:
+                if self._fatal is not None:
+                    for p in chunk:
+                        out[p] = False
+                    continue
+                incarnation = self.incarnation
+                self._queries.append(query)
+                self._cv.notify_all()
+                while query["answer"] is None:
+                    if self._fatal is not None or self.incarnation != incarnation:
+                        query["answer"] = [False] * len(chunk)
+                        break
+                    remaining = deadline - self._clock()
+                    if remaining <= 0:
+                        if query in self._queries:
+                            self._queries.remove(query)
+                        valid = self._lease_valid()
+                        query["answer"] = [p in self._owner and valid for p in chunk]
+                        break
+                    self._cv.wait(timeout=min(0.1, remaining))
+                for p, held in zip(chunk, query["answer"]):
+                    out[p] = bool(held)
+        return out
+
+    def adopt(self, positions: Iterable[int], *, block: int = 0) -> int:
+        """Register recovered positions in ``_owner`` so ``still_holds``, ``taken``,
+        and ``report`` track them after a restart."""
+        added = 0
+        with self._cv:
+            for p in positions:
+                pos = int(p)
+                if pos not in self._owner:
+                    self._owner[pos] = int(block)
+                    added += 1
+        return added
+
     def taken(self) -> set[int]:
         """Positions taken and not reported yet."""
         with self._cv:
@@ -1200,6 +1248,60 @@ class DispensedRows:
         """The syncer still gives this island ``position`` (WorkContract
         ``still_holds``; the sampler checks it before it writes a group)."""
         return self.tasks.still_holds(int(position))
+
+    def recover(
+        self,
+        entries: Iterable[Any] = (),
+        *,
+        keep_positions: Collection[int] = (),
+        timeout_s: float = COMMIT_ACK_TIMEOUT_S,
+    ) -> dict[str, int]:
+        """Reconcile taken/recovered dispenser positions after a restart.
+
+        Settles any held positions already present in buffer ``entries`` as
+        ``trained``, preserves (and adopts if confirmed by TASK_HOLDS) active
+        positions listed in ``keep_positions``, and releases all other unkept
+        held positions. When ``keep_positions`` is empty and nothing is taken,
+        this is a zero-RPC no-op returning ``{"recovered": 0, "released": 0}``.
+        """
+        written: set[int] = set()
+        for entry in entries:
+            record = getattr(entry, "sampler_round", None) or {}
+            if record.get("dispense_position") is not None:
+                written.add(int(record["dispense_position"]))
+        keep = frozenset(int(p) for p in keep_positions)
+        with self._lock:
+            taken = self.tasks.taken()
+            if not keep and not taken:
+                return {"recovered": 0, "released": 0}
+            confirmed_remote: dict[int, bool] = {}
+            if keep:
+                missing = sorted((written | keep) - taken)
+                holds_batch = getattr(self.tasks, "holds_batch", None)
+                if missing and callable(holds_batch):
+                    confirmed_remote = holds_batch(missing, timeout_s=min(float(timeout_s), 10.0))
+                adopt = getattr(self.tasks, "adopt", None)
+                if callable(adopt):
+                    to_adopt = [p for p in missing if confirmed_remote.get(p)]
+                    if to_adopt:
+                        adopt(to_adopt)
+                        taken = self.tasks.taken()
+            done = sorted(written & taken)
+            if done:
+                done_set = set(done)
+                self._pending = {r: kept - done_set for r, kept in self._pending.items() if kept - done_set}
+                self._candidates -= done_set
+                self.tasks.report(trained=done)
+            kept_set = (keep - written) & self.tasks.taken()
+            to_release = sorted(self.tasks.taken() - kept_set - self.pending_positions())
+            if to_release:
+                self._candidates -= set(to_release)
+                self.tasks.report(release=to_release)
+        if done or to_release:
+            self.tasks.flush(timeout_s)
+        if keep:
+            return {"recovered": len(done), "released": len(to_release), "kept": len(kept_set)}
+        return {"recovered": len(done), "released": len(to_release)}
 
     def _hook_round(self) -> int:
         """The round of a filter call (default: filter calls in this process)."""

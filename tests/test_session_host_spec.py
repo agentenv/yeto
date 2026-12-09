@@ -310,3 +310,64 @@ def test_host_config_preemptible_defaults_false_and_old_envs_parse_the_same():
     marked["hosts"][1]["preemptible"] = "yes"
     with pytest.raises(ValueError, match="preemptible must be true or false"):
         parse_envs(marked)
+
+
+# -- optional session_host.durable section ------------------------------------------------
+
+def test_durable_section_defaults_off_and_parses_when_enabled():
+    assert sh.parse_session_host(_spec(_section())).durable is None
+    assert sh.parse_session_host(_spec(_section(durable={"enabled": False}))).durable is None
+    assert sh.parse_session_host(_spec(_section(durable={"enabled": False, "wal_dir": "/nvme/wal"}))).durable is None
+
+    enabled = sh.check_session_host_static(_spec(_section(durable={"enabled": True, "wal_dir": "/nvme/yeto/wal/"})))
+    assert enabled is not None and enabled.durable == sh.DurableConfig(
+        enabled=True,
+        wal_dir="/nvme/yeto/wal",
+        reattach_timeout_s=30.0,
+        max_recovery_age_s=900.0,
+        checkpoint_interval_s=60.0,
+    )
+
+    custom = sh.parse_session_host(_spec(_section(durable={
+        "enabled": True,
+        "wal_dir": "/nvme/custom",
+        "reattach_timeout_s": 12.5,
+        "max_recovery_age_s": 300,
+        "checkpoint_interval_s": 15,
+    })))
+    assert custom is not None and custom.durable == sh.DurableConfig(
+        enabled=True,
+        wal_dir="/nvme/custom",
+        reattach_timeout_s=12.5,
+        max_recovery_age_s=300.0,
+        checkpoint_interval_s=15.0,
+    )
+
+    # Runtime check does not require wal_dir to exist before first boot.
+    ok = _present("/var/run/docker.sock", "/srv/tokenizers/kimi-k3.1-pro", "/etc/yeto/agent.secret")
+    rt = sh.check_session_host_runtime(
+        _spec(_section(durable={"enabled": True, "wal_dir": "/nvme/not-yet-created"})),
+        {},
+        exists=ok,
+    )
+    assert rt is not None and rt.durable is not None and rt.durable.wal_dir == "/nvme/not-yet-created"
+
+
+@pytest.mark.parametrize("durable, match", [
+    ("yes", "session_host.durable must be an object"),
+    ({"enabled": True, "wal_dir": "/nvme/wal", "bogus": 1}, r"unknown keys \['bogus'\]"),
+    ({"enabled": "true", "wal_dir": "/nvme/wal"}, "durable.enabled must be true or false"),
+    ({"enabled": True}, "wal_dir is required"),
+    ({"enabled": True, "wal_dir": "relative/wal"}, "wal_dir must be an absolute directory path"),
+    ({"enabled": True, "wal_dir": "/"}, "must not be the filesystem root"),
+    ({"enabled": False, "wal_dir": "relative/wal"}, "wal_dir must be an absolute directory path"),
+    ({"enabled": True, "wal_dir": "/nvme/wal", "reattach_timeout_s": 0}, "reattach_timeout_s must be a positive number"),
+    ({"enabled": True, "wal_dir": "/nvme/wal", "max_recovery_age_s": -5}, "max_recovery_age_s must be a positive number"),
+    ({"enabled": True, "wal_dir": "/nvme/wal", "checkpoint_interval_s": True}, "checkpoint_interval_s must be a positive number"),
+    ({"enabled": False, "reattach_timeout_s": float("inf")}, "reattach_timeout_s must be a positive number"),
+    ({"enabled": False, "max_recovery_age_s": float("nan")}, "max_recovery_age_s must be a positive number"),
+])
+def test_malformed_durable_section_is_refused(durable, match):
+    with pytest.raises(sh.SessionHostError, match=match):
+        sh.parse_session_host(_spec(_section(durable=durable)))
+
