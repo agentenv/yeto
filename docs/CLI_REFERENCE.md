@@ -732,6 +732,40 @@ injection and are omitted here.
 | `--rl-release-encode-mbps` | — | Kimi-K3.1 release lag estimate of a delta release: MB/s at which one writing node reads and encodes its share before it uploads it (default 1770 for delta format v1, 520 for v2; measured on CPU, 8 threads) |
 | `--rl-sample-wait-s` | — | trainer: max seconds without a new group while a round fills (default 3600) |
 
+**Direct weight streaming (opt-in, `yeto-fabric` transport)**
+
+Direct weight streaming (`yeto.rl.weight-stream/v1`) is disabled by default; when
+off, all releases follow the standard object-store `PolicyReleaseStore` path.
+When enabled over the outbound mTLS multiplexed fabric (`yeto-fabric`),
+`yeto.rl.engine.weight_stream_fabric.FabricWeightStreamTransport` bridges the
+protocol onto `FabricClient.open_stream` with zero inbound compute ports:
+
+- **Dual-tier channel isolation and `TCP_NOTSENT_LOWAT`**: control/metadata
+  streams route to the `control` pool (`64 KiB` `TCP_NOTSENT_LOWAT`) while
+  weight shard streams route to the `bulk` pool (`128 KiB` `TCP_NOTSENT_LOWAT`),
+  configurable via `FabricStreamTuning`.
+- **Identity and authorization**: maps per-run mTLS URI SAN identities
+  (`urn:yeto:run:<run_id>:role:<role>:id:<member_id>`) and SPIFFE URIs into
+  `weight_stream.PeerIdentity`, enforcing `run_id` and role checks on both
+  outbound dials and loopback/Unix receiver listeners (`127.0.0.1` or `0600`
+  Unix Domain Socket behind `yeto-fabric agent`).
+- **Typed fallback semantics**: `FabricUnauthorizedError` maps to fatal
+  `AuthenticationError`; `FabricNonDeliveryError` maps to recoverable
+  `FabricStreamNonDeliveryError` (`fallback_reason="channel_down"`); mid-stream
+  disconnects and timeouts map to recoverable disconnect errors supporting
+  bitmap `RESUME` or seamless fallback to `PolicyReleaseStore`.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--rl-release-direct-stream` | off | opt in to one-hop pipelined direct weight streaming from trainers to sampler seeds instead of waiting on object-store upload and download |
+| `--rl-release-store-archive` | `async` | with `--rl-release-direct-stream`: object-store archival mode (`async` background archival, `sync` before commit, or `off` with a startup warning) |
+| `--rl-release-archive-max-pending` | `2` | max unarchived release snapshots queued for background object-store upload |
+| `--rl-release-stream-chunk-mib` | `8` | chunk size in MiB for per-chunk integrity verification and bitmap `RESUME` (`1..64`) |
+| `--rl-release-stream-hash` | `sha256` | preferred per-chunk digest algorithm negotiated during `HELLO` (`sha256` or optional `blake3`; whole-file anchors remain `sha256`) |
+| `--rl-release-stream-fanout` | `2` | per-node tree fanout degree for same-`pool_zone` pipelined weight distribution (`1..8`) |
+| `--rl-release-stream-wan-mbps` | — | optional WAN throughput estimate (MB/s) for direct-stream lag estimation |
+| `--rl-release-stream-lan-mbps` | `2500.0` | optional in-pool LAN fanout rate estimate (MB/s) for direct-stream lag estimation |
+
 **Checkpoints, recovery and resume**
 
 | Flag | Default | Description |
