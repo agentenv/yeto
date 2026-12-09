@@ -49,6 +49,9 @@
   },
   "plugins": [
     {
+      "path": "yeto.rl.algos.joint_penalty.joint_length_turn_penalty"
+    },
+    {
       "path": "yeto.rl.algos.reward_pipeline.grpo_default"
     },
     {

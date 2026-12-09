@@ -224,6 +224,7 @@ expressed and translated; whether it is declared is defined by
 | entropy | `entropy_coef` | `--entropy-coef` | finite |
 | over-sampling | `sampling.over_sampling_batch_size` | `--over-sampling-batch-size` (from the run config) | needs `sampling.filter`; ≥ rollout batch size |
 | overlong penalty | `advantage.reward_shapers=[{name: overlong_penalty, max_length, cache_length}]` + the dispatcher | `--custom-reward-post-process-path yeto.rl.algos.reward_pipeline.post_process` | 0 < cache_length ≤ max_length ≤ `rollout_max_response_len` |
+| joint length + turn penalty | `advantage.reward_shapers=[{name: joint_length_turn_penalty, max_penalty, ...}]` + the dispatcher | `--custom-reward-post-process-path yeto.rl.algos.reward_pipeline.post_process` | `0 < max_penalty < min_reward_margin` (default margin `1.0`); default off; refused with `maxrl`/`mapo` |
 | overlong filter | `sampling.overlong_filter=true` | none (the shared `--rollout-sample-filter-path` hook) | |
 
 **Dr.GRPO and RLOO.** The constant-denominator reducer is vendored from the
@@ -284,6 +285,41 @@ summed length of a rollout's segments, so siblings stay consistent. The
 shaped reward is what Miles logs as raw reward. The original reward is kept
 in `sample.metadata["yeto_raw_reward"]`, and an `rl_reward_shaping` event
 summarizes raw against shaped rewards.
+
+**Joint thinking-length and turn penalty (Forge V2, opt-in).** Registered by
+`yeto/rl/algos/joint_penalty.py` (`features:joint_length_turn_penalty`,
+default off and undeclared until GPU smoke). When selected in
+`advantage.reward_shapers`, the shaper aggregates full-trial
+`metadata["thinking_tokens"]` (generated `loss_mask == 1` reasoning tokens
+recorded by the records proxy, `0` for non-thinking templates) and
+`metadata["agent_turns"]` across all segments sharing a `rollout_key` (so
+CompactionRL segments of one trial receive identical shaped rewards). Within
+each Prompt Group, it computes the low-quantile baselines
+`B_think = max(min_thinking_tokens, Q_think * thinking_slack_ratio)` and
+`B_turns = max(min_turns, Q_turns * turns_slack_ratio)`, normalizes positive
+excess on each axis to `[0, 1]` against the group maximum, and subtracts
+`max_penalty * sqrt(e_think * e_turns)`. Single-axis outliers incur zero
+penalty.
+
+Parameters:
+
+- `max_penalty` (required, float `> 0`) and `min_reward_margin` (default
+  `1.0`, float `> 0`): pre-GPU validation enforces
+  `0 < max_penalty < min_reward_margin` (recommended `<= 0.25 * min_reward_margin`)
+  so a maximally penalized positive rollout can never rank below an
+  unpenalized negative rollout;
+- `thinking_quantile` / `turns_quantile` (default `0.25`, in `(0, 1)`);
+- `thinking_slack_ratio` / `turns_slack_ratio` (default `1.5`, `>= 1.0`);
+- `min_thinking_tokens` (default `0`, int `>= 0`), `min_turns` (default `1`,
+  int `>= 1`);
+- `penalize_only_positive` (default `false`, bool): when `true`, rollouts with
+  `raw_reward <= 0` receive zero penalty.
+
+Compatible with both `loss.variant="score_centering"`
+(`advantage.std_normalization=false`) and standard GRPO (`policy_loss` +
+`grpo_default`); refused with binary advantage transforms (`maxrl`, `mapo`).
+Like `overlong_penalty`, original rewards are preserved in
+`sample.metadata["yeto_raw_reward"]` and summarized in `rl_reward_shaping`.
 
 **Overlong filter vs DAPO.** Truncated samples get `remove_sample=True` in
 `record_trained_groups`:
@@ -357,8 +393,9 @@ non-critic estimator a non-default gamma is rejected.
 
 **MaxRL / MAPO** require a binary {0,1} reward, declared by
 `advantage.reward_binary=true` and checked at runtime after reward shaping (a
-non-binary reward fails the round); they are refused with the
-`overlong_penalty` reward shaper (use `sampling.overlong_filter`). They compute
+non-binary reward fails the round); they are refused with non-binary reward
+shapers (`overlong_penalty`, `joint_length_turn_penalty`; use
+`sampling.overlong_filter` instead). They compute
 per rollout (multi-segment rollouts merged, result shared by every segment),
 only with `advantage.estimator="grpo"`. MaxRL: `(r - mean)/mean`, 0 for
 all-wrong groups and single-sample groups. MAPO:

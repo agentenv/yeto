@@ -296,6 +296,8 @@ class TemplateSpec:
     # the checkpoint ships its prompt encoder instead of a chat template (DeepSeek-V4.1
     # ``encoding/encoding.py``, relative to the tokenizer directory): it renders every turn
     checkpoint_encoder: str | None = None
+    # ``(open_marker, close_marker)`` of the model's reasoning block (None: non-thinking template)
+    reasoning_markers: tuple[str, str] | None = None
 
 
 TEMPLATES: dict[str, TemplateSpec] = {}
@@ -312,6 +314,7 @@ register_template(TemplateSpec(
     name="glm5", tokenizer="zai-org/GLM-4.7-Flash", parser=parse_glm,
     stop_tokens=("<|endoftext|>", "<|user|>", "<|observation|>"),
     template_kwargs={"clear_thinking": False}, thinking_kwarg="enable_thinking",
+    reasoning_markers=("<think>", "</think>"),
     verified="GLM-4.7-Flash tokenizer as a stand-in; GLM5.3-Flash tokenizer not verified"))
 register_template(TemplateSpec(
     name="qwen3", tokenizer="Qwen/Qwen3-0.6B", parser=parse_qwen3,
@@ -319,6 +322,7 @@ register_template(TemplateSpec(
     template_kwargs={"enable_thinking": True},
     # The Qwen3 template drops the reasoning of turns before the last user turn.
     keeps_history_reasoning=False,
+    reasoning_markers=("<think>", "</think>"),
     verified="Qwen3-0.6B tokenizer (CPU stand-in)"))
 register_template(TemplateSpec(
     name="qwen3_2507", tokenizer="Qwen/Qwen3-4B-Instruct-2507", parser=parse_qwen3,
@@ -328,12 +332,14 @@ register_template(TemplateSpec(
     name="qwen38", tokenizer="Qwen/Qwen3.8-27B", parser=parse_qwen38,
     stop_tokens=("<|im_end|>", "<|endoftext|>"),
     template_kwargs={"enable_thinking": True, "preserve_thinking": True}, thinking_kwarg="enable_thinking",
+    reasoning_markers=("<think>", "</think>"),
     verified="Qwen3.8-27B@1d4bf0f2 tokenizer", merge_leading_system=True))
 register_template(TemplateSpec(
     # Kimi-K3.1 XTML (``encoding_k3.py`` of the checkpoint); ``thinking_effort``
     # comes from the deployment (agentic.template_kwargs; the tokenizer's default is max)
     name="kimi_k31", tokenizer="moonshotai/Kimi-K3.1-Pro", parser=parse_kimi_k3,
     stop_tokens=("<|end_of_msg|>",), template_kwargs={"thinking": True}, thinking_kwarg="thinking",
+    reasoning_markers=(f"{_K3_OPEN}think{_K3_SEP}", f"{_K3_CLOSE}think{_K3_SEP}"),
     verified="Kimi-K3.1-Pro@d9e99b07 tokenizer (CPU alignment test)",
     needs_remote_code=True, raw_arguments=True, segment_encoding=True))
 register_template(TemplateSpec(
@@ -342,11 +348,13 @@ register_template(TemplateSpec(
     name="deepseek_v41", tokenizer="deepseek-ai/DeepSeek-V4.1-Flash-1017", parser=parse_deepseek_v41,
     stop_tokens=(_DS_EOS,), template_kwargs={"thinking": True, "reasoning_effort": "high"},
     thinking_kwarg="thinking", checkpoint_encoder="encoding/encoding.py",
+    reasoning_markers=("<think>", "</think>"),
     verified="DeepSeek-V4.1-Flash-1017 tokenizer + encoding.py vs vLLM 0.32.1rc1.dev36 /tokenize (MI355X)"))
 register_template(TemplateSpec(
     name="nemotron3", tokenizer="nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16", parser=parse_qwen38,
     stop_tokens=("<|im_end|>",),
     template_kwargs={"enable_thinking": True, "truncate_history_thinking": False}, thinking_kwarg="enable_thinking",
+    reasoning_markers=("<think>", "</think>"),
     verified="Nemotron-3.5-Super-VL-120B tokenizer + chat template (CPU alignment test)",
     merge_leading_system=True))
 
@@ -412,6 +420,8 @@ class ChatTemplate:
         self._pieces: "collections.OrderedDict[tuple[str, bool], array.array]" = collections.OrderedDict()
         self._pieces_bytes = 0
         self._pieces_lock = threading.Lock()
+        self._reasoning_ids_loaded = False
+        self._reasoning_ids: tuple[tuple[int, ...], tuple[int, ...]] | None = None
 
     @classmethod
     def load(cls, name: str, *, tokenizer_path: str | None = None, local_files_only: bool = True,
@@ -614,6 +624,113 @@ class ChatTemplate:
         if self.spec.thinking_kwarg is not None:
             return self.spec.parser(text, thinking=bool(self.spec.template_kwargs.get(self.spec.thinking_kwarg, True)))
         return self.spec.parser(text)
+
+    def thinking_enabled(self) -> bool:
+        """Whether this template instance renders/parses a reasoning block."""
+        if self.spec.reasoning_markers is None:
+            return False
+        if self.spec.thinking_kwarg is not None:
+            return bool(self.spec.template_kwargs.get(self.spec.thinking_kwarg, True))
+        if "enable_thinking" in self.spec.template_kwargs:
+            return bool(self.spec.template_kwargs["enable_thinking"])
+        if "thinking" in self.spec.template_kwargs:
+            return bool(self.spec.template_kwargs["thinking"])
+        return True
+
+    def _encode_marker(self, marker: str) -> tuple[int, ...]:
+        """Encode a reasoning open/close marker into its control/token id sequence."""
+        if self.spec.segment_encoding and hasattr(self.tokenizer, "_encode_text_piece"):
+            return tuple(int(t) for t in self.tokenizer._encode_text_piece(marker, allow_special_tokens=True))
+        encode = getattr(self.tokenizer, "encode", None)
+        if not callable(encode):
+            return ()
+        return tuple(int(t) for t in encode(marker, add_special_tokens=False))
+
+    def _reasoning_marker_ids(self) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
+        """Cached ``(open_ids, close_ids)`` for :meth:`count_thinking_tokens` (None: unavailable)."""
+        if self._reasoning_ids_loaded:
+            return self._reasoning_ids
+        self._reasoning_ids_loaded = True
+        if self.spec.reasoning_markers is None:
+            return None
+        open_text, close_text = self.spec.reasoning_markers
+        from .reasoning_loss_mask import ReasoningMarkerError, ReasoningMarkers
+
+        try:
+            single = ReasoningMarkers.from_tokenizer(self.tokenizer, open_text, close_text)
+            self._reasoning_ids = ((single.open_id,), (single.close_id,))
+            return self._reasoning_ids
+        except (ReasoningMarkerError, AttributeError, TypeError):
+            pass
+        open_ids = self._encode_marker(open_text)
+        close_ids = self._encode_marker(close_text)
+        unk = getattr(self.tokenizer, "unk_token_id", None)
+        if (not open_ids or not close_ids or open_ids == close_ids
+                or (unk is not None and (unk in open_ids or unk in close_ids))):
+            return None
+        self._reasoning_ids = (open_ids, close_ids)
+        return self._reasoning_ids
+
+    # Bound how much of the prompt tail we inspect for a generation-prompt reasoning opener
+    # (e.g. ``<|im_start|>assistant\n<think>\n`` or ``<|open|>think<|sep|>``), keeping per-turn
+    # counting O(len(completion)) even at 1M context.
+    _PROMPT_TAIL_WINDOW = 32
+
+    def count_thinking_tokens(self, prompt_ids: Sequence[int], completion_ids: Sequence[int]) -> int:
+        """Generated (``loss_mask == 1``) tokens inside this template's reasoning block.
+
+        Returns 0 for non-thinking templates or when thinking is turned off. Trailing
+        stop tokens on ``completion_ids`` and all prompt/tool tokens are excluded.
+        Single-token markers delegate to :func:`yeto.rl.harness.reasoning_loss_mask.reasoning_positions`;
+        multi-token markers (e.g. Kimi-K3.1 ``<|open|>think<|sep|>`` / ``<|close|>think<|sep|>``)
+        follow the same open-included / close-excluded state machine.
+        """
+        if not completion_ids or not self.thinking_enabled():
+            return 0
+        resolved = self._reasoning_marker_ids()
+        if resolved is None:
+            return 0
+        open_ids, close_ids = resolved
+        gen = [int(t) for t in completion_ids]
+        if gen and self.stop_text(gen[-1]) is not None:
+            gen = gen[:-1]
+        if not gen:
+            return 0
+        # Inspect only the generation prompt tail (after the last stop token in the window)
+        # so literal markers in earlier user/tool messages never leak into this turn.
+        window = max(self._PROMPT_TAIL_WINDOW, len(open_ids) + len(close_ids) + 8)
+        tail = [int(t) for t in prompt_ids[-window:]] if prompt_ids else []
+        stop_set = set(self.stop_token_ids)
+        if tail and stop_set:
+            for idx in range(len(tail) - 1, -1, -1):
+                if tail[idx] in stop_set:
+                    tail = tail[idx + 1:]
+                    break
+        if len(open_ids) == 1 and len(close_ids) == 1:
+            from .reasoning_loss_mask import ReasoningMarkers, reasoning_positions
+
+            markers = ReasoningMarkers(open_id=open_ids[0], close_id=close_ids[0])
+            flags = reasoning_positions([*tail, *gen], markers)
+            return sum(1 for flag in flags[len(tail):] if flag)
+        seq = [*tail, *gen]
+        open_list, close_list = list(open_ids), list(close_ids)
+        n_open, n_close = len(open_list), len(close_list)
+        inside = False
+        flags: list[bool] = []
+        i = 0
+        while i < len(seq):
+            if seq[i : i + n_open] == open_list:
+                inside = True
+                flags.extend([True] * n_open)
+                i += n_open
+            elif seq[i : i + n_close] == close_list:
+                inside = False
+                flags.extend([False] * n_close)
+                i += n_close
+            else:
+                flags.append(inside)
+                i += 1
+        return sum(1 for flag in flags[len(tail):] if flag)
 
 
 # -------------------------------------------------------------------- drift check

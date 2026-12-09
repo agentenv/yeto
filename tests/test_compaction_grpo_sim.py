@@ -30,7 +30,7 @@ MAIN_KEYS = {"group_index", "index", "label", "loss_mask", "metadata", "prompt",
              "reward", "rollout_log_probs", "rollout_routed_experts", "rollout_top_logprobs",
              "rollout_top_logprobs_ids", "status", "tokens"}
 MAIN_META = {"agent", "agent_turns", "engine", "finish_reason", "prompt_id", "prompt_tokens_known", "provenance",
-             "task_id", "trajectory_id", "weight_version"}
+             "task_id", "thinking_tokens", "trajectory_id", "weight_version"}
 COMPACTION_KEYS = {"schema", "trajectory_id", "segment_index", "num_segments", "context_budget", "summary_ok",
                    "kept_steps", "segment_tokens", "tokens_after", "summary_tokens", "retry_replays",
                    "max_model_len"}  # the engine's context length (the sim engine gives one)

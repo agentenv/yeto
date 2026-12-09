@@ -222,6 +222,8 @@ class TurnRecord:
     # unix seconds the engine call returned; an engine pool's calls only (None: not recorded,
     # and left out of the records)
     served_at: float | None = None
+    # generated (loss_mask == 1) tokens inside the template's reasoning block (0 for non-thinking models)
+    thinking_tokens: int = 0
 
 
 @dataclass
@@ -838,13 +840,15 @@ class RecordingBackend:
         if segment.turns:
             segment.turns[-1].routed_experts = None  # superseded by this turn's rows
             segment.turns[-1].routed_experts_cut = False
+        counter = getattr(self.template, "count_thinking_tokens", None)
+        thinking_tokens = int(counter(prompt, completion.token_ids)) if callable(counter) else 0
         segment.turns.append(TurnRecord(
             top_ids=completion.top_logprobs_ids, top_logprobs=completion.top_logprobs,
             routed_experts=completion.routed_experts,
             turn=session.turns, kind=kind, prompt_added=pending.tail, completion=tuple(completion.token_ids),
             logprobs=tuple(completion.logprobs), finish_reason=completion.finish_reason,
             policy_version=version, provenance=provenance, render_diff=pending.render_diff,
-            served_at=served_at))
+            served_at=served_at, thinking_tokens=thinking_tokens))
         self._cut_routed_experts(session, segment, segment.turns[-1])
         session.turns += 1
         return completion

@@ -51,6 +51,9 @@
   "entropy_coef": 0.0,
   "plugins": [
     {
+      "path": "yeto.rl.algos.joint_penalty.joint_length_turn_penalty"
+    },
+    {
       "path": "yeto.rl.algos.reward_pipeline.grpo_default",
       "sha256": "b7af1fb4212366fcc8c76118b1dd35ff4f87742d684a6b23bed775e17d23c8cf"
     },
