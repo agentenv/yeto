@@ -261,6 +261,22 @@ class FakeEngine:
             out.append(group)
         return out
 
+    def generate_tokens_stream(
+        self,
+        prompts: Sequence[Sequence[int]],
+        sampling: SamplingParams,
+        *,
+        stop_token_ids: Sequence[int] = (),
+        on_delta: Callable[[Sequence[int]], None] | None = None,
+    ) -> list[list[Completion]]:
+        """Stream token-id completions one token at a time via ``on_delta`` and
+        return the exact same :class:`Completion` list as :meth:`generate_tokens`."""
+        out = self.generate_tokens(prompts, sampling, stop_token_ids=stop_token_ids)
+        if on_delta is not None and out and out[0]:
+            for tid in out[0][0].token_ids:
+                on_delta((tid,))
+        return out
+
     def score(self, prompt: str, continuation: str) -> list[float]:
         if self._version is None:
             raise SamplerEngineError("fake engine is not serving")

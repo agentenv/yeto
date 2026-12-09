@@ -256,6 +256,7 @@ from it.
 | `session_host.engines.group_overflow_slack` | Adaptive overflow slack used when `group_overflow_inflight` is unset: overflow when the primary engine's in-flight calls reach `max(min_inflight + group_overflow_slack, 1)`. | `8` |
 | `session_host.engines.group_overflow_tokens` | Optional in-flight prompt-token watermark for prompt-group routing: when a group's primary engine already has calls in flight and adding a new trial's prompt tokens would exceed this limit (or its in-flight prompt tokens already reach it), the new trial spills over to a lighter healthy peer. | `null` (off) |
 | `agentic.proxy.render_workers` | Thread count of the records proxy's isolated CPU worker pool (`records-cpu`) for template rendering, tokenization/drift checks, parsing, compaction rebuilds, > 256 KiB JSON body decoding, and `/records` JSON serialization. `0` disables offloading (inline on the event loop). Optional on both session hosts and plain agentic samplers. | `min(cpu_count, 8)` on a session host (inline without `session_host`) |
+| `agentic.proxy.streaming_mode` | SSE streaming mode for model routes when the client requests `stream: true`: `buffered` (whole-turn completion assembled after generation ends, with keep-alive/ping beats) or `passthrough` (incremental token SSE deltas as the engine streams). | `buffered` |
 | `agentic.envs.hosts[].preemptible` | `true`: the cloud may reclaim this host; no session host may run on it. | `false` |
 
 **Records proxy thread pools.** A session host isolates blocking work in two
@@ -274,6 +275,41 @@ together on `AgenticRound.close()`:
   stall the `aiohttp` event loop's keep-alive heartbeats or concurrent small
   requests, and that an engine outage saturating `engine_executor` never
   starves `render_executor`.
+
+**Incremental SSE streaming (`agentic.proxy.streaming_mode`).** Defaulting to
+`buffered` keeps all Chat Completions, Responses, and Anthropic Messages routes
+byte-identical to the legacy whole-turn behavior. Setting
+`agentic.proxy.streaming_mode: "passthrough"` enables incremental SSE delta
+forwarding through `StreamingSamplerEngine.generate_tokens_stream` (`POST
+/v1/completions` with `stream: true` and `stream_options: {"include_usage":
+true}`) under four strict invariants:
+
+- **Atomic TITO accounting.** `RecordingBackend` appends `TurnRecord` entries
+  (token ids, loss mask, log-probs, top-K log-probs, R3 `routed_experts`, and
+  policy version) only after the upstream stream finishes cleanly and passes
+  every check. Mid-stream failures or aborts never commit partial tokens.
+- **Pre/post first-delta fault fence (`emitted_to_client`).** Before the first
+  client-visible content/reasoning delta is emitted (including while waiting at
+  a `TurnSwitch` gate, during prefill, while only keep-alive/ping beats were
+  sent, or while marker prefixes are buffered), `EnginePool` failover and
+  `TurnSwitch` abort/replay operate as usual. Once the first visible delta has
+  been committed to the client, any mid-stream engine failure, take-out, or
+  `TurnSwitch` abort raises `StreamAbortedAfterEmit`: neither `EnginePool` nor
+  `TurnSwitch` silently replays the turn, and the proxy closes the stream with a
+  protocol-appropriate SSE error event.
+- **CompactionRL isolation.** Internal compaction summary turns (`KIND_SUMMARY`)
+  never stream to the client (only keep-alive/ping beats are written while the
+  summary runs); only normal policy action turns (`KIND_ACTION`) stream.
+- **Template marker and R3 safety.** `IncrementalDeltaEmitter` holds back any
+  trailing suffix that could start a template control or tool-call marker
+  (such as `</think>`, `<tool_call>`, Kimi XTML `<|open|>call `, or DeepSeek
+  DSML) and emits structured tool calls only from the authoritative end-of-stream
+  parse. Templates without declared `stream_markers` automatically stay buffered.
+  When R3 (`return_routed_experts`) is enabled on vLLM, `passthrough` safely
+  falls back to `buffered` unless `engine.options.stream_routed_experts: true`
+  explicitly opts in on a build verified to emit `routed_experts` on the final
+  SSE frame (and direct streaming calls fail closed if `routed_experts` is
+  absent rather than dropping R3 silently).
 
 Also required, and refused at the spec check (`pool --dry-run` and the
 sampler's start) when missing:

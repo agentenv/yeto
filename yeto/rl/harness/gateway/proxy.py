@@ -101,12 +101,21 @@ from contextvars import ContextVar
 from typing import Any
 
 from yeto.rl.compaction import CompactionConfig
-from yeto.rl.engine.sampler_engine import SamplerEngineError, TokenSamplerEngine
+from yeto.rl.engine.sampler_engine import SamplerEngineError, TokenSamplerEngine, supports_streaming
 from yeto.rl.harness.chat_templates import ChatTemplate, TemplateError
 
 from .core import (AdmissionClosed, Gateway, GatewayConfig, GatewayError, SamplingOverrideError, TrajectoryInvalid,
                    sidecar_class)
 from .records import RecordingBackend
+from .streaming import (
+    STREAMING_BUFFERED,
+    STREAMING_MODES,
+    STREAMING_PASSTHROUGH,
+    IncrementalDeltaEmitter,
+    StreamDelta,
+    StreamSink,
+    make_stream_writer,
+)
 from .translate import OMITTED_TOOL_TYPES, UnsupportedShape, messages_tools
 
 # The trajectory whose request is being served.  Engine calls run in a thread
@@ -199,7 +208,10 @@ class RecordsProxy:
                  compaction: CompactionConfig | None = None, max_chains: int | None = None,
                  harness_board: Any = None, member: str | None = None,
                  r3_response_len: int | None = None, engine_executor: Any = None,
-                 render_executor: Any = None) -> None:
+                 render_executor: Any = None, streaming_mode: str = STREAMING_BUFFERED) -> None:
+        if streaming_mode not in STREAMING_MODES:
+            raise ValueError(f"streaming_mode must be one of {STREAMING_MODES}, got {streaming_mode!r}")
+        self.streaming_mode = streaming_mode
         self.render_executor = render_executor
         self.backend = RecordingBackend(engine, template, sampler_id=sampler_id, compaction=compaction,
                                         r3_response_len=r3_response_len, executor=engine_executor,
@@ -258,7 +270,7 @@ class RecordsProxy:
         return ok and expected is not None
 
     async def handle(self, entry: str, body: dict[str, Any], *, trajectory_id: str,
-                     call_class: str | None = None) -> dict[str, Any]:
+                     call_class: str | None = None, stream_sink: Any = None) -> dict[str, Any]:
         """One model call. ``call_class``: the sidecar class of the request
         (:func:`~.core.sidecar_class` of its headers; module doc), None for a policy turn."""
         with self._tokens_lock:
@@ -269,8 +281,10 @@ class RecordsProxy:
             self.backend.declare_tools(trajectory_id, tools)
         token = CURRENT_TRAJECTORY.set(trajectory_id)
         try:
-            return await self.gateway.handle(entry, body, trajectory_id=trajectory_id, call_class=call_class,
-                                             tools=None if call_class is None else tools)
+            return await self.gateway.handle(
+                entry, body, trajectory_id=trajectory_id, call_class=call_class,
+                tools=None if call_class is None else tools,
+                stream_sink=stream_sink if call_class is None else None)
         finally:
             CURRENT_TRAJECTORY.reset(token)
 
@@ -368,6 +382,93 @@ class RecordsProxy:
                 pass
             return response
 
+        async def passthrough_stream(request: web.Request, entry: str, body: dict[str, Any],
+                                     trajectory_id: str, call_class: str | None,
+                                     interval: float | None) -> web.StreamResponse:
+            """Incremental SSE passthrough (``streaming_mode="passthrough"``).
+
+            Streams safe content/reasoning deltas as engine tokens arrive while
+            keeping keep-alive/ping beats alive during prefill, TurnSwitch waits
+            and CompactionRL summary turns. TITO accounting stays atomic on the
+            backend: partial turns are never recorded."""
+            emitter = IncrementalDeltaEmitter(self.backend.template)
+            queue: asyncio.Queue[StreamDelta] = asyncio.Queue()
+            loop = asyncio.get_running_loop()
+            sink = StreamSink(emitter, loop, queue)
+            self._responses += 1
+            writer = make_stream_writer(entry, body, model=self.gateway.config.model,
+                                        number=self._responses, messages_error_types=MESSAGES_ERROR_TYPES)
+            beat = _sse_event({"type": "ping"}) if entry == "messages" else b": keep-alive\n\n"
+            call = asyncio.ensure_future(self.handle(entry, body, trajectory_id=trajectory_id,
+                                                     call_class=call_class, stream_sink=sink))
+            self._calls.add(call)
+            call.add_done_callback(self._calls.discard)
+            call.add_done_callback(lambda f: f.cancelled() or f.exception())
+            response: web.StreamResponse | None = None
+
+            async def ensure_prepared() -> web.StreamResponse:
+                nonlocal response
+                if response is None:
+                    response = web.StreamResponse(headers=SSE_HEADERS)
+                    await response.prepare(request)
+                return response
+
+            async def drain_queue() -> None:
+                while True:
+                    try:
+                        delta = queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    resp = await ensure_prepared()
+                    await resp.write(writer.emit_delta(delta))
+
+            try:
+                while not call.done():
+                    await drain_queue()
+                    if call.done():
+                        break
+                    get_task: asyncio.Task[StreamDelta] = asyncio.ensure_future(queue.get())
+                    try:
+                        done, _ = await asyncio.wait({call, get_task}, timeout=interval,
+                                                     return_when=asyncio.FIRST_COMPLETED)
+                        if get_task in done and not get_task.cancelled():
+                            delta = get_task.result()
+                            resp = await ensure_prepared()
+                            await resp.write(writer.emit_delta(delta))
+                            await drain_queue()
+                        elif not done and interval is not None:
+                            resp = await ensure_prepared()
+                            await resp.write(beat)
+                    finally:
+                        if not get_task.done():
+                            get_task.cancel()
+                            try:
+                                await get_task
+                            except asyncio.CancelledError:
+                                pass
+                await drain_queue()
+                exc = call.exception()
+                if exc is None:
+                    result = call.result()
+                    if response is None:
+                        return web.Response(body=sse(entry, body, result), headers=SSE_HEADERS)
+                    payload = writer.finish(result) if writer.started else sse(entry, body, result)
+                    await response.write(payload)
+                    await response.write_eof()
+                    return response
+                status = _status(exc)
+                if status is None:
+                    raise exc
+                if response is None:
+                    return _error(status, exc, entry)
+                await response.write(writer.error(status, exc))
+                await response.write_eof()
+                return response
+            except ConnectionError:
+                return response if response is not None else web.StreamResponse(headers=SSE_HEADERS)
+            finally:
+                sink.close()
+
         def entry_route(entry: str) -> Any:
             async def route(request: web.Request) -> web.StreamResponse:
                 try:
@@ -383,6 +484,10 @@ class RecordsProxy:
                     call_class = sidecar_class(request.headers)  # any entry: module doc, sidecar calls
                     keepalive = self.ping_s if entry == "messages" else self.keepalive_s
                     interval = keepalive if body.get("stream") else None
+                    if (self.streaming_mode == STREAMING_PASSTHROUGH and body.get("stream")
+                            and call_class is None and supports_streaming(self.backend.engine)
+                            and IncrementalDeltaEmitter.can_stream(self.backend.template)):
+                        return await passthrough_stream(request, entry, body, trajectory_id, call_class, interval)
                     if interval is None:
                         result = await self.handle(entry, body, trajectory_id=trajectory_id, call_class=call_class)
                     else:

@@ -103,6 +103,7 @@ from yeto.rl.engine.sampler_engine import (
     TokenSamplerEngine,
     completion_version,
     routes_calls,
+    supports_streaming,
     updates_during_generation,
 )
 from yeto.rl.engine.engine_provenance import TURN_ENGINE_ID, TURN_MIGRATED
@@ -441,7 +442,8 @@ class RecordingBackend:
         self.counters.setdefault(trajectory_id, Counter())
         return session_id
 
-    async def chat(self, session_id: str, messages: list[Message], sampling: dict[str, Any]) -> dict[str, Any]:
+    async def chat(self, session_id: str, messages: list[Message], sampling: dict[str, Any], *,
+                   stream_sink: Any = None) -> dict[str, Any]:
         session = self.sessions.get(session_id)
         if session is None:
             raise RecordsMismatch(f"no records session {session_id!r} (the trajectory was forgotten)")
@@ -453,13 +455,15 @@ class RecordingBackend:
             pending = await self._run_render(self._prompt, session, segment, context)
             self._check_alive(session)  # forgotten while the prompt rendered
             if self._should_compact(session, segment, pending):
+                # Compaction summary turns (KIND_SUMMARY) never stream to the client.
                 await self._compact(session, segment, context, params)
                 self._check_alive(session)  # forgotten during the summary turn
                 segment = session.segments[-1]
                 context = segment.head + list(messages[segment.base:])
                 pending = await self._run_render(self._prompt, session, segment, context)
                 self._check_alive(session)
-            completion = await self._sample(session, segment, pending, params, kind=KIND_ACTION)
+            completion = await self._sample(session, segment, pending, params, kind=KIND_ACTION,
+                                            stream_sink=stream_sink)
             segment.n_context = len(context) + 1
             prompt_tokens = len(segment.token_ids) - len(completion.token_ids)
         try:
@@ -512,6 +516,43 @@ class RecordingBackend:
                 result = await asyncio.to_thread(call)
             else:
                 # the caller's context goes along, as asyncio.to_thread does
+                result = await asyncio.get_running_loop().run_in_executor(
+                    self.executor, functools.partial(contextvars.copy_context().run, call))
+        except SamplerEngineError as error:
+            if _no_healthy_engine(error):
+                raise EngineOutage(f"engine_unavailable: {error}"[:600]) from error
+            raise
+        if routes_calls(self.engine):
+            return result.completions, result.route
+        return result, None
+
+    async def _generate_stream(self, prompt: list[int], params: SamplingParams, *,
+                               affinity: str | None = None, group_key: str | None = None,
+                               stream_sink: Any) -> tuple[Any, Any]:
+        """Streaming counterpart of :meth:`_generate` for ``passthrough`` SSE.
+
+        Forwards ``stream_sink`` callbacks to ``generate_tokens_stream`` (or
+        ``generate_tokens_stream_routed`` on an engine pool) off the event loop."""
+        if routes_calls(self.engine):
+            extra: dict[str, Any] = {} if group_key is None else {"group_key": group_key}
+            call = functools.partial(
+                self.engine.generate_tokens_stream_routed, [prompt], params,
+                stop_token_ids=self.template.stop_token_ids, affinity=affinity,
+                on_delta=stream_sink.on_tokens, emitted=stream_sink.emitted, on_reset=stream_sink.on_reset,
+                **extra)
+        elif turn_switched(self.engine):
+            call = functools.partial(
+                self.engine.generate_tokens_stream, [prompt], params,
+                stop_token_ids=self.template.stop_token_ids,
+                on_delta=stream_sink.on_tokens, emitted=stream_sink.emitted, on_reset=stream_sink.on_reset)
+        else:
+            call = functools.partial(
+                self.engine.generate_tokens_stream, [prompt], params,
+                stop_token_ids=self.template.stop_token_ids, on_delta=stream_sink.on_tokens)
+        try:
+            if self.executor is None:
+                result = await asyncio.to_thread(call)
+            else:
                 result = await asyncio.get_running_loop().run_in_executor(
                     self.executor, functools.partial(contextvars.copy_context().run, call))
         except SamplerEngineError as error:
@@ -839,7 +880,7 @@ class RecordingBackend:
         return [copy.deepcopy(step[0]), *(copy.deepcopy(m) for m, _ in cut)]
 
     async def _sample(self, session: _Session, segment: Segment, pending: _Prompt, params: SamplingParams,
-                      *, kind: str) -> Completion:
+                      *, kind: str, stream_sink: Any = None) -> Completion:
         prompt = [*segment.token_ids, *pending.stop, *pending.tail]
         room = int(self.engine.max_model_len) - len(prompt)
         if room < 1:
@@ -852,8 +893,14 @@ class RecordingBackend:
             raise ContextFull(message)
         params = params.replace(max_tokens=min(params.max_tokens, room))
         version = self.engine.served_version()
-        (group,), route = await self._generate(prompt, params, affinity=session.affinity,
-                                               group_key=session.group_key)
+        # Compaction summary turns (KIND_SUMMARY) never stream to the client.
+        if kind == KIND_ACTION and stream_sink is not None and supports_streaming(self.engine):
+            (group,), route = await self._generate_stream(prompt, params, affinity=session.affinity,
+                                                          group_key=session.group_key,
+                                                          stream_sink=stream_sink)
+        else:
+            (group,), route = await self._generate(prompt, params, affinity=session.affinity,
+                                                   group_key=session.group_key)
         served_at = None if route is None else round(time.time(), 3)  # a pool's call: when it returned
         completion = group[0]
         if updates_during_generation(self.engine):  # a live reload may fall inside the call

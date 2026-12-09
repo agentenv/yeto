@@ -150,7 +150,9 @@ from .sampler_engine import (
     LoadReport,
     SamplerEngineError,
     SamplingParams,
+    StreamAbortedAfterEmit,
     returns_routed_experts,
+    supports_streaming,
     top_logprobs_num,
     updates_during_generation,
 )
@@ -818,6 +820,13 @@ class EnginePool:
         return bool(engines) and all(reloads_in_place(engine) for engine in engines)
 
     @property
+    def supports_streaming(self) -> bool:
+        """Whether every admitted engine safely supports incremental streaming."""
+        with self._cond:
+            engines = [e.engine for e in self._entries.values()]
+        return bool(engines) and all(supports_streaming(engine) for engine in engines)
+
+    @property
     def abort_generations(self) -> Callable[[], dict[str, str]] | None:
         """Abort the running calls (the ``turn`` weight switch once the calls
         outlived its wait); None when no engine of the pool can abort, so a caller
@@ -1335,6 +1344,56 @@ class EnginePool:
 
         return self._dispatch(call, affinity, group_key=group_key, prompt_tokens=prompt_tokens)
 
+    def generate_tokens_stream(
+        self,
+        prompts: Sequence[Sequence[int]],
+        sampling: SamplingParams,
+        *,
+        stop_token_ids: Sequence[int] = (),
+        affinity: str | None = None,
+        group_key: str | None = None,
+        on_delta: Callable[[Sequence[int]], None] | None = None,
+        emitted: Callable[[], bool] | None = None,
+        on_reset: Callable[[], None] | None = None,
+    ) -> list[list[Completion]]:
+        """Streaming counterpart of :meth:`generate_tokens` with pre/post
+        first-delta fault semantics:
+
+        * before the first client-visible delta (``emitted()`` is False),
+          engine failures and Pre-Dispatch retries migrate/replay as usual
+          (invoking ``on_reset`` before each retry);
+        * after the first client-visible delta (``emitted()`` is True), any
+          engine failure, take-out or abort raises :class:`StreamAbortedAfterEmit`
+          without replaying on another engine."""
+        return self.generate_tokens_stream_routed(
+            prompts, sampling, stop_token_ids=stop_token_ids, affinity=affinity,
+            group_key=group_key,
+            on_delta=on_delta, emitted=emitted, on_reset=on_reset).completions
+
+    def generate_tokens_stream_routed(
+        self,
+        prompts: Sequence[Sequence[int]],
+        sampling: SamplingParams,
+        *,
+        stop_token_ids: Sequence[int] = (),
+        affinity: str | None = None,
+        group_key: str | None = None,
+        on_delta: Callable[[Sequence[int]], None] | None = None,
+        emitted: Callable[[], bool] | None = None,
+        on_reset: Callable[[], None] | None = None,
+    ) -> RoutedCompletions:
+        """:meth:`generate_tokens_stream` with the :class:`Route` of the call."""
+        prompt_tokens = sum(len(p) for p in prompts)
+
+        def make_call(guarded_delta: Callable[[Sequence[int]], None]) -> Callable[[Any], Any]:
+            return lambda engine: engine.generate_tokens_stream(
+                prompts, sampling, stop_token_ids=stop_token_ids, on_delta=guarded_delta)
+
+        return self._dispatch(
+            None, affinity, group_key=group_key, prompt_tokens=prompt_tokens,
+            make_stream_call=make_call,
+            on_delta=on_delta, emitted=emitted, on_reset=on_reset)
+
     def score(self, prompt: str, continuation: str) -> list[float]:
         return self._dispatch(lambda engine: engine.score(prompt, continuation), None).completions
 
@@ -1513,18 +1572,41 @@ class EnginePool:
         return CallAborted("engine pool: abort_generations ended the call (finish_reason abort); "
                            "nothing of it is returned")
 
-    def _dispatch(self, call: Callable[[Any], Any], affinity: str | None, *,
-                  group_key: str | None = None, prompt_tokens: int = 0) -> RoutedCompletions:
+    def _dispatch(
+        self,
+        call: Callable[[Any], Any] | None,
+        affinity: str | None,
+        *,
+        group_key: str | None = None,
+        prompt_tokens: int = 0,
+        make_stream_call: Callable[[Callable[[Sequence[int]], None]], Callable[[Any], Any]] | None = None,
+        on_delta: Callable[[Sequence[int]], None] | None = None,
+        emitted: Callable[[], bool] | None = None,
+        on_reset: Callable[[], None] | None = None,
+    ) -> RoutedCompletions:
         held = _HeldCall()
         try:
-            return self._route_call(call, affinity, held, group_key=group_key, prompt_tokens=prompt_tokens)
+            return self._route_call(
+                call, affinity, held, group_key=group_key, prompt_tokens=prompt_tokens,
+                make_stream_call=make_stream_call, on_delta=on_delta, emitted=emitted, on_reset=on_reset)
         finally:
             if held.waiting:  # it ended while it waited (an abort, a stop, its trajectory ended)
                 with self._cond:
                     self._held.pop(held, None)
 
-    def _route_call(self, call: Callable[[Any], Any], affinity: str | None, held: _HeldCall, *,
-                    group_key: str | None = None, prompt_tokens: int = 0) -> RoutedCompletions:
+    def _route_call(
+        self,
+        call: Callable[[Any], Any] | None,
+        affinity: str | None,
+        held: _HeldCall,
+        *,
+        group_key: str | None = None,
+        prompt_tokens: int = 0,
+        make_stream_call: Callable[[Callable[[Sequence[int]], None]], Callable[[Any], Any]] | None = None,
+        on_delta: Callable[[Sequence[int]], None] | None = None,
+        emitted: Callable[[], bool] | None = None,
+        on_reset: Callable[[], None] | None = None,
+    ) -> RoutedCompletions:
         key = None if affinity is None else str(affinity)
         gkey = str(group_key) if group_key else None
         tokens = max(0, int(prompt_tokens))
@@ -1535,6 +1617,7 @@ class EnginePool:
         waiting_since: float | None = None
         affinity_wait_since: float | None = None
         affinity_wait_engine: str | None = None
+        is_stream = make_stream_call is not None
         with self._cond:
             self._stats["calls"] += 1
             abort_epoch = self._abort_epoch
@@ -1649,18 +1732,45 @@ class EnginePool:
                     self._stats["wait_max_s"] = max(self._stats["wait_max_s"], waited)
                     self._held.pop(held, None)
                     held.waiting = False
+            attempt_lock = threading.Lock()
+            attempt_closed = False
+            attempt_emitted = False
+
+            def guarded_delta(chunk: Sequence[int]) -> None:
+                nonlocal attempt_emitted
+                with attempt_lock:
+                    if attempt_closed:
+                        return
+                    if on_delta is not None:
+                        on_delta(chunk)
+                    if emitted is None or emitted():
+                        attempt_emitted = True
+
+            def freeze_emitted() -> bool:
+                nonlocal attempt_closed
+                with attempt_lock:
+                    attempt_closed = True
+                    return attempt_emitted or (emitted is not None and bool(emitted()))
+
+            attempt_call = make_stream_call(guarded_delta) if make_stream_call is not None else call
+            assert attempt_call is not None
             try:
-                attempt = self._run(entry, epoch, abort_epoch, switch_epoch, call, prompt_tokens=tokens)
+                attempt = self._run(entry, epoch, abort_epoch, switch_epoch, attempt_call, prompt_tokens=tokens)
             finally:
                 if key is not None:
                     with self._cond:
                         entry.keys[key] -= 1
                         if entry.keys[key] <= 0:
                             del entry.keys[key]
+            was_emitted = freeze_emitted() if is_stream else False
             attempts += 1
             with self._cond:
                 aborted = self._aborted(abort_epoch, entry=entry, switch_epoch=switch_epoch)
             if aborted is not None:
+                if was_emitted:
+                    raise StreamAbortedAfterEmit(
+                        f"engine pool: {aborted} after first delta was emitted to client", cause=aborted
+                    ) from aborted
                 raise aborted from attempt.error
             if attempt.done and attempt.error is None:
                 with self._cond:
@@ -1678,15 +1788,35 @@ class EnginePool:
                         while len(self._last_route) > self._affinity_capacity:
                             self._last_route.popitem(last=False)
                 return RoutedCompletions(completions=attempt.value, route=route)
+            if attempt.done and isinstance(attempt.error, StreamAbortedAfterEmit):
+                raise attempt.error
             if attempt.done and not isinstance(attempt.error, EngineUnavailable):
                 assert attempt.error is not None
+                if was_emitted:
+                    raise StreamAbortedAfterEmit(
+                        f"engine pool: streaming call failed after first delta was emitted: {attempt.error}",
+                        cause=attempt.error,
+                    ) from attempt.error
                 self._raise_unless_aborted(abort_epoch, attempt.error, entry=entry, switch_epoch=switch_epoch)
             avoid.add(engine_id)
             if attempt.done:
                 error: BaseException = attempt.error  # type: ignore[assignment]
                 if self._engine_at_fault(engine_id, entry, epoch, error, key):
+                    if was_emitted:
+                        raise StreamAbortedAfterEmit(
+                            f"engine pool: engine {engine_id} failed after first delta was emitted to client: {error}",
+                            cause=error,
+                        ) from error
                     last = error
                 else:  # the engine is healthy: this request failed, not the engine
+                    if was_emitted:
+                        with self._cond:
+                            self._stats["request_failures"] += 1
+                            self._stats["post_dispatch_failures"] += 1
+                        raise StreamAbortedAfterEmit(
+                            f"engine pool: streaming request failed after first delta was emitted to client: {error}",
+                            cause=error,
+                        ) from error
                     if not getattr(error, "non_delivery", False):
                         with self._cond:
                             self._stats["request_failures"] += 1
@@ -1697,9 +1827,15 @@ class EnginePool:
                         self._stats["request_failures"] += 1
                     if request_failures > self.request_retries:
                         self._raise_unless_aborted(abort_epoch, error, entry=entry, switch_epoch=switch_epoch)
+                    if is_stream and on_reset is not None:
+                        on_reset()
                     continue
             else:
                 last = EngineUnavailable(f"engine {engine_id} was taken out while the call ran")
+                if was_emitted:
+                    raise StreamAbortedAfterEmit(
+                        f"engine pool: {last} after first delta was emitted to client", cause=last
+                    ) from last
             resends += 1
             if resends > self.max_resends:
                 self._raise_unless_aborted(abort_epoch, EngineUnavailable(
@@ -1707,6 +1843,8 @@ class EnginePool:
                     f"last: {last}"), cause=last, entry=entry, switch_epoch=switch_epoch)
             with self._cond:
                 self._stats["resends"] += 1
+            if is_stream and on_reset is not None:
+                on_reset()
 
     def _raise_unless_aborted(self, abort_epoch: int, error: BaseException, *,
                               cause: BaseException | None = None, entry: _Entry | None = None,

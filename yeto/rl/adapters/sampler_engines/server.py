@@ -26,12 +26,13 @@ and never starts, signals or kills a process.
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -65,6 +66,9 @@ Spawn = Callable[[Sequence[str], Mapping[str, str]], Process]
 # (method, url, json body or None, timeout seconds) -> (HTTP status, decoded JSON or None);
 # an Http given request headers takes them as the keyword ``headers`` (httpx_call does)
 Http = Callable[..., tuple[int, Any]]
+# (method, url, json body or None, timeout seconds, on_event[, headers=]) -> (HTTP status, error data or None);
+# invokes ``on_event(decoded_json_dict)`` for every SSE event while streaming HTTP 200.
+HttpStream = Callable[..., tuple[int, Any]]
 
 
 def _ignore_sigint() -> None:
@@ -238,6 +242,101 @@ def httpx_call(method: str, url: str, body: Any, timeout_s: float,
     return response.status_code, data
 
 
+def parse_sse_lines(lines: Iterable[str]) -> Iterator[dict[str, Any]]:
+    """Parse an HTTP Server-Sent Events line stream into decoded JSON objects.
+
+    Stops at ``data: [DONE]``, ignores SSE comments (``: ...``) and non-data
+    fields, and raises :class:`SamplerEngineError` on malformed JSON payloads."""
+    data_lines: list[str] = []
+
+    def _flush() -> dict[str, Any] | None:
+        if not data_lines:
+            return None
+        payload = "\n".join(data_lines).strip()
+        data_lines.clear()
+        if not payload or payload == "[DONE]":
+            return None
+        try:
+            parsed = json.loads(payload)
+        except ValueError as exc:
+            raise SamplerEngineError(f"malformed SSE JSON payload: {payload[:200]!r}: {exc}") from None
+        if not isinstance(parsed, dict):
+            raise SamplerEngineError(f"SSE payload is not a JSON object: {type(parsed).__name__}")
+        return parsed
+
+    for raw in lines:
+        line = raw.rstrip("\r\n")
+        if not line:
+            event = _flush()
+            if event is not None:
+                yield event
+            continue
+        if line.startswith(":"):
+            continue
+        if line.startswith("data:"):
+            value = line[5:]
+            if value.startswith(" "):
+                value = value[1:]
+            if value.strip() == "[DONE]":
+                data_lines.clear()
+                return
+            data_lines.append(value)
+    event = _flush()
+    if event is not None:
+        yield event
+
+
+def httpx_stream_sse(method: str, url: str, body: Any, timeout_s: float,
+                     on_event: Callable[[dict[str, Any]], None],
+                     headers: Mapping[str, str] | None = None) -> tuple[int, Any]:
+    """Stream an SSE response via httpx, invoking ``on_event`` per JSON event.
+
+    Returns ``(200, None)`` once the stream ends cleanly, ``(status, data)`` on
+    non-200 HTTP responses, or ``(0, {"error": ..., "non_delivery": bool})`` on
+    transport errors (``non_delivery`` is always False after HTTP 200 headers
+    were received)."""
+    import httpx  # noqa: PLC0415 - optional on hosts that only run tests
+
+    req_headers = dict(headers) if headers else None
+    transport = _httpx_transport(httpx)
+    client_kw: dict[str, Any] = {"timeout": timeout_s, "trust_env": False}
+    if transport is not None:
+        client_kw["transport"] = transport
+    started = False
+    try:
+        with httpx.Client(**client_kw) as client:
+            with client.stream(method, url, json=body, headers=req_headers) as response:
+                if response.status_code != 200:
+                    raw = response.read()
+                    try:
+                        data: Any = json.loads(raw.decode("utf-8")) if raw else None
+                    except ValueError:
+                        data = {"error": raw.decode("utf-8", errors="replace")[:300]}
+                    if response.status_code >= 500:
+                        header_non_delivery = (
+                            response.status_code in (502, 503)
+                            and _is_non_delivery_header(getattr(response, "headers", None))
+                        )
+                        if header_non_delivery:
+                            if isinstance(data, Mapping):
+                                data = {**data, "non_delivery": True}
+                            elif data is None:
+                                data = {"non_delivery": True}
+                            else:
+                                data = {"error": str(data)[:300], "non_delivery": True}
+                        elif isinstance(data, Mapping) and data.get("non_delivery"):
+                            data = {**data, "non_delivery": False}
+                    return response.status_code, data
+                started = True
+                for event in parse_sse_lines(response.iter_lines()):
+                    on_event(event)
+                return 200, None
+    except httpx.HTTPError as exc:
+        non_delivery = (not started) and isinstance(
+            exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ProxyError))
+        return 0, {"error": f"{type(exc).__name__}: {exc}", "non_delivery": non_delivery}
+
+
 def httpx_get_text(url: str, timeout_s: float, headers: Mapping[str, str] | None = None) -> tuple[int, str]:
     """``GET url`` as text (0 and the error when nothing answered)."""
     import httpx  # noqa: PLC0415 - optional on hosts that only run tests
@@ -309,12 +408,14 @@ class ServerEngine:
     REFUSED_FORMATS: frozenset[str] = frozenset()
 
     def __init__(self, config: ServerConfig, *, spawn: Spawn = popen_spawn, http: Http = httpx_call,
+                 http_stream: HttpStream = httpx_stream_sse,
                  clock: Callable[[], float] = time.monotonic,
                  sleep: Callable[[float], None] = time.sleep,
                  host_free_gib: Callable[[], float | None] = host_available_gib) -> None:
         self.config = config
         self._spawn = spawn
         self._http = http
+        self._http_stream = http_stream
         self._clock = clock
         self._sleep = sleep
         self._host_free_gib = host_free_gib
@@ -385,6 +486,15 @@ class ServerEngine:
         if status != 200:
             raise SamplerEngineError(f"{self.ENGINE} {method} {path}: HTTP {status}: {str(data)[:300]}")
         return data
+
+    def call_stream(self, method: str, path: str, body: Any,
+                    on_event: Callable[[dict[str, Any]], None],
+                    timeout_s: float | None = None) -> None:
+        self._check_alive()
+        status, data = self._http_stream(method, f"{self.config.url}{path}", body,
+                                         float(timeout_s or self.config.request_timeout_s), on_event)
+        if status != 200:
+            raise SamplerEngineError(f"{self.ENGINE} {method} {path} (stream): HTTP {status}: {str(data)[:300]}")
 
     def _check_alive(self) -> None:
         if self._process is None:
@@ -608,6 +718,32 @@ class AttachedServer:
         if headers:
             return self._http(method, url, body, timeout_s, headers=headers)
         return self._http(method, url, body, timeout_s)
+
+    def send_stream(self, method: str, url: str, body: Any, timeout_s: float,
+                    on_event: Callable[[dict[str, Any]], None],
+                    headers: Mapping[str, str] | None = None) -> tuple[int, Any]:
+        """One streaming SSE request through ``http_stream`` with ``headers``."""
+        headers = self.request_headers() if headers is None else headers
+        if headers:
+            return self._http_stream(method, url, body, timeout_s, on_event, headers=headers)
+        return self._http_stream(method, url, body, timeout_s, on_event)
+
+    def call_stream(self, method: str, path: str, body: Any,
+                    on_event: Callable[[dict[str, Any]], None],
+                    timeout_s: float | None = None,
+                    headers: Mapping[str, str] | None = None) -> None:
+        if path not in self.UNGUARDED_PATHS:
+            self._check_alive()
+        timeout = float(timeout_s or self.config.request_timeout_s)
+        status, data = self.send_stream(method, f"{self.config.url}{path}", body, timeout, on_event, headers)
+        if status == 0 or status >= 500:
+            non_delivery = is_non_delivery_data(data) and (status == 0 or status in (502, 503))
+            raise EngineUnavailable(
+                f"{self.ENGINE} at {self.config.url} {method} {path} (stream): "
+                f"{'no answer' if status == 0 else f'HTTP {status}'}: {str(data)[:300]}",
+                status=status, non_delivery=non_delivery)
+        if status != 200:
+            raise SamplerEngineError(f"{self.ENGINE} {method} {path} (stream): HTTP {status}: {str(data)[:300]}")
 
     def call(self, method: str, path: str, body: Any = None, timeout_s: float | None = None,
              headers: Mapping[str, str] | None = None) -> Any:

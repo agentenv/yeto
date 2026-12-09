@@ -261,6 +261,38 @@ def parse_deepseek_v41(text: str, *, thinking: bool = True) -> Message:
 
 # ---------------------------------------------------------------------- registry
 @dataclass(frozen=True)
+class StreamMarkerSpec:
+    """Template-aware boundary markers for safe incremental SSE emission.
+
+    A template declares this spec to opt in to ``passthrough`` token streaming
+    (templates with ``stream_markers=None`` automatically fall back to buffered
+    SSE so raw control markers are never leaked to clients).
+
+    * ``think_opened_by_prompt``: True when the generation prompt already opens
+      the reasoning block (when thinking is enabled via ``thinking_kwarg``);
+    * ``think_open`` / ``think_close``: markers delimiting the reasoning block;
+    * ``response_open`` / ``response_close``: optional explicit channel markers
+      wrapping assistant content (e.g. Kimi K3 XTML response channel);
+    * ``tool_markers``: prefixes introducing structured tool calls (buffered
+      and emitted from the authoritative end-of-stream parse, never streamed raw);
+    * ``strip_reasoning_newlines``: whether the parser strips leading/trailing
+      ``\\n`` around the reasoning block;
+    * ``strip_content_leading`` / ``strip_content_trailing``: whitespace chars
+      stripped by the parser at content boundaries.
+    """
+
+    think_opened_by_prompt: bool = False
+    think_open: str | None = None
+    think_close: str | None = None
+    response_open: str | None = None
+    response_close: str | None = None
+    tool_markers: tuple[str, ...] = ()
+    strip_reasoning_newlines: bool = False
+    strip_content_leading: str = ""
+    strip_content_trailing: str = ""
+
+
+@dataclass(frozen=True)
 class TemplateSpec:
     """Model-specific template facts. ``stop_tokens``: special tokens that end
     an assistant turn (sent to the engine as stop token ids).
@@ -298,6 +330,8 @@ class TemplateSpec:
     checkpoint_encoder: str | None = None
     # ``(open_marker, close_marker)`` of the model's reasoning block (None: non-thinking template)
     reasoning_markers: tuple[str, str] | None = None
+    # boundary markers for safe incremental passthrough SSE (None: stay buffered)
+    stream_markers: StreamMarkerSpec | None = None
 
 
 TEMPLATES: dict[str, TemplateSpec] = {}
@@ -315,7 +349,11 @@ register_template(TemplateSpec(
     stop_tokens=("<|endoftext|>", "<|user|>", "<|observation|>"),
     template_kwargs={"clear_thinking": False}, thinking_kwarg="enable_thinking",
     reasoning_markers=("<think>", "</think>"),
-    verified="GLM-4.7-Flash tokenizer as a stand-in; GLM5.3-Flash tokenizer not verified"))
+    verified="GLM-4.7-Flash tokenizer as a stand-in; GLM5.3-Flash tokenizer not verified",
+    stream_markers=StreamMarkerSpec(
+        think_opened_by_prompt=True, think_open="<think>", think_close="</think>",
+        tool_markers=("<tool_call>",), strip_reasoning_newlines=True,
+        strip_content_leading=" \t\r\n", strip_content_trailing=" \t\r\n")))
 register_template(TemplateSpec(
     name="qwen3", tokenizer="Qwen/Qwen3-0.6B", parser=parse_qwen3,
     stop_tokens=("<|im_end|>", "<|endoftext|>"),
@@ -323,17 +361,29 @@ register_template(TemplateSpec(
     # The Qwen3 template drops the reasoning of turns before the last user turn.
     keeps_history_reasoning=False,
     reasoning_markers=("<think>", "</think>"),
-    verified="Qwen3-0.6B tokenizer (CPU stand-in)"))
+    verified="Qwen3-0.6B tokenizer (CPU stand-in)",
+    stream_markers=StreamMarkerSpec(
+        think_opened_by_prompt=False, think_open="<think>", think_close="</think>",
+        tool_markers=("<tool_call>",), strip_reasoning_newlines=True,
+        strip_content_leading="\n", strip_content_trailing="\n")))
 register_template(TemplateSpec(
     name="qwen3_2507", tokenizer="Qwen/Qwen3-4B-Instruct-2507", parser=parse_qwen3,
     stop_tokens=("<|im_end|>", "<|endoftext|>"),
-    verified="Qwen3-4B-Instruct-2507@cdbee75f tokenizer", merge_leading_system=True))
+    verified="Qwen3-4B-Instruct-2507@cdbee75f tokenizer", merge_leading_system=True,
+    stream_markers=StreamMarkerSpec(
+        think_opened_by_prompt=False, think_open="<think>", think_close="</think>",
+        tool_markers=("<tool_call>",), strip_reasoning_newlines=True,
+        strip_content_leading="\n", strip_content_trailing="\n")))
 register_template(TemplateSpec(
     name="qwen38", tokenizer="Qwen/Qwen3.8-27B", parser=parse_qwen38,
     stop_tokens=("<|im_end|>", "<|endoftext|>"),
     template_kwargs={"enable_thinking": True, "preserve_thinking": True}, thinking_kwarg="enable_thinking",
     reasoning_markers=("<think>", "</think>"),
-    verified="Qwen3.8-27B@1d4bf0f2 tokenizer", merge_leading_system=True))
+    verified="Qwen3.8-27B@1d4bf0f2 tokenizer", merge_leading_system=True,
+    stream_markers=StreamMarkerSpec(
+        think_opened_by_prompt=True, think_open="<think>", think_close="</think>",
+        tool_markers=("<tool_call>",), strip_reasoning_newlines=True,
+        strip_content_leading=" \t\r\n", strip_content_trailing=" \t\r\n")))
 register_template(TemplateSpec(
     # Kimi-K3.1 XTML (``encoding_k3.py`` of the checkpoint); ``thinking_effort``
     # comes from the deployment (agentic.template_kwargs; the tokenizer's default is max)
@@ -341,7 +391,11 @@ register_template(TemplateSpec(
     stop_tokens=("<|end_of_msg|>",), template_kwargs={"thinking": True}, thinking_kwarg="thinking",
     reasoning_markers=(f"{_K3_OPEN}think{_K3_SEP}", f"{_K3_CLOSE}think{_K3_SEP}"),
     verified="Kimi-K3.1-Pro@d9e99b07 tokenizer (CPU alignment test)",
-    needs_remote_code=True, raw_arguments=True, segment_encoding=True))
+    needs_remote_code=True, raw_arguments=True, segment_encoding=True,
+    stream_markers=StreamMarkerSpec(
+        think_opened_by_prompt=True, think_close=f"{_K3_CLOSE}think{_K3_SEP}",
+        response_open=f"{_K3_OPEN}response{_K3_SEP}", response_close=f"{_K3_CLOSE}response{_K3_SEP}",
+        tool_markers=(f"{_K3_OPEN}call ", f"{_K3_OPEN}tools", "<|tool_calls_section_begin|>"))))
 register_template(TemplateSpec(
     # DeepSeek-V4.1-Flash: the checkpoint's encoding/encoding.py (as vLLM's deepseek_v41
     # tokenizer mode); reasoning_effort high is the encoder's default
@@ -349,14 +403,21 @@ register_template(TemplateSpec(
     stop_tokens=(_DS_EOS,), template_kwargs={"thinking": True, "reasoning_effort": "high"},
     thinking_kwarg="thinking", checkpoint_encoder="encoding/encoding.py",
     reasoning_markers=("<think>", "</think>"),
-    verified="DeepSeek-V4.1-Flash-1017 tokenizer + encoding.py vs vLLM 0.32.1rc1.dev36 /tokenize (MI355X)"))
+    verified="DeepSeek-V4.1-Flash-1017 tokenizer + encoding.py vs vLLM 0.32.1rc1.dev36 /tokenize (MI355X)",
+    stream_markers=StreamMarkerSpec(
+        think_opened_by_prompt=True, think_close="</think>",
+        tool_markers=(_DS_CALLS,))))
 register_template(TemplateSpec(
     name="nemotron3", tokenizer="nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16", parser=parse_qwen38,
     stop_tokens=("<|im_end|>",),
     template_kwargs={"enable_thinking": True, "truncate_history_thinking": False}, thinking_kwarg="enable_thinking",
     reasoning_markers=("<think>", "</think>"),
     verified="Nemotron-3.5-Super-VL-120B tokenizer + chat template (CPU alignment test)",
-    merge_leading_system=True))
+    merge_leading_system=True,
+    stream_markers=StreamMarkerSpec(
+        think_opened_by_prompt=True, think_open="<think>", think_close="</think>",
+        tool_markers=("<tool_call>",), strip_reasoning_newlines=True,
+        strip_content_leading=" \t\r\n", strip_content_trailing=" \t\r\n")))
 
 
 # ---------------------------------------------------------------------- template

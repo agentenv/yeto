@@ -100,7 +100,7 @@ from __future__ import annotations
 import base64
 import io
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -410,6 +410,13 @@ class VllmOptions:
     # presets on an R3 server, which runs DCP 1; without R3 they run DCP8 with a different,
     # unmeasured block size), or vLLM does not start. The flag in extra_args wins
     prefix_cache_retention_interval: int | None = None
+    # Opt in to SSE token streaming when R3 (return_routed_experts) is enabled.
+    # Pinned vLLM (0.0.0+mum.14d1ec2336) does not guarantee routed_experts on the final
+    # streaming /v1/completions SSE frame; keep False unless the server build is verified
+    # to emit routed_experts in stream mode (the proxy then safely stays buffered for R3
+    # instead of failing or dropping R3). Direct generate_tokens_stream calls still fail
+    # closed if routed_experts is missing from the final frame.
+    stream_routed_experts: bool = False
 
 
 def _check_npu_in_place(config: Any, options: VllmOptions) -> bool:
@@ -615,6 +622,15 @@ class VllmServerEngine(ServerEngine):
     def returns_routed_experts(self) -> bool:
         """The port capability (``sampler_engine.returns_routed_experts``): R3 on."""
         return bool(self.options.return_routed_experts)
+
+    @property
+    def supports_streaming(self) -> bool:
+        """Whether ``generate_tokens_stream`` is safe to use for this configuration.
+
+        When R3 (``return_routed_experts``) is enabled, streaming is advertised
+        only when ``options.stream_routed_experts`` explicitly confirms the
+        served vLLM build includes ``routed_experts`` on the final SSE frame."""
+        return (not self.options.return_routed_experts) or bool(self.options.stream_routed_experts)
 
     @property
     def fp32_lm_head(self) -> bool:
@@ -1186,6 +1202,123 @@ class VllmServerEngine(ServerEngine):
         extra = {"stop_token_ids": [int(t) for t in stop_token_ids]} if stop_token_ids else {}
         out = self._complete(ids, sampling, prompt_ids=ids, **extra)
         return [[replace(c, prompt_token_ids=tuple(ids[i])) for c in group] for i, group in enumerate(out)]
+
+    def generate_tokens_stream(
+        self,
+        prompts: Sequence[Sequence[int]],
+        sampling: SamplingParams,
+        *,
+        stop_token_ids: Sequence[int] = (),
+        on_delta: Callable[[Sequence[int]], None] | None = None,
+    ) -> list[list[Completion]]:
+        """Stream ``POST /v1/completions`` with ``stream=True`` and
+        ``stream_options={"include_usage": True}``, invoking ``on_delta`` with
+        each newly arrived batch of response token ids and returning the exact
+        same :class:`Completion` structure as :meth:`generate_tokens`."""
+        ids = [[int(t) for t in p] for p in prompts]
+        extra = {"stop_token_ids": [int(t) for t in stop_token_ids]} if stop_token_ids else {}
+        out = self._complete_stream(ids, sampling, prompt_ids=ids, on_delta=on_delta, **extra)
+        return [[replace(c, prompt_token_ids=tuple(ids[i])) for c in group] for i, group in enumerate(out)]
+
+    def _complete_stream(
+        self,
+        prompts: list[Any],
+        sampling: SamplingParams,
+        *,
+        prompt_ids: list[list[int]] | None = None,
+        on_delta: Callable[[Sequence[int]], None] | None = None,
+        **extra: Any,
+    ) -> list[list[Completion]]:
+        n = int(sampling.n)
+        total = len(prompts) * n
+        tokens: list[list[int]] = [[] for _ in range(total)]
+        token_logprobs: list[list[float]] = [[] for _ in range(total)]
+        top_logprobs_rows: list[list[Any]] = [[] for _ in range(total)]
+        texts: list[list[str]] = [[] for _ in range(total)]
+        finish_reasons: list[str | None] = [None] * total
+        prompt_toks: list[tuple[int, ...] | None] = [None] * total
+        routed_experts: list[str | None] = [None] * total
+
+        def on_event(event: dict[str, Any]) -> None:
+            if event.get("error"):
+                raise SamplerEngineError(f"vllm stream error: {event['error']}")
+            top_prompt = event.get("prompt_token_ids")
+            top_routed = event.get("routed_experts")
+            choices = event.get("choices") or []
+            if not choices:
+                if total == 1:
+                    if top_prompt:
+                        prompt_toks[0] = tuple(int(t) for t in top_prompt)
+                    if top_routed is not None:
+                        routed_experts[0] = top_routed
+                return
+            for choice in choices:
+                idx = int(choice["index"])
+                if not 0 <= idx < total:
+                    raise SamplerEngineError(f"vllm stream returned choice index {idx} for {len(prompts)} x {n}")
+                chunk_text = choice.get("text")
+                if chunk_text:
+                    texts[idx].append(str(chunk_text))
+                lp = choice.get("logprobs")
+                if isinstance(lp, dict):
+                    raw_tokens = lp.get("tokens") or []
+                    raw_lps = lp.get("token_logprobs") or []
+                    if len(raw_tokens) != len(raw_lps):
+                        raise SamplerEngineError(
+                            f"vllm stream chunk has {len(raw_tokens)} tokens but {len(raw_lps)} log-probs")
+                    new_ids = [_token_id(t) for t in raw_tokens]
+                    if new_ids:
+                        tokens[idx].extend(new_ids)
+                        token_logprobs[idx].extend(float(x) for x in raw_lps)
+                        if on_delta is not None and (total == 1 or idx == 0):
+                            on_delta(tuple(new_ids))
+                    if lp.get("top_logprobs") is not None:
+                        top_logprobs_rows[idx].extend(lp["top_logprobs"])
+                reason = choice.get("finish_reason")
+                if reason is not None:
+                    finish_reasons[idx] = str(reason)
+                c_prompt = choice.get("prompt_token_ids") or top_prompt
+                if c_prompt:
+                    prompt_toks[idx] = tuple(int(t) for t in c_prompt)
+                c_routed = choice.get("routed_experts")
+                if c_routed is None:
+                    c_routed = top_routed
+                if c_routed is not None:
+                    routed_experts[idx] = c_routed
+
+        req_body = self._body(prompts, sampling, stream=True, stream_options={"include_usage": True}, **extra)
+        self.call_stream("POST", "/v1/completions", req_body, on_event)
+
+        out: list[list[Completion]] = []
+        for i in range(len(prompts)):
+            group = []
+            for j in range(n):
+                idx = i * n + j
+                reason = finish_reasons[idx]
+                if reason not in ("stop", "length"):
+                    raise SamplerEngineError(f"vllm stream finish_reason {reason!r}")
+                toks = tuple(tokens[idx])
+                top = (decode_top_logprobs({"top_logprobs": top_logprobs_rows[idx]}, k=self.top_logprobs_num)
+                       if self.top_logprobs_num > 0 else None)
+                if top is not None and top[0].shape[0] != len(toks):
+                    raise SamplerEngineError(
+                        f"vllm stream returned {top[0].shape[0]} top_logprobs rows for {len(toks)} tokens")
+                prompt = (prompt_toks[idx] if prompt_toks[idx] is not None
+                          else (tuple(int(t) for t in prompt_ids[i]) if prompt_ids is not None else ()))
+                experts = self._routed_experts(
+                    {"routed_experts": routed_experts[idx]},
+                    prompt_tokens=len(prompt), completion_tokens=len(toks))
+                group.append(Completion(
+                    token_ids=toks,
+                    logprobs=tuple(token_logprobs[idx]),
+                    text="".join(texts[idx]),
+                    finish_reason=FINISH_LENGTH if reason == "length" else FINISH_STOP,
+                    prompt_token_ids=prompt,
+                    routed_experts=experts,
+                    top_logprobs_ids=None if top is None else top[0],
+                    top_logprobs=None if top is None else top[1]))
+            out.append(group)
+        return out
 
     def _complete(self, prompts: list[Any], sampling: SamplingParams, *, prompt_ids: list[list[int]] | None = None,
                   **extra: Any) -> list[list[Completion]]:
