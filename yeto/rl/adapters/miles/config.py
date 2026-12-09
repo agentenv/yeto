@@ -482,6 +482,9 @@ LEAF_POLICY: dict[str, _Check] = {
                     "fused_stage", "release_legacy", "release_inline",
                     "release_delta_full_every", "release_every", "release_skip_busy",
                     "release_flip_baseline", "release_node_delta", "release_keep",
+                    "release_direct_stream", "release_store_archive",
+                    "release_archive_max_pending", "release_stream_chunk_mib",
+                    "release_stream_hash", "release_stream_fanout",
                     "until_trainers_end", "feeds_learner")},
 }
 

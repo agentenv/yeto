@@ -85,7 +85,9 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
+import re
 import signal
 import sys
 import threading
@@ -142,8 +144,98 @@ TUNING = (("max_heal_failures", None, 1, True), ("heal_backoff_s", DEFAULT_HEAL_
           ("stop_wait_s", DEFAULT_STOP_WAIT_S, 0, False))
 
 
+# optional engine_agent.direct_stream settings (opt-in; off when omitted)
+DIRECT_STREAM_KEYS = frozenset({
+    "enabled", "pool_zone", "fanout_endpoint", "chunk_timeout_s",
+    "max_seed_reelections", "max_buffer_mib",
+})
+DEFAULT_DIRECT_STREAM_CHUNK_TIMEOUT_S = 30.0
+DEFAULT_DIRECT_STREAM_MAX_SEED_REELECTIONS = 2
+DEFAULT_DIRECT_STREAM_MAX_BUFFER_MIB = 256
+MAX_DIRECT_STREAM_BUFFER_MIB = 1024
+_POOL_ZONE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}")
+
+
 class AgentSpecError(ValueError):
     """The agent spec is incomplete or contradicts itself."""
+
+
+@dataclass(frozen=True)
+class DirectStreamSettings:
+    """Validated ``engine_agent.direct_stream`` (or ``session_host.engines.direct_stream``) block."""
+
+    enabled: bool = False
+    pool_zone: str | None = None
+    fanout_endpoint: str | None = None
+    chunk_timeout_s: float = DEFAULT_DIRECT_STREAM_CHUNK_TIMEOUT_S
+    max_seed_reelections: int = DEFAULT_DIRECT_STREAM_MAX_SEED_REELECTIONS
+    max_buffer_mib: int = DEFAULT_DIRECT_STREAM_MAX_BUFFER_MIB
+
+
+def validate_pool_zone(value: Any, *, where: str) -> str:
+    """Validate an in-pool zone label (ASCII token without whitespace or path separators)."""
+    if not isinstance(value, str) or not _POOL_ZONE_RE.fullmatch(value):
+        raise AgentSpecError(f"{where} must be a zone label of [A-Za-z0-9_.-] (1..63 chars), got {value!r}")
+    return value
+
+
+def validate_fanout_endpoint(value: Any, *, where: str) -> str:
+    """Validate an authenticated in-pool fanout endpoint (``mtls://<host>:<port>`` only)."""
+    if not isinstance(value, str) or not value.strip():
+        raise AgentSpecError(f"{where} must be an mtls://<host>:<port> endpoint, got {value!r}")
+    text = value.strip()
+    try:
+        parsed = urlsplit(text)
+        port = parsed.port
+    except ValueError:
+        parsed, port = None, None
+    if (parsed is None or parsed.scheme != "mtls" or not parsed.hostname or port is None
+            or not 1 <= port <= 65535 or parsed.username is not None or parsed.password is not None
+            or parsed.path not in ("", "/") or parsed.query or parsed.fragment):
+        raise AgentSpecError(
+            f"{where} must be an authenticated mtls://<host>:<port> endpoint (plaintext endpoints "
+            f"are refused), got {value!r}")
+    return text.rstrip("/")
+
+
+def parse_direct_stream(raw: Any, *, where: str = f"spec.{AGENT_SECTION}.direct_stream") -> DirectStreamSettings | None:
+    """Validate an optional ``direct_stream`` section; returns None when omitted."""
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise AgentSpecError(f"{where} must be an object, got {type(raw).__name__}")
+    unknown = sorted(set(raw) - DIRECT_STREAM_KEYS)
+    if unknown:
+        raise AgentSpecError(f"{where}: unknown keys {unknown} (known: {sorted(DIRECT_STREAM_KEYS)})")
+    enabled = raw.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise AgentSpecError(f"{where}.enabled must be a boolean, got {enabled!r}")
+    pool_zone_raw = raw.get("pool_zone")
+    pool_zone = None if pool_zone_raw is None else validate_pool_zone(pool_zone_raw, where=f"{where}.pool_zone")
+    endpoint_raw = raw.get("fanout_endpoint")
+    fanout_endpoint = (None if endpoint_raw is None
+                       else validate_fanout_endpoint(endpoint_raw, where=f"{where}.fanout_endpoint"))
+    chunk_timeout_s = raw.get("chunk_timeout_s", DEFAULT_DIRECT_STREAM_CHUNK_TIMEOUT_S)
+    if (isinstance(chunk_timeout_s, bool) or not isinstance(chunk_timeout_s, (int, float))
+            or not math.isfinite(chunk_timeout_s) or chunk_timeout_s <= 0):
+        raise AgentSpecError(f"{where}.chunk_timeout_s must be a positive finite number, got {chunk_timeout_s!r}")
+    reelections = raw.get("max_seed_reelections", DEFAULT_DIRECT_STREAM_MAX_SEED_REELECTIONS)
+    if isinstance(reelections, bool) or not isinstance(reelections, int) or reelections < 0:
+        raise AgentSpecError(f"{where}.max_seed_reelections must be an integer >= 0, got {reelections!r}")
+    max_buffer_mib = raw.get("max_buffer_mib", DEFAULT_DIRECT_STREAM_MAX_BUFFER_MIB)
+    if (isinstance(max_buffer_mib, bool) or not isinstance(max_buffer_mib, int)
+            or not 1 <= max_buffer_mib <= MAX_DIRECT_STREAM_BUFFER_MIB):
+        raise AgentSpecError(
+            f"{where}.max_buffer_mib must be an integer in 1..{MAX_DIRECT_STREAM_BUFFER_MIB}, "
+            f"got {max_buffer_mib!r}")
+    return DirectStreamSettings(
+        enabled=enabled,
+        pool_zone=pool_zone,
+        fanout_endpoint=fanout_endpoint,
+        chunk_timeout_s=float(chunk_timeout_s),
+        max_seed_reelections=int(reelections),
+        max_buffer_mib=int(max_buffer_mib),
+    )
 
 
 @dataclass(frozen=True)
@@ -154,6 +246,7 @@ class AgentSettings:
     poll_s: float = DEFAULT_POLL_S
     tuning: Mapping[str, Any] = field(default_factory=dict)  # TUNING keys the spec set
     fast_cache: FastCacheConfig | None = None
+    direct_stream: DirectStreamSettings | None = None
 
 
 def agent_settings(spec: Mapping[str, Any]) -> AgentSettings:
@@ -162,6 +255,7 @@ def agent_settings(spec: Mapping[str, Any]) -> AgentSettings:
     if not isinstance(section, Mapping):
         raise AgentSpecError(f"spec.{AGENT_SECTION} is required (engine_id, port, secret.path)")
     unknown = set(section) - {"engine_id", "port", "secret", "poll_s", "host", "register", "fast_cache",
+                              "direct_stream",
                               *(name for name, *_ in TUNING)}
     if unknown:
         raise AgentSpecError(f"spec.{AGENT_SECTION}: unknown keys {sorted(unknown)}")
@@ -203,8 +297,10 @@ def agent_settings(spec: Mapping[str, Any]) -> AgentSettings:
             register_settings(section["register"])
         except RegistrationError as error:
             raise AgentSpecError(f"spec.{AGENT_SECTION}: {error}") from None
+    direct_stream = parse_direct_stream(section.get("direct_stream"))
     return AgentSettings(engine_id=engine_id, port=int(port), secret_path=Path(str(secret["path"])).expanduser(),
-                         poll_s=float(poll_s), tuning=tuning, fast_cache=fast_cache)
+                         poll_s=float(poll_s), tuning=tuning, fast_cache=fast_cache,
+                         direct_stream=direct_stream)
 
 
 def read_secret(path: str | os.PathLike[str]) -> str:

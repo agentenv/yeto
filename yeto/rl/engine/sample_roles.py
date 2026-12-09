@@ -137,6 +137,20 @@ FOLLOW_MERGED, FOLLOW_TRAINER = "merged", "trainer"
 # in units of one round (rollout batch), when --rl-sampler-max-backlog-rounds is unset
 DEFAULT_MAX_BACKLOG_ROUNDS = 4
 
+# opt-in direct weight streaming defaults (--rl-release-direct-stream, off by default)
+RELEASE_STORE_ARCHIVE_MODES = ("async", "sync", "off")
+DEFAULT_RELEASE_STORE_ARCHIVE = "async"
+DEFAULT_RELEASE_ARCHIVE_MAX_PENDING = 2
+DEFAULT_RELEASE_STREAM_CHUNK_MIB = 8
+MIN_RELEASE_STREAM_CHUNK_MIB = 1
+MAX_RELEASE_STREAM_CHUNK_MIB = 64
+RELEASE_STREAM_HASH_ALGS = ("sha256", "blake3")
+DEFAULT_RELEASE_STREAM_HASH = "sha256"
+DEFAULT_RELEASE_STREAM_FANOUT = 2
+MIN_RELEASE_STREAM_FANOUT = 1
+MAX_RELEASE_STREAM_FANOUT = 8
+RELEASE_STREAM_LAN_MBPS = 2500.0
+
 
 @dataclass(frozen=True)
 class SampleBufferConfig:
@@ -177,7 +191,9 @@ class SampleBufferConfig:
     island's own rounds);
     ``feeds_learner``: sampler of a synced group whose samplers follow their
     trainer, the learner id of the trainer it feeds (``rl_sampler_start.island``,
-    as an external pool's sampler names it); None otherwise."""
+    as an external pool's sampler names it); None otherwise;
+    ``release_direct_stream`` and its archive/chunk/hash/fanout fields: opt-in
+    direct weight streaming settings (off by default)."""
 
     role: str
     store: str
@@ -195,6 +211,12 @@ class SampleBufferConfig:
     release_keep: int = 2
     until_trainers_end: int = 0
     feeds_learner: int | None = None
+    release_direct_stream: bool = False
+    release_store_archive: str = DEFAULT_RELEASE_STORE_ARCHIVE
+    release_archive_max_pending: int = DEFAULT_RELEASE_ARCHIVE_MAX_PENDING
+    release_stream_chunk_mib: int = DEFAULT_RELEASE_STREAM_CHUNK_MIB
+    release_stream_hash: str = DEFAULT_RELEASE_STREAM_HASH
+    release_stream_fanout: int = DEFAULT_RELEASE_STREAM_FANOUT
 
 
 def sample_role(args: Any) -> str:
@@ -1067,6 +1089,14 @@ def island_args(args: Any, island: int, num_islands: int) -> Any:
         out.rl_release_skip_busy = False
         out.rl_release_no_flip_baseline = False
         out.rl_release_no_node_delta = False
+        out.rl_release_direct_stream = False
+        out.rl_release_store_archive = DEFAULT_RELEASE_STORE_ARCHIVE
+        out.rl_release_archive_max_pending = DEFAULT_RELEASE_ARCHIVE_MAX_PENDING
+        out.rl_release_stream_chunk_mib = DEFAULT_RELEASE_STREAM_CHUNK_MIB
+        out.rl_release_stream_hash = DEFAULT_RELEASE_STREAM_HASH
+        out.rl_release_stream_fanout = DEFAULT_RELEASE_STREAM_FANOUT
+        out.rl_release_stream_wan_mbps = None
+        out.rl_release_stream_lan_mbps = None
     return out
 
 
@@ -1113,6 +1143,14 @@ def _synced_group_island_args(args: Any, island: int, num_islands: int, roles: d
     out.rl_release_skip_busy = False
     out.rl_release_no_flip_baseline = False
     out.rl_release_no_node_delta = False
+    out.rl_release_direct_stream = False
+    out.rl_release_store_archive = DEFAULT_RELEASE_STORE_ARCHIVE
+    out.rl_release_archive_max_pending = DEFAULT_RELEASE_ARCHIVE_MAX_PENDING
+    out.rl_release_stream_chunk_mib = DEFAULT_RELEASE_STREAM_CHUNK_MIB
+    out.rl_release_stream_hash = DEFAULT_RELEASE_STREAM_HASH
+    out.rl_release_stream_fanout = DEFAULT_RELEASE_STREAM_FANOUT
+    out.rl_release_stream_wan_mbps = None
+    out.rl_release_stream_lan_mbps = None
     out.rl_sampler_until_trainers_end = sampler_stop_trainers(args, num_islands).get(island, 0)
     if out.rl_sample_substore is not None:
         out.rl_checkpoint_store = substore_uri(args.rl_checkpoint_store, out.rl_sample_substore)
@@ -1435,6 +1473,8 @@ def check_launch(args: Any) -> None:
             raise ValueError("--rl-release-no-flip-baseline needs --rl-sample-role trainer")
         if getattr(args, "rl_release_no_node_delta", False):
             raise ValueError("--rl-release-no-node-delta needs --rl-sample-role trainer")
+        if getattr(args, "rl_release_direct_stream", False) or _non_default_direct_stream_flags(args):
+            raise ValueError("--rl-release-direct-stream (and its stream/archive flags) need --rl-sample-role trainer")
         return
     if not getattr(args, "rl_single_island_no_sync", False) and role != TRAINER:
         raise ValueError(f"--rl-sample-role {role} needs --rl-single-island-no-sync: a sampler "
@@ -1472,6 +1512,7 @@ def check_launch(args: Any) -> None:
                          "(or a convertible pool): only a trainer writes policy releases")
     _check_release_delta(args, role)
     _check_release_cadence(args, role)
+    _check_release_direct_stream(args, role)
     wait_s = getattr(args, "rl_sample_wait_s", None)
     if wait_s is not None and (role not in (TRAINER, CONVERTIBLE) or not float(wait_s) > 0):
         raise ValueError("--rl-sample-wait-s needs --rl-sample-role trainer and a value > 0")
@@ -1602,6 +1643,56 @@ def release_lag(*, num_trainable: int, moe_layers: int, expert_params: int, uplo
             "download_s": round(download_s, 1), "lag_versions": int(lag)}
 
 
+def fanout_tree_depth(pool_nodes: int, fanout: int) -> int:
+    """Hop count from Seed root to deepest Leaf in a balanced ``fanout``-ary tree of ``pool_nodes`` nodes."""
+    m = max(1, int(pool_nodes))
+    f = max(1, int(fanout))
+    if m <= 1:
+        return 0
+    if f == 1:
+        return m - 1
+    depth = 0
+    covered = 1
+    layer = 1
+    while covered < m:
+        layer *= f
+        covered += layer
+        depth += 1
+    return depth
+
+
+def release_lag_direct_stream(*, num_trainable: int, moe_layers: int, expert_params: int,
+                              upload_nodes: int, wan_mbps: float, lan_mbps: float, step_s: float,
+                              release_every: int, chunk_mib: int = DEFAULT_RELEASE_STREAM_CHUNK_MIB,
+                              fanout: int = DEFAULT_RELEASE_STREAM_FANOUT, pool_nodes: int = 1,
+                              ratio: float = 1.0, encode_mbps: float | None = None) -> dict[str, Any]:
+    """One-hop pipelined lag estimate for ``--rl-release-direct-stream``:
+    ``stream_s = max(encode_s_if_delta, size / (wan_mbps * 1e6)) + tree_depth * (chunk_bytes / (lan_mbps * 1e6))``.
+    Eliminates serial object-store upload + download hops and overlaps per-shard delta encoding
+    with cross-WAN streaming and in-pool chunk-level tree fanout."""
+    full = release_bytes(num_trainable, moe_layers, expert_params)
+    size = full * float(ratio)
+    nodes = max(1, int(upload_nodes))
+    depth = fanout_tree_depth(pool_nodes, fanout)
+    chunk_bytes = int(chunk_mib) * (1 << 20)
+    wan_s = size / (float(wan_mbps) * 1e6)
+    encode_s = None if encode_mbps is None else full / (float(encode_mbps) * 1e6 * nodes)
+    fanout_s = depth * (chunk_bytes / (float(lan_mbps) * 1e6))
+    stream_s = max(encode_s or 0.0, wan_s) + fanout_s
+    lag = math.ceil(stream_s / float(step_s)) + (int(release_every) - 1)
+    timing = {} if encode_s is None else {"encode_s": round(encode_s, 1)}
+    return {
+        "direct_stream": True,
+        "release_gb": round(size / 1e9, 1),
+        **timing,
+        "wan_s": round(wan_s, 1),
+        "fanout_s": round(fanout_s, 4),
+        "stream_s": round(stream_s, 1),
+        "fanout_depth": int(depth),
+        "lag_versions": int(lag),
+    }
+
+
 def _launch_env(args: Any) -> dict[str, str]:
     """The trainer's environment as the launch sets it (``launch.island_env_view``, the
     rule the K3.1 checks read: an ``ssh:`` trainer counts neither this process's
@@ -1626,9 +1717,126 @@ def release_writer_reason(args: Any, nodes: int) -> str | None:
     delta = int(getattr(args, "rl_release_delta_full_every", 0) or 0) > 0
     if delta and getattr(args, "rl_release_no_node_delta", False):
         return NO_NODE_DELTA_REASON
+    if getattr(args, "rl_release_direct_stream", False):
+        return None
     if not (is_object_store_uri(store) or store.startswith("oss://")):
         return "the store has no object API: node 0 uploads"
     return None
+
+
+def _k31_release_lag_direct_stream(args: Any, selection: Mapping[str, Any], k31: Any,
+                                   support: Any, specs: list[Any], nodes: int,
+                                   full_every: int, delta: bool, env: dict[str, str],
+                                   reason: str | None, upload_nodes: int) -> dict[str, Any]:
+    """One-hop pipelined lag estimate when ``--rl-release-direct-stream`` is enabled."""
+    import sys
+
+    from yeto.launch_preflight import PreflightError, memory_config
+
+    given_upload = getattr(args, "rl_release_upload_mbps", None)
+    given_step = getattr(args, "rl_expected_step_s", None)
+    upload_mbps = float(RELEASE_UPLOAD_MBPS if given_upload is None else given_upload)
+    step_s = float(RELEASE_STEP_S if given_step is None else given_step)
+    wan_flag = getattr(args, "rl_release_stream_wan_mbps", None)
+    lan_flag = getattr(args, "rl_release_stream_lan_mbps", None)
+    wan_mbps = float(wan_flag) if wan_flag is not None else upload_mbps * upload_nodes
+    lan_mbps = float(lan_flag) if lan_flag is not None else RELEASE_STREAM_LAN_MBPS
+    if (not math.isfinite(upload_mbps) or upload_mbps <= 0
+            or not math.isfinite(step_s) or step_s <= 0
+            or not math.isfinite(wan_mbps) or wan_mbps <= 0
+            or not math.isfinite(lan_mbps) or lan_mbps <= 0):
+        raise ValueError("--rl-release-stream-wan-mbps, --rl-release-stream-lan-mbps, "
+                         "--rl-release-upload-mbps and --rl-expected-step-s must be > 0")
+    chunk_mib = int(getattr(args, "rl_release_stream_chunk_mib", DEFAULT_RELEASE_STREAM_CHUNK_MIB)
+                    or DEFAULT_RELEASE_STREAM_CHUNK_MIB)
+    fanout = int(getattr(args, "rl_release_stream_fanout", DEFAULT_RELEASE_STREAM_FANOUT)
+                 or DEFAULT_RELEASE_STREAM_FANOUT)
+    shards = getattr(args, "rl_buffer_shards", None)
+    pool_nodes = len(shards) if isinstance(shards, (list, tuple)) and shards else 1
+    used: dict[str, float] = {"wan_mbps": wan_mbps, "lan_mbps": lan_mbps, "step_s": step_s}
+    sources: dict[str, str] = {
+        "wan_mbps": ("launch flag" if wan_flag is not None
+                     else f"{upload_nodes} uploading node(s) x {upload_mbps:g} MB/s aggregate WAN stream"),
+        "lan_mbps": ("launch flag" if lan_flag is not None
+                     else f"in-pool LAN fanout default ({RELEASE_STREAM_LAN_MBPS:g} MB/s)"),
+        "step_s": "launch flag" if given_step is not None else RELEASE_LAG_SOURCES["step_s"],
+    }
+    every = _release_every(args)
+    shape = {"num_trainable": int(selection["num_trainable"]), "moe_layers": int(selection["moe_layers"]),
+             "expert_params": int(k31.EXPERT_PARAMETERS), "upload_nodes": upload_nodes,
+             "wan_mbps": wan_mbps, "lan_mbps": lan_mbps, "step_s": step_s, "release_every": every,
+             "chunk_mib": chunk_mib, "fanout": fanout, "pool_nodes": pool_nodes}
+    estimate = release_lag_direct_stream(**shape)
+    delta_release = None
+    if delta:
+        from .release_delta import FORMAT_ENV, delta_format
+
+        fmt = delta_format({FORMAT_ENV: env.get(FORMAT_ENV) or "v1"})
+        flag = getattr(args, "rl_release_delta_ratio", None)
+        ratio = float(flag) if flag is not None else RELEASE_DELTA_RATIO[fmt]
+        if not 0 < ratio <= 1:
+            raise ValueError(f"--rl-release-delta-ratio {ratio:g}: must be > 0 and <= 1")
+        encode_flag = getattr(args, "rl_release_encode_mbps", None)
+        encode_mbps = float(encode_flag) if encode_flag is not None else RELEASE_ENCODE_MBPS[fmt]
+        if not encode_mbps > 0:
+            raise ValueError(f"--rl-release-encode-mbps {encode_mbps:g}: must be > 0")
+        delta_release = {**release_lag_direct_stream(**shape, ratio=ratio, encode_mbps=encode_mbps),
+                         "ratio": ratio, "format": f"v{fmt}", "full_every": full_every}
+        sources["delta_ratio"] = "launch flag" if flag is not None else RELEASE_DELTA_RATIO_SOURCE.format(fmt=fmt)
+        sources["encode_mbps"] = ("launch flag" if encode_flag is not None
+                                  else RELEASE_ENCODE_MBPS_SOURCE.format(fmt=fmt))
+        used["delta_ratio"] = ratio
+        used["encode_mbps"] = encode_mbps
+    age = int(getattr(args, "rl_max_policy_age", 0) or 0)
+    cap = int(support.buffer_trainer_max_policy_age)
+    limit = min(age, cap) if age else cap
+    mode = memory_config(args)[0]
+    lag = max(estimate["lag_versions"], delta_release["lag_versions"] if delta_release else 0)
+    record: dict[str, Any] = {
+        **estimate,
+        "num_trainable": int(selection["num_trainable"]),
+        "moe_layers": int(selection["moe_layers"]),
+        "trainer_nodes": nodes,
+        "upload_nodes": upload_nodes,
+        "pool_nodes": pool_nodes,
+        "fanout": fanout,
+        "chunk_mib": chunk_mib,
+        "delta": delta,
+        "by_node": reason is None,
+        "by_node_reason": reason,
+        "release_every": every,
+        "max_policy_age": age,
+        "age_limit": limit,
+        "over": lag > limit,
+        "mode": mode,
+        "assumptions": {name: {"value": used[name], "source": sources[name]} for name in used},
+    }
+    if delta_release is not None:
+        record["delta_release"] = delta_release
+    if record["over"] and mode != "off":
+        lag_tail = f", above the limit {limit}" if delta_release is None else (
+            f" after a full release (one in {full_every}); a delta release ({delta_release['ratio']:g} of it) is "
+            f"{delta_release['release_gb']} GB, {delta_release['encode_s']:.0f} s to encode overlapped with "
+            f"{delta_release['wan_s']:.0f} s WAN stream ({delta_release['stream_s']:.0f} s pipelined), "
+            f"about {delta_release['lag_versions']} versions; {lag} versions is above the limit {limit}")
+        message = (f"Kimi-K3.1 direct-stream release lag: {estimate['release_gb']} GB per "
+                   f"{'full ' if delta else ''}release ({selection['num_trainable']} trainable experts x "
+                   f"{selection['moe_layers']} MoE layers, MXFP4) streams in {estimate['stream_s']:.0f} s from "
+                   f"{upload_nodes} node(s) at {wan_mbps:g} MB/s WAN"
+                   + ("" if reason is None else f" ({reason})")
+                   + f" with fanout depth {estimate['fanout_depth']} at {lan_mbps:g} MB/s LAN; with "
+                   f"{step_s:g} s steps and --rl-release-every {every} a sample trails the trainer by "
+                   f"about {estimate['lag_versions']} versions{lag_tail} "
+                   f"(--rl-max-policy-age {age}, buffer trainer limit {cap}): most samples would be dropped as "
+                   "stale. Lower the trainable experts, raise --rl-max-policy-age (<= "
+                   f"{cap}), lower --rl-release-every, or set the measured --rl-release-stream-wan-mbps / "
+                   "--rl-release-stream-lan-mbps / --rl-expected-step-s"
+                   + ("" if delta_release is None else " / --rl-release-encode-mbps / --rl-release-delta-ratio")
+                   + "; --preflight-memory warn launches anyway")
+        if mode == "error":
+            raise PreflightError(message)
+        print(f"[launcher] warning: {message}", file=sys.stderr)
+    return record
 
 
 def k31_release_lag(args: Any, k31_full: Mapping[str, Any] | None, specs: Any) -> dict[str, Any] | None:
@@ -1646,7 +1854,8 @@ def k31_release_lag(args: Any, k31_full: Mapping[str, Any] | None, specs: Any) -
     each uploading node first encoding its share at ``--rl-release-encode-mbps`` (default
     :data:`RELEASE_ENCODE_MBPS` of the delta format; a full release is not encoded).
     The top-level numbers stay the full release's (every N-th release is one); ``over``
-    takes the longer of the two lags."""
+    takes the longer of the two lags. When ``--rl-release-direct-stream`` is enabled,
+    uses the one-hop pipelined model (:func:`release_lag_direct_stream`)."""
     import sys
 
     if (getattr(args, "rl_model_recipe", None) != "kimi_k31" or getattr(args, "tuning", None) != "full"
@@ -1668,6 +1877,9 @@ def k31_release_lag(args: Any, k31_full: Mapping[str, Any] | None, specs: Any) -
     env = _launch_env(args)
     reason = release_writer_reason(args, nodes)
     upload_nodes = nodes if reason is None else 1
+    if getattr(args, "rl_release_direct_stream", False):
+        return _k31_release_lag_direct_stream(
+            args, selection, k31, SUPPORT, specs, nodes, full_every, delta, env, reason, upload_nodes)
     given = {"upload_mbps": getattr(args, "rl_release_upload_mbps", None),
              "download_mbps": getattr(args, "rl_release_download_mbps", None),
              "step_s": getattr(args, "rl_expected_step_s", None)}
@@ -1740,6 +1952,109 @@ def k31_release_lag(args: Any, k31_full: Mapping[str, Any] | None, specs: Any) -
             raise PreflightError(message)
         print(f"[launcher] warning: {message}", file=sys.stderr)
     return record
+
+
+def direct_stream_archive_off_warning(args: Any) -> str | None:
+    """Startup risk warning when ``--rl-release-direct-stream`` runs with
+    ``--rl-release-store-archive off`` (None otherwise)."""
+    if not getattr(args, "rl_release_direct_stream", False):
+        return None
+    archive = getattr(args, "rl_release_store_archive", None) or DEFAULT_RELEASE_STORE_ARCHIVE
+    if archive != "off":
+        return None
+    return (
+        "--rl-release-store-archive off with --rl-release-direct-stream: object-store archiving "
+        "is disabled; late-joining, scaled-up, or restarted sampler nodes and interrupted direct "
+        "streams cannot fall back to the object store to recover missed releases. Recommended "
+        "only for short throughput benchmarks or closed fixed pools"
+    )
+
+
+def _non_default_direct_stream_flags(args: Any) -> list[str]:
+    """Direct-stream sub-options explicitly set to a non-default value."""
+    non_default: list[str] = []
+    archive = getattr(args, "rl_release_store_archive", None)
+    if archive is not None and archive != DEFAULT_RELEASE_STORE_ARCHIVE:
+        non_default.append("--rl-release-store-archive")
+    max_pending = getattr(args, "rl_release_archive_max_pending", None)
+    if max_pending is not None and max_pending != DEFAULT_RELEASE_ARCHIVE_MAX_PENDING:
+        non_default.append("--rl-release-archive-max-pending")
+    chunk_mib = getattr(args, "rl_release_stream_chunk_mib", None)
+    if chunk_mib is not None and chunk_mib != DEFAULT_RELEASE_STREAM_CHUNK_MIB:
+        non_default.append("--rl-release-stream-chunk-mib")
+    stream_hash = getattr(args, "rl_release_stream_hash", None)
+    if stream_hash is not None and stream_hash != DEFAULT_RELEASE_STREAM_HASH:
+        non_default.append("--rl-release-stream-hash")
+    fanout = getattr(args, "rl_release_stream_fanout", None)
+    if fanout is not None and fanout != DEFAULT_RELEASE_STREAM_FANOUT:
+        non_default.append("--rl-release-stream-fanout")
+    if getattr(args, "rl_release_stream_wan_mbps", None) is not None:
+        non_default.append("--rl-release-stream-wan-mbps")
+    if getattr(args, "rl_release_stream_lan_mbps", None) is not None:
+        non_default.append("--rl-release-stream-lan-mbps")
+    return non_default
+
+
+def _check_release_direct_stream(args: Any, role: str) -> None:
+    """Validate ``--rl-release-direct-stream`` and its archive/stream sub-flags.
+    Prints a startup warning to stderr (non-blocking) when ``--rl-release-store-archive off``."""
+    import sys
+
+    enabled = bool(getattr(args, "rl_release_direct_stream", False))
+    if not enabled:
+        extra = _non_default_direct_stream_flags(args)
+        if extra:
+            raise ValueError(f"{', '.join(extra)} require --rl-release-direct-stream")
+        return
+    problems: list[str] = []
+    if role != TRAINER:
+        problems.append("--rl-sample-role trainer")
+    if getattr(args, "rl_release_inline", False):
+        problems.append("staged releases (no --rl-release-inline)")
+    if not _full_weights(args):
+        problems.append("full-weight releases (--tuning full or the full-parameter preset)")
+    archive = getattr(args, "rl_release_store_archive", None)
+    if archive is None:
+        archive = DEFAULT_RELEASE_STORE_ARCHIVE
+    if archive not in RELEASE_STORE_ARCHIVE_MODES:
+        problems.append(f"--rl-release-store-archive in {list(RELEASE_STORE_ARCHIVE_MODES)} (got {archive!r})")
+    max_pending = getattr(args, "rl_release_archive_max_pending", DEFAULT_RELEASE_ARCHIVE_MAX_PENDING)
+    if max_pending is None:
+        max_pending = DEFAULT_RELEASE_ARCHIVE_MAX_PENDING
+    if isinstance(max_pending, bool) or not isinstance(max_pending, int) or max_pending < 1:
+        problems.append(f"--rl-release-archive-max-pending >= 1 (got {max_pending!r})")
+    chunk_mib = getattr(args, "rl_release_stream_chunk_mib", DEFAULT_RELEASE_STREAM_CHUNK_MIB)
+    if chunk_mib is None:
+        chunk_mib = DEFAULT_RELEASE_STREAM_CHUNK_MIB
+    if (isinstance(chunk_mib, bool) or not isinstance(chunk_mib, int)
+            or not MIN_RELEASE_STREAM_CHUNK_MIB <= chunk_mib <= MAX_RELEASE_STREAM_CHUNK_MIB):
+        problems.append(
+            f"--rl-release-stream-chunk-mib in {MIN_RELEASE_STREAM_CHUNK_MIB}..{MAX_RELEASE_STREAM_CHUNK_MIB} "
+            f"(got {chunk_mib!r})")
+    stream_hash = getattr(args, "rl_release_stream_hash", None)
+    if stream_hash is None:
+        stream_hash = DEFAULT_RELEASE_STREAM_HASH
+    if stream_hash not in RELEASE_STREAM_HASH_ALGS:
+        problems.append(f"--rl-release-stream-hash in {list(RELEASE_STREAM_HASH_ALGS)} (got {stream_hash!r})")
+    fanout = getattr(args, "rl_release_stream_fanout", DEFAULT_RELEASE_STREAM_FANOUT)
+    if fanout is None:
+        fanout = DEFAULT_RELEASE_STREAM_FANOUT
+    if (isinstance(fanout, bool) or not isinstance(fanout, int)
+            or not MIN_RELEASE_STREAM_FANOUT <= fanout <= MAX_RELEASE_STREAM_FANOUT):
+        problems.append(
+            f"--rl-release-stream-fanout in {MIN_RELEASE_STREAM_FANOUT}..{MAX_RELEASE_STREAM_FANOUT} "
+            f"(got {fanout!r})")
+    for flag, dest in (("--rl-release-stream-wan-mbps", "rl_release_stream_wan_mbps"),
+                       ("--rl-release-stream-lan-mbps", "rl_release_stream_lan_mbps")):
+        value = getattr(args, dest, None)
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))
+                                  or not math.isfinite(value) or value <= 0):
+            problems.append(f"{flag} > 0 and finite (got {value!r})")
+    if problems:
+        raise ValueError("--rl-release-direct-stream needs " + "; ".join(problems))
+    warning = direct_stream_archive_off_warning(args)
+    if warning is not None:
+        print(f"[launcher] warning: {warning}", file=sys.stderr, flush=True)
 
 
 def _check_release_delta(args: Any, role: str) -> None:
@@ -1902,6 +2217,7 @@ def resolve(args: Any, *, groups_per_round: int) -> SampleBufferConfig | None:
     rounds = _max_backlog_rounds(args, role)
     wait_s = getattr(args, "rl_sample_wait_s", None)
     min_round_s = getattr(args, "rl_sampler_min_round_seconds", None)
+    direct_stream = role == TRAINER and bool(getattr(args, "rl_release_direct_stream", False))
     return SampleBufferConfig(
         role=role, store=str(store),
         max_backlog_groups=None if rounds is None else int(groups_per_round) * rounds,
@@ -1925,7 +2241,24 @@ def resolve(args: Any, *, groups_per_round: int) -> SampleBufferConfig | None:
                             if role == SAMPLER else 0),
         feeds_learner=(int(args.rl_sampler_feeds_learner)
                        if role == SAMPLER and getattr(args, "rl_sampler_feeds_learner", None) is not None
-                       else None))
+                       else None),
+        release_direct_stream=direct_stream,
+        release_store_archive=(str(getattr(args, "rl_release_store_archive", None) or DEFAULT_RELEASE_STORE_ARCHIVE)
+                               if direct_stream else DEFAULT_RELEASE_STORE_ARCHIVE),
+        release_archive_max_pending=(int(getattr(args, "rl_release_archive_max_pending",
+                                                 DEFAULT_RELEASE_ARCHIVE_MAX_PENDING)
+                                         or DEFAULT_RELEASE_ARCHIVE_MAX_PENDING)
+                                     if direct_stream else DEFAULT_RELEASE_ARCHIVE_MAX_PENDING),
+        release_stream_chunk_mib=(int(getattr(args, "rl_release_stream_chunk_mib",
+                                              DEFAULT_RELEASE_STREAM_CHUNK_MIB)
+                                      or DEFAULT_RELEASE_STREAM_CHUNK_MIB)
+                                  if direct_stream else DEFAULT_RELEASE_STREAM_CHUNK_MIB),
+        release_stream_hash=(str(getattr(args, "rl_release_stream_hash", None) or DEFAULT_RELEASE_STREAM_HASH)
+                             if direct_stream else DEFAULT_RELEASE_STREAM_HASH),
+        release_stream_fanout=(int(getattr(args, "rl_release_stream_fanout",
+                                           DEFAULT_RELEASE_STREAM_FANOUT)
+                                   or DEFAULT_RELEASE_STREAM_FANOUT)
+                               if direct_stream else DEFAULT_RELEASE_STREAM_FANOUT))
 
 
 def island_env(args: Any) -> dict[str, str]:
@@ -1971,6 +2304,23 @@ def island_flags(args: Any) -> str:
         flags += " --rl-release-no-flip-baseline"
     if role == TRAINER and getattr(args, "rl_release_no_node_delta", False):
         flags += " --rl-release-no-node-delta"
+    if role == TRAINER and getattr(args, "rl_release_direct_stream", False):
+        flags += " --rl-release-direct-stream"
+        archive = getattr(args, "rl_release_store_archive", None) or DEFAULT_RELEASE_STORE_ARCHIVE
+        if archive != DEFAULT_RELEASE_STORE_ARCHIVE:
+            flags += f" --rl-release-store-archive {archive}"
+        max_pending = getattr(args, "rl_release_archive_max_pending", DEFAULT_RELEASE_ARCHIVE_MAX_PENDING)
+        if max_pending is not None and int(max_pending) != DEFAULT_RELEASE_ARCHIVE_MAX_PENDING:
+            flags += f" --rl-release-archive-max-pending {int(max_pending)}"
+        chunk_mib = getattr(args, "rl_release_stream_chunk_mib", DEFAULT_RELEASE_STREAM_CHUNK_MIB)
+        if chunk_mib is not None and int(chunk_mib) != DEFAULT_RELEASE_STREAM_CHUNK_MIB:
+            flags += f" --rl-release-stream-chunk-mib {int(chunk_mib)}"
+        stream_hash = getattr(args, "rl_release_stream_hash", None) or DEFAULT_RELEASE_STREAM_HASH
+        if stream_hash != DEFAULT_RELEASE_STREAM_HASH:
+            flags += f" --rl-release-stream-hash {stream_hash}"
+        fanout = getattr(args, "rl_release_stream_fanout", DEFAULT_RELEASE_STREAM_FANOUT)
+        if fanout is not None and int(fanout) != DEFAULT_RELEASE_STREAM_FANOUT:
+            flags += f" --rl-release-stream-fanout {int(fanout)}"
     if getattr(args, "rl_sampler_node", None):
         flags += f" --rl-sampler-node {args.rl_sampler_node}"
     if getattr(args, "rl_buffer_shards", None):

@@ -431,6 +431,32 @@ NODE0_BASE_GIB = 8.0
 SCRATCH_FLOOR_GIB = 2000.0
 SCRATCH_RELEASE_COPIES = 2
 SCRATCH_SLACK = 1.1
+# opt-in --rl-release-direct-stream: bounded per-node trainer send buffer (encode workers + inflight chunks;
+# 256 MiB at the default 8 MiB chunk size, capped at 1024 MiB)
+DIRECT_STREAM_TRAINER_BUFFER_MIB = 256
+DIRECT_STREAM_TRAINER_BUFFER_MAX_MIB = 1024
+DIRECT_STREAM_BUFFER_CHUNKS = 24
+
+
+def direct_stream_trainer_buffer_mib(args) -> int:
+    """Bounded per-node host send buffer (MiB) when ``--rl-release-direct-stream`` is enabled (0 when off)."""
+    if not getattr(args, "rl_release_direct_stream", False):
+        return 0
+    chunk_mib = max(1, int(getattr(args, "rl_release_stream_chunk_mib", 8) or 8))
+    return min(DIRECT_STREAM_TRAINER_BUFFER_MAX_MIB,
+               max(DIRECT_STREAM_TRAINER_BUFFER_MIB, DIRECT_STREAM_BUFFER_CHUNKS * chunk_mib))
+
+
+def archive_pending_copies(args) -> int:
+    """Queued async archive snapshots per node when ``--rl-release-direct-stream`` runs with
+    ``--rl-release-store-archive`` set to ``async`` (0 when direct stream is off, or archive is
+    ``sync`` / ``off``)."""
+    if not getattr(args, "rl_release_direct_stream", False):
+        return 0
+    archive = getattr(args, "rl_release_store_archive", None) or "async"
+    if archive != "async":
+        return 0
+    return max(0, int(getattr(args, "rl_release_archive_max_pending", 2) or 0))
 
 
 # --- synced (decoupled DiLoCo / full-parameter sync) trainer islands: what the sync holds on the host --
@@ -588,6 +614,10 @@ def host_estimate(args, *, num_trainable: int, moe_layers: int, num_nodes: int,
         need = [v + e for v, e in zip(need, extra)]
         synced["audit_raw_gib_per_node"] = [
             o + e + (inflight + NODE0_BASE_GIB if n == 0 else 0.0) for n, (o, e) in enumerate(zip(host_o, extra))]
+    stream_buf_mib = direct_stream_trainer_buffer_mib(args)
+    stream_buf_gib = stream_buf_mib / 1024.0
+    if stream_buf_mib > 0:
+        need = [v + stream_buf_gib for v in need]
     busiest = max(range(nodes), key=lambda n: need[n])
     notes, warnings = [], []
     if edp > 1:
@@ -635,6 +665,9 @@ def host_estimate(args, *, num_trainable: int, moe_layers: int, num_nodes: int,
                               if synced['anchor_placement'] == 'owner' else ""))
         record["synced"] = synced
         record["basis"] += " " + synced["basis"]
+    if stream_buf_mib > 0:
+        record["direct_stream_buffer_gib"] = round(stream_buf_gib, 3)
+        record["basis"] += f" + {stream_buf_gib:g} GiB direct-stream send buffer per node ({stream_buf_mib} MiB)"
     return record
 
 
@@ -667,26 +700,41 @@ def _trainer_nodes(host: dict[str, Any]) -> int:
 
 
 def scratch_need(host: dict[str, Any], *, num_trainable: int, moe_layers: int,
-                 baseline: str = BASELINE_SHARE) -> dict[str, Any]:
+                 baseline: str = BASELINE_SHARE, archive_pending_copies: int = 0,
+                 archive_share_whole: bool = False) -> dict[str, Any]:
     """The node scratch floor of an inventory without ``scratch_min_free_gib``: one cut
     stage (the node's whole optimizer state, ``host["optimizer_state_gib_per_node"]``),
     SCRATCH_RELEASE_COPIES staged releases (:func:`release_bytes`) and the baseline copy
     (``node_copy_gib``, :func:`node_baseline`: a node's share, the whole release, or
-    nothing more), with SCRATCH_SLACK, at least SCRATCH_FLOOR_GIB."""
+    nothing more), plus any queued async archive snapshots when ``--rl-release-direct-stream``
+    runs with ``--rl-release-store-archive`` set to ``async`` (``archive_pending_copies``),
+    with SCRATCH_SLACK, at least SCRATCH_FLOOR_GIB."""
     release = release_bytes(num_trainable, moe_layers) / 1024 ** 3
     cut = max(host["optimizer_state_gib_per_node"])
     copy = {BASELINE_SHARE: release / _trainer_nodes(host), BASELINE_WHOLE: release}.get(baseline, 0.0)
-    derived = cut + (SCRATCH_RELEASE_COPIES * release + copy) * SCRATCH_SLACK
+    pending = max(0, int(archive_pending_copies))
+    archive_unit = (release if (archive_share_whole or baseline in (BASELINE_WHOLE, BASELINE_DELTA_BASE))
+                    else release / _trainer_nodes(host))
+    archive_gib = pending * archive_unit
+    derived = cut + (SCRATCH_RELEASE_COPIES * release + copy + archive_gib) * SCRATCH_SLACK
     need = max(SCRATCH_FLOOR_GIB, derived)
     staged = f"{SCRATCH_RELEASE_COPIES} releases x {release:.0f} GiB"
     releases = {BASELINE_SHARE: f"({staged} + each node's baseline share {copy:.0f} GiB)",
                 BASELINE_WHOLE: f"({staged} + node 0's baseline {copy:.0f} GiB: one writer)",
                 BASELINE_DELTA_BASE: f"{staged} (one writer: node 0's baseline is its delta base, one of them)",
                 }.get(baseline, staged)
-    return {"need_gib": round(need, 1), "release_gib": round(release, 1), "cut_stage_gib": round(cut, 1),
-            "node_copy_gib": round(copy, 1),
-            "basis": (f"max({SCRATCH_FLOOR_GIB:g}, one cut stage {cut:.0f} GiB + {releases} x {SCRATCH_SLACK:g} "
-                      f"= {derived:.0f}) GiB ({num_trainable} trainable experts x {moe_layers} MoE layers)")}
+    if pending > 0:
+        releases = f"({releases} + {pending} async archive pending x {archive_unit:.0f} GiB = {archive_gib:.0f} GiB)"
+    record: dict[str, Any] = {
+        "need_gib": round(need, 1), "release_gib": round(release, 1), "cut_stage_gib": round(cut, 1),
+        "node_copy_gib": round(copy, 1),
+        "basis": (f"max({SCRATCH_FLOOR_GIB:g}, one cut stage {cut:.0f} GiB + {releases} x {SCRATCH_SLACK:g} "
+                  f"= {derived:.0f}) GiB ({num_trainable} trainable experts x {moe_layers} MoE layers)"),
+    }
+    if pending > 0:
+        record["archive_queue_gib"] = round(archive_gib, 1)
+        record["archive_max_pending"] = pending
+    return record
 
 
 def _launch_selection(args) -> dict[str, Any] | None:
@@ -711,6 +759,12 @@ def host_estimate_for_launch(args, spec) -> dict[str, Any] | None:
                          cards_per_node=int(getattr(spec, "gpus_per_node", 1) or 1))
 
 
+def _archive_share_whole(args, nodes: int) -> bool:
+    from yeto.rl.engine.sample_roles import release_writer_reason
+
+    return release_writer_reason(args, nodes) is not None
+
+
 def scratch_need_for_launch(args, spec) -> dict[str, Any] | None:
     """:func:`scratch_need` of the trainer island ``spec`` of a K3.1 full-form launch (the floor
     its dry-run plan carries as ``scratch_need_gib``), else None."""
@@ -718,8 +772,11 @@ def scratch_need_for_launch(args, spec) -> dict[str, Any] | None:
     host = host_estimate_for_launch(args, spec) if summary is not None else None
     if host is None:
         return None
+    nodes = _trainer_nodes(host)
+    pending = archive_pending_copies(args)
     return scratch_need(host, num_trainable=summary["num_trainable"], moe_layers=summary["moe_layers"],
-                        baseline=node_baseline(args, _trainer_nodes(host)))
+                        baseline=node_baseline(args, nodes), archive_pending_copies=pending,
+                        archive_share_whole=bool(pending and _archive_share_whole(args, nodes)))
 
 
 # --rl-routed-expert-qat mxfp4 with --inner-lr at or below this: stored Kimi-K3.1 releases at
@@ -799,8 +856,11 @@ def check_full_form(args, specs) -> dict[str, Any] | None:
         host = host_estimate(args, num_trainable=summary["num_trainable"], moe_layers=summary["moe_layers"],
                              num_nodes=int(getattr(specs[0], "num_nodes", 1) or 1),
                              cards_per_node=int(getattr(specs[0], "gpus_per_node", 1) or 1))
+        nodes = _trainer_nodes(host)
+        pending = archive_pending_copies(args)
         scratch = scratch_need(host, num_trainable=summary["num_trainable"], moe_layers=summary["moe_layers"],
-                               baseline=node_baseline(args, _trainer_nodes(host)))
+                               baseline=node_baseline(args, nodes), archive_pending_copies=pending,
+                               archive_share_whole=bool(pending and _archive_share_whole(args, nodes)))
         estimate.update(host_need_gib_per_node=host["need_gib_per_node"], host=host,
                         scratch_need_gib=scratch["need_gib"], scratch=scratch)
         host_warnings = host["warnings"]
@@ -826,7 +886,7 @@ def check_full_form(args, specs) -> dict[str, Any] | None:
     return record
 
 
-__all__ = ["SYNCED_ANCHOR_PLACEMENT", "SYNCED_ANCHOR_PLACEMENTS", "check_expert_selection", "check_full_form",
+__all__ = ["SYNCED_ANCHOR_PLACEMENT", "SYNCED_ANCHOR_PLACEMENTS", "archive_pending_copies",
+           "check_expert_selection", "check_full_form", "direct_stream_trainer_buffer_mib",
            "host_estimate", "host_estimate_for_launch", "memory_estimate", "node_baseline", "qat_lr_advisory",
-           "release_bytes", "scratch_need",
-           "scratch_need_for_launch", "synced_full_parameter_island"]
+           "release_bytes", "scratch_need", "scratch_need_for_launch", "synced_full_parameter_island"]

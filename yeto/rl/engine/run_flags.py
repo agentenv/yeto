@@ -935,6 +935,36 @@ _RESUME = (
              help="Kimi-K3.1 full-parameter trainer: the expected seconds per training step for the "
              "release lag estimate (default 200); a lag above --rl-max-policy-age (or 16) is refused "
              "under --preflight-memory error"),
+    shared_flag("--rl-release-direct-stream", action="store_true", default=False,
+                help="--rl-sample-role trainer with staged full-weight releases: stream weight "
+                "shards directly to sampler engine agents over mTLS multiplexed streams (with "
+                "in-pool fanout and optional async object-store archiving) instead of two-hop "
+                "object-store upload-then-download. Default off"),
+    shared_flag("--rl-release-store-archive", choices=("async", "sync", "off"), default="async",
+                help="with --rl-release-direct-stream: how the trainer archives streamed releases "
+                "to the object store. async (default): background rate-limited archive after "
+                "direct delivery; sync: wait for object-store commit before finishing release; "
+                "off: skip object-store archiving (prints a startup risk warning; late-joining "
+                "samplers cannot recover missed releases from the store)"),
+    shared_flag("--rl-release-archive-max-pending", type=int, default=2, metavar="N",
+                help="with --rl-release-direct-stream and --rl-release-store-archive async: "
+                "maximum unarchived release snapshots queued per trainer node (default 2, >= 1)"),
+    shared_flag("--rl-release-stream-chunk-mib", type=int, default=8, metavar="MIB",
+                help="with --rl-release-direct-stream: transfer chunk size in MiB (1..64, "
+                "default 8)"),
+    shared_flag("--rl-release-stream-hash", choices=("sha256", "blake3"), default="sha256",
+                help="with --rl-release-direct-stream: per-chunk digest algorithm negotiated "
+                "with receivers (whole-file digests stay sha256; default sha256)"),
+    shared_flag("--rl-release-stream-fanout", type=int, default=2, metavar="N",
+                help="with --rl-release-direct-stream: in-pool tree fanout degree per relay "
+                "node (1..8, 1 = pipeline chain, default 2)"),
+    cli_flag("--rl-release-stream-wan-mbps", type=float, default=None, metavar="MB/S",
+             help="Kimi-K3.1 full-parameter trainer with --rl-release-direct-stream: aggregate "
+             "cross-WAN direct stream rate in MB/s for the release lag estimate (default: "
+             "uploading nodes x --rl-release-upload-mbps)"),
+    cli_flag("--rl-release-stream-lan-mbps", type=float, default=None, metavar="MB/S",
+             help="Kimi-K3.1 full-parameter trainer with --rl-release-direct-stream: in-pool "
+             "LAN fanout rate in MB/s for the release lag estimate (default 2500)"),
     shared_flag("--rl-sample-wait-s", type=float, default=None, metavar="S",
                 help="--rl-sample-role trainer: max seconds without a new group in the buffer "
                 "while a round fills (default 3600)"),
