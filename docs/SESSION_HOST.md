@@ -350,6 +350,7 @@ three):
 | `engine_agent.port` | The agent's port on the node (`127.0.0.1`). | `18200` |
 | `engine_agent.heartbeat_s` | How often an agent rewrites its registration record (at most 60 s). | `30` |
 | `engine_agent.settings` | Further agent settings ([section 3.3](#33-the-engine-agent-spec)); `engine_id`, `port`, `secret`, `host` and `register` are written by the pool. | `{}` |
+| `engine_agent.fast_cache` | Optional tiered fast-recovery cache configuration ([section 3.3](#33-the-engine-agent-spec); may also be placed under `engine_agent.settings.fast_cache`, not both). Disabled by default. | unset |
 
 How ports are given out. An engine takes a **port slot** `k`: the `k`-th port
 (after the spec's `shard_offset`) of `vllm_ports` and of `agent_ports`. A
@@ -449,6 +450,35 @@ section:
 | `engine_agent.watchdog_health_failures` | Failed `/health` checks in a row that count as a hung server. | `3` |
 | `engine_agent.release_bad_after` | Repeats of the same engine-side error on one release after which the release is held to be bad. | `3` |
 | `engine_agent.stop_wait_s` | How long a stop waits for an engine operation in progress. | `30` |
+| `engine_agent.fast_cache` | Optional tiered `/dev/shm` + local NVMe fast-recovery cache (disabled by default; see below). | unset |
+
+**Optional `engine_agent.fast_cache` section.** Off unless explicitly enabled (`"enabled": true`). When off, the agent neither reads nor writes `/dev/shm` and follows the standard `cache_dir` path.
+
+```json
+"engine_agent": {
+  "engine_id": "e0",
+  "port": 18200,
+  "secret": {"path": "/<node path>/engine-agent.secret"},
+  "fast_cache": {
+    "enabled": true,
+    "shm_dir": "/dev/shm/yeto-weights",
+    "max_shm_gib": 48.0,
+    "min_shm_free_gib": 8.0,
+    "min_host_available_gib": 64.0,
+    "mode": "auto"
+  }
+}
+```
+
+| Field | Meaning | Default |
+|---|---|---|
+| `fast_cache.enabled` | Turn on tiered fast-recovery caching. | `false` |
+| `fast_cache.shm_dir` | Base directory on tmpfs (`/dev/shm`); isolated per `<engine_id>/<store_key>`. | `/dev/shm/yeto-weights` |
+| `fast_cache.max_shm_gib` | Maximum GiB this agent may occupy under `shm_dir`. | `48.0` |
+| `fast_cache.min_shm_free_gib` | Minimum GiB that must remain free on the `shm_dir` filesystem (`os.statvfs`) after staging, protecting NCCL/RCCL shared memory. | `8.0` |
+| `fast_cache.min_host_available_gib` | Minimum host `MemAvailable` (`/proc/meminfo`) that must remain after staging, protecting vLLM and OS page cache from host OOM. | `64.0` |
+| `fast_cache.mode` | `auto` (stage full or partial-overlay hot slices in `/dev/shm` when guardrails allow, else fall back to NVMe), `shm_only_if_fits`, or `nvme_pinned` (skip `/dev/shm` writes and verify/reuse local NVMe only). | `auto` |
+| `fast_cache.verify_sha256` | Verify per-file sha256 digests against the sibling manifest on fast-recovery lookup (in addition to file existence and size checks). | `true` |
 
 The rest of the spec is read as on an engine sampler: `engine` (and
 `rollout_quant`, `platform`, `rollout_fields`), `sampling` (the score_centering
@@ -744,6 +774,31 @@ read again, digest and delta errors as on a sampler).
   `/resume` left paused), then kills the server's process group, and the
   restart follows. A long queue that makes progress is never a stall.
 - After every attach the host sends `/resume` once as well.
+- **Tiered fast recovery (`engine_agent.fast_cache`, opt-in).** When enabled, the
+  agent atomically mirrors verified release files (or partial-overlay hot
+  slices, preserving symlinks to read-only base weights) into an isolated
+  `<shm_dir>/<engine_id>/<store_key>/` namespace, writing a sibling
+  `.manifest.json` with per-file sizes and sha256 digests so the release
+  directory itself remains byte-for-byte identical. Before writing the first
+  byte to `/dev/shm`, three hard guardrails are enforced:
+  1. `used + target <= max_shm_gib`;
+  2. `statvfs` available space on `shm_dir` after staging `>= min_shm_free_gib`
+     (for example, on default `--shm-size 64g` ROCm containers, a 207 GB full
+     Kimi K3.1 release is rejected before writing any bytes and falls back
+     cleanly to local NVMe without `ENOSPC`);
+  3. host `MemAvailable` after staging `>= min_host_available_gib`.
+  If host `MemAvailable` drops below `min_host_available_gib` at runtime, the
+  agent proactively evicts unpinned `/dev/shm` entries and returns freed pages
+  to the OS (`release_host_memory`). During `heal_once` (for instance after
+  vLLM exit 137), the agent checks `/dev/shm` first, verifies the manifest,
+  file sizes and digests, and restarts vLLM directly from `/dev/shm`
+  (`fast_cache_hit="shm"`) without re-downloading from the object store. A
+  missing or corrupted `/dev/shm` copy is immediately deleted
+  (`rl_engine_agent_fast_cache_invalid`) and seamlessly falls back to local
+  NVMe (`fast_cache_hit="nvme"`) and then the object store
+  (`fast_cache_hit="store"`). `mark_served` prunes older unpinned `/dev/shm`
+  entries, and agent shutdown (SIGTERM/SIGINT/fatal) removes the instance's
+  `<shm_dir>/<engine_id>` directory so no tmpfs memory leaks across restarts.
 
 ### 5.5 The session host fails
 
@@ -856,6 +911,11 @@ run end records it counts).
 `rl_engine_agent_engine_exited`, `rl_engine_agent_engine_restarted`,
 `rl_engine_agent_engine_stalled` (the watchdog), `rl_engine_agent_mark_served`,
 `rl_engine_agent_fatal`, `rl_engine_agent_start_failed`, `rl_engine_agent_debug_kill`;
+with `engine_agent.fast_cache` enabled also `rl_engine_agent_fast_cache_staged`,
+`rl_engine_agent_fast_cache_fallback`, `rl_engine_agent_fast_cache_invalid`,
+`rl_engine_agent_fast_cache_evicted`, and `rl_engine_agent_fast_cache_cleanup`
+(plus `fast_cache_hit` on `rl_engine_agent_loaded` and `fast_cache_hit` /
+`heal_s` on `rl_engine_agent_engine_restarted`);
 with an engine pool also `rl_engine_agent_registered`,
 `rl_engine_agent_register_failed` and `rl_engine_agent_deregistered`. The two
 engine tunnel helpers (`yeto-engine-tunnel-vllm` and `yeto-engine-tunnel-agent`)
@@ -865,7 +925,9 @@ write independent `rl_agentic_tunnel` up / down events on the node
 `GET /agent/state` on an agent (with the secret header) shows what it serves
 (`served`: `seq`, `version`, `policy_hash`), `checked`, `on_disk`,
 `downloading`, `bad_releases`, `heal_failures`, `engine_exited`,
-`heal_retry_in_s` and the `watchdog` state.
+`heal_retry_in_s`, the `watchdog` state, and (when `fast_cache` is enabled)
+the `fast_cache` summary (`used_gib`, `cached_releases`, `hits_shm`,
+`hits_nvme`, `fallbacks`, `invalidations`, `evictions`).
 
 **Per turn and per sample**
 
@@ -917,3 +979,12 @@ write independent `rl_agentic_tunnel` up / down events on the node
 - **Every switch costs a full prefill** of each running trajectory (the load
   clears the prefix cache), and the post-load checks run with the gate closed:
   keep `checks.fixed_max_tokens` at the answer length the model needs.
+- **Cross-process HBM weight persistence (ROCm HIP IPC / CUDA IPC) is out of
+  scope.** `engine_agent.fast_cache` accelerates same-host restarts by keeping
+  verified weights in `/dev/shm` (with automatic local NVMe fallback under hard
+  memory and tmpfs guardrails), skipping network fetches and slow disk I/O,
+  while vLLM still performs normal H2D weight loading on restart. Keeping
+  weights resident in GPU HBM across vLLM process restarts via `hipIpcGetMemHandle`
+  / `cudaIpcGetMemHandle` tightly couples to vLLM's internal allocator and
+  ROCm/CUDA driver fault behavior under TP8 SIGKILL, and is intentionally
+  scoped out as a separate technical spike.

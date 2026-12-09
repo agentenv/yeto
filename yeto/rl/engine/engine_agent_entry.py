@@ -82,6 +82,7 @@ refused spec, 64 on unknown command-line arguments.
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import os
@@ -114,6 +115,7 @@ from .engine_agent import (
     AgentError,
     EngineAgent,
 )
+from .weight_fast_cache import FastCacheConfig, WeightFastCache, parse_fast_cache_config
 
 AGENT_SECTION = "engine_agent"
 LISTEN_HOST = "127.0.0.1"
@@ -151,6 +153,7 @@ class AgentSettings:
     secret_path: Path
     poll_s: float = DEFAULT_POLL_S
     tuning: Mapping[str, Any] = field(default_factory=dict)  # TUNING keys the spec set
+    fast_cache: FastCacheConfig | None = None
 
 
 def agent_settings(spec: Mapping[str, Any]) -> AgentSettings:
@@ -158,7 +161,7 @@ def agent_settings(spec: Mapping[str, Any]) -> AgentSettings:
     section = spec.get(AGENT_SECTION)
     if not isinstance(section, Mapping):
         raise AgentSpecError(f"spec.{AGENT_SECTION} is required (engine_id, port, secret.path)")
-    unknown = set(section) - {"engine_id", "port", "secret", "poll_s", "host", "register",
+    unknown = set(section) - {"engine_id", "port", "secret", "poll_s", "host", "register", "fast_cache",
                               *(name for name, *_ in TUNING)}
     if unknown:
         raise AgentSpecError(f"spec.{AGENT_SECTION}: unknown keys {sorted(unknown)}")
@@ -187,6 +190,12 @@ def agent_settings(spec: Mapping[str, Any]) -> AgentSettings:
             raise AgentSpecError(f"spec.{AGENT_SECTION}.{name} must be {'an integer' if integer else 'a number'} "
                                  f">= {minimum:g}, got {value!r}")
         tuning[name] = int(value) if integer else float(value)
+    fast_cache: FastCacheConfig | None = None
+    if section.get("fast_cache") is not None:
+        try:
+            fast_cache = parse_fast_cache_config(section["fast_cache"], where=f"spec.{AGENT_SECTION}.fast_cache")
+        except ValueError as error:
+            raise AgentSpecError(str(error)) from None
     if section.get("register") is not None:
         from .engine_registry import RegistrationError, register_settings  # noqa: PLC0415
 
@@ -195,7 +204,7 @@ def agent_settings(spec: Mapping[str, Any]) -> AgentSettings:
         except RegistrationError as error:
             raise AgentSpecError(f"spec.{AGENT_SECTION}: {error}") from None
     return AgentSettings(engine_id=engine_id, port=int(port), secret_path=Path(str(secret["path"])).expanduser(),
-                         poll_s=float(poll_s), tuning=tuning)
+                         poll_s=float(poll_s), tuning=tuning, fast_cache=fast_cache)
 
 
 def read_secret(path: str | os.PathLike[str]) -> str:
@@ -395,8 +404,20 @@ def build_agent(spec: Mapping[str, Any], *, environ: Mapping[str, str], incarnat
     limits = spec_breakers(spec)
     from .sampler_checks import PostLoadChecks  # noqa: PLC0415
 
+    releases_obj = agent_releases(spec, environ) if releases is None else releases
+    fast_cache: WeightFastCache | None = None
+    if settings.fast_cache is not None and settings.fast_cache.enabled:
+        store_obj = getattr(releases_obj, "store", None)
+        if store_obj is not None:
+            from .policy_release import store_cache_key  # noqa: PLC0415
+
+            store_key = store_cache_key(store_obj)
+        else:
+            store_key = hashlib.sha256(str(spec.get("store", "default")).encode("utf-8")).hexdigest()[:16]
+        fast_cache = WeightFastCache(settings.fast_cache, engine_id=settings.engine_id, store_key=store_key, emit=emit)
+
     return EngineAgent(
-        engine, agent_releases(spec, environ) if releases is None else releases,
+        engine, releases_obj,
         engine_id=settings.engine_id, incarnation=incarnation, emit=emit,
         checks=PostLoadChecks(**dict(spec.get("checks") or {})),
         base_dir=spec.get("base_dir"), base_version=int(spec.get("base_version", 0)),
@@ -406,7 +427,7 @@ def build_agent(spec: Mapping[str, Any], *, environ: Mapping[str, str], incarnat
         else str(spec["expert_selection_sha256"]),
         expected_trainable_sha256=None if spec.get("expert_trainable_sha256") is None
         else str(spec["expert_trainable_sha256"]),
-        poll_s=settings.poll_s, on_fatal=on_fatal, **settings.tuning)
+        poll_s=settings.poll_s, fast_cache=fast_cache, on_fatal=on_fatal, **settings.tuning)
 
 
 def hide_store_credentials(engine: Any, environ: Mapping[str, str]) -> list[str]:

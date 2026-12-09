@@ -107,7 +107,7 @@ AGENT_SECTION = "engine_agent"
 ROLE_KEYS = frozenset({ROLE_KEY, TUNNEL_SECTION, AGENT_SECTION})  # pool config keys this module adds
 TUNNEL_KEYS = frozenset({"key", "known_hosts", "user", "host", "port", "port_slots", "slot_cooldown_s", "settle_s",
                          "retry_s", "max_backoff_s", "ready_timeout_s"})
-AGENT_KEYS = frozenset({"secret", "port", "heartbeat_s", "settings"})
+AGENT_KEYS = frozenset({"secret", "port", "heartbeat_s", "settings", "fast_cache"})
 # settings the launcher writes itself (engine_agent_entry.agent_settings)
 AGENT_OWN_SETTINGS = frozenset({"engine_id", "port", "secret", "host", "register"})
 DEFAULT_NODE_AGENT_PORT = 18200
@@ -210,6 +210,7 @@ class EngineAgentConfig:
     port: int
     heartbeat_s: float
     settings: Mapping[str, Any]
+    fast_cache: Mapping[str, Any] | None = None
 
 
 def agent_config(cfg: Mapping[str, Any]) -> EngineAgentConfig:
@@ -227,6 +228,25 @@ def agent_config(cfg: Mapping[str, Any]) -> EngineAgentConfig:
     own = sorted(set(settings) & AGENT_OWN_SETTINGS)
     if own:
         raise EngineRoleError(f"pool config: {AGENT_SECTION}.settings may not set {own}: the pool writes them")
+    settings_copy = dict(settings)
+    has_top_fc = section.get("fast_cache") is not None
+    has_nested_fc = settings_copy.get("fast_cache") is not None
+    if has_top_fc and has_nested_fc:
+        raise EngineRoleError(
+            f"pool config: set fast_cache under either {AGENT_SECTION}.fast_cache or "
+            f"{AGENT_SECTION}.settings.fast_cache, not both"
+        )
+    raw_fast_cache = section.get("fast_cache") if has_top_fc else settings_copy.pop("fast_cache", None)
+    fast_cache: dict[str, Any] | None = None
+    if raw_fast_cache is not None:
+        from yeto.rl.engine.weight_fast_cache import parse_fast_cache_config  # noqa: PLC0415
+
+        where = f"pool config: {AGENT_SECTION}.fast_cache" if has_top_fc else f"pool config: {AGENT_SECTION}.settings.fast_cache"
+        try:
+            parse_fast_cache_config(raw_fast_cache, where=where)
+        except ValueError as error:
+            raise EngineRoleError(str(error)) from None
+        fast_cache = dict(raw_fast_cache)
     try:
         secret = _secret(section["secret"], f"pool config: {AGENT_SECTION}.secret")
     except ValueError as error:
@@ -239,7 +259,7 @@ def agent_config(cfg: Mapping[str, Any]) -> EngineAgentConfig:
                               f"host's stale_s {DEFAULT_STALE_S:g} (at most {MAX_HEARTBEAT_S:g})")
     return EngineAgentConfig(secret=secret,
                              port=_port(section.get("port", DEFAULT_NODE_AGENT_PORT), f"{AGENT_SECTION}.port"),
-                             heartbeat_s=beat, settings=dict(settings))
+                             heartbeat_s=beat, settings=settings_copy, fast_cache=fast_cache)
 
 
 def tunnel_config(cfg: Mapping[str, Any], spec: Mapping[str, Any], host: Any) -> EngineTunnel:
@@ -569,10 +589,17 @@ def agent_spec(spec: Mapping[str, Any], shard: EngineShard, agent: EngineAgentCo
     out.pop("handoff_wait_s", None)
     out.pop("predecessor_retired", None)
     out["event_tape"] = tape_path(shard.engine_id)
-    out["engine_agent"] = {**dict(agent.settings), "engine_id": shard.engine_id, "port": shard.node_agent_port,
-                           "secret": {"path": f"{NODE_DIR}/{shard.engine_id}.secret"},
-                           "register": {"vllm": shard.vllm_url, "agent": shard.agent_url,
-                                        "heartbeat_s": agent.heartbeat_s}}
+    agent_section: dict[str, Any] = {
+        **dict(agent.settings),
+        "engine_id": shard.engine_id,
+        "port": shard.node_agent_port,
+        "secret": {"path": f"{NODE_DIR}/{shard.engine_id}.secret"},
+        "register": {"vllm": shard.vllm_url, "agent": shard.agent_url,
+                     "heartbeat_s": agent.heartbeat_s},
+    }
+    if agent.fast_cache is not None:
+        agent_section["fast_cache"] = dict(agent.fast_cache)
+    out["engine_agent"] = agent_section
     return out
 
 
@@ -691,6 +718,22 @@ def dry_run_report(cfg: Mapping[str, Any], pc: Any) -> tuple[list[str], list[str
         lines.append(f"engine agent {name}: {container_name(name)} (engine_agent_entry, {LOOPBACK}:"
                      f"{shard.node_agent_port} on the node, vLLM {LOOPBACK}:{shard.node_vllm_port}), registers "
                      f"{shard.vllm_url} / {shard.agent_url}, beat {agent.heartbeat_s:g} s")
+    if agent.fast_cache is not None:
+        from yeto.rl.engine.weight_fast_cache import parse_fast_cache_config  # noqa: PLC0415
+
+        fc = parse_fast_cache_config(agent.fast_cache)
+        if fc is not None and fc.enabled:
+            lines.append(
+                f"engine fast-cache: mode={fc.mode}, shm_dir={fc.shm_dir}, max_shm_gib={fc.max_shm_gib:g}, "
+                f"min_shm_free_gib={fc.min_shm_free_gib:g}, min_host_available_gib={fc.min_host_available_gib:g} "
+                "(auto-falls back to local NVMe when guardrails are exceeded)"
+            )
+            notes.append(
+                f"engine_agent.fast_cache is enabled (shm_dir {fc.shm_dir}, max_shm_gib {fc.max_shm_gib:g}, "
+                f"min_shm_free_gib {fc.min_shm_free_gib:g}, min_host_available_gib {fc.min_host_available_gib:g}): "
+                "default ROCm sampler containers mount /dev/shm at 64 GiB, so full 207 GB releases automatically "
+                "fall back to local NVMe while partial-overlay slices or smaller releases stage in /dev/shm"
+            )
     host_id = host_sampler_id(raw)
     trainers = run_end_trainers(raw)
     by_trainers = (f" or when {trainers} trainer(s) wrote their end record (sample-buffer/trainers-ended/, at "

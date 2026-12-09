@@ -116,6 +116,7 @@ from .release_delta import ReleaseDeltaError
 from .sampler_breakers import trip
 from .sampler_checks import LOAD_CHECK_FAILED_EVENT, PortReleaseLoader, PostLoadChecks, SamplerLoadFatal
 from .sampler_engine import EngineUnavailable, SamplerEngineError, SamplingParams
+from .weight_fast_cache import TIER_NVME, TIER_SHM, TIER_STORE, WeightFastCache
 
 SECRET_HEADER = "X-Yeto-Agent-Secret"  # every request carries the shared secret in this header
 DEBUG_ENV = "YETO_ENGINE_AGENT_DEBUG"  # "1": the debug endpoints are served
@@ -352,7 +353,8 @@ class AgentFetch:
         self.verify_s = 0.0
 
     def start(self, releases: Any, *, timer: Callable[[], float],
-              on_done: Callable[["AgentFetch"], None]) -> None:
+              on_done: Callable[["AgentFetch"], None],
+              on_verified: Callable[["AgentFetch"], None] | None = None) -> None:
         self.fetch.start(releases, from_store=self.from_store, timer=timer)
 
         def verify() -> None:
@@ -369,6 +371,11 @@ class AgentFetch:
                 self.verify_s = round(timer() - began, 3)
             if error is not None:
                 self.error, self.error_kind = error, fetch_error_kind(error)
+            elif on_verified is not None:
+                try:
+                    on_verified(self)
+                except Exception:  # noqa: BLE001 - optional fast-cache staging never breaks fetch
+                    pass
             self.done.set()
             on_done(self)
 
@@ -456,7 +463,8 @@ class EngineAgent:
                  release_bad_after: int = DEFAULT_RELEASE_BAD_AFTER,
                  stop_wait_s: float = DEFAULT_STOP_WAIT_S,
                  expected_selection_sha256: str | None = None, expected_trainable_sha256: str | None = None,
-                 poll_s: float = DEFAULT_POLL_S, on_fatal: Callable[[str], None] | None = None,
+                 poll_s: float = DEFAULT_POLL_S, fast_cache: WeightFastCache | None = None,
+                 on_fatal: Callable[[str], None] | None = None,
                  exited: Callable[[Any], str | None] = engine_exit,
                  health: Callable[[Any, float], None] = engine_health,
                  liveness: Callable[[Any, float], None] = engine_liveness,
@@ -495,6 +503,7 @@ class EngineAgent:
         self.release_bad_after = int(release_bad_after)
         self.stop_wait_s = float(stop_wait_s)
         self.poll_s = float(poll_s)
+        self.fast_cache: WeightFastCache | None = fast_cache if (fast_cache is not None and fast_cache.enabled) else None
         self.on_fatal = on_fatal
         self._exited_of = exited
         self._health = health
@@ -542,7 +551,7 @@ class EngineAgent:
         with self._lock:
             on_disk = sorted(seq for seq, fetch in self._fetches.items() if fetch.on_disk())
             running = self._running
-            return {
+            out = {
                 "engine_id": self.engine_id, "incarnation": self.incarnation,
                 "served": None if self.served is None else self.served.describe(),
                 "checked": self.checked, "on_disk": on_disk,
@@ -561,6 +570,9 @@ class EngineAgent:
                 "start_on_latest": self.start_on_latest, "fatal": self.fatal,
                 "r3_layers": self._r3_layers(),
             }
+        if self.fast_cache is not None:
+            out["fast_cache"] = self.fast_cache.status()
+        return out
 
     def _r3_layers(self) -> dict[str, int] | None:
         """The engine's R3 layer counts (module doc), once its start checks set them."""
@@ -624,8 +636,20 @@ class EngineAgent:
             self._running = fetch
         self.emit(PREFETCH_EVENT, engine_id=self.engine_id, seq=seq, release_version=int(release.version),
                   from_store=bool(from_store))
-        fetch.start(self.releases, timer=self.timer, on_done=self._fetched)
+        fetch.start(self.releases, timer=self.timer, on_done=self._fetched,
+                    on_verified=None if self.fast_cache is None else self._stage_fast_cache)
         return fetch
+
+    def _serving_path(self) -> str | None:
+        with self._lock:
+            current = self.served or self._ordered
+        return None if current is None or current.release is None else str(current.release.path)
+
+    def _stage_fast_cache(self, fetch: AgentFetch) -> None:
+        if self.fast_cache is None or fetch.directory is None:
+            return
+        self.fast_cache.stage(fetch.release, fetch.directory, serving=self._serving_path(),
+                              base_dir=self.base_dir or getattr(getattr(self.engine, "config", None), "base_dir", None))
 
     def _fetched(self, fetch: AgentFetch) -> None:
         self.emit(FETCHED_EVENT, engine_id=self.engine_id, **fetch.describe())
@@ -637,11 +661,11 @@ class EngineAgent:
         if queued is not None:
             self._prefetch(queued[0], from_store=queued[1])
 
-    def _fetch_and_wait(self, release: PolicyRelease) -> AgentFetch:
+    def _fetch_and_wait(self, release: PolicyRelease, *, from_store: bool = False) -> AgentFetch:
         """The download of ``release`` once it ended (after the one that runs, when
         another does); raises :class:`AgentStartError` when the agent stops meanwhile."""
         while True:
-            fetch = self._prefetch(release)
+            fetch = self._prefetch(release, from_store=from_store)
             if fetch is not None:
                 self._wait(fetch.done)
                 return fetch
@@ -795,14 +819,30 @@ class EngineAgent:
 
     def _pins(self, *targets: Target | None) -> ExitStack:
         """Keep the releases of ``targets`` from the cache prunes of downloads while
-        an operation reads them (the store's ``pinned``)."""
+        an operation reads them (the store's ``pinned`` and fast-cache pins)."""
         stack = ExitStack()
         pinned = getattr(self.releases, "pinned", None)
-        if callable(pinned):
-            for target in targets:
-                if target is not None and target.release is not None:
+        for target in targets:
+            if target is not None and target.release is not None:
+                if callable(pinned):
                     stack.enter_context(pinned(target.release))
+                if self.fast_cache is not None:
+                    stack.enter_context(self.fast_cache.pinned(target.release))
         return stack
+
+    def _resolve_exec_target(self, target: Target, *, fast_cache_hit: str | None = None) -> tuple[Target, str | None]:
+        """Select the directory to hand to ``loader``: verified ``/dev/shm`` fast
+        cache when enabled and valid, otherwise the local NVMe directory."""
+        if self.fast_cache is None or target.release is None:
+            return target, None
+        if fast_cache_hit is not None:
+            return target, fast_cache_hit
+        lookup = self.fast_cache.lookup(target.release, nvme_dir=target.directory)
+        if lookup.tier == TIER_SHM and lookup.directory is not None:
+            return Target(target.release, lookup.directory, target.version), TIER_SHM
+        if lookup.tier == TIER_NVME and lookup.directory is not None:
+            return Target(target.release, lookup.directory, target.version), TIER_NVME
+        return target, None
 
     def _run_loader(self, target: Target) -> None:
         if target.release is None:
@@ -811,7 +851,8 @@ class EngineAgent:
             assert target.directory is not None, "a release is loaded from its directory on this node"
             self.loader(target.release, target.directory)
 
-    def _serve(self, target: Target, *, op: str) -> dict[str, Any]:
+    def _serve(self, target: Target, *, op: str, exec_target: Target | None = None,
+               fast_cache_hit: str | None = None) -> dict[str, Any]:
         """Load ``target`` and check it (the op lock is held); a failure raises
         :class:`AgentError` after it was handled as the release's error or the
         engine's (module doc). A release pruned from the disk before its pin held is
@@ -823,8 +864,12 @@ class EngineAgent:
             fallback = served or self._good  # what the engine served checked before: the rollback
         began = self.timer()
         with self._pins(target, fallback):
-            if target.release is not None and (target.directory is None or not target.directory.is_dir()):
-                self._prefetch(target.release)
+            if exec_target is None:
+                load_target, cache_hit = self._resolve_exec_target(target, fast_cache_hit=fast_cache_hit)
+            else:
+                load_target, cache_hit = exec_target, fast_cache_hit
+            if load_target.release is not None and (load_target.directory is None or not load_target.directory.is_dir()):
+                self._prefetch(load_target.release)
                 raise AgentError(409, NOT_ON_DISK, f"release r{target.seq}-v{target.version} left this node's "
                                  "disk before its load began; it is fetched again: wait for ready",
                                  ready=self.ready(int(target.release.seq)))
@@ -834,7 +879,7 @@ class EngineAgent:
             checked_before = self.loader.ready
             try:
                 try:
-                    self._run_loader(target)
+                    self._run_loader(load_target)
                 except ReleaseNotLoaded as error:
                     self._failed(target, op, error, previous=previous, served=served, fallback=fallback)
                 except AgentError:
@@ -847,8 +892,11 @@ class EngineAgent:
                     self._busy = None
         self._settle(target)
         report = dict(self.loader.last_load or {})
+        extra: dict[str, Any] = {}
+        if self.fast_cache is not None:
+            extra["fast_cache_hit"] = cache_hit
         self.emit(LOADED_EVENT, engine_id=self.engine_id, op=op, load_s=round(self.timer() - began, 3),
-                  reload_mode=report.get("reload_mode"), **target.describe())
+                  reload_mode=report.get("reload_mode"), **extra, **target.describe())
         return _plain(report)
 
     def _settle(self, target: Target) -> None:
@@ -870,6 +918,8 @@ class EngineAgent:
                 self.releases.serving = target.release.path
             except AttributeError:
                 pass
+            if self.fast_cache is not None:
+                self.fast_cache.serving = target.release.path
 
     def _engine_side(self, error: ReleaseNotLoaded) -> bool:
         """A failed load or check the engine caused: the server exited or stopped
@@ -972,7 +1022,8 @@ class EngineAgent:
             self._ordered = fallback
         try:
             with self._pins(fallback):
-                self._run_loader(fallback)
+                load_fallback, _hit = self._resolve_exec_target(fallback)
+                self._run_loader(load_fallback)
         except Exception as error:  # noqa: BLE001 - the engine's error from here
             reason = (f"the rollback to {fallback.describe()} after the bad release {failed.describe()} failed: "
                       f"{type(error).__name__}: {error}")
@@ -1025,6 +1076,9 @@ class EngineAgent:
             mark = getattr(self.releases, "mark_served", None)
             if callable(mark):
                 mark(served.release)
+            if self.fast_cache is not None:
+                self.fast_cache.serving = served.release.path
+                self.fast_cache.prune_except((served.release.path,))
             with self._lock:
                 self._fetches = {s: f for s, f in self._fetches.items() if s == int(seq) or not f.done.is_set()}
             state = self.state()
@@ -1093,14 +1147,45 @@ class EngineAgent:
             with self._lock:
                 target = self._ordered
             if target is None or self._engine_down() is None:
+                if self.fast_cache is not None:
+                    self.fast_cache.check_memory_pressure(serving=self._serving_path())
                 return None
+            heal_began = self.timer()
+            exec_target = target
+            cache_hit: str | None = None
+            if self.fast_cache is not None and target.release is not None:
+                lookup = self.fast_cache.lookup(target.release, nvme_dir=target.directory)
+                if lookup.tier == TIER_SHM and lookup.directory is not None:
+                    exec_target = Target(target.release, lookup.directory, target.version)
+                    cache_hit = TIER_SHM
+                elif lookup.tier == TIER_NVME and lookup.directory is not None:
+                    exec_target = Target(target.release, lookup.directory, target.version)
+                    cache_hit = TIER_NVME
+                else:
+                    try:
+                        fetch = self._fetch_and_wait(target.release, from_store=True)
+                    except AgentStartError:
+                        return None
+                    if fetch.error is not None or fetch.directory is None:
+                        self._engine_failed(
+                            f"heal re-fetch of {target.describe()} failed ({fetch.error_kind}): {fetch.error}",
+                            restart_on=target, during_heal=True)
+                        return "failed"
+                    target = Target(target.release, fetch.directory, target.version)
+                    exec_target = target
+                    cache_hit = TIER_STORE
             try:
-                self._serve(target, op="heal")
+                self._serve(target, op="heal", exec_target=exec_target, fast_cache_hit=cache_hit)
             except AgentError:
                 return "failed"
             with self._lock:
                 self.restarts += 1
-            self.emit(RESTARTED_EVENT, engine_id=self.engine_id, restarts=self.restarts, **target.describe())
+            extra: dict[str, Any] = {}
+            if self.fast_cache is not None:
+                extra["fast_cache_hit"] = cache_hit
+                extra["heal_s"] = round(self.timer() - heal_began, 3)
+            self.emit(RESTARTED_EVENT, engine_id=self.engine_id, restarts=self.restarts,
+                      **extra, **target.describe())
             return "restarted"
         finally:
             self._op.release()
@@ -1277,6 +1362,11 @@ class EngineAgent:
                 break
         for thread in self._threads:
             thread.join(timeout=1.0)
+        if self.fast_cache is not None:
+            try:
+                self.fast_cache.cleanup()
+            except Exception as error:  # noqa: BLE001 - stopping
+                print(f"[engine-agent] fast cache cleanup failed: {error}", flush=True)
 
     def _stop_engine(self) -> None:
         try:
