@@ -1013,12 +1013,13 @@ def check_mxfp4_rounding(args) -> None:
             "so QAT forward and release export share the same SR grid (pass --rl-mxfp4-sr-scope "
             "export_only to explicitly test export-only SR)"
         )
-    from ..rl.adapters.miles import pins
+    pins = _rl_backend_module(args, "pins")
 
     image_ref = getattr(args, "rl_image", None)
     if not image_ref and getattr(args, "rl_model_recipe", None) == "kimi_k31" and getattr(args, "tuning", None) == "full":
-        image_ref = pins.MILES_K31_NEXT9_IMAGE
-    if error := pins.mxfp4_sr_pin_error(getattr(args, "miles_commit", None), image_ref=image_ref):
+        image_ref = getattr(pins, "MILES_K31_NEXT9_IMAGE", None)
+    pin_error = getattr(pins, "mxfp4_sr_pin_error", None)
+    if pin_error and (error := pin_error(getattr(args, "miles_commit", None), image_ref=image_ref)):
         raise ValueError(error)
 
 
