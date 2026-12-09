@@ -190,8 +190,19 @@ BOAT_KEY_FILE_ENV = "BOAT_API_KEY_FILE"  # yeto.rl.harness.harbor.boat_client.AP
 PLACEHOLDER = re.compile(r"__TODO|<[^>]*>")
 RELAY_UNIT = "yeto-records-relay.service"
 RELAY_UNIT_PATH = f"/etc/systemd/system/{RELAY_UNIT}"
+RELAY_FABRIC_UNIT = "yeto-records-relay-fabric.service"
+RELAY_FABRIC_UNIT_PATH = f"/etc/systemd/system/{RELAY_FABRIC_UNIT}"
 RELAY_TAG = "yeto-records-relay"  # the authorized_keys comment of every line records-relay writes
 RELAY_CONTAINER = "yeto-records-relay"  # the supervisor container of a docker node without systemd
+RELAY_FABRIC_CONTAINER = "yeto-records-relay-fabric"
+BACKEND_SSH = "ssh"
+BACKEND_FABRIC = "fabric"
+BACKENDS = (BACKEND_SSH, BACKEND_FABRIC)
+DEFAULT_FABRIC_GATEWAY_PORT = 8443
+DEFAULT_FABRIC_BINARY = "/usr/local/bin/yeto-fabric"
+DEFAULT_FABRIC_RECORDS_SERVICE = "records-proxy"
+DEFAULT_FABRIC_RELAY_ADMIN_PORT = 18291
+DEFAULT_FABRIC_TUNNEL_ADMIN_PORT = 18292
 # "systemd" when PID 1 is systemd and systemctl is there; anything else gets the supervisor
 SYSTEMD_PROBE = ('if [ "$(cat /proc/1/comm 2>/dev/null)" = systemd ] && command -v systemctl >/dev/null 2>&1; '
                  'then echo YETO_INIT systemd; else echo YETO_INIT none; fi')
@@ -202,13 +213,17 @@ _KEYS = {
     "agentenv": {"gateway_url", "sandbox_url", "api_key", "machine_type", "max_sandboxes", "pool"},
     "boat": {"api_key"},
     "records_proxy": {"public_base"},
-    "records_relay": {"host", "user", "port", "key", "known_hosts", "listen_port", "public_host", "bind",
-                      "allow_cidrs", "settle_s", "ready_timeout_s"},
+    "records_relay": {"backend", "host", "user", "port", "key", "known_hosts", "listen_port", "public_host", "bind",
+                      "allow_cidrs", "settle_s", "ready_timeout_s", "gateway", "server_name", "tls_ca", "tls_cert",
+                      "tls_key", "run_id", "service", "control_conns", "bulk_conns", "drain_timeout_s", "admin_port",
+                      "binary", "public_scheme"},
     "harbor": {"version", "commit", "keep"},
     "docker_cli": {"version", "compose_version"},
     "sandbox": {"docker_host", "alias", "key", "known_hosts"},
-    "tunnel": {"listen", "user", "host", "port", "key", "target_port", "settle_s", "retry_s", "max_backoff_s",
-               "ready_timeout_s"},
+    "tunnel": {"backend", "listen", "user", "host", "port", "key", "target_port", "settle_s", "retry_s",
+               "max_backoff_s", "ready_timeout_s", "gateway", "server_name", "tls_ca", "tls_cert", "tls_key",
+               "run_id", "node_id", "service", "control_conns", "bulk_conns", "drain_timeout_s", "admin_port",
+               "binary"},
     "tasks": {"source", "ids", "ids_file"},
 }
 _HANDED_OFF = {"images", "prefetch", "pi", "pi_cache"}  # the sandbox host side (agentic.envs)
@@ -286,15 +301,42 @@ class TunnelSpec:
     user: str
     host: str
     port: int
-    key: SecretRef
+    key: SecretRef | None
     settle_s: float
     retry_s: float
     max_backoff_s: float
     ready_timeout_s: float
+    backend: str = BACKEND_SSH
+    gateway: str | None = None
+    server_name: str = "localhost"
+    tls_ca: SecretRef | None = None
+    tls_cert: SecretRef | None = None
+    tls_key: SecretRef | None = None
+    run_id: str = "default"
+    node_id: str = "sampler-0"
+    service: str = DEFAULT_FABRIC_RECORDS_SERVICE
+    control_conns: int = 1
+    bulk_conns: int = 2
+    drain_timeout_s: int = 120
+    admin_port: int = DEFAULT_FABRIC_TUNNEL_ADMIN_PORT
+    binary: str = DEFAULT_FABRIC_BINARY
+    forced_legacy_note: str | None = None
+
+    @property
+    def is_fabric(self) -> bool:
+        return self.backend == BACKEND_FABRIC
 
     @property
     def listen(self) -> str:
         return f"{self.listen_host}:{self.listen_port}"
+
+    @property
+    def fabric_target(self) -> str:
+        return self.gateway or f"{self.host}:{DEFAULT_FABRIC_GATEWAY_PORT}"
+
+    @property
+    def fabric_service_spec(self) -> str:
+        return f"{self.service}=127.0.0.1:{self.target_port}:bulk"
 
 
 @dataclass(frozen=True)
@@ -307,6 +349,12 @@ class TasksSpec:
         return self.source[len(STORE_PREFIX):].strip("/") if self.source.startswith(STORE_PREFIX) else None
 
 
+def _replace_shard_secret(ref: SecretRef | None, shard: int | None) -> SecretRef | None:
+    if ref is None or shard is None or not ref.path or "{shard}" not in ref.path:
+        return ref
+    return SecretRef(path=ref.path.replace("{shard}", str(shard)))
+
+
 @dataclass(frozen=True)
 class RelaySection:
     """``agentic.setup.records_relay`` before a shard is picked (the relay side needs
@@ -315,7 +363,7 @@ class RelaySection:
     host: str
     user: str
     port: int
-    key: SecretRef  # a path may hold ``{shard}``
+    key: SecretRef | None  # a path may hold ``{shard}``; None allowed when backend == "fabric"
     known_hosts: SecretRef | None
     port_lo: int
     port_hi: int
@@ -324,6 +372,29 @@ class RelaySection:
     allow_cidrs: tuple[str, ...]
     settle_s: float
     ready_timeout_s: float
+    backend: str = BACKEND_SSH
+    gateway: str | None = None
+    server_name: str = "localhost"
+    tls_ca: SecretRef | None = None
+    tls_cert: SecretRef | None = None
+    tls_key: SecretRef | None = None
+    run_id: str = "default"
+    service: str = DEFAULT_FABRIC_RECORDS_SERVICE
+    control_conns: int = 1
+    bulk_conns: int = 2
+    drain_timeout_s: int = 120
+    admin_port: int = DEFAULT_FABRIC_RELAY_ADMIN_PORT
+    binary: str = DEFAULT_FABRIC_BINARY
+    public_scheme: str = "http"
+    forced_legacy_note: str | None = None
+
+    @property
+    def is_fabric(self) -> bool:
+        return self.backend == BACKEND_FABRIC
+
+    @property
+    def fabric_target(self) -> str:
+        return self.gateway or f"{self.host}:{DEFAULT_FABRIC_GATEWAY_PORT}"
 
     @property
     def ports(self) -> range:
@@ -331,15 +402,30 @@ class RelaySection:
 
     @property
     def per_shard_key(self) -> bool:
-        return bool(self.key.path and "{shard}" in self.key.path)
+        return bool(self.key is not None and self.key.path and "{shard}" in self.key.path)
+
+    @property
+    def per_shard_tls(self) -> bool:
+        return bool(
+            (self.tls_cert is not None and self.tls_cert.path and "{shard}" in self.tls_cert.path)
+            or (self.tls_key is not None and self.tls_key.path and "{shard}" in self.tls_key.path)
+        )
 
     def key_of(self, shard: int) -> SecretRef:
+        if self.key is None:
+            raise ValueError("agentic.setup.records_relay.key is unset")
         return SecretRef(path=self.key.path.replace("{shard}", str(shard))) if self.per_shard_key else self.key
+
+    def tls_cert_of(self, shard: int) -> SecretRef | None:
+        return _replace_shard_secret(self.tls_cert, shard)
+
+    def tls_key_of(self, shard: int) -> SecretRef | None:
+        return _replace_shard_secret(self.tls_key, shard)
 
     def for_shard(self, sampler_id: Any, *, target_port: int, offset: int = 0) -> RelaySpec:
         """``offset``: the spec's ``shard_offset`` (an island fleet's pools that share one
         relay range: :func:`yeto.rl.fleet.share_offsets`), added to the shard index."""
-        if self.port_lo == self.port_hi and not self.per_shard_key:
+        if self.port_lo == self.port_hi and not self.per_shard_key and not self.per_shard_tls:
             shard = None
             listen = self.port_lo
         else:
@@ -352,10 +438,38 @@ class RelaySection:
             if listen > self.port_hi:
                 raise ValueError(f"agentic.setup.records_relay.listen_port {self.port_lo}-{self.port_hi} has no "
                                  f"port for shard {sampler_id!r}: widen it to at least one port per shard")
-        return RelaySpec(host=self.host, user=self.user, port=self.port,
-                         key=self.key_of(shard) if shard is not None else self.key, known_hosts=self.known_hosts,
-                         listen_port=listen, target_port=target_port, public_host=self.public_host, bind=self.bind,
-                         settle_s=self.settle_s, ready_timeout_s=self.ready_timeout_s)
+        node_id = str(sampler_id or (f"shard-{shard}" if shard is not None else "sampler-0"))
+        key = (self.key_of(shard) if shard is not None else self.key) if self.key is not None else None
+        return RelaySpec(
+            host=self.host,
+            user=self.user,
+            port=self.port,
+            key=key,
+            known_hosts=self.known_hosts,
+            listen_port=listen,
+            target_port=target_port,
+            public_host=self.public_host,
+            bind=self.bind,
+            settle_s=self.settle_s,
+            ready_timeout_s=self.ready_timeout_s,
+            backend=self.backend,
+            gateway=self.gateway,
+            server_name=self.server_name,
+            tls_ca=self.tls_ca,
+            tls_cert=_replace_shard_secret(self.tls_cert, shard),
+            tls_key=_replace_shard_secret(self.tls_key, shard),
+            run_id=self.run_id,
+            node_id=node_id,
+            service=self.service,
+            control_conns=self.control_conns,
+            bulk_conns=self.bulk_conns,
+            drain_timeout_s=self.drain_timeout_s,
+            admin_port=self.admin_port,
+            binary=self.binary,
+            public_scheme=self.public_scheme,
+            allow_cidrs=self.allow_cidrs,
+            forced_legacy_note=self.forced_legacy_note,
+        )
 
 
 @dataclass(frozen=True)
@@ -365,7 +479,7 @@ class RelaySpec:
     host: str
     user: str
     port: int
-    key: SecretRef
+    key: SecretRef | None
     known_hosts: SecretRef | None
     listen_port: int
     target_port: int
@@ -373,11 +487,40 @@ class RelaySpec:
     bind: str
     settle_s: float
     ready_timeout_s: float
+    backend: str = BACKEND_SSH
+    gateway: str | None = None
+    server_name: str = "localhost"
+    tls_ca: SecretRef | None = None
+    tls_cert: SecretRef | None = None
+    tls_key: SecretRef | None = None
+    run_id: str = "default"
+    node_id: str = "sampler-0"
+    service: str = DEFAULT_FABRIC_RECORDS_SERVICE
+    control_conns: int = 1
+    bulk_conns: int = 2
+    drain_timeout_s: int = 120
+    admin_port: int = DEFAULT_FABRIC_RELAY_ADMIN_PORT
+    binary: str = DEFAULT_FABRIC_BINARY
+    public_scheme: str = "http"
+    allow_cidrs: tuple[str, ...] = ()
+    forced_legacy_note: str | None = None
+
+    @property
+    def is_fabric(self) -> bool:
+        return self.backend == BACKEND_FABRIC
+
+    @property
+    def fabric_target(self) -> str:
+        return self.gateway or f"{self.host}:{DEFAULT_FABRIC_GATEWAY_PORT}"
+
+    @property
+    def fabric_service_spec(self) -> str:
+        return f"{self.service}=127.0.0.1:{self.target_port}:bulk"
 
     @property
     def public_base(self) -> str:
         host = f"[{self.public_host}]" if ":" in self.public_host else self.public_host
-        return f"http://{host}:{self.listen_port}"
+        return f"{self.public_scheme}://{host}:{self.listen_port}"
 
     @property
     def forward(self) -> str:
@@ -510,8 +653,30 @@ class AgenticSetup:
     def fingerprint(self) -> str:
         """A digest of the tunnel's settings (the helper container is replaced when it changes)."""
         t = self.tunnel
-        doc = None if t is None else [t.listen, t.target_port, t.user, t.host, t.port, t.key.describe(),
-                                      t.settle_s, t.retry_s, t.max_backoff_s]
+        if t is None:
+            doc = None
+        elif t.is_fabric:
+            doc = [
+                BACKEND_FABRIC,
+                t.listen,
+                t.target_port,
+                t.fabric_target,
+                t.server_name,
+                t.run_id,
+                t.node_id,
+                t.service,
+                t.control_conns,
+                t.bulk_conns,
+                t.drain_timeout_s,
+                t.admin_port,
+                t.binary,
+                t.tls_ca.describe() if t.tls_ca else None,
+                t.tls_cert.describe() if t.tls_cert else None,
+                t.tls_key.describe() if t.tls_key else None,
+            ]
+        else:
+            doc = [t.listen, t.target_port, t.user, t.host, t.port, t.key.describe(),
+                   t.settle_s, t.retry_s, t.max_backoff_s]
         return hashlib.sha256(json.dumps(doc).encode()).hexdigest()[:16]
 
 
@@ -577,10 +742,37 @@ def _port(value: Any, what: str) -> int:
     return port
 
 
-def parse(spec: Mapping[str, Any], *, base_dir: str | Path | None = None) -> AgenticSetup | None:
+def _pos_int(value: Any, what: str, *, minimum: int = 1) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError(f"{what} must be an integer >= {minimum}, got {value!r}")
+    return int(value)
+
+
+def _gateway_addr(raw: Any, default_host: str, what: str) -> str:
+    if raw is None or not str(raw).strip():
+        host = default_host.strip()
+        if not host:
+            raise ValueError(f"{what} requires a gateway host")
+        return f"[{host}]:{DEFAULT_FABRIC_GATEWAY_PORT}" if ":" in host else f"{host}:{DEFAULT_FABRIC_GATEWAY_PORT}"
+    text = str(raw).strip()
+    gw_host, sep, gw_port_s = text.rpartition(":")
+    if not sep or not gw_host or not gw_port_s.isdigit():
+        raise ValueError(f"{what} must be <host>:<port>, got {raw!r}")
+    _port(int(gw_port_s), f"{what} port")
+    return text
+
+
+def parse(
+    spec: Mapping[str, Any],
+    *,
+    base_dir: str | Path | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> AgenticSetup | None:
     """The ``agentic.setup`` section of ``spec`` (``None`` when absent). Raises
     ValueError on unknown keys and bad values; local files are not read
     (:func:`local_problems`). Relative local paths resolve against ``base_dir``."""
+    from yeto.fabric_backend import resolve_component_backend  # noqa: PLC0415
+
     agentic = spec.get("agentic") or {}
     doc = agentic.get("setup") if isinstance(agentic, Mapping) else None
     if doc is None:
@@ -621,7 +813,7 @@ def parse(spec: Mapping[str, Any], *, base_dir: str | Path | None = None) -> Age
     if provider in (AGENTENV, BOAT):
         return _parse_agentenv(doc, root=root, version=version, commit=commit, keep=keep,
                                cli_version=cli_version, compose=compose, local=local, ref=ref,
-                               spec=spec, agentic=agentic, provider=provider)
+                               spec=spec, agentic=agentic, provider=provider, environ=environ)
     for key in ("agentenv", "boat", "records_proxy", "records_relay"):
         if doc.get(key):
             raise ValueError(f"agentic.setup.{key} is for provider agentenv or boat (agentic.setup.provider is "
@@ -669,20 +861,85 @@ def parse(spec: Mapping[str, Any], *, base_dir: str | Path | None = None) -> Age
                              "(or tunnel.target_port)")
         if proxy_port and int(target) != int(proxy_port):
             raise ValueError(f"agentic.setup.tunnel.target_port {target} is not agentic.proxy.port {proxy_port}")
-        key = ref(tn["key"], "agentic.setup.tunnel.key") if tn.get("key") else sandbox.key
-        if not tn.get("key"):
-            notes.append("tunnel.key is unset: the tunnel uses the docker key; the guide (Sandbox host, SSH keys) recommends "
-                         "two keys (the tunnel key never enters the sampler container)")
+        resolution = resolve_component_backend(
+            "agentic.setup.tunnel",
+            tn.get("backend"),
+            legacy_name=BACKEND_SSH,
+            fabric_name=BACKEND_FABRIC,
+            environ=environ,
+            emit_log=True,
+        )
+        tn_backend = resolution.effective
         if "-" in port:  # a port range: one listen port per sampler shard (several islands at once)
             port = _shard_port(port, spec.get("sampler_id"), _shard_offset(spec))
-        tunnel = TunnelSpec(listen_host=host, listen_port=_port(port, "agentic.setup.tunnel.listen port"),
-                            target_port=_port(target, "agentic.setup.tunnel.target_port"),
-                            user=str(tn.get("user", sandbox.user)), host=str(tn.get("host", sandbox.host)),
-                            port=_port(tn.get("port", sandbox.port), "agentic.setup.tunnel.port"), key=key,
-                            settle_s=float(tn.get("settle_s", 5)), retry_s=float(tn.get("retry_s", 2)),
-                            max_backoff_s=float(tn.get("max_backoff_s", 60)),
-                            ready_timeout_s=float(tn.get("ready_timeout_s", 90)))
-        if public := os.environ.get("YETO_RECORDS_PROXY_PUBLIC_BASE"):
+        tn_host = str(tn.get("host", sandbox.host))
+        if tn_backend == BACKEND_FABRIC:
+            for field_name in ("tls_ca", "tls_cert", "tls_key"):
+                if not tn.get(field_name):
+                    raise ValueError(
+                        f"agentic.setup.tunnel.{field_name} is required when backend is 'fabric' "
+                        '({"path": <local file>} or {"env": <VAR>})'
+                    )
+            tls_ca = ref(tn["tls_ca"], "agentic.setup.tunnel.tls_ca")
+            tls_cert = ref(tn["tls_cert"], "agentic.setup.tunnel.tls_cert")
+            tls_key = ref(tn["tls_key"], "agentic.setup.tunnel.tls_key")
+            key = ref(tn["key"], "agentic.setup.tunnel.key") if tn.get("key") else None
+            gateway = _gateway_addr(tn.get("gateway"), tn_host, "agentic.setup.tunnel.gateway")
+            server_name = str(tn.get("server_name") or "localhost").strip()
+            if not server_name:
+                raise ValueError("agentic.setup.tunnel.server_name must be a non-empty string")
+            service = str(tn.get("service") or DEFAULT_FABRIC_RECORDS_SERVICE).strip()
+            if not _NAME.match(service):
+                raise ValueError(f"agentic.setup.tunnel.service {service!r} must be a plain service name")
+            run_id = str(tn.get("run_id") or spec.get("run_prefix") or "default").strip()
+            node_id = str(tn.get("node_id") or spec.get("sampler_id") or "sampler-0").strip()
+            tunnel = TunnelSpec(
+                listen_host=host,
+                listen_port=_port(port, "agentic.setup.tunnel.listen port"),
+                target_port=_port(target, "agentic.setup.tunnel.target_port"),
+                user=str(tn.get("user", sandbox.user)),
+                host=tn_host,
+                port=_port(tn.get("port", sandbox.port), "agentic.setup.tunnel.port"),
+                key=key,
+                settle_s=float(tn.get("settle_s", 5)),
+                retry_s=float(tn.get("retry_s", 2)),
+                max_backoff_s=float(tn.get("max_backoff_s", 60)),
+                ready_timeout_s=float(tn.get("ready_timeout_s", 90)),
+                backend=BACKEND_FABRIC,
+                gateway=gateway,
+                server_name=server_name,
+                tls_ca=tls_ca,
+                tls_cert=tls_cert,
+                tls_key=tls_key,
+                run_id=run_id,
+                node_id=node_id,
+                service=service,
+                control_conns=_pos_int(tn.get("control_conns", 1), "agentic.setup.tunnel.control_conns"),
+                bulk_conns=_pos_int(tn.get("bulk_conns", 2), "agentic.setup.tunnel.bulk_conns"),
+                drain_timeout_s=_pos_int(tn.get("drain_timeout_s", 120), "agentic.setup.tunnel.drain_timeout_s"),
+                admin_port=_port(tn.get("admin_port", DEFAULT_FABRIC_TUNNEL_ADMIN_PORT),
+                                 "agentic.setup.tunnel.admin_port"),
+                binary=str(tn.get("binary") or DEFAULT_FABRIC_BINARY).strip(),
+            )
+        else:
+            key = ref(tn["key"], "agentic.setup.tunnel.key") if tn.get("key") else sandbox.key
+            if not tn.get("key"):
+                notes.append("tunnel.key is unset: the tunnel uses the docker key; the guide (Sandbox host, SSH keys) recommends "
+                             "two keys (the tunnel key never enters the sampler container)")
+            forced_note = resolution.log_line() if resolution.forced_legacy else None
+            if forced_note:
+                notes.append(forced_note)
+            tunnel = TunnelSpec(listen_host=host, listen_port=_port(port, "agentic.setup.tunnel.listen port"),
+                                target_port=_port(target, "agentic.setup.tunnel.target_port"),
+                                user=str(tn.get("user", sandbox.user)), host=tn_host,
+                                port=_port(tn.get("port", sandbox.port), "agentic.setup.tunnel.port"), key=key,
+                                settle_s=float(tn.get("settle_s", 5)), retry_s=float(tn.get("retry_s", 2)),
+                                max_backoff_s=float(tn.get("max_backoff_s", 60)),
+                                ready_timeout_s=float(tn.get("ready_timeout_s", 90)),
+                                backend=BACKEND_SSH,
+                                forced_legacy_note=forced_note)
+        env_check = os.environ if environ is None else environ
+        if public := env_check.get("YETO_RECORDS_PROXY_PUBLIC_BASE"):
             notes.append(f"YETO_RECORDS_PROXY_PUBLIC_BASE={public} in this environment is not used: the setup "
                          "sets it from tunnel.listen")
     else:
@@ -729,7 +986,8 @@ def _url(value: Any, what: str) -> str:
 def _parse_agentenv(doc: Mapping[str, Any], *, root: str, version: str, commit: str,
                     keep: tuple[str, ...], cli_version: str, compose: str, local: Callable[[str], str],
                     ref: Callable[[Any, str], SecretRef], spec: Mapping[str, Any],
-                    agentic: Mapping[str, Any], provider: str = AGENTENV) -> AgenticSetup:
+                    agentic: Mapping[str, Any], provider: str = AGENTENV,
+                    environ: Mapping[str, str] | None = None) -> AgenticSetup:
     """The ``agentic.setup`` of an AgentENV or boat run: no docker host, no reverse tunnel."""
     for key in ("sandbox", "tunnel", "docker_cli"):
         if doc.get(key):
@@ -745,7 +1003,8 @@ def _parse_agentenv(doc: Mapping[str, Any], *, root: str, version: str, commit: 
             raise ValueError("agentic.setup.boat.api_key is required ({\"path\": <file with the token>} or "
                              "{\"env\": <VAR>})")
         boat_key = ref(bt["api_key"], "agentic.setup.boat.api_key")
-        public, relay, notes = _records_base(doc, ref=ref, spec=spec, agentic=agentic, what="boat sandboxes")
+        public, relay, notes = _records_base(doc, ref=ref, spec=spec, agentic=agentic, what="boat sandboxes",
+                                             environ=environ)
         b = BoatSpec(api_key=boat_key, records_public_base=public, relay=relay)
         tasks = _tasks(doc, local)
         raw = doc.get("records_secret", "generate")
@@ -774,10 +1033,17 @@ def _parse_agentenv(doc: Mapping[str, Any], *, root: str, version: str, commit: 
                              "sets the public base)")
         if not proxy_port:
             raise ValueError("agentic.setup.records_relay needs a fixed records proxy port: set agentic.proxy.port")
-        relay = parse_relay(doc, ref=ref).for_shard(
+        relay = parse_relay(
+            doc,
+            ref=ref,
+            environ=environ,
+            default_run_id=str(spec.get("run_prefix") or "default"),
+        ).for_shard(
             spec.get("sampler_id"), target_port=_port(proxy_port, "agentic.proxy.port"), offset=_shard_offset(spec))
         public = relay.public_base
-        if relay.known_hosts is None:
+        if relay.forced_legacy_note:
+            notes.append(relay.forced_legacy_note)
+        if not relay.is_fabric and relay.known_hosts is None:
             notes.append("records_relay.known_hosts is unset: the first connection trusts the relay's host key "
                          "(StrictHostKeyChecking accept-new); pin it for production")
     a = AgentenvSpec(gateway_url=gateway, sandbox_url=sandbox_url, api_key=key,
@@ -789,8 +1055,12 @@ def _parse_agentenv(doc: Mapping[str, Any], *, root: str, version: str, commit: 
                      "egress, so trials cannot reach the records proxy and no trial is judged; set a public "
                      "https base or a records_relay (the node setup refuses to start without one)")
     elif relay is not None:
-        notes.append(f"records_relay base {a.records_public_base} is plain http: the records secret travels in "
-                     "the URL path in clear text; keep records_relay.allow_cidrs to the sandbox egress addresses")
+        if relay.is_fabric and relay.public_scheme == "https":
+            notes.append(f"records_relay base {a.records_public_base} uses yeto-fabric backend with https frontend "
+                         "and outbound mTLS; keep records_relay.allow_cidrs to the sandbox egress addresses")
+        else:
+            notes.append(f"records_relay base {a.records_public_base} is plain http: the records secret travels in "
+                         "the URL path in clear text; keep records_relay.allow_cidrs to the sandbox egress addresses")
     else:
         if direct := direct_node_warning(a.records_public_base, proxy_port):
             notes.append(direct)
@@ -808,7 +1078,8 @@ def _parse_agentenv(doc: Mapping[str, Any], *, root: str, version: str, commit: 
 
 
 def _records_base(doc: Mapping[str, Any], *, ref: Callable[[Any, str], SecretRef], spec: Mapping[str, Any],
-                  agentic: Mapping[str, Any], what: str) -> tuple[str | None, RelaySpec | None, list[str]]:
+                  agentic: Mapping[str, Any], what: str,
+                  environ: Mapping[str, str] | None = None) -> tuple[str | None, RelaySpec | None, list[str]]:
     """``(public base, relay, notes)`` of the records proxy for cloud sandboxes: the
     ``records_proxy.public_base`` or the ``records_relay`` (one of them)."""
     notes: list[str] = []
@@ -821,9 +1092,16 @@ def _records_base(doc: Mapping[str, Any], *, ref: Callable[[Any, str], SecretRef
                              "sets the public base)")
         if not proxy_port:
             raise ValueError("agentic.setup.records_relay needs a fixed records proxy port: set agentic.proxy.port")
-        relay = parse_relay(doc, ref=ref).for_shard(
+        relay = parse_relay(
+            doc,
+            ref=ref,
+            environ=environ,
+            default_run_id=str(spec.get("run_prefix") or "default"),
+        ).for_shard(
             spec.get("sampler_id"), target_port=_port(proxy_port, "agentic.proxy.port"), offset=_shard_offset(spec))
         public = relay.public_base
+        if relay.forced_legacy_note:
+            notes.append(relay.forced_legacy_note)
     public = str(public).strip().rstrip("/") if public else None
     if not public or PLACEHOLDER.search(public):
         notes.append(f"WARNING: agentic.setup.records_proxy.public_base is {public!r}: {what} reach the records "
@@ -835,20 +1113,34 @@ def _records_base(doc: Mapping[str, Any], *, ref: Callable[[Any, str], SecretRef
     return public, relay, notes
 
 
-def parse_relay(doc: Mapping[str, Any], *, ref: Callable[[Any, str], SecretRef] | None = None) -> RelaySection:
+def parse_relay(
+    doc: Mapping[str, Any],
+    *,
+    ref: Callable[[Any, str], SecretRef] | None = None,
+    environ: Mapping[str, str] | None = None,
+    default_run_id: str = "default",
+) -> RelaySection:
     """``agentic.setup.records_relay`` of an ``agentic.setup`` section ``doc``."""
+    from yeto.fabric_backend import resolve_component_backend  # noqa: PLC0415
+
     ref = ref or SecretRef.parse
     rl = _section(doc, "records_relay")
     host = str(rl.get("host") or "").strip()
     if not host or PLACEHOLDER.search(host) or "/" in host or "@" in host:
         raise ValueError(f"agentic.setup.records_relay.host must be the relay's ssh host name or address, "
                          f"got {rl.get('host')!r}")
+    resolution = resolve_component_backend(
+        "agentic.setup.records_relay",
+        rl.get("backend"),
+        legacy_name=BACKEND_SSH,
+        fabric_name=BACKEND_FABRIC,
+        environ=environ,
+        emit_log=True,
+    )
+    backend = resolution.effective
     user = str(rl.get("user", "root"))
     if not _NAME.match(user):
         raise ValueError(f"agentic.setup.records_relay.user {user!r} is not a user name")
-    if "key" not in rl:
-        raise ValueError("agentic.setup.records_relay.key is required (this node's forward key: {\"path\"} or "
-                         "{\"env\"}; a path may hold {shard} for one key per shard)")
     raw = str(rl.get("listen_port") or "")
     lo_s, dash, hi_s = raw.partition("-")
     if not lo_s:
@@ -874,10 +1166,68 @@ def parse_relay(doc: Mapping[str, Any], *, ref: Callable[[Any, str], SecretRef] 
         except ValueError:
             raise ValueError(f"agentic.setup.records_relay.allow_cidrs: {c!r} is not a CIDR") from None
     known = ref(rl["known_hosts"], "agentic.setup.records_relay.known_hosts") if rl.get("known_hosts") else None
+    public_scheme = str(rl.get("public_scheme") or "http").strip().lower()
+    if public_scheme not in ("http", "https"):
+        raise ValueError(f"agentic.setup.records_relay.public_scheme must be 'http' or 'https', got {public_scheme!r}")
+
+    if backend == BACKEND_FABRIC:
+        for field_name in ("tls_ca", "tls_cert", "tls_key"):
+            if not rl.get(field_name):
+                raise ValueError(
+                    f"agentic.setup.records_relay.{field_name} is required when backend is 'fabric' "
+                    '({"path": <local file>} or {"env": <VAR>})'
+                )
+        tls_ca = ref(rl["tls_ca"], "agentic.setup.records_relay.tls_ca")
+        tls_cert = ref(rl["tls_cert"], "agentic.setup.records_relay.tls_cert")
+        tls_key = ref(rl["tls_key"], "agentic.setup.records_relay.tls_key")
+        key = ref(rl["key"], "agentic.setup.records_relay.key") if rl.get("key") else None
+        gateway = _gateway_addr(rl.get("gateway"), host, "agentic.setup.records_relay.gateway")
+        server_name = str(rl.get("server_name") or "localhost").strip()
+        if not server_name:
+            raise ValueError("agentic.setup.records_relay.server_name must be a non-empty string")
+        service = str(rl.get("service") or DEFAULT_FABRIC_RECORDS_SERVICE).strip()
+        if not _NAME.match(service):
+            raise ValueError(f"agentic.setup.records_relay.service {service!r} must be a plain service name")
+        run_id = str(rl.get("run_id") or default_run_id or "default").strip()
+        return RelaySection(
+            host=host,
+            user=user,
+            port=_port(rl.get("port", 22), "agentic.setup.records_relay.port"),
+            key=key,
+            known_hosts=known,
+            port_lo=lo,
+            port_hi=hi,
+            public_host=public_host,
+            bind=bind,
+            allow_cidrs=tuple(allow),
+            settle_s=float(rl.get("settle_s", 5)),
+            ready_timeout_s=float(rl.get("ready_timeout_s", 60)),
+            backend=BACKEND_FABRIC,
+            gateway=gateway,
+            server_name=server_name,
+            tls_ca=tls_ca,
+            tls_cert=tls_cert,
+            tls_key=tls_key,
+            run_id=run_id,
+            service=service,
+            control_conns=_pos_int(rl.get("control_conns", 1), "agentic.setup.records_relay.control_conns"),
+            bulk_conns=_pos_int(rl.get("bulk_conns", 2), "agentic.setup.records_relay.bulk_conns"),
+            drain_timeout_s=_pos_int(rl.get("drain_timeout_s", 120), "agentic.setup.records_relay.drain_timeout_s"),
+            admin_port=_port(rl.get("admin_port", DEFAULT_FABRIC_RELAY_ADMIN_PORT),
+                             "agentic.setup.records_relay.admin_port"),
+            binary=str(rl.get("binary") or DEFAULT_FABRIC_BINARY).strip(),
+            public_scheme=public_scheme,
+        )
+
+    if "key" not in rl:
+        raise ValueError("agentic.setup.records_relay.key is required (this node's forward key: {\"path\"} or "
+                         "{\"env\"}; a path may hold {shard} for one key per shard)")
     return RelaySection(host=host, user=user, port=_port(rl.get("port", 22), "agentic.setup.records_relay.port"),
                         key=ref(rl["key"], "agentic.setup.records_relay.key"), known_hosts=known, port_lo=lo,
                         port_hi=hi, public_host=public_host, bind=bind, allow_cidrs=tuple(allow),
-                        settle_s=float(rl.get("settle_s", 5)), ready_timeout_s=float(rl.get("ready_timeout_s", 60)))
+                        settle_s=float(rl.get("settle_s", 5)), ready_timeout_s=float(rl.get("ready_timeout_s", 60)),
+                        backend=BACKEND_SSH, public_scheme=public_scheme,
+                        forced_legacy_note=resolution.log_line() if resolution.forced_legacy else None)
 
 
 DIRECT_NODE_HINT = ("a sampler node reachable on port 22 only (National Compute: a private address behind a 1:1 "
@@ -994,13 +1344,24 @@ def local_problems(setup: AgenticSetup, *, environ: Mapping[str, str] | None = N
     environ = os.environ if environ is None else environ
     out: list[str] = []
     s = setup.sandbox
-    for what, r, private in (("sandbox.key", s.key if s else None, True),
-                             ("sandbox.known_hosts", s.known_hosts if s else None, False),
-                             ("tunnel.key", setup.tunnel.key if setup.tunnel else None, True),
-                             ("agentenv.api_key", setup.agentenv.api_key if setup.agentenv else None, True),
-                             ("boat.api_key", setup.boat.api_key if setup.boat else None, True),
-                             ("records_relay.key", setup.relay.key if setup.relay else None, True),
-                             ("records_relay.known_hosts", setup.relay.known_hosts if setup.relay else None, False)):
+    t = setup.tunnel
+    r_spec = setup.relay
+    checks: list[tuple[str, SecretRef | None, bool]] = [
+        ("sandbox.key", s.key if s else None, True),
+        ("sandbox.known_hosts", s.known_hosts if s else None, False),
+        ("tunnel.key", t.key if (t and not t.is_fabric) else None, True),
+        ("tunnel.tls_ca", t.tls_ca if (t and t.is_fabric) else None, False),
+        ("tunnel.tls_cert", t.tls_cert if (t and t.is_fabric) else None, False),
+        ("tunnel.tls_key", t.tls_key if (t and t.is_fabric) else None, True),
+        ("agentenv.api_key", setup.agentenv.api_key if setup.agentenv else None, True),
+        ("boat.api_key", setup.boat.api_key if setup.boat else None, True),
+        ("records_relay.key", r_spec.key if (r_spec and not r_spec.is_fabric) else None, True),
+        ("records_relay.known_hosts", r_spec.known_hosts if (r_spec and not r_spec.is_fabric) else None, False),
+        ("records_relay.tls_ca", r_spec.tls_ca if (r_spec and r_spec.is_fabric) else None, False),
+        ("records_relay.tls_cert", r_spec.tls_cert if (r_spec and r_spec.is_fabric) else None, False),
+        ("records_relay.tls_key", r_spec.tls_key if (r_spec and r_spec.is_fabric) else None, True),
+    ]
+    for what, r, private in checks:
         if r is not None and (p := r.problem(environ, private=private)):
             out.append(f"agentic.setup.{what}: {p}")
         elif what == "agentenv.api_key" and r is not None:
@@ -1087,14 +1448,29 @@ def describe(setup: AgenticSetup) -> list[str]:
                      "no docker host, no tunnel")
         lines.append(f"  records_proxy: public base {b.records_public_base or '-'}")
     if (r := setup.relay) is not None:
-        lines.append(f"  records_relay: {RELAY_UNIT} (Restart=always; without systemd the reconnecting supervisor) "
-                     f"ssh -N -R {r.forward} {r.user}@{r.host}:{r.port}"
-                     f", key {r.key.describe()}, known_hosts {r.known_hosts.describe() if r.known_hosts else 'accept-new'}"
-                     f"; the relay side: python -m yeto.launch.nc records-relay --spec <spec>")
+        if r.is_fabric:
+            lines.append(
+                f"  records_relay: backend=fabric ({RELAY_FABRIC_UNIT} / {RELAY_FABRIC_CONTAINER}) "
+                f"yeto-fabric agent -> gateway {r.fabric_target} (node {r.node_id}, service {r.fabric_service_spec}, "
+                f"public base {r.public_base}, no sshd_config.d or iptables changes on relay host)"
+                f"; the relay side: python -m yeto.launch.nc records-relay --spec <spec>"
+            )
+        else:
+            lines.append(f"  records_relay: {RELAY_UNIT} (Restart=always; without systemd the reconnecting supervisor) "
+                         f"ssh -N -R {r.forward} {r.user}@{r.host}:{r.port}"
+                         f", key {r.key.describe()}, known_hosts {r.known_hosts.describe() if r.known_hosts else 'accept-new'}"
+                         f"; the relay side: python -m yeto.launch.nc records-relay --spec <spec>")
     if t:
-        lines.append(f"  tunnel: -R {t.listen} -> 127.0.0.1:{t.target_port} via {t.user}@{t.host}:{t.port}, "
-                     f"key {t.key.describe()}, container {TUNNEL_CONTAINER} (restart unless-stopped, "
-                     f"reconnect backoff {t.retry_s:g}..{t.max_backoff_s:g} s), events {setup.tunnel_events}")
+        if t.is_fabric:
+            lines.append(
+                f"  tunnel: backend=fabric -> gateway {t.fabric_target} (node {t.node_id}, service "
+                f"{t.fabric_service_spec}, listen {t.listen}), container {TUNNEL_CONTAINER} "
+                f"(restart unless-stopped, graceful drain {t.drain_timeout_s}s), events {setup.tunnel_events}"
+            )
+        else:
+            lines.append(f"  tunnel: -R {t.listen} -> 127.0.0.1:{t.target_port} via {t.user}@{t.host}:{t.port}, "
+                         f"key {t.key.describe()}, container {TUNNEL_CONTAINER} (restart unless-stopped, "
+                         f"reconnect backoff {t.retry_s:g}..{t.max_backoff_s:g} s), events {setup.tunnel_events}")
     if setup.tasks:
         lines.append(f"  tasks: {len(setup.tasks.ids) or 'all'} task(s) from {setup.tasks.source} "
                      f"-> {setup.root}/tasks")
@@ -1112,7 +1488,7 @@ def dry_run_report(spec: Mapping[str, Any], *, base_dir: str | Path | None = Non
     """``(lines, problems)`` of a spec's setup section for a dry run (``pool --dry-run``,
     ``agentic-setup --dry-run``); no section gives ``([], [])``."""
     try:
-        setup = parse(spec, base_dir=base_dir)
+        setup = parse(spec, base_dir=base_dir, environ=environ)
     except ValueError as error:
         return [], [str(error)]
     if setup is None:
@@ -1369,6 +1745,49 @@ def relay_supervisor_argv(r: RelaySpec, relay_dir: str, python: str) -> list[str
             "ssh", "-N", "-F", f"{relay_dir}/config", "-R", r.forward, RELAY_TAG]
 
 
+def relay_fabric_argv(r: RelaySpec, tls_dir: str) -> list[str]:
+    """Build ``yeto-fabric agent`` argv for ``records_relay`` when ``backend == 'fabric'``."""
+    from yeto.fabric_client import build_agent_cmd  # noqa: PLC0415
+
+    return build_agent_cmd(
+        r.binary,
+        gateway=r.fabric_target,
+        tls_ca=f"{tls_dir}/ca.pem",
+        tls_cert=f"{tls_dir}/node.crt",
+        tls_key=f"{tls_dir}/node.key",
+        run_id=r.run_id,
+        node_id=r.node_id,
+        services=(r.fabric_service_spec,),
+        server_name=r.server_name,
+        control_conns=r.control_conns,
+        bulk_conns=r.bulk_conns,
+        admin_listen=f"127.0.0.1:{r.admin_port}",
+        drain_timeout_s=r.drain_timeout_s,
+    )
+
+
+def relay_fabric_unit(r: RelaySpec, relay_dir: str) -> str:
+    """Systemd unit running ``yeto-fabric agent`` for ``records_relay`` (graceful SIGTERM drain)."""
+    argv = relay_fabric_argv(r, f"{relay_dir}/tls")
+    return "\n".join([
+        "[Unit]",
+        "Description=yeto records-proxy outbound mTLS yeto-fabric agent",
+        "After=network-online.target",
+        "Wants=network-online.target",
+        "StartLimitIntervalSec=0",
+        "",
+        "[Service]",
+        f"ExecStart={shlex.join(argv)}",
+        "Restart=always",
+        "RestartSec=5",
+        f"TimeoutStopSec={r.drain_timeout_s}",
+        "",
+        "[Install]",
+        "WantedBy=multi-user.target",
+        "",
+    ])
+
+
 # -- env files ---------------------------------------------------------------------
 
 QUOTES = ("'", '"')
@@ -1519,12 +1938,46 @@ def tunnel_ssh_argv(setup: AgenticSetup) -> list[str]:
     return ["ssh", "-N", "-F", "/tunnel/config", "-R", f"{t.listen}:127.0.0.1:{t.target_port}", TUNNEL_ALIAS]
 
 
+def tunnel_fabric_argv(setup: AgenticSetup) -> list[str]:
+    """Build ``yeto-fabric agent`` argv for a ``remote-docker`` sandbox tunnel."""
+    from yeto.fabric_client import build_agent_cmd  # noqa: PLC0415
+
+    t = setup.tunnel
+    assert t is not None
+    return build_agent_cmd(
+        t.binary,
+        gateway=t.fabric_target,
+        tls_ca="/fabric-tls/ca.pem",
+        tls_cert="/fabric-tls/node.crt",
+        tls_key="/fabric-tls/node.key",
+        run_id=t.run_id,
+        node_id=t.node_id,
+        services=(t.fabric_service_spec,),
+        server_name=t.server_name,
+        control_conns=t.control_conns,
+        bulk_conns=t.bulk_conns,
+        admin_listen=f"127.0.0.1:{t.admin_port}",
+        drain_timeout_s=t.drain_timeout_s,
+    )
+
+
 def tunnel_run_argv(setup: AgenticSetup, node: SshNode) -> list[str]:
     """``docker run`` of the tunnel helper: host network, the tunnel key directory
     (outside ``/work``) and the events directory only."""
     t = setup.tunnel
     assert t is not None
     events_dir = node.host(f"{setup.root}/events")
+    if t.is_fabric:
+        agent_argv = tunnel_fabric_argv(setup)
+        return [
+            "sudo", "docker", "run", "-d", "--name", TUNNEL_CONTAINER, "--restart", "unless-stopped",
+            "--network", "host", "--stop-timeout", str(t.drain_timeout_s),
+            "--label", f"yeto.setup={setup.fingerprint()}",
+            "--label", f"yeto.tunnel-backend={BACKEND_FABRIC}",
+            "-v", f"{node.nvme}/agentic-tunnel/tls:/fabric-tls:ro",
+            "-v", f"{events_dir}:/events",
+            "--entrypoint", agent_argv[0], node.image, *agent_argv[1:],
+        ]
     return ["sudo", "docker", "run", "-d", "--name", TUNNEL_CONTAINER, "--restart", "unless-stopped",
             "--network", "host", "--label", f"yeto.setup={setup.fingerprint()}",
             "-v", f"{node.yeto_dir}:/yeto:ro", "-v", f"{node.nvme}/agentic-tunnel:/tunnel",
@@ -1657,14 +2110,105 @@ class Provisioner:
         out = self.node.sh(f"sudo tail -n 30 {shlex.quote(self._relay_events)} 2>/dev/null", timeout=60)
         return "\n".join(str(e.get("stderr") or "") for e in _events(out.stdout) if e.get("state") == "down")
 
+    def _fabric_agent_health_ok(self, admin_port: int) -> tuple[bool, str]:
+        url = f"http://127.0.0.1:{admin_port}/healthz"
+        out = self.node.sh(f"curl -fsS -m 5 {shlex.quote(url)} 2>&1", timeout=30)
+        text = (out.stdout or "").strip()
+        if out.returncode != 0:
+            return False, text[-300:] or f"curl exit {out.returncode}"
+        try:
+            doc = json.loads(text) if text.startswith("{") else {}
+        except ValueError:
+            return True, text[-120:]
+        if isinstance(doc, dict) and doc.get("draining"):
+            return False, "draining"
+        if isinstance(doc, dict) and doc.get("status") in ("ok", "ready", "healthy"):
+            return True, "ok"
+        return (not isinstance(doc, dict) or doc.get("ok", True) is not False), text[-120:]
+
+    def _records_relay_fabric(self, r: RelaySpec) -> None:
+        d = self.relay_dir
+        tls_dir = f"{d}/tls"
+        out = self.node.sh(
+            f"sudo mkdir -p {shlex.quote(tls_dir)} && sudo chmod 700 {shlex.quote(d)} {shlex.quote(tls_dir)}",
+            timeout=60,
+        )
+        if out.returncode != 0:
+            raise self._fail("records_relay", f"creating {tls_dir}: {(out.stderr or '').strip()[-300:]}")
+        assert r.tls_ca is not None and r.tls_cert is not None and r.tls_key is not None
+        changed = self.node.put(r.tls_ca.read(self.environ), f"{tls_dir}/ca.pem", mode="644")
+        changed |= self.node.put(r.tls_cert.read(self.environ), f"{tls_dir}/node.crt", mode="644")
+        changed |= self.node.put(r.tls_key.read(self.environ), f"{tls_dir}/node.key", mode="600")
+        systemd = self._has_systemd()
+        drain_url = f"http://127.0.0.1:{r.admin_port}/drain"
+        if systemd:
+            changed |= self.node.put(relay_fabric_unit(r, d), RELAY_FABRIC_UNIT_PATH, mode="644")
+            st = self.node.sh(f"sudo systemctl is-active {RELAY_FABRIC_UNIT} 2>/dev/null || true", timeout=60)
+            active = (st.stdout or "").strip() == "active"
+            if changed or not active:
+                out = self.node.sh(
+                    f"curl -fsS -m 5 -X POST {shlex.quote(drain_url)} >/dev/null 2>&1 || true; "
+                    f"sudo systemctl daemon-reload && sudo systemctl enable {RELAY_FABRIC_UNIT} >/dev/null 2>&1 && "
+                    f"sudo systemctl restart {RELAY_FABRIC_UNIT}",
+                    timeout=max(120, r.drain_timeout_s + 30),
+                )
+                if out.returncode != 0:
+                    raise self._fail("records_relay", f"starting {RELAY_FABRIC_UNIT}: {(out.stderr or '').strip()[-300:]}")
+        else:
+            argv = relay_fabric_argv(r, "/fabric-tls")
+            changed |= self.node.put(shlex.join(argv) + "\n", f"{d}/fabric.argv", mode="644")
+            st = self.node.sh(
+                f"sudo docker inspect -f '{{{{.State.Running}}}}' {RELAY_FABRIC_CONTAINER} 2>/dev/null || true",
+                timeout=60,
+            )
+            active = (st.stdout or "").strip() == "true"
+            if changed or not active:
+                run = [
+                    "sudo", "docker", "run", "-d", "--name", RELAY_FABRIC_CONTAINER, "--restart", "unless-stopped",
+                    "--network", "host", "--stop-timeout", str(r.drain_timeout_s),
+                    "-v", f"{tls_dir}:/fabric-tls:ro",
+                    "--entrypoint", argv[0], self.node.image, *argv[1:],
+                ]
+                out = self.node.sh(
+                    f"curl -fsS -m 5 -X POST {shlex.quote(drain_url)} >/dev/null 2>&1 || true; "
+                    f"sudo docker stop -t {r.drain_timeout_s} {RELAY_FABRIC_CONTAINER} >/dev/null 2>&1 || true; "
+                    f"sudo docker rm -f {RELAY_FABRIC_CONTAINER} >/dev/null 2>&1 || true; "
+                    + shlex.join(run),
+                    timeout=max(300, r.drain_timeout_s + 60),
+                )
+                if out.returncode != 0:
+                    raise self._fail("records_relay", f"starting {RELAY_FABRIC_CONTAINER}: {(out.stderr or '').strip()[-300:]}")
+        deadline = self.clock() + max(r.ready_timeout_s, r.settle_s)
+        last_detail = "no healthz response"
+        while True:
+            healthy, detail = self._fabric_agent_health_ok(r.admin_port)
+            if healthy:
+                return self._done(
+                    "records_relay",
+                    "changed" if changed or not active else "ok",
+                    f"backend=fabric node={r.node_id} service={r.fabric_service_spec} via gateway {r.fabric_target}; "
+                    f"public base {r.public_base}",
+                )
+            last_detail = detail
+            if self.clock() >= deadline:
+                raise self._fail(
+                    "records_relay",
+                    f"yeto-fabric records relay agent ({r.node_id} -> {r.fabric_target}) did not become healthy: "
+                    f"{last_detail}",
+                )
+            self.sleep(min(2.0, max(0.1, r.settle_s)))
+
     def records_relay(self) -> None:
         """The node's reverse forward to the records relay: a systemd unit
         (``Restart=always``), or on a host without systemd the same ssh command under
-        yeto's reconnecting supervisor (:func:`relay_supervisor_argv`). The key and ssh
-        config sit under :attr:`relay_dir` (0700), never in ``/work``; checked by the
-        forward staying up with no restart for ``settle_s``."""
+        yeto's reconnecting supervisor (:func:`relay_supervisor_argv`). When
+        ``backend == 'fabric'``, launches an outbound-only ``yeto-fabric agent``
+        instead of SSH."""
         r = self.setup.relay
         if r is None:
+            return
+        if r.is_fabric:
+            self._records_relay_fabric(r)
             return
         d = self.relay_dir
         out = self.node.sh(f"sudo mkdir -p {shlex.quote(d)} && sudo chmod 700 {shlex.quote(d)}", timeout=60)
@@ -1923,9 +2467,51 @@ class Provisioner:
                            timeout=60)
         return [e for e in _events(out.stdout) if e.get("event") == TUNNEL_EVENT]
 
+    def _tunnel_fabric(self, t: TunnelSpec) -> None:
+        tls_dir = f"{self.tunnel_dir}/tls"
+        out = self.node.sh(f"sudo mkdir -p {shlex.quote(tls_dir)} && sudo chmod 700 {shlex.quote(tls_dir)}", timeout=60)
+        if out.returncode != 0:
+            raise self._fail("tunnel", f"creating {tls_dir}: {(out.stderr or '').strip()[-300:]}")
+        assert t.tls_ca is not None and t.tls_cert is not None and t.tls_key is not None
+        changed = self.node.put(t.tls_ca.read(self.environ), f"{tls_dir}/ca.pem", mode="644")
+        changed |= self.node.put(t.tls_cert.read(self.environ), f"{tls_dir}/node.crt", mode="644")
+        changed |= self.node.put(t.tls_key.read(self.environ), f"{tls_dir}/node.key", mode="600")
+        running = self._tunnel_running()
+        if not running or changed:
+            drain_url = f"http://127.0.0.1:{t.admin_port}/drain"
+            self.node.sh(
+                f"curl -fsS -m 5 -X POST {shlex.quote(drain_url)} >/dev/null 2>&1 || true; "
+                f"sudo docker stop -t {t.drain_timeout_s} {TUNNEL_CONTAINER} >/dev/null 2>&1 || true",
+                timeout=max(120, t.drain_timeout_s + 30),
+            )
+            start_out = self._tunnel_start()
+            if start_out.returncode != 0:
+                raise self._fail("tunnel", f"starting {TUNNEL_CONTAINER}: {(start_out.stderr or '').strip()[-300:]}")
+        deadline = self.clock() + t.ready_timeout_s
+        last_detail = "no healthz response"
+        while True:
+            healthy, detail = self._fabric_agent_health_ok(t.admin_port)
+            if healthy:
+                return self._done(
+                    "tunnel",
+                    "ok" if running and not changed else "changed",
+                    f"backend=fabric node={t.node_id} service={t.fabric_service_spec} -> {t.listen} via {t.fabric_target}",
+                )
+            last_detail = detail
+            if self.clock() >= deadline:
+                raise self._fail(
+                    "tunnel",
+                    f"yeto-fabric sandbox tunnel ({t.node_id} -> {t.fabric_target}) did not become healthy in "
+                    f"{t.ready_timeout_s:g} s: {last_detail}",
+                )
+            self.sleep(2.0)
+
     def tunnel(self) -> None:
         t = self.setup.tunnel
         if t is None:
+            return
+        if t.is_fabric:
+            self._tunnel_fabric(t)
             return
         tdir = self.tunnel_dir
         changed = self.node.put(t.key.read(self.environ), f"{tdir}/key")

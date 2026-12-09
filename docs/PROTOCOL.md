@@ -1110,3 +1110,111 @@ learner session and never touches merge state (not in the profile hash).
   the training island's pump writes each sample's cut into its metadata
   (`yeto_behavior_cut`) and rejects an item without it. The trajectory
   evidence of a relay trainer is schema 5 (`yeto.rl.trajectory_evidence`).
+
+## Transport security: per-run TLS 1.3 mTLS and `yeto-fabric`
+
+By default, the syncer wire protocol (v4) runs over plaintext TCP with
+first-frame HMAC-SHA256 authentication (`--tls-mode plain`,
+`--syncer-transport direct`). All mTLS and multiplexed reverse-tunnel
+capabilities below are opt-in and preserve byte-for-byte wire compatibility
+when disabled.
+
+### Per-run ephemeral PKI and URI SAN identity (`yeto/tls_pki.py`)
+
+When `--tls-mode mtls` (`YETO_SYNCER_TLS=mtls`) is enabled, the controller
+mints an isolated ephemeral root CA per run (Ed25519 preferred, ECDSA P-256
+fallback). The CA private key stays on the controller (mode `0600`) and is
+never distributed to compute nodes. Short-lived leaf certificates encode peer
+identity in an X.509 URI Subject Alternative Name:
+
+```text
+urn:yeto:run:<run_id>:role:<role>:id:<member_id>
+```
+
+Allowed roles: `syncer`, `learner`, `subscriber`, `controller`,
+`fabric-gateway`, and `fabric-node`. Private keys are delivered exclusively
+through secret channels or `0600` files and never appear in CLI arguments,
+event tapes, logs, or dry-run output.
+
+### Full-connection syncer mTLS and `DATA_HELLO` binding
+
+Under `--tls-mode mtls`, `yeto-syncer` enforces TLS 1.3 mutual authentication
+(`tokio-rustls` + `WebPkiClientVerifier`) before reading any application frame
+across all connection types (learner control/data, subscriber, task dispenser,
+sample relay, bandwidth probe, and member retirement):
+
+- Plaintext clients, untrusted CAs, cross-run certificates, and mismatched
+  roles are rejected during TLS handshake or prior to dispatch.
+- `MSG_DATA_HELLO` binds the client certificate's `learner_id` /
+  `subscriber_id` to the `DATA_HELLO` payload, closing the plaintext
+  `connection_generation` hijacking vector.
+- `SIGHUP` reloads certificates in memory without restarting the syncer or
+  dropping in-flight streams.
+- On Linux, sockets apply `TCP_NODELAY=1`, TCP keepalive, and configurable
+  `TCP_NOTSENT_LOWAT` (`--tcp-notsent-lowat`, default 128 KiB) before TLS
+  handshake.
+- Existing `HELLO` layout fingerprint, session contract hash, profile binding,
+  and optional `YETO_ISLAND_HMAC_KEY` checks remain orthogonal and composable.
+
+### Zero-inbound outbound reverse tunnel (`yeto-fabric`)
+
+To interconnect compute clusters behind enterprise NAT/firewalls (0 inbound
+public ports) with cloud control planes or peer pools, `yeto-fabric` provides a
+single static Rust binary with four subcommands: `gateway`, `agent`, `proxy`,
+and `bench`.
+
+- **Outbound-only dual-pool topology**: each `yeto-fabric agent` dials out over
+  TLS 1.3 mTLS to `yeto-fabric gateway` and establishes two physically separate
+  TCP + Yamux connection pools:
+  - `control` pool (default 2 connections, `TCP_NOTSENT_LOWAT=64 KiB`):
+    control-plane RPCs, `engine_agent` heartbeats, `/pause`, and health probes;
+  - `bulk` pool (default 4 connections, `TCP_NOTSENT_LOWAT=128 KiB`, bounded
+    per-stream flow-control windows): vLLM inference traffic, syncer tensor
+    streams, OSS HTTPS transfers, and downstream bulk streaming.
+- **Registration and stream opening**: after mTLS handshake, the agent sends a
+  length-prefixed JSON registration frame (`proto: 1`, `run_id`, `node_id`,
+  `pool_class`, `conn_id`, allowlisted `services`, `drain_capable`). The
+  gateway verifies `run_id` and `node_id` against the peer certificate's URI
+  SAN before admitting the Yamux session. Each logical stream opens with a
+  compact `StreamOpenHeader` (`service`, `class`, `request_id`, `metadata`) and
+  receives `StreamAck(ok | refused)` before raw payload forwarding begins.
+- **Pre-Dispatch `NonDelivery` semantics**: if no healthy non-draining reverse
+  connection exists for `(node_id, pool_class)` or the agent refuses the stream
+  before dispatch, the gateway fails immediately without forwarding application
+  bytes (`NonDelivery`; HTTP forwarding returns `503 Service Unavailable` with
+  header `X-Yeto-Non-Delivery: 1`).
+- **Graceful drain and observability**: `SIGTERM` or `POST /drain` transitions
+  `GET /healthz` to `503 Draining`, emits Yamux `GoAway` so no new streams are
+  dispatched on draining connections, and waits for in-flight streams to finish
+  up to `--drain-timeout-s` (default 300 s). Local read-only `/nodes` and
+  `/metrics` endpoints expose pool watermarks, bytes transferred, active
+  streams, and draining state.
+- **Frozen downstream stream channel contract**: Rust callers consume
+  `FabricChannel::open_stream(StreamRequest)` (`syncer/crates/fabric/src/channel.rs`)
+  and Python callers consume `yeto.fabric_client.FabricClient` over a `0600`
+  local Unix Domain Socket or loopback TCP bridge (`open_stream`, `list_nodes`,
+  `metrics`, `healthz`, `drain`, raising `FabricNonDeliveryError`,
+  `FabricUnauthorizedError`, or `FabricTransportError`). The transport layer is
+  payload-agnostic and leaves weight-streaming protocols to downstream layers.
+
+### Tunnel consolidation switches and global fallback (`YETO_FABRIC_BACKEND`)
+
+Legacy cross-cloud tunnels converge onto `yeto-fabric` through explicit opt-in
+switches, while local application-layer proxies (`yeto/rl/harness/gateway/gate_relay.py`,
+`yeto/rl/adapters/verl/relay_trainer.py`) remain untouched:
+
+| Component | Opt-in switch | Default (legacy) | Fabric mode behavior |
+|---|---|---|---|
+| Syncer TLS | `--syncer-tls plain\|mtls` (`YETO_SYNCER_TLS`) | `plain` | TLS 1.3 mTLS + `DATA_HELLO` identity binding |
+| Syncer 0-inbound dial | `--syncer-transport direct\|outbound-fabric` | `direct` | Outbound mTLS + Yamux registration to gateway |
+| Engine node dual tunnels | `engine_tunnel.backend: "ssh"\|"fabric"` | `"ssh"` | Single `yeto-fabric agent` (`bulk` vLLM + `control` `engine-agent`), dynamic `engine_id` routing (0 s cooldown), graceful drain |
+| Sandbox callbacks | `records_relay.backend` / `tunnel.backend: "ssh"\|"fabric"` | `"ssh"` | Unprivileged `yeto-fabric gateway` + CIDR & path-secret policy (no `sshd_config.d` or `iptables` edits) |
+| Intranet OSS relay | `YETO_RL_STORE_OSS_RELAY_MODE=ossutil\|fabric` | `ossutil` | Persistent encrypted tunnel to intranet OSS HTTPS endpoint, native client, `atomic_create=True` (`If-None-Match`) |
+
+**Global one-variable rollback (`yeto/fabric_backend.py`)**: setting
+`YETO_FABRIC_BACKEND=legacy` (default when unset is `legacy`) immediately
+forces all Phase 1–3 consolidated routes back to their legacy SSH, WebSocket
+script, or `ossutil` implementations regardless of per-component config files,
+and emits an explicit mode log line (`[yeto-fabric] component=... backend=...`).
+Setting `YETO_FABRIC_BACKEND=rust` enables `fabric` for components that did not
+explicitly pin their legacy backend.
