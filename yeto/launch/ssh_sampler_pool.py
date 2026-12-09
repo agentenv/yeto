@@ -146,6 +146,7 @@ from .node_lease import SAMPLER_MARKER
 from .pool import status as island_status
 from .pool.provider import provider_caps
 from .pool.status import LeaseStatus
+from .remote_setup import WAN_TUNING_NONINTERACTIVE
 from yeto.node.store import STORE_URI_SHELL, pool_fence_store, reclaim_marker_env, sampler_route_env
 from yeto.node.transport import ReachError, node_ssh_options
 
@@ -1474,6 +1475,15 @@ class SshSamplerPoolOps:
     def _uses_r2(self) -> bool:
         return not self.conf.store and self.cfg.get("data_path", "r2") == "r2"
 
+    def _apply_wan_tuning(self, node: Node) -> None:
+        """Best-effort WAN TCP kernel tuning on the SSH host: uses ``sudo -n``
+        with silent fallback so hosts without passwordless sudo or with
+        restricted sysctl never hang or abort sampler startup."""
+        try:
+            self.ssh(node, WAN_TUNING_NONINTERACTIVE, timeout=30)
+        except Exception:  # noqa: BLE001 - best-effort host tuning must not abort start
+            pass
+
     def start(self, m, shards: list[str]) -> None:
         node = self.provider.node_of_ticket(m.ticket)
         self._shard_of[m.ticket] = m.shard
@@ -1487,6 +1497,7 @@ class SshSamplerPoolOps:
         _log(f"ssh pool: {node.name} preflight ok {facts}")
         if facts.get("idle"):
             self.event("ssh_pool_idle_unchecked", node=node.name, shard=m.shard, detail=facts["idle"])
+        self._apply_wan_tuning(node)
         yeto_dir = self.upload_code(node)
         spec = self.spec_for(m, shards)
         if self.cfg.get("prompts_file"):  # at every start, as the rented-node route: copied, then checked there

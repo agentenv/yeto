@@ -30,6 +30,17 @@
   "-o",
   "ConnectTimeout=20",
   "ops@192.0.2.1",
+  "sudo -n modprobe tcp_bbr 2>/dev/null || true; sudo -n sysctl -qw net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr 2>/dev/null || true; sudo -n sysctl -qw net.core.rmem_max=67108864 net.core.wmem_max=67108864 2>/dev/null || true; sudo -n sysctl -qw 'net.ipv4.tcp_rmem=4096 131072 67108864' 'net.ipv4.tcp_wmem=4096 131072 67108864' 2>/dev/null || true; sudo -n sysctl -qw net.ipv4.tcp_slow_start_after_idle=0 2>/dev/null || true"
+ ],
+ [
+  "ssh",
+  "-n",
+  "-T",
+  "-o",
+  "BatchMode=yes",
+  "-o",
+  "ConnectTimeout=20",
+  "ops@192.0.2.1",
   "test -d /srv/yeto/run0/yeto/abc123/yeto && cat >/dev/null || (rm -rf /srv/yeto/run0/yeto/abc123.tmp && mkdir -p /srv/yeto/run0/yeto/abc123.tmp && tar xz -C /srv/yeto/run0/yeto/abc123.tmp && mv /srv/yeto/run0/yeto/abc123.tmp /srv/yeto/run0/yeto/abc123)"
  ],
  [

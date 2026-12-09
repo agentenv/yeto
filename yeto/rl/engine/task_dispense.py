@@ -57,6 +57,8 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from yeto.protocol import set_tcp_notsent_lowat
+
 from .data_split import pass_order
 
 logger = logging.getLogger(__name__)
@@ -641,6 +643,7 @@ def retire_member(address: tuple[str, int], learner_id: int, incarnation: int | 
     "reclaimed", "held"}``; idempotent."""
     payload = seal_member_retire(encode_member_retire(learner_id, incarnation, reason, mode=mode), key)
     with socket.create_connection(address, timeout=timeout_s) as sock:
+        set_tcp_notsent_lowat(sock)
         sock.sendall(_HEADER.pack(MAGIC, MSG_MEMBER_RETIRE, len(payload)) + payload)
         head = b""
         while len(head) < _HEADER.size:
@@ -697,6 +700,7 @@ class DispenseConnection:
         self.sock = socket.create_connection(address, timeout=timeout_s)
         try:
             self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            set_tcp_notsent_lowat(self.sock)
             self._send(MSG_TASK_HELLO, seal_task_hello(body, key))
             self.welcome = decode_welcome(self._answer(MSG_TASK_WELCOME), version)
         except BaseException:

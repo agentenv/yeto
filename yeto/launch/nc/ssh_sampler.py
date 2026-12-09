@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import agentic_setup
+from ..remote_setup import WAN_TUNING_NONINTERACTIVE
 from yeto.node.model import PULL_JOBS, pull_body  # noqa: F401 - the shared pull body (re-exported)
 from yeto.node.store import STORE_URI_SHELL, sampler_route_env
 from yeto.node.transport import check_copy, size_sha256_command
@@ -93,6 +94,7 @@ if ! mountpoint -q /var/lib/containerd || ! grep -q "$N/docker" /etc/docker/daem
   sudo systemctl start containerd docker
 fi
 sudo usermod -aG docker,video,render "$(id -un)" >/dev/null 2>&1 || true
+{WAN_TUNING_NONINTERACTIVE}
 echo "YETO_NC_DOCKER_OK $(sudo docker --version) root=$(sudo docker info -f '{{{{.DockerRootDir}}}}') containerd_bind=$(mountpoint -q /var/lib/containerd && echo y || echo n) rootfree=$(df -h / | awk 'NR==2{{print $4}}')"
 """
 

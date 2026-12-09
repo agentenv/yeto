@@ -68,6 +68,7 @@ from yeto.protocol import (
     island_hmac_key_from_env,
     read_frame,
     seal_hello,
+    set_tcp_notsent_lowat,
     write_frame,
 )
 
@@ -233,6 +234,7 @@ class RelayConnection:
             raise RelayError(f"cannot reach the relay at {self.addr}: {error}") from error
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         enable_tcp_keepalive(sock)
+        set_tcp_notsent_lowat(sock)
         self.sock = sock
         try:
             write_frame(sock, MSG_RELAY_HELLO,
