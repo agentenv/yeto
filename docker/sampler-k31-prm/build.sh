@@ -78,12 +78,34 @@ fi
 
 validate_lock
 
+OUT_PROVIDED="${OUT:+1}"
 OUT="${OUT:-$(mktemp -d /tmp/img-sampler-prm-XXXXXX)}"
-mkdir -p "$OUT/layer_root/opt/yeto/src/yeto/sglang_prm_v6"
+cleanup_out() {
+  if [ -z "${OUT_PROVIDED}" ] && [ -d "${OUT}" ]; then
+    rm -rf "${OUT}"
+  fi
+}
+trap cleanup_out EXIT
+
+mkdir -p "$OUT/layer_root/opt/yeto/src"
 mkdir -p "$OUT/layer_root/opt/yeto/image"
 
-# Copy PRM runtime package into overlay
-cp -r "${REPO_ROOT}/yeto/sglang_prm_v6/"* "$OUT/layer_root/opt/yeto/src/yeto/sglang_prm_v6/"
+# Copy declared PRM runtime files into overlay (excludes __pycache__ and undeclared artifacts)
+python3 - "${LOCK_FILE}" "${REPO_ROOT}" "$OUT/layer_root/opt/yeto/src" <<'PY'
+import json
+import shutil
+import sys
+from pathlib import Path
+
+lock = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+repo_root = Path(sys.argv[2])
+dst_root = Path(sys.argv[3])
+for rel_path in lock["overlay"]["files"]:
+    src = repo_root / rel_path
+    dst = dst_root / rel_path
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
+PY
 cp "${LOCK_FILE}" "$OUT/layer_root/opt/yeto/image/versions.lock.json"
 
 # Package overlay layer tarball
