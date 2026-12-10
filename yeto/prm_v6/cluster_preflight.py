@@ -307,7 +307,9 @@ def run_cluster_preflight(
 
 def build_cli_parser() -> argparse.ArgumentParser:
     """Build command-line parser for Cluster Preflight."""
-    parser = argparse.ArgumentParser(
+    from yeto.exact_argparse import ExactArgumentParser
+
+    parser = ExactArgumentParser(
         description="Cluster hardware & InfiniBand fabric preflight for 8x8 B200 nodes."
     )
     parser.add_argument(

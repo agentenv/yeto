@@ -287,7 +287,9 @@ def stage_model(
 
 def build_cli_parser() -> argparse.ArgumentParser:
     """Build pure English CLI argument parser."""
-    parser = argparse.ArgumentParser(
+    from yeto.exact_argparse import ExactArgumentParser
+
+    parser = ExactArgumentParser(
         description="Official moonshotai/Kimi-K3.1-Pro model staging and shard verification tool for PRM-V6."
     )
     parser.add_argument(

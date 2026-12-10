@@ -349,7 +349,9 @@ def verify_stage2_attestation(
 
 def build_cli_parser() -> argparse.ArgumentParser:
     """Build command-line parser for Stage 2 Calibration Gate."""
-    parser = argparse.ArgumentParser(
+    from yeto.exact_argparse import ExactArgumentParser
+
+    parser = ExactArgumentParser(
         description="Stage 2 K3.1 500-step 64-GPU calibration gate on 8x8 B200 cluster."
     )
     parser.add_argument(

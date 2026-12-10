@@ -606,7 +606,9 @@ class WaveOrchestrator:
 
 def build_cli_parser() -> argparse.ArgumentParser:
     """Build command-line parser for Wave Orchestrator."""
-    parser = argparse.ArgumentParser(
+    from yeto.exact_argparse import ExactArgumentParser
+
+    parser = ExactArgumentParser(
         description="K3.1 PRM-V6 4-Wave (4x64 Banks) Orchestrator and State Machine on 8x8 B200 Cluster."
     )
     parser.add_argument(

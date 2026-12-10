@@ -296,7 +296,9 @@ def run_stage1_gate(
 
 def build_cli_parser() -> argparse.ArgumentParser:
     """Build command-line parser for Stage 1 MoE Gate."""
-    parser = argparse.ArgumentParser(
+    from yeto.exact_argparse import ExactArgumentParser
+
+    parser = ExactArgumentParser(
         description="Stage 1 MoE Gate evaluation for Qwen3-30B-A3B candidates on 8xB200."
     )
     parser.add_argument(
