@@ -149,7 +149,8 @@ _REQUIRED = ("name", "host", "device_family", "cpu_arch", "card", "cards_per_nod
              "host_memory_gib")
 _KNOWN = _REQUIRED + ("proxy_jump", "fabric", "interface", "address", "mounts", "image", "runtime",
                       "docker_args", "env", "price_per_card_hour", "roles", "scratch", "scratch_min_free_gib",
-                      "store_env_file", "node_health", "fabric_group", "min_ib_gbps")
+                      "store_env_file", "node_health", "fabric_group", "min_ib_gbps",
+                      "cgroup_memory_max_gib", "shm_size_gib")
 NODE_HEALTH_MODES = ("auto", "off")
 # node profile keys (unified-sampler-pool): parse_profile reads them, parse_node accepts and ignores them
 _PROFILE_KEYS = ("card_arch", "container", "paths", "model_source", "reach")
@@ -249,6 +250,16 @@ class Node:
     # fabric's active ports): the running health check also keeps its first-check rate, the join
     # check has only this; None: not declared
     min_ib_gbps: float | None = None
+    # cgroup v2 memory ceiling in GiB (/sys/fs/cgroup/memory.max); None: not declared / unlimited
+    cgroup_memory_max_gib: float | None = None
+    # /dev/shm capacity in GiB; None: not declared
+    shm_size_gib: float | None = None
+
+    @property
+    def effective_host_memory_gib(self) -> float:
+        if self.cgroup_memory_max_gib is not None:
+            return min(self.host_memory_gib, self.cgroup_memory_max_gib)
+        return self.host_memory_gib
 
     @property
     def hbm_gib_per_node(self) -> float:
@@ -503,6 +514,10 @@ def parse_node(raw: Any, *, index: int, images: Mapping[str, str] | None = None,
         fabric_group=fabric_group,
         min_ib_gbps=(_require_positive(raw["min_ib_gbps"], name, "min_ib_gbps")
                      if raw.get("min_ib_gbps") is not None else None),
+        cgroup_memory_max_gib=(_require_positive(raw["cgroup_memory_max_gib"], name, "cgroup_memory_max_gib")
+                               if raw.get("cgroup_memory_max_gib") is not None else None),
+        shm_size_gib=(_require_positive(raw["shm_size_gib"], name, "shm_size_gib")
+                     if raw.get("shm_size_gib") is not None else None),
     )
     try:
         node.compat_group  # noqa: B018 - an unknown HBM variant fails here, not at launch

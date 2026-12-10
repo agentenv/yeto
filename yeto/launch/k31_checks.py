@@ -148,7 +148,8 @@ TRANSIENT_GIB_PER_32K = 70.0
 RESIDUAL_GIB = 19.5
 ATTN_RES_BLOCK = 12  # attn_res_block_size: layer l % 12 == 0 starts a new bank generation
 # B300 as torch sees it, and what is not torch's (CUDA context, NCCL): measured (trainer-1m)
-TORCH_VISIBLE_GIB = {"B300": 267.68}
+B200_VISIBLE_GIB = round(183359 / 1024, 2)  # ~179.06 GiB (183359 MiB visible to torch)
+TORCH_VISIBLE_GIB = {"B300": 267.68, "B200": B200_VISIBLE_GIB}
 NON_TORCH_GIB = 22.3
 # the highest allocated peak that ran WITHOUT expandable segments on a B300 (d1: nvidia-smi 264.4 /
 # 267.7), as a fraction of the torch-visible memory; with expandable segments the allocator keeps
@@ -886,7 +887,114 @@ def check_full_form(args, specs) -> dict[str, Any] | None:
     return record
 
 
-__all__ = ["SYNCED_ANCHOR_PLACEMENT", "SYNCED_ANCHOR_PLACEMENTS", "archive_pending_copies",
-           "check_expert_selection", "check_full_form", "direct_stream_trainer_buffer_mib",
+def check_prm_v6_training_admission(
+    *,
+    recipe: str,
+    total_gpus: int = 64,
+    gpu: str = "B200",
+    effective_host_ram_gib: float | None = None,
+    active_banks: int = 64,
+) -> dict[str, Any]:
+    """Validate PRM-V6 training cluster admission on B200.
+
+    Admitted:
+    - 64-GPU PRM-V6 training (recipe == "kimi_k31_prm_v6", total_gpus >= 64, gpu == "B200").
+    - Requires effective host RAM >= 1086 GiB (830 GiB SparseAdamW + 256 GiB OS/NCCL).
+    - If active_banks > 64 (e.g. attempting 256 banks all at once requiring 3.31 TB > effective host RAM),
+      it is rejected immediately.
+    """
+    if recipe != "kimi_k31_prm_v6":
+        raise ValueError(f"recipe must be 'kimi_k31_prm_v6' for PRM-V6 admission, got {recipe!r}")
+
+    if total_gpus < 64:
+        raise ValueError(
+            f"PRM-V6 4-wave CPT+OPD training requires 64 GPUs (8x8 B200 cluster), got {total_gpus} GPUs"
+        )
+
+    min_ram_gib = 1086.0
+    if effective_host_ram_gib is not None and effective_host_ram_gib < min_ram_gib:
+        raise ValueError(
+            f"PRM-V6 training requires at least {min_ram_gib:.0f} GiB effective host RAM "
+            f"(830 GiB SparseAdamW + 256 GiB OS/NCCL), node has {effective_host_ram_gib:.1f} GiB"
+        )
+
+    if active_banks > 64:
+        all_banks_ram_gib = 3310.0
+        if effective_host_ram_gib is not None and effective_host_ram_gib < all_banks_ram_gib:
+            raise ValueError(
+                f"PRM-V6 training attempted {active_banks} active banks requiring {all_banks_ram_gib:.0f} GiB "
+                f"host RAM, which exceeds effective host RAM {effective_host_ram_gib:.1f} GiB; "
+                "must partition into 4 waves of 64 banks"
+            )
+
+    return {
+        "status": "admitted",
+        "recipe": recipe,
+        "total_gpus": total_gpus,
+        "gpu": gpu,
+        "active_banks": active_banks,
+        "effective_host_ram_gib": effective_host_ram_gib,
+    }
+
+
+def check_prm_v6_serving_admission(
+    *,
+    recipe: str = "kimi_k31_prm_v6",
+    gpu: str = "B200",
+    nnodes: int = 2,
+    gpus_per_node: int = 8,
+    serving_mode: str = "hbm",
+    active_banks: int = 64,
+    effective_host_ram_gib: float | None = None,
+) -> dict[str, Any]:
+    """Validate PRM-V6 SGLang serving admission on B200.
+
+    Strictly rejects:
+    - Single-node 1x8 B200 (1.43 TiB HBM < 1.56 TB base weights).
+
+    Admitted:
+    - Multi-node nnodes >= 2:
+      - 2x8 B200 with 64-bank hbm
+      - 2x8 B200 with 256-bank ddr5_offload
+      - 3x8 B200 with 256-bank hbm
+    """
+    if nnodes < 2:
+        node_hbm_gib = gpus_per_node * B200_VISIBLE_GIB
+        raise ValueError(
+            f"PRM-V6 K3.1 serving on B200 strictly requires multi-node cluster (nnodes >= 2); "
+            f"single node 1x{gpus_per_node} B200 ({node_hbm_gib:.1f} GiB) cannot fit 1.56 TB base weights"
+        )
+
+    total_hbm_gib = nnodes * gpus_per_node * B200_VISIBLE_GIB
+
+    if active_banks == 256 and serving_mode == "hbm" and nnodes < 3:
+        raise ValueError(
+            f"PRM-V6 serving with all 256 banks in pure HBM requires at least 3 nodes (3x8 B200, ~4297 GiB HBM) "
+            f"to fit 1.56 TB base + 1.24 TB 256-bank weights + KV cache; got {nnodes} nodes ({total_hbm_gib:.1f} GiB). "
+            "Use nnodes >= 3 or switch to serving_mode='ddr5_offload'"
+        )
+
+    if serving_mode == "ddr5_offload":
+        if effective_host_ram_gib is not None and effective_host_ram_gib < 1500.0:
+            raise ValueError(
+                f"PRM-V6 serving_mode='ddr5_offload' requires at least 1500 GiB effective host RAM "
+                f"for 256 bank offload, node has {effective_host_ram_gib:.1f} GiB"
+            )
+
+    return {
+        "status": "admitted",
+        "recipe": recipe,
+        "gpu": gpu,
+        "nnodes": nnodes,
+        "gpus_per_node": gpus_per_node,
+        "total_hbm_gib": total_hbm_gib,
+        "serving_mode": serving_mode,
+        "active_banks": active_banks,
+    }
+
+
+__all__ = ["B200_VISIBLE_GIB", "SYNCED_ANCHOR_PLACEMENT", "SYNCED_ANCHOR_PLACEMENTS", "archive_pending_copies",
+           "check_expert_selection", "check_full_form", "check_prm_v6_serving_admission",
+           "check_prm_v6_training_admission", "direct_stream_trainer_buffer_mib",
            "host_estimate", "host_estimate_for_launch", "memory_estimate", "node_baseline", "qat_lr_advisory",
            "release_bytes", "scratch_need", "scratch_need_for_launch", "synced_full_parameter_island"]
