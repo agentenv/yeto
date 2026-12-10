@@ -38,7 +38,7 @@ def test_sshpiper_shared_gateway_8_nodes_treated_as_distinct(tmp_path):
         alias = f"b200-{i}"
         cfg_lines.append(
             f"Host {alias}\n"
-            f"    HostName ssh-us-west-3.pyromind.ai\n"
+            f"    HostName ssh-gateway.example.com\n"
             f"    Port 2222\n"
             f"    User jp-pod-{i}\n"
             f"    HostKeyAlias {alias}\n"
@@ -60,12 +60,12 @@ def test_sshpiper_duplicate_static_identity_caught(tmp_path):
     ssh_cfg = tmp_path / "ssh_config"
     ssh_cfg.write_text(
         "Host b200-1\n"
-        "    HostName ssh-us-west-3.pyromind.ai\n"
+        "    HostName ssh-gateway.example.com\n"
         "    Port 2222\n"
         "    User jp-pod-1\n"
         "    HostKeyAlias b200-1\n"
         "Host b200-1-dup\n"
-        "    HostName ssh-us-west-3.pyromind.ai\n"
+        "    HostName ssh-gateway.example.com\n"
         "    Port 2222\n"
         "    User jp-pod-1\n"
         "    HostKeyAlias b200-1\n"
@@ -78,14 +78,14 @@ def test_sshpiper_duplicate_static_identity_caught(tmp_path):
 
 def test_missing_host_key_alias_emits_actionable_hint():
     # 2 nodes sharing port 2222 with different users but without HostKeyAlias
-    node1 = _make_node("b200-1", "jp-pod-1@ssh-us-west-3.pyromind.ai:2222")
-    node2 = _make_node("b200-2", "jp-pod-2@ssh-us-west-3.pyromind.ai:2222")
+    node1 = _make_node("b200-1", "jp-pod-1@ssh-gateway.example.com:2222")
+    node2 = _make_node("b200-2", "jp-pod-2@ssh-gateway.example.com:2222")
 
     hints = own_node_checks.check_gateway_host_key_alias([node1, node2])
     assert len(hints) == 1
     hint = hints[0]
     assert hint.level == own_node_checks.WARN
-    assert "share gateway ssh-us-west-3.pyromind.ai:2222" in hint.text
+    assert "share gateway ssh-gateway.example.com:2222" in hint.text
     assert "HostKeyAlias" in hint.text
     assert "Host b200-1" in hint.text
 

@@ -16,7 +16,7 @@ from typing import Any
 DEFAULT_MODEL_ID = "moonshotai/Kimi-K3.1-Pro"
 DEFAULT_TARGET_DIR = "/workspace/models/Kimi-K3.1-Pro"
 
-# Space budgets based on Decision D1 and Pyromind cluster storage specification:
+# Space budgets based on 8x8 B200 cluster storage specification:
 # 1.560 TB base weights + 1.243 TB 4-wave int4 archives + 0.40 TB rolling data + 1.0 TB safety margin
 DEFAULT_BASE_BYTES = int(1.560 * (1024 ** 4))
 DEFAULT_ARCHIVE_RESERVED_BYTES = int(1.243 * (1024 ** 4))

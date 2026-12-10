@@ -60,6 +60,7 @@ import os
 import re
 import shlex
 from collections.abc import Mapping
+from pathlib import Path
 
 from .node_inventory import Node
 
