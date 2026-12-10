@@ -47,6 +47,45 @@ from yeto.sglang_prm_v6.router_hyb13 import (
 
 MAX_STAGING_BUFFER_BYTES = 512 * 1024 * 1024  # 512 MiB limit per GPU
 
+_CUDA_EXT: Optional[Any] = None
+
+
+def load_prm_ddr5_cuda_ext(verbose: bool = False) -> Optional[Any]:
+    """JIT compile and load csrc/prm_ddr5_prefetch.cu via torch.utils.cpp_extension.load.
+
+    Returns the compiled C++/CUDA module when nvcc and CUDA are available, else None.
+    """
+    global _CUDA_EXT
+    if _CUDA_EXT is not None:
+        return _CUDA_EXT
+    if not torch.cuda.is_available():
+        return None
+    import shutil
+    from pathlib import Path
+
+    if shutil.which("nvcc") is None:
+        return None
+
+    csrc_path = Path(__file__).parent / "csrc" / "prm_ddr5_prefetch.cu"
+    if not csrc_path.is_file():
+        return None
+
+    try:
+        from torch.utils.cpp_extension import load
+
+        ext = load(
+            name="prm_ddr5_prefetch_cuda",
+            sources=[str(csrc_path)],
+            extra_cflags=["-O3"],
+            extra_cuda_cflags=["-O3"],
+            verbose=verbose,
+        )
+        _CUDA_EXT = ext
+        return ext
+    except Exception as e:
+        warnings.warn(f"[PRM-V6 DDR5] JIT compilation of CUDA extension failed: {e}", stacklevel=2)
+        return None
+
 
 def resolve_device_numa_node(device_id: int) -> int:
     """Resolve local NUMA node for a given CUDA device ID.
@@ -140,10 +179,17 @@ class PRMWeightStore:
         self.slot_id_to_local_idx: Dict[int, int] = {}
         self.local_slot_ids: List[int] = []
 
+        # Optional per-layer weight stores (for per-layer archive shards)
+        self.layer_stores: Dict[int, PRMWeightStore] = {}
+
         # Buffer holding slot bytes: shape [num_local_slots, slot_stride_bytes] uint8
         self.storage_tensor: Optional[torch.Tensor] = None
         target_device = self.device if self.storage_mode == "hbm" else torch.device("cpu")
         self.zero_slot = torch.zeros(self.slot_stride_bytes, dtype=torch.uint8, device=target_device)
+
+        # Fast 1D lookup table mapping global slot_id -> local_idx in storage_tensor
+        init_lut_size = max(self.total_slots + 1024, 2048)
+        self.slot_id_lut = torch.full((init_lut_size,), -1, dtype=torch.long, device=target_device)
 
     def allocate_storage(self, num_local_slots: int) -> None:
         """Allocate storage tensor on device (hbm) or host (ddr5_offload)."""
@@ -197,12 +243,51 @@ class PRMWeightStore:
             slot_t = torch.frombuffer(bytearray(slot_bytes), dtype=torch.uint8)
             self.storage_tensor[local_idx, : len(slot_t)].copy_(slot_t)
 
+            # Update fast lookup table
+            if slot_id >= self.slot_id_lut.shape[0]:
+                new_size = max(slot_id + 1024, self.slot_id_lut.shape[0] * 2)
+                new_lut = torch.full((new_size,), -1, dtype=torch.long, device=self.slot_id_lut.device)
+                new_lut[: self.slot_id_lut.shape[0]] = self.slot_id_lut
+                self.slot_id_lut = new_lut
+            self.slot_id_lut[slot_id] = local_idx
+
+    def get_layer_store(self, layer_id: int) -> PRMWeightStore:
+        """Return dedicated layer weight store if present, else self."""
+        if hasattr(self, "layer_stores") and layer_id in self.layer_stores:
+            return self.layer_stores[layer_id]
+        return self
+
     def get_slot_bytes(self, slot_id: int) -> torch.Tensor:
         """Retrieve raw slot bytes for a local slot (defaults to zero slot if uninitialized)."""
         if slot_id in self.slot_id_to_local_idx:
             local_idx = self.slot_id_to_local_idx[slot_id]
             return self.storage_tensor[local_idx]
         return self.zero_slot
+
+    def get_slots_vectorized(self, slot_ids: torch.Tensor) -> torch.Tensor:
+        """Fast vectorized gather of raw slot bytes for a 1D tensor of slot IDs.
+
+        Replaces per-slot Python loops with single-shot tensor indexing for microsecond latency.
+        """
+        if slot_ids.numel() == 0:
+            dev = self.storage_tensor.device if self.storage_tensor is not None else self.device
+            return torch.empty((0, self.slot_stride_bytes), dtype=torch.uint8, device=dev)
+
+        target_dev = self.storage_tensor.device if self.storage_tensor is not None else self.device
+        s_ids = slot_ids.to(device=self.slot_id_lut.device, dtype=torch.long)
+        if s_ids.max() >= self.slot_id_lut.shape[0]:
+            new_size = max(int(s_ids.max().item()) + 1024, self.slot_id_lut.shape[0] * 2)
+            new_lut = torch.full((new_size,), -1, dtype=torch.long, device=self.slot_id_lut.device)
+            new_lut[: self.slot_id_lut.shape[0]] = self.slot_id_lut
+            self.slot_id_lut = new_lut
+
+        local_indices = self.slot_id_lut[s_ids]
+        valid_mask = (local_indices >= 0) & (local_indices < len(self.local_slot_ids))
+        out = torch.zeros((s_ids.shape[0], self.slot_stride_bytes), dtype=torch.uint8, device=target_dev)
+        if valid_mask.any() and self.storage_tensor is not None:
+            valid_loc = local_indices[valid_mask]
+            out[valid_mask] = self.storage_tensor[valid_loc]
+        return out
 
 
 class StagingBuffer:
@@ -341,15 +426,9 @@ class LookaheadPrefetchEngine:
         # Prefill unique-slot deduplication
         unique_slots, inverse_indices = torch.unique(local_slots, return_inverse=True)
 
-        # Retrieve unique slot bytes from DDR5 host memory
-        num_unique = unique_slots.shape[0]
-        staged_host = torch.zeros(
-            (num_unique, self.slot_stride_bytes),
-            dtype=torch.uint8,
-            device=torch.device("cpu"),
-        )
-        for i, s_id in enumerate(unique_slots.tolist()):
-            staged_host[i] = self.weight_store.get_slot_bytes(s_id)
+        # Retrieve unique slot bytes from DDR5 host memory via fast vectorized gather
+        store = self.weight_store.get_layer_store(target_layer)
+        staged_host = store.get_slots_vectorized(unique_slots)
 
         # Non-blocking H2D copy into device staging buffer on prefetch stream
         event = torch.cuda.Event() if self.is_cuda else SimulatedCUDAEvent()
@@ -392,15 +471,14 @@ class LookaheadPrefetchEngine:
 
         # 1. HBM mode: Direct gather from device-resident weight store
         if self.weight_store.storage_mode == "hbm":
+            store = self.weight_store.get_layer_store(layer_id)
             out_bytes = torch.zeros(
                 (flat_slots.shape[0], self.slot_stride_bytes),
                 dtype=torch.uint8,
                 device=self.device,
             )
-            for idx in range(flat_slots.shape[0]):
-                if local_mask[idx]:
-                    s_id = int(flat_slots[idx].item())
-                    out_bytes[idx] = self.weight_store.get_slot_bytes(s_id)
+            if local_mask.any():
+                out_bytes[local_mask] = store.get_slots_vectorized(flat_slots[local_mask])
             return out_bytes.view(*orig_shape, self.slot_stride_bytes), local_mask.view(orig_shape)
 
         # 2. DDR5 offload mode: Wait on prefetch event

@@ -12,8 +12,10 @@ Supports:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import shutil
 import struct
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -51,16 +53,41 @@ class PRMArchiveManifest:
     """Manifest describing a PRM-V6 sparse memory archive."""
 
     version: str = "prm-v6"
+    format: str = "prm_v6_int4_sym_g32"
     hidden_size: int = DEFAULT_HIDDEN_SIZE
     group_size: int = DEFAULT_GROUP_SIZE
     num_banks: int = 64
-    bank_ids: List[int] = field(default_factory=lambda: list(range(64)))
-    layers: List[int] = field(default_factory=lambda: list(MOUNTED_LAYERS))
+    bank_ids: List[int] = field(default_factory=list)
+    active_bank_ids: List[int] = field(default_factory=list)
+    layers: List[int] = field(default_factory=list)
+    mount_layers: List[int] = field(default_factory=list)
     slots_per_bank: int = SLOTS_PER_BANK
+    num_slots_per_bank: int = SLOTS_PER_BANK
     slot_stride_bytes: int = 8064
     quant_format: str = "int4_sym_g32"
     shards: List[Dict[str, Any]] = field(default_factory=list)
     pre_attn_override: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        if not self.bank_ids and self.active_bank_ids:
+            self.bank_ids = list(self.active_bank_ids)
+        elif not self.active_bank_ids and self.bank_ids:
+            self.active_bank_ids = list(self.bank_ids)
+        elif not self.bank_ids and not self.active_bank_ids:
+            self.bank_ids = list(range(self.num_banks))
+            self.active_bank_ids = list(range(self.num_banks))
+
+        if not self.layers and self.mount_layers:
+            self.layers = list(self.mount_layers)
+        elif not self.mount_layers and self.layers:
+            self.mount_layers = list(self.layers)
+        elif not self.layers and not self.mount_layers:
+            self.layers = list(MOUNTED_LAYERS)
+            self.mount_layers = list(MOUNTED_LAYERS)
+
+        self.num_banks = max(self.num_banks, len(self.bank_ids))
+        self.slots_per_bank = max(self.slots_per_bank, self.num_slots_per_bank)
+        self.num_slots_per_bank = self.slots_per_bank
 
 
 def load_prm_manifest(archive_dir: Union[str, Path]) -> PRMArchiveManifest:
@@ -73,15 +100,52 @@ def load_prm_manifest(archive_dir: Union[str, Path]) -> PRMArchiveManifest:
     with open(manifest_path, "r", encoding="utf-8") as f:
         data = json.load(f)
 
+    hidden_size = data.get("hidden_size", DEFAULT_HIDDEN_SIZE)
+    group_size = data.get("group_size", DEFAULT_GROUP_SIZE)
+    fmt = data.get("format") or data.get("quant_format") or data.get("version", "prm_v6_int4_sym_g32")
+
+    active_b = data.get("active_bank_ids")
+    plain_b = data.get("bank_ids")
+    if active_b is not None and plain_b is not None:
+        bank_ids = active_b if len(active_b) >= len(plain_b) else plain_b
+    elif active_b is not None:
+        bank_ids = active_b
+    elif plain_b is not None:
+        bank_ids = plain_b
+    else:
+        num_banks = data.get("num_banks", 64)
+        bank_ids = list(range(num_banks))
+
+    num_banks = data.get("num_banks", len(bank_ids))
+    mount_l = data.get("mount_layers")
+    plain_l = data.get("layers")
+    if mount_l is not None and plain_l is not None:
+        layers = mount_l if len(mount_l) >= len(plain_l) else plain_l
+    elif mount_l is not None:
+        layers = mount_l
+    elif plain_l is not None:
+        layers = plain_l
+    else:
+        layers = list(MOUNTED_LAYERS)
+
+    slots_per_bank = data.get("num_slots_per_bank") or data.get("slots_per_bank", SLOTS_PER_BANK)
+    slot_stride = data.get(
+        "slot_stride_bytes", compute_slot_stride_bytes(hidden_size, group_size)
+    )
+
     return PRMArchiveManifest(
         version=data.get("version", "prm-v6"),
-        hidden_size=data.get("hidden_size", DEFAULT_HIDDEN_SIZE),
-        group_size=data.get("group_size", DEFAULT_GROUP_SIZE),
-        num_banks=data.get("num_banks", len(data.get("bank_ids", []))),
-        bank_ids=data.get("bank_ids", list(range(data.get("num_banks", 64)))),
-        layers=data.get("layers", list(MOUNTED_LAYERS)),
-        slots_per_bank=data.get("slots_per_bank", SLOTS_PER_BANK),
-        slot_stride_bytes=data.get("slot_stride_bytes", compute_slot_stride_bytes(data.get("hidden_size", DEFAULT_HIDDEN_SIZE))),
+        format=fmt,
+        hidden_size=hidden_size,
+        group_size=group_size,
+        num_banks=num_banks,
+        bank_ids=list(bank_ids),
+        active_bank_ids=list(bank_ids),
+        layers=list(layers),
+        mount_layers=list(layers),
+        slots_per_bank=slots_per_bank,
+        num_slots_per_bank=slots_per_bank,
+        slot_stride_bytes=slot_stride,
         quant_format=data.get("quant_format", "int4_sym_g32"),
         shards=data.get("shards", []),
         pre_attn_override=data.get("pre_attn_override"),
@@ -199,8 +263,15 @@ def load_prm_shards_for_rank(
     tp_world_size: int = 1,
     storage_mode: str = "hbm",
     device: torch.device = torch.device("cpu"),
+    verify_sha256: bool = False,
+    layer_idx: Optional[int] = None,
 ) -> PRMWeightStore:
     """Load striped shard slots for the specified local rank.
+
+    Seamlessly accepts both:
+    1. Flat shard format: filename, start_slot_id, num_slots, byte_size.
+    2. Miles-sr per-(layer_idx, bank_id) format: file, layer_idx, bank_id, byte_offset,
+       num_slots, byte_size, sha256 with optional SHA-256 verification and per-layer stores.
 
     Uses streaming file reads to avoid large /dev/shm allocations.
     Filters slots where: slot_id % tp_world_size == tp_rank.
@@ -217,26 +288,212 @@ def load_prm_shards_for_rank(
 
     archive_path = Path(archive_dir)
     slot_stride = manifest.slot_stride_bytes
+    slots_per_bank = manifest.slots_per_bank
+
+    has_layer_shards = any("layer_idx" in shard for shard in manifest.shards)
+    if has_layer_shards and layer_idx is None:
+        for l_id in manifest.layers:
+            store.layer_stores[l_id] = PRMWeightStore(
+                storage_mode=storage_mode,
+                hidden_size=manifest.hidden_size,
+                group_size=manifest.group_size,
+                num_banks=manifest.num_banks,
+                tp_rank=tp_rank,
+                tp_world_size=tp_world_size,
+                device=device,
+            )
 
     for shard in manifest.shards:
-        filename = shard["filename"]
-        start_slot = shard["start_slot_id"]
-        num_slots = shard["num_slots"]
-        file_path = archive_path / filename
+        shard_layer = shard.get("layer_idx")
+        if layer_idx is not None and shard_layer is not None and shard_layer != layer_idx:
+            continue
 
+        filename = shard.get("file") or shard.get("filename")
+        if not filename:
+            continue
+
+        file_path = archive_path / filename
         if not file_path.is_file():
             raise FileNotFoundError(f"Shard file not found: {file_path}")
+
+        byte_offset = int(shard.get("byte_offset", 0))
+        num_slots = int(shard.get("num_slots", slots_per_bank))
+        byte_size = int(shard.get("byte_size", num_slots * slot_stride))
+        expected_sha = shard.get("sha256")
+
+        if "start_slot_id" in shard:
+            start_slot = int(shard["start_slot_id"])
+        elif "bank_id" in shard:
+            start_slot = int(shard["bank_id"]) * slots_per_bank
+        else:
+            start_slot = 0
+
+        # Optional SHA-256 verification
+        if verify_sha256 and expected_sha:
+            with open(file_path, "rb") as f_chk:
+                f_chk.seek(byte_offset)
+                data = f_chk.read(byte_size)
+                actual_sha = hashlib.sha256(data).hexdigest()
+                if actual_sha != expected_sha:
+                    raise ValueError(
+                        f"SHA-256 mismatch for shard {filename} (offset {byte_offset}): "
+                        f"expected {expected_sha}, got {actual_sha}"
+                    )
 
         # Streaming read without loading entire file into memory
         with open(file_path, "rb") as f:
             for s_idx in range(num_slots):
                 global_slot_id = start_slot + s_idx
                 if global_slot_id % tp_world_size == tp_rank:
-                    f.seek(s_idx * slot_stride)
+                    f.seek(byte_offset + s_idx * slot_stride)
                     slot_bytes = f.read(slot_stride)
                     store.register_slot(global_slot_id, slot_bytes)
+                    if shard_layer is not None and shard_layer in store.layer_stores:
+                        store.layer_stores[shard_layer].register_slot(global_slot_id, slot_bytes)
 
     return store
+
+
+def export_miles_prm_archive(
+    target_dir: Union[str, Path],
+    num_banks: int = 64,
+    layers: Optional[List[int]] = None,
+    hidden_size: int = DEFAULT_HIDDEN_SIZE,
+    group_size: int = DEFAULT_GROUP_SIZE,
+    slots_per_bank: int = 128,
+    start_bank: int = 0,
+    zero_table: bool = False,
+    pre_attn_override_file: Optional[str] = None,
+) -> Path:
+    """Export a PRM archive in Miles quant_int4_g32 per-(layer_idx, bank_id) format.
+
+    Generates prm_manifest.json with:
+    - format: "prm_v6_int4_sym_g32"
+    - active_bank_ids: [start_bank .. start_bank + num_banks - 1]
+    - mount_layers: mounted layer IDs
+    - num_slots_per_bank: slots per bank
+    - shards: [{layer_idx, bank_id, file, byte_offset, num_slots, byte_size, sha256}]
+    """
+    out_dir = Path(target_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if layers is None:
+        layers = list(MOUNTED_LAYERS)
+
+    slot_stride = compute_slot_stride_bytes(hidden_size, group_size)
+    bank_ids = list(range(start_bank, start_bank + num_banks))
+    shards_meta: List[Dict[str, Any]] = []
+
+    # Prepare zero or test slot bytes
+    if zero_table:
+        u = torch.randn(hidden_size) * 0.1
+        v = torch.zeros(hidden_size)
+        template_slot = pack_int4_sym_g32(u, v, group_size=group_size)
+    else:
+        template_slot = None
+
+    for layer_id in layers:
+        shard_name = f"wave_{start_bank:03d}_layer_{layer_id:03d}.bin"
+        shard_file = out_dir / shard_name
+        with open(shard_file, "wb") as f:
+            for b_idx, bank_id in enumerate(bank_ids):
+                bank_byte_offset = b_idx * slots_per_bank * slot_stride
+                bank_bytes = bytearray()
+                for s in range(slots_per_bank):
+                    if template_slot is not None:
+                        bank_bytes.extend(template_slot)
+                    else:
+                        slot_id = bank_id * slots_per_bank + s
+                        torch.manual_seed(layer_id * 100000 + slot_id)
+                        u = torch.randn(hidden_size) * 0.05
+                        v = torch.randn(hidden_size) * 0.05
+                        s_bytes = pack_int4_sym_g32(u, v, group_size=group_size)
+                        bank_bytes.extend(s_bytes)
+                f.write(bank_bytes)
+                bank_sha = hashlib.sha256(bank_bytes).hexdigest()
+
+                shards_meta.append({
+                    "layer_idx": layer_id,
+                    "bank_id": bank_id,
+                    "file": shard_name,
+                    "byte_offset": bank_byte_offset,
+                    "num_slots": slots_per_bank,
+                    "byte_size": slots_per_bank * slot_stride,
+                    "sha256": bank_sha,
+                })
+
+    manifest = {
+        "format": "prm_v6_int4_sym_g32",
+        "version": "prm-v6",
+        "hidden_size": hidden_size,
+        "group_size": group_size,
+        "num_banks": num_banks,
+        "active_bank_ids": bank_ids,
+        "mount_layers": layers,
+        "num_slots_per_bank": slots_per_bank,
+        "slot_stride_bytes": slot_stride,
+        "shards": shards_meta,
+        "pre_attn_override": pre_attn_override_file,
+    }
+
+    manifest_path = out_dir / "prm_manifest.json"
+    with open(manifest_path, "w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2)
+
+    return out_dir
+
+
+def merge_wave_archives(
+    wave_dirs: List[Union[str, Path]],
+    output_dir: Union[str, Path],
+) -> Path:
+    """Merge multiple wave archives (e.g. 4 waves of 64 banks = 256 banks) into a unified archive."""
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    all_banks: List[int] = []
+    all_shards: List[Dict[str, Any]] = []
+    base_manifest: Optional[PRMArchiveManifest] = None
+
+    for wave_dir in wave_dirs:
+        w_path = Path(wave_dir)
+        m = load_prm_manifest(w_path)
+        if base_manifest is None:
+            base_manifest = m
+        all_banks.extend(m.active_bank_ids)
+
+        for shard in m.shards:
+            src_fname = shard.get("file") or shard.get("filename")
+            src_path = w_path / src_fname
+            dst_path = out_dir / src_fname
+
+            # Copy shard file if not already in out_dir
+            if src_path != dst_path and not dst_path.exists():
+                shutil.copy2(src_path, dst_path)
+
+            all_shards.append(dict(shard))
+
+    assert base_manifest is not None, "At least one wave directory must be provided"
+    sorted_banks = sorted(set(all_banks))
+
+    merged_manifest = {
+        "format": base_manifest.quant_format,
+        "version": base_manifest.version,
+        "hidden_size": base_manifest.hidden_size,
+        "group_size": base_manifest.group_size,
+        "num_banks": len(sorted_banks),
+        "active_bank_ids": sorted_banks,
+        "mount_layers": base_manifest.mount_layers,
+        "num_slots_per_bank": base_manifest.slots_per_bank,
+        "slot_stride_bytes": base_manifest.slot_stride_bytes,
+        "shards": all_shards,
+        "pre_attn_override": base_manifest.pre_attn_override,
+    }
+
+    with open(out_dir / "prm_manifest.json", "w", encoding="utf-8") as f:
+        json.dump(merged_manifest, f, indent=2)
+
+    return out_dir
 
 
 def load_pre_attn_override(

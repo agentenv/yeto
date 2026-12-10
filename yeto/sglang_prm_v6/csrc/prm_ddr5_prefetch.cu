@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <unistd.h>
 #include <sys/resource.h>
+#include <cctype>
 
 #ifdef __CUDACC__
 #include <cuda_runtime.h>
@@ -22,7 +23,16 @@
 #endif
 
 #ifdef __linux__
-#include <numaif.h>
+#include <sys/syscall.h>
+#ifndef MPOL_BIND
+#define MPOL_BIND 2
+#endif
+#ifndef MPOL_MF_STRICT
+#define MPOL_MF_STRICT (1 << 0)
+#endif
+#ifndef MPOL_MF_MOVE
+#define MPOL_MF_MOVE (1 << 1)
+#endif
 #endif
 
 namespace yeto {
@@ -86,15 +96,20 @@ int64_t allocate_pinned_host(int64_t num_bytes, int numa_node) {
     std::memset(ptr, 0, size);
 
 #ifdef __linux__
-    // NUMA node binding via mbind
+#if defined(SYS_mbind) || defined(__NR_mbind)
+    // NUMA node binding via syscall(__NR_mbind) or syscall(SYS_mbind) without libnuma-dev
     unsigned long nodemask = (1UL << numa_node);
     unsigned long maxnode = sizeof(unsigned long) * 8;
-    long mbind_ret = mbind(ptr, size, MPOL_BIND, &nodemask, maxnode, MPOL_MF_MOVE | MPOL_MF_STRICT);
+#ifndef SYS_mbind
+#define SYS_mbind __NR_mbind
+#endif
+    long mbind_ret = syscall(SYS_mbind, ptr, size, MPOL_BIND, &nodemask, maxnode, MPOL_MF_MOVE | MPOL_MF_STRICT);
     if (mbind_ret != 0) {
         // Non-fatal warning if mbind is not permitted in container
         std::cerr << "[PRM-V6 DDR5] Warning: mbind(MPOL_BIND) to NUMA " << numa_node
                   << " returned " << mbind_ret << ". Continuing with default host allocation.\n";
     }
+#endif
 #endif
 
     // Precheck memlock limit

@@ -114,6 +114,36 @@ class RadixKey:
     extra_key: Any = None
 
 
+def _extract_token_ids(key: Any) -> Sequence[int]:
+    """Extract token_ids sequence from RadixKey, SGLang RadixKey, or raw Sequence."""
+    if hasattr(key, "token_ids"):
+        return key.token_ids
+    return key
+
+
+def _extract_extra_key(key: Any) -> Any:
+    """Extract extra_key or cache_salt from any key object."""
+    if hasattr(key, "extra_key"):
+        return key.extra_key
+    return None
+
+
+def _reconstruct_key(orig_key: Any, new_token_ids: Sequence[int], extra_key: Any) -> Any:
+    """Preserve original key class compatibility (e.g. SGLang RadixKey with is_bigram)."""
+    if hasattr(orig_key, "token_ids") and type(orig_key) is not RadixKey:
+        cls = type(orig_key)
+        try:
+            if hasattr(orig_key, "is_bigram"):
+                return cls(list(new_token_ids), extra_key=extra_key, is_bigram=orig_key.is_bigram)
+            return cls(list(new_token_ids), extra_key=extra_key)
+        except Exception:
+            try:
+                return cls(list(new_token_ids))
+            except Exception:
+                pass
+    return RadixKey(token_ids=new_token_ids, extra_key=extra_key)
+
+
 class TurnBankCache:
     """Thread-safe bounded LRU cache mapping turn anchors to 4 Stage-1 bank IDs."""
 
@@ -195,10 +225,10 @@ class PageAlignedRadixCache:
             self._roots[extra_key] = RadixNode()
         return self._roots[extra_key]
 
-    def match_prefix(self, key: RadixKey | Sequence[int]) -> tuple[Any, int]:
+    def match_prefix(self, key: Any) -> tuple[Any, int]:
         """Match longest prefix in radix tree, aligned to page_size."""
-        token_ids = key.token_ids if isinstance(key, RadixKey) else key
-        extra_key = key.extra_key if isinstance(key, RadixKey) else None
+        token_ids = _extract_token_ids(key)
+        extra_key = _extract_extra_key(key)
         token_list = list(token_ids)
         if not token_list:
             return None, 0
@@ -237,10 +267,10 @@ class PageAlignedRadixCache:
             aligned_len = (matched_len // self.page_size) * self.page_size if self.page_size > 1 else matched_len
             return last_value, aligned_len
 
-    def insert(self, key: RadixKey | Sequence[int], value: Any = None) -> int:
+    def insert(self, key: Any, value: Any = None) -> int:
         """Insert sequence into radix tree with edge splitting."""
-        token_ids = key.token_ids if isinstance(key, RadixKey) else key
-        extra_key = key.extra_key if isinstance(key, RadixKey) else None
+        token_ids = _extract_token_ids(key)
+        extra_key = _extract_extra_key(key)
         token_list = list(token_ids)
         if not token_list:
             return 0
@@ -340,7 +370,7 @@ class PRMRadixKeyAdapter:
 
     def match_prefix(
         self,
-        key: RadixKey | Sequence[int],
+        key: Any,
         *,
         system_prefix_len: int = 0,
         turn_spans: Sequence[Sequence[int]] | None = None,
@@ -351,16 +381,13 @@ class PRMRadixKeyAdapter:
         """Wrap match_prefix lookup with mode-dependent prefix protection."""
         if self.mode == CACHE_MODE_SALT:
             salt = cache_salt
-            if salt is None and isinstance(key, RadixKey):
-                salt = key.extra_key
-            wrapped_key = RadixKey(
-                token_ids=key.token_ids if isinstance(key, RadixKey) else key,
-                extra_key=salt,
-            )
+            if salt is None:
+                salt = _extract_extra_key(key)
+            wrapped_key = _reconstruct_key(key, _extract_token_ids(key), salt)
             return self.radix_cache.match_prefix(wrapped_key, **kwargs)
 
         # Mode: turn_composite
-        raw_tokens = key.token_ids if isinstance(key, RadixKey) else key
+        raw_tokens = _extract_token_ids(key)
         token_list = list(raw_tokens)
         sys_len = min(int(system_prefix_len), len(token_list))
         sys_tokens = token_list[:sys_len]
@@ -396,15 +423,12 @@ class PRMRadixKeyAdapter:
         )
         query_composite_tokens = composite_ids[:truncate_boundary]
 
-        wrapped_key = RadixKey(
-            token_ids=query_composite_tokens,
-            extra_key=key.extra_key if isinstance(key, RadixKey) else None,
-        )
+        wrapped_key = _reconstruct_key(key, query_composite_tokens, _extract_extra_key(key))
         return self.radix_cache.match_prefix(wrapped_key, **kwargs)
 
     def insert(
         self,
-        key: RadixKey | Sequence[int],
+        key: Any,
         value: Any = None,
         *,
         system_prefix_len: int = 0,
@@ -417,16 +441,13 @@ class PRMRadixKeyAdapter:
         """Wrap insert call, encoding resolved Stage-1 banks and populating TurnBankCache."""
         if self.mode == CACHE_MODE_SALT:
             salt = cache_salt
-            if salt is None and isinstance(key, RadixKey):
-                salt = key.extra_key
-            wrapped_key = RadixKey(
-                token_ids=key.token_ids if isinstance(key, RadixKey) else key,
-                extra_key=salt,
-            )
+            if salt is None:
+                salt = _extract_extra_key(key)
+            wrapped_key = _reconstruct_key(key, _extract_token_ids(key), salt)
             return self.radix_cache.insert(wrapped_key, value, **kwargs)
 
         # Mode: turn_composite
-        raw_tokens = key.token_ids if isinstance(key, RadixKey) else key
+        raw_tokens = _extract_token_ids(key)
         token_list = list(raw_tokens)
         sys_len = min(int(system_prefix_len), len(token_list))
         sys_tokens = token_list[:sys_len]
@@ -457,10 +478,7 @@ class PRMRadixKeyAdapter:
             for tok in turn_tokens:
                 composite_ids.append(encode_composite_token_id(tok, 1, packed_banks))
 
-        wrapped_key = RadixKey(
-            token_ids=composite_ids,
-            extra_key=key.extra_key if isinstance(key, RadixKey) else None,
-        )
+        wrapped_key = _reconstruct_key(key, composite_ids, _extract_extra_key(key))
         return self.radix_cache.insert(wrapped_key, value, **kwargs)
 
     def __getattr__(self, name: str) -> Any:
