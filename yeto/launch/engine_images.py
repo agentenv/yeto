@@ -474,6 +474,9 @@ def _engine_images() -> tuple[EngineImage, ...]:
             (Recipe("kimi_k31", "mxfp4", ("in_place", "restart"), _K31_ROLLOUT, _K31_MIN_NODE_GIB, (),
                     card_arches=("sm90",) + _BLACKWELL, load_arches={"in_place": _BLACKWELL},
                     note="in_place: sglang_mxfp4_reload (Blackwell only)"),
+             Recipe("kimi_k31_prm_v6", "mxfp4", ("in_place", "restart"), _K31_ROLLOUT, 2 * 8 * 179.0, (),
+                    card_arches=_BLACKWELL, load_arches={"in_place": _BLACKWELL},
+                    note="PRM-V6 multi-node B200 serving (nnodes >= 2)"),
              Recipe(ANY_MODEL, "bf16", ("in_place", "live", "restart"), _K31_ROLLOUT)),
             tag=f"sampler-k31-{pins.SGLANG_SAMPLER_UPSTREAM_COMMIT[:7]}-{pins.SGLANG_SAMPLER_YETO_COMMIT[:7]}"),
         # lmsysorg/sglang:dev-kimi-k31-pro-mi35x (upstream PR 48427).

@@ -56,9 +56,11 @@ names under the node's scratch: never another run's directory, never this launch
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
 from collections.abc import Mapping
+from pathlib import Path
 
 from .node_inventory import Node
 
@@ -358,3 +360,51 @@ def extract_tar_stream(stream, target) -> int:
                     fh.write(chunk)
             count += 1
     return count
+
+
+def validate_prm_v6_storage(
+    *,
+    optimizer_checkpoint_path: str | Path,
+    tmp_data_free_bytes: int,
+    shard_size_bytes: int = int(830 * (1 << 30)),
+    margin_bytes: int = int(100 * (1 << 30)),
+    workspace_free_bytes: int | None = None,
+    workspace_path: str = "/workspace",
+) -> None:
+    """Validate PRM-V6 tiered storage configuration.
+
+    1. Rejects any sparse optimizer checkpoint path pointing under /workspace or shared network filesystems.
+    2. Verifies local NVMe (/tmp/data) free space covers dual rolling slots (>= 2 * shard_size + margin).
+    3. Verifies /workspace headroom maintains at least 1.0 TB safety reserve if workspace_free_bytes is given.
+    """
+    ckpt_str = str(optimizer_checkpoint_path).strip()
+    norm_ckpt = os.path.normpath(ckpt_str)
+    norm_ws = os.path.normpath(workspace_path)
+
+    # Check if pointing under workspace or common shared network mount paths
+    shared_prefixes = (norm_ws, "/mnt/shared", "/shared", "/mnt/juicefs", "/mnt/nfs")
+    if any(norm_ckpt == p or norm_ckpt.startswith(f"{p}/") for p in shared_prefixes):
+        raise ValueError(
+            f"PRM-V6 sparse optimizer checkpoint path cannot point under /workspace or shared network FS "
+            f"(got {ckpt_str!r}); must use fast local NVMe storage such as /tmp/data"
+        )
+
+    needed_bytes = 2 * shard_size_bytes + margin_bytes
+    if tmp_data_free_bytes < needed_bytes:
+        free_gib = tmp_data_free_bytes / (1 << 30)
+        needed_gib = needed_bytes / (1 << 30)
+        raise ValueError(
+            f"/tmp/data free space {free_gib:.1f} GiB is insufficient for dual rolling optimizer slots; "
+            f"requires at least {needed_gib:.1f} GiB (2 * {shard_size_bytes / (1 << 30):.0f} GiB + "
+            f"{margin_bytes / (1 << 30):.0f} GiB margin)"
+        )
+
+    if workspace_free_bytes is not None:
+        min_ws_reserve = 1000 * (1 << 30)  # 1.0 TB reserve
+        if workspace_free_bytes < min_ws_reserve:
+            ws_free_gib = workspace_free_bytes / (1 << 30)
+            raise ValueError(
+                f"/workspace free space {ws_free_gib:.1f} GiB is below the 1000.0 GiB (1.0 TB) "
+                "safety reserve required for base weights, int4 archives, and rolling data"
+            )
+

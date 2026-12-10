@@ -1,0 +1,72 @@
+# Kimi K3.1 PRM-V6 4-Wave (4x64 Banks) Orchestration Plan for 8x8 B200 Cluster
+cluster:
+  num_nodes: 8
+  gpus_per_node: 8
+  total_gpus: 64
+  gpu_type: "B200"
+  hbm_per_gpu_gib: 179.0
+  interconnect: "8x400G NDR InfiniBand (1:1 PIX)"
+  storage:
+    local_nvme_dir: "/tmp/data"
+    workspace_shared_dir: "/workspace"
+
+schedule:
+  total_reserved_cpt_tokens: 400000000000 # 400B
+  total_reserved_opd_tokens: 4000000000   # 4B
+  projected_days_min: 20.0
+  projected_days_max: 23.0
+  backup_interval_hours: 12.0
+
+gates:
+  stage1_attestation_path: "/workspace/prm_attestations/stage1_attestation.json"
+  stage2_attestation_path: "/workspace/prm_attestations/stage2_attestation.json"
+  kl_acceptance_threshold: 0.030
+
+waves:
+  wave_1:
+    wave_id: 1
+    banks: [0, 63] # Bank 0 through Bank 63 (64 active banks)
+    cpt_tokens_budget: 100000000000 # 100B
+    opd_tokens_budget: 1000000000   # 1.0B
+    fill_fraction: 0.50             # 50% fill (freeze pre_attn), 50% polish (unfreeze pre_attn)
+    data_manifest_uri: "s3://example-bucket/k31-prm-v6/wave_1_manifest.json"
+    active_banks_count: 64
+    freeze_pre_attn_during_fill: true
+    seal_pre_attn_after_opd: true
+
+  wave_2:
+    wave_id: 2
+    banks: [64, 127] # Bank 64 through Bank 127 (64 active banks)
+    cpt_tokens_budget: 100000000000 # 100B
+    opd_tokens_budget: 1000000000   # 1.0B
+    fill_fraction: 1.00
+    data_manifest_uri: "s3://example-bucket/k31-prm-v6/wave_2_manifest.json"
+    active_banks_count: 64
+    enforce_sealed_pre_attn: true
+
+  wave_3:
+    wave_id: 3
+    banks: [128, 191] # Bank 128 through Bank 191 (64 active banks)
+    cpt_tokens_budget: 100000000000 # 100B
+    opd_tokens_budget: 1000000000   # 1.0B
+    fill_fraction: 1.00
+    data_manifest_uri: "s3://example-bucket/k31-prm-v6/wave_3_manifest.json"
+    active_banks_count: 64
+    enforce_sealed_pre_attn: true
+
+  wave_4:
+    wave_id: 4
+    banks: [192, 255] # Bank 192 through Bank 255 (64 active banks)
+    cpt_tokens_budget: 100000000000 # 100B
+    opd_tokens_budget: 1000000000   # 1.0B
+    fill_fraction: 1.00
+    data_manifest_uri: "s3://example-bucket/k31-prm-v6/wave_4_manifest.json"
+    active_banks_count: 64
+    enforce_sealed_pre_attn: true
+
+stage5:
+  merge_target_dir: "/workspace/prm_final/merged_256_banks_int4_g32"
+  global_kl_threshold: 0.030
+  tempering_max_banks: 64
+  tempering_duration_minutes: 30.0
+  final_serving_mode: "2x8 B200 ddr5_offload"
