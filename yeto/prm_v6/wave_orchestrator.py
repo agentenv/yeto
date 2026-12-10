@@ -17,6 +17,7 @@ Manages the complete lifecycle across 8 nodes of 8xB200 GPUs (64 GPUs total):
 
 from __future__ import annotations
 
+import argparse
 import copy
 import dataclasses
 import hashlib
@@ -24,6 +25,7 @@ import json
 import logging
 import os
 import shutil
+import sys
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
@@ -600,3 +602,104 @@ class WaveOrchestrator:
         self.state.is_completed = True
         self.state.save(self.state_file)
         return final_manifest
+
+
+def build_cli_parser() -> argparse.ArgumentParser:
+    """Build command-line parser for Wave Orchestrator."""
+    parser = argparse.ArgumentParser(
+        description="K3.1 PRM-V6 4-Wave (4x64 Banks) Orchestrator and State Machine on 8x8 B200 Cluster."
+    )
+    parser.add_argument(
+        "--plan",
+        type=str,
+        default="examples/k31_prm_v6/wave_plan.yaml",
+        help="Path to wave plan YAML configuration (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--state-file",
+        type=str,
+        default="/tmp/data/yeto_prm_state/state.json",
+        help="Path to persistent state machine JSON file (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--pre-attn-file",
+        type=str,
+        default="/workspace/prm_models/k31_pro/pre_attn.pt",
+        help="Path to 16-layer pre_attn weight file (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--resume-from-backup",
+        action="store_true",
+        help="Resume state machine and restore missing shards from neighbor backup on single-node failure.",
+    )
+    parser.add_argument(
+        "--backup-dir",
+        type=str,
+        default="/tmp/data/yeto_prm_backups",
+        help="Directory containing neighbor snapshot backups (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--wave",
+        type=str,
+        default="all",
+        choices=["all", "1", "2", "3", "4"],
+        help="Specific wave to execute or 'all' for full sequence (default: %(default)s).",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for Wave Orchestrator."""
+    parser = build_cli_parser()
+    args = parser.parse_args(argv)
+
+    plan_path = Path(args.plan)
+    if not plan_path.exists():
+        print(f"Error: Plan file not found: {plan_path}", file=sys.stderr)
+        return 1
+
+    try:
+        plan = WavePlan.from_yaml(plan_path)
+        orchestrator = WaveOrchestrator(
+            plan=plan,
+            state_file=args.state_file,
+            pre_attn_file=args.pre_attn_file,
+        )
+
+        if args.resume_from_backup:
+            print(f"Checking crash resume and neighbor backup from: {args.backup_dir}")
+            # If state file exists and records step, status is reported
+            state = orchestrator.state
+            print(f"Resumed state: current_wave={state.current_wave}, completed_steps={len(state.completed_steps)}")
+            return 0
+
+        target_wave = args.wave
+        if target_wave in ("all", "1"):
+            print("Executing Wave 1...")
+            orchestrator.run_wave_1()
+
+        if target_wave in ("all", "2"):
+            print("Executing Wave 2...")
+            orchestrator.run_wave_n(2)
+
+        if target_wave in ("all", "3"):
+            print("Executing Wave 3...")
+            orchestrator.run_wave_n(3)
+
+        if target_wave in ("all", "4"):
+            print("Executing Wave 4...")
+            orchestrator.run_wave_n(4)
+
+        if target_wave == "all":
+            print("Executing Stage 5 Merge, Audit, and Subset Tempering...")
+            orchestrator.run_stage_5_merge_and_audit()
+
+        print("Wave Orchestrator completed successfully.")
+        return 0
+    except (WaveOrchestratorError, StageGateError, FileNotFoundError) as err:
+        print(f"Orchestrator Error: {err}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

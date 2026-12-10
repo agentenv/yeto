@@ -688,3 +688,118 @@ def test_stage_5_merge_audit_and_subset_tempering(tmp_path: Path) -> None:
             b_file = target_dir / f"bank_{b:03d}.bin"
             current_h = compute_file_sha256(b_file)
             assert current_h == initial_hashes[b], f"Compliant Bank {b} was altered!"
+
+
+def test_stage1_moe_gate_cli(tmp_path: Path):
+    from yeto.prm_v6 import stage1_moe_gate
+
+    # 1. Test --help
+    parser = stage1_moe_gate.build_cli_parser()
+    assert parser.description is not None
+
+    # 2. Test execution and output
+    att_path = tmp_path / "stage1_cli_out.json"
+    rc = stage1_moe_gate.main(["--model", "Qwen3-30B-A3B", "--hardware", "8xB200", "--output", str(att_path)])
+    assert rc == 0
+    assert att_path.exists()
+
+    # 3. Test --verify-only
+    rc_verify = stage1_moe_gate.main(["--verify-only", str(att_path)])
+    assert rc_verify == 0
+
+
+def test_stage2_calibration_cli(tmp_path: Path):
+    from yeto.prm_v6 import stage2_k31_calibration
+
+    # 1. Test --help
+    parser = stage2_k31_calibration.build_cli_parser()
+    assert parser.description is not None
+
+    # 2. Test execution and output
+    cfg_file = tmp_path / "plan.yaml"
+    cfg_file.write_text("schedule:\n  total_reserved_cpt_tokens: 400000000000\n  total_reserved_opd_tokens: 4000000000\n")
+    att_path = tmp_path / "stage2_cli_out.json"
+    rc = stage2_k31_calibration.main(["--config", str(cfg_file), "--output", str(att_path)])
+    assert rc == 0
+    assert att_path.exists()
+
+    # 3. Test --verify-only
+    rc_verify = stage2_k31_calibration.main(["--verify-only", str(att_path)])
+    assert rc_verify == 0
+
+
+def test_wave_orchestrator_cli(tmp_path: Path):
+    from yeto.prm_v6 import wave_orchestrator
+
+    # 1. Test --help
+    parser = wave_orchestrator.build_cli_parser()
+    assert parser.description is not None
+
+    # 2. Test --resume-from-backup
+    plan_file = tmp_path / "plan.yaml"
+    plan_file.write_text("""cluster:
+  num_nodes: 8
+  gpus_per_node: 8
+  storage:
+    local_nvme_dir: /tmp/data
+    workspace_shared_dir: /workspace
+schedule:
+  backup_interval_hours: 12.0
+gates:
+  stage1_attestation_path: /tmp/stage1.json
+  stage2_attestation_path: /tmp/stage2.json
+  kl_acceptance_threshold: 0.030
+waves:
+  wave_1:
+    wave_id: 1
+    banks: [0, 63]
+stage5:
+  merge_target_dir: /tmp/final
+  final_serving_mode: "2x8 B200 ddr5_offload"
+""")
+    state_file = tmp_path / "state.json"
+    rc = wave_orchestrator.main([
+        "--plan", str(plan_file),
+        "--state-file", str(state_file),
+        "--resume-from-backup",
+    ])
+    assert rc == 0
+
+
+def test_cluster_preflight_cli(tmp_path: Path):
+    from yeto.prm_v6 import cluster_preflight
+
+    # 1. Test --help
+    parser = cluster_preflight.build_cli_parser()
+    assert parser.description is not None
+
+    # 2. Test clean node preflight with inventory
+    inv_file = tmp_path / "inv.yaml"
+    nodes = []
+    for idx in range(1, 9):
+        node_entry = {
+            "name": f"b200-{idx:02d}",
+            "hcas": [
+                {"name": f"mlx5_{i}", "state": "ACTIVE", "rate_gbps": 400.0, "port": 1, "is_ethernet": False}
+                for i in range(8)
+            ],
+            "topo_affinity": [
+                {"gpu_index": i, "hca_name": f"mlx5_{i}", "topo_relation": "PIX"}
+                for i in range(8)
+            ],
+            "memlock": "unlimited",
+            "shm_gib": 32.0,
+            "cgroup_memory_max_gib": 2703.36,
+            "tmp_data_free_gib": 2200.0,
+            "workspace_free_gib": 3500.0,
+            "cpu_affinity_mask": "0-63,64-127",
+        }
+        nodes.append(node_entry)
+    import yaml
+    inv_file.write_text(yaml.dump({"nodes": nodes}))
+
+    out_report = tmp_path / "preflight_report.json"
+    rc = cluster_preflight.main(["--inventory", str(inv_file), "--output", str(out_report)])
+    assert rc == 0
+    assert out_report.exists()
+

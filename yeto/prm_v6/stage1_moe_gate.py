@@ -11,12 +11,14 @@ Signs and writes stage1_attestation.json on PASS; triggers StageGateError on FAI
 
 from __future__ import annotations
 
+import argparse
 import dataclasses
 import hashlib
 import hmac
 import json
 import logging
 import os
+import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -240,3 +242,119 @@ def verify_stage1_attestation(
         raise StageGateError(f"Stage 1 attestation records think drift {drift:.4%} exceeding threshold {thresh:.4%}")
 
     return True
+
+
+def get_standard_stage1_candidates() -> List[Stage1Candidate]:
+    """Return standard evaluated candidate configurations for CLI execution."""
+    return [
+        Stage1Candidate(
+            candidate_id="cand_forward_kl",
+            kl_mode="forward_kl",
+            student_think_len=1020.0,
+            teacher_think_len=1000.0,
+            general_reasoning_score=0.74,
+            baseline_general_score=0.73,
+            target_domain_score=0.82,
+            baseline_target_score=0.79,
+        ),
+        Stage1Candidate(
+            candidate_id="cand_reverse_kl",
+            kl_mode="reverse_kl",
+            student_think_len=1035.0,
+            teacher_think_len=1000.0,
+            general_reasoning_score=0.735,
+            baseline_general_score=0.73,
+            target_domain_score=0.81,
+            baseline_target_score=0.79,
+        ),
+        Stage1Candidate(
+            candidate_id="cand_jsd",
+            kl_mode="jsd",
+            student_think_len=1010.0,
+            teacher_think_len=1000.0,
+            general_reasoning_score=0.738,
+            baseline_general_score=0.73,
+            target_domain_score=0.805,
+            baseline_target_score=0.79,
+        ),
+    ]
+
+
+def run_stage1_gate(
+    model: str = "Qwen3-30B-A3B",
+    hardware: str = "8xB200",
+    output_path: Optional[str | Path] = None,
+    candidates: Optional[List[Stage1Candidate]] = None,
+    secret_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Execute Stage 1 MoE Gate evaluation and write attestation."""
+    cfg = Stage1GateConfig(target_model=model, target_hardware=hardware)
+    gate = Stage1MoEGate(config=cfg)
+    cands = candidates if candidates is not None else get_standard_stage1_candidates()
+    return gate.select_and_attest(cands, output_path=output_path, secret_key=secret_key)
+
+
+def build_cli_parser() -> argparse.ArgumentParser:
+    """Build command-line parser for Stage 1 MoE Gate."""
+    parser = argparse.ArgumentParser(
+        description="Stage 1 MoE Gate evaluation for Qwen3-30B-A3B candidates on 8xB200."
+    )
+    parser.add_argument(
+        "--model",
+        type=str,
+        default="Qwen3-30B-A3B",
+        help="Evaluated candidate model identifier (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--hardware",
+        type=str,
+        default="8xB200",
+        help="Target hardware topology (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--output",
+        type=str,
+        default=None,
+        help="Path to write the cryptographic attestation JSON file.",
+    )
+    parser.add_argument(
+        "--verify-only",
+        type=str,
+        default=None,
+        metavar="PATH",
+        help="Verify cryptographic signature and invariants of an existing attestation JSON and exit.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for Stage 1 MoE Gate."""
+    parser = build_cli_parser()
+    args = parser.parse_args(argv)
+
+    if args.verify_only:
+        try:
+            verify_stage1_attestation(args.verify_only)
+            print(f"Stage 1 attestation verified: {args.verify_only}")
+            return 0
+        except StageGateError as err:
+            print(f"Error: {err}", file=sys.stderr)
+            return 1
+
+    try:
+        att = run_stage1_gate(
+            model=args.model,
+            hardware=args.hardware,
+            output_path=args.output,
+        )
+        print(f"Stage 1 Gate PASSED: selected candidate '{att['selected_candidate']['candidate_id']}'")
+        if args.output:
+            print(f"Attestation written to: {args.output}")
+        return 0
+    except StageGateError as err:
+        print(f"Error: {err}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

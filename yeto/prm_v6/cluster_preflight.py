@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import argparse
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+import json
+from pathlib import Path
+import sys
 from typing import Any
+
+import yaml
 
 # Standard PRM-V6 hardware targets
 EXPECTED_NODES_COUNT = 8
@@ -297,3 +303,87 @@ def run_cluster_preflight(
         raise PreflightBreakerError(f"{header}\n{bullet_list}")
 
     return reports
+
+
+def build_cli_parser() -> argparse.ArgumentParser:
+    """Build command-line parser for Cluster Preflight."""
+    parser = argparse.ArgumentParser(
+        description="Cluster hardware & InfiniBand fabric preflight for 8x8 B200 nodes."
+    )
+    parser.add_argument(
+        "--inventory",
+        type=str,
+        default=None,
+        help="Path to cluster inventory YAML file containing node specifications.",
+    )
+    parser.add_argument(
+        "--output",
+        type=str,
+        default=None,
+        help="Path to write the preflight JSON report file.",
+    )
+    parser.add_argument(
+        "--check-node",
+        type=str,
+        default=None,
+        help="Check only a specific node name from the inventory.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for Cluster Preflight."""
+    parser = build_cli_parser()
+    args = parser.parse_args(argv)
+
+    nodes: list[dict[str, Any]] = []
+    if args.inventory:
+        inv_path = Path(args.inventory)
+        if not inv_path.exists():
+            print(f"Error: Inventory file not found: {inv_path}", file=sys.stderr)
+            return 1
+        with open(inv_path, "r", encoding="utf-8") as f:
+            data = yaml.safe_load(f) or {}
+        raw_nodes = data.get("nodes", [])
+        if isinstance(raw_nodes, list):
+            nodes = raw_nodes
+        elif isinstance(raw_nodes, dict):
+            nodes = [{"name": k, **v} for k, v in raw_nodes.items()]
+
+    if not nodes:
+        print("Error: No cluster nodes provided for preflight verification.", file=sys.stderr)
+        return 1
+
+    if args.check_node:
+        nodes = [n for n in nodes if n.get("name") == args.check_node or n.get("node_name") == args.check_node]
+        if not nodes:
+            print(f"Error: Node '{args.check_node}' not found in inventory.", file=sys.stderr)
+            return 1
+
+    try:
+        if args.check_node:
+            report = run_node_preflight(nodes[0])
+            if not report.passed:
+                print(f"Node preflight FAILED for {report.node_name}:", file=sys.stderr)
+                for failure in report.failures:
+                    print(f"  - {failure}", file=sys.stderr)
+                return 1
+            reports = {report.node_name: report}
+        else:
+            reports = run_cluster_preflight(nodes)
+
+        print(f"Cluster preflight PASSED for {len(reports)} node(s).")
+        if args.output:
+            out_file = Path(args.output)
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            serializable = {k: asdict(v) for k, v in reports.items()}
+            out_file.write_text(json.dumps(serializable, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            print(f"Preflight report written to: {args.output}")
+        return 0
+    except PreflightBreakerError as err:
+        print(f"Breaker Error: {err}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
