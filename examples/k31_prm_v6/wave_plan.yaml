@@ -29,7 +29,7 @@ waves:
     cpt_tokens_budget: 100000000000 # 100B
     opd_tokens_budget: 1000000000   # 1.0B
     fill_fraction: 0.50             # 50% fill (freeze pre_attn), 50% polish (unfreeze pre_attn)
-    data_manifest_uri: "s3://yeto-k31-datasets/wave_1_manifest.json"
+    data_manifest_uri: "s3://example-bucket/k31-prm-v6/wave_1_manifest.json"
     active_banks_count: 64
     freeze_pre_attn_during_fill: true
     seal_pre_attn_after_opd: true
@@ -40,7 +40,7 @@ waves:
     cpt_tokens_budget: 100000000000 # 100B
     opd_tokens_budget: 1000000000   # 1.0B
     fill_fraction: 1.00
-    data_manifest_uri: "s3://yeto-k31-datasets/wave_2_manifest.json"
+    data_manifest_uri: "s3://example-bucket/k31-prm-v6/wave_2_manifest.json"
     active_banks_count: 64
     enforce_sealed_pre_attn: true
 
@@ -50,7 +50,7 @@ waves:
     cpt_tokens_budget: 100000000000 # 100B
     opd_tokens_budget: 1000000000   # 1.0B
     fill_fraction: 1.00
-    data_manifest_uri: "s3://yeto-k31-datasets/wave_3_manifest.json"
+    data_manifest_uri: "s3://example-bucket/k31-prm-v6/wave_3_manifest.json"
     active_banks_count: 64
     enforce_sealed_pre_attn: true
 
@@ -60,7 +60,7 @@ waves:
     cpt_tokens_budget: 100000000000 # 100B
     opd_tokens_budget: 1000000000   # 1.0B
     fill_fraction: 1.00
-    data_manifest_uri: "s3://yeto-k31-datasets/wave_4_manifest.json"
+    data_manifest_uri: "s3://example-bucket/k31-prm-v6/wave_4_manifest.json"
     active_banks_count: 64
     enforce_sealed_pre_attn: true
 
