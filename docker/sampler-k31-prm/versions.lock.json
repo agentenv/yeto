@@ -1,0 +1,68 @@
+{
+  "image": "yeto-sampler-k31-prm",
+  "cpu_arch": "x86_64",
+  "device_family": "cuda",
+  "base_image": {
+    "name": "docker.io/lmsysorg/sglang",
+    "index_digest": "sha256:d02579e744662d2cd196d77d7805c208d9f7579ff85c8fc2ef7a27ef636db491",
+    "platform": "linux/amd64",
+    "manifest_digest": "sha256:ba9957853ac72aa18c0eb6a043079a40762656befd17b04f8a1173670b894307",
+    "read_on": "2026-11-09",
+    "note": "SGLANG_SAMPLER_BASE_IMAGE_CUDA in yeto.rl.sampler_pins"
+  },
+  "base_build_args": {
+    "CUDA_VERSION": "13.0.3",
+    "PYTHON_VERSION": "3.12",
+    "SGLANG_COMMIT": "842b4738315fed2246b04a6fbe92fd6bb311ac25"
+  },
+  "python": "3.12",
+  "packages": {
+    "sglang": {
+      "version": "0.5.24.dev",
+      "import": "sglang"
+    },
+    "torch": {
+      "version": "2.6.0",
+      "import": "torch",
+      "optional": true
+    },
+    "flashinfer": {
+      "version": "0.7.3",
+      "import": "flashinfer",
+      "optional": true
+    }
+  },
+  "overlay": {
+    "package": "yeto.sglang_prm_v6",
+    "files": [
+      "yeto/sglang_prm_v6/__init__.py",
+      "yeto/sglang_prm_v6/archive_loader.py",
+      "yeto/sglang_prm_v6/csrc/prm_ddr5_prefetch.cu",
+      "yeto/sglang_prm_v6/ddr5_prefetch_store.py",
+      "yeto/sglang_prm_v6/int4_peer_swiglu.py",
+      "yeto/sglang_prm_v6/io_protocol.py",
+      "yeto/sglang_prm_v6/kimi_k31_prm_v6.py",
+      "yeto/sglang_prm_v6/prm_radix_wrapper.py",
+      "yeto/sglang_prm_v6/router_hyb13.py",
+      "yeto/sglang_prm_v6/site_hook.py"
+    ]
+  },
+  "required_files": [
+    "/opt/yeto/src/yeto/sglang_prm_v6/__init__.py",
+    "/opt/yeto/src/yeto/sglang_prm_v6/archive_loader.py",
+    "/opt/yeto/src/yeto/sglang_prm_v6/csrc/prm_ddr5_prefetch.cu",
+    "/opt/yeto/src/yeto/sglang_prm_v6/ddr5_prefetch_store.py",
+    "/opt/yeto/src/yeto/sglang_prm_v6/int4_peer_swiglu.py",
+    "/opt/yeto/src/yeto/sglang_prm_v6/io_protocol.py",
+    "/opt/yeto/src/yeto/sglang_prm_v6/kimi_k31_prm_v6.py",
+    "/opt/yeto/src/yeto/sglang_prm_v6/prm_radix_wrapper.py",
+    "/opt/yeto/src/yeto/sglang_prm_v6/router_hyb13.py",
+    "/opt/yeto/src/yeto/sglang_prm_v6/site_hook.py"
+  ],
+  "decisions": [
+    "base: SGLANG_SAMPLER_BASE_IMAGE_CUDA (lmsysorg/sglang@sha256:ba9957853ac72aa18c0eb6a043079a40762656befd17b04f8a1173670b894307), identical to upstream nightly pinned in yeto.rl.sampler_pins.",
+    "overlay: standalone crane-append overlay layer adding yeto.sglang_prm_v6 runtime package under /opt/yeto/src, without modifying existing SGLANG_SAMPLER_IMAGE_CUDA pin.",
+    "source_overlay: packages Python modules and JIT-compiled csrc/prm_ddr5_prefetch.cu source without rebuilding upstream SGLang native kernels.",
+    "opt-in: runtime PRM-V6 features gated behind --enable-prm-v6 or YETO_SGLANG_ENABLE_PRM_V6=1, leaving unflagged SGLang requests and baseline K3.1 sampler 100% untouched."
+  ]
+}
