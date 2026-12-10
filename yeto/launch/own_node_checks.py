@@ -96,6 +96,197 @@ def store_key(value: Any) -> str | None:
     return uri
 
 
+class DuplicatePhysicalHostError(ValueError):
+    """Multiple inventory nodes point to the same physical host."""
+
+
+def parse_ssh_config_file(path: str | Path) -> dict[str, dict[str, str]]:
+    """Parse an OpenSSH config file into a mapping of host patterns to options."""
+    p = Path(path).expanduser()
+    if not p.is_file():
+        return {}
+    try:
+        text = p.read_text()
+    except OSError:
+        return {}
+    entries: dict[str, dict[str, str]] = {}
+    current_hosts: list[str] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, _, value = line.partition(" ")
+        if not value:
+            key, _, value = line.partition("\t")
+        key = key.strip().lower()
+        value = value.strip()
+        if key == "host":
+            current_hosts = [h.strip().lower() for h in value.split()]
+            for h in current_hosts:
+                entries.setdefault(h, {})
+        elif current_hosts:
+            for h in current_hosts:
+                entries[h][key] = value
+    return entries
+
+
+def resolve_ssh_identity(
+    node: Node | str,
+    *,
+    ssh_config: str | Path | None = None,
+) -> tuple[str, int, str | None, str | None]:
+    """Resolve (hostname, port, user, host_key_alias) for an SSH node or target string.
+
+    Returns:
+        (hostname.lower(), port, user, host_key_alias)
+    """
+    options: list[str] = []
+    if isinstance(node, Node):
+        raw_target = str(node.host).strip()
+        options = list(node.ssh_options())
+    else:
+        raw_target = str(node).strip()
+
+    opt_user: str | None = None
+    opt_port: int | None = None
+    opt_alias: str | None = None
+    for i, opt in enumerate(options):
+        if opt == "-o" and i + 1 < len(options):
+            val = options[i + 1]
+            k, _, v = val.partition("=")
+            k, v = k.strip().lower(), v.strip()
+            if k == "user" and v:
+                opt_user = v
+            elif k == "port" and v:
+                try:
+                    opt_port = int(v)
+                except ValueError:
+                    pass
+            elif k == "hostkeyalias" and v:
+                opt_alias = v
+
+    cfg_user: str | None = None
+    cfg_port: int | None = None
+    cfg_alias: str | None = None
+    cfg_hostname: str | None = None
+
+    config_path = Path(ssh_config).expanduser() if ssh_config else Path("~/.ssh/config").expanduser()
+    if config_path.is_file():
+        entries = parse_ssh_config_file(config_path)
+        match = entries.get(raw_target.lower())
+        if match:
+            cfg_hostname = match.get("hostname")
+            if match.get("port"):
+                try:
+                    cfg_port = int(match["port"])
+                except ValueError:
+                    pass
+            cfg_user = match.get("user")
+            cfg_alias = match.get("hostkeyalias")
+
+    target_user: str | None = None
+    target_port: int | None = None
+    target_host = raw_target
+
+    if "@" in target_host:
+        target_user, target_host = target_host.split("@", 1)
+    if ":" in target_host and not target_host.startswith("["):
+        target_host, p_str = target_host.rsplit(":", 1)
+        try:
+            target_port = int(p_str)
+        except ValueError:
+            target_host = raw_target
+
+    hostname = (cfg_hostname or target_host).strip().lower()
+    port = opt_port or cfg_port or target_port or 22
+    user = opt_user or cfg_user or target_user
+    host_key_alias = opt_alias or cfg_alias
+
+    return (hostname, port, user, host_key_alias)
+
+
+def static_identity_key(
+    node: Node | str,
+    *,
+    ssh_config: str | Path | None = None,
+) -> tuple[str, int, str | None, str | None]:
+    """Static identity key (hostname, port, user, host_key_alias) for host deduplication."""
+    return resolve_ssh_identity(node, ssh_config=ssh_config)
+
+
+def check_gateway_host_key_alias(
+    nodes: Sequence[Node],
+    *,
+    ssh_config: str | Path | None = None,
+) -> list[Finding]:
+    """Emit an actionable diagnostic/hint if multiple nodes share (hostname, port) with different users
+
+    without distinct HostKeyAlias to prevent known_hosts collisions.
+    """
+    by_endpoint: dict[tuple[str, int], list[tuple[Node, tuple[str, int, str | None, str | None]]]] = {}
+    for node in nodes:
+        ident = resolve_ssh_identity(node, ssh_config=ssh_config)
+        by_endpoint.setdefault((ident[0], ident[1]), []).append((node, ident))
+
+    findings: list[Finding] = []
+    for (host, port), entries in by_endpoint.items():
+        if len(entries) <= 1:
+            continue
+        if port == 22 and not ("gateway" in host or "piper" in host):
+            continue
+        users = {ident[2] for _, ident in entries if ident[2] is not None}
+        if len(users) > 1:
+            aliases = [ident[3] for _, ident in entries]
+            if any(a is None for a in aliases) or len(set(aliases)) < len(entries):
+                node_names = [node.name for node, _ in entries]
+                hints = [f"  Host {node.name}\n    HostName {host}\n    Port {port}\n    HostKeyAlias {node.name}"
+                         for node, _ in entries]
+                msg = (
+                    f"nodes {', '.join(node_names)} share gateway {host}:{port} with different SSH users "
+                    f"({', '.join(sorted(users))}) but lack distinct HostKeyAlias. "
+                    f"Configure distinct HostKeyAlias in ~/.ssh/config or pass '-o HostKeyAlias=<node_id>' "
+                    f"to prevent known_hosts host-key conflict:\n" + "\n".join(hints)
+                )
+                findings.append(Finding(WARN, msg))
+    return findings
+
+
+def verify_distinct_physical_hosts(probes: Sequence[Mapping[str, Any] | Any]) -> list[Finding]:
+    """Dynamic physical-host probe dedup: verify remote boot_id and GPU UUID set intersection.
+
+    Raises DuplicatePhysicalHostError if two nodes point to the same physical GPU box.
+    """
+    records: list[tuple[str, str | None, set[str]]] = []
+    for p in probes:
+        if isinstance(p, Mapping):
+            name = str(p.get("node") or p.get("name") or "unknown")
+            boot_id = str(p.get("boot_id")).strip() if p.get("boot_id") else None
+            uuids_raw = p.get("gpu_uuids") or p.get("uuids") or []
+        else:
+            name = str(getattr(p, "node", None) or getattr(p, "name", "unknown"))
+            boot_id = str(getattr(p, "boot_id", "")).strip() or None
+            uuids_raw = getattr(p, "gpu_uuids", None) or getattr(p, "uuids", [])
+        gpu_uuids = {str(u).strip() for u in uuids_raw if str(u).strip()}
+        records.append((name, boot_id, gpu_uuids))
+
+    findings: list[Finding] = []
+    for i in range(len(records)):
+        name_a, boot_a, gpus_a = records[i]
+        for j in range(i + 1, len(records)):
+            name_b, boot_b, gpus_b = records[j]
+            shared_gpus = gpus_a & gpus_b
+            if shared_gpus:
+                msg = (f"nodes {name_a} and {name_b} point to the same physical host: "
+                       f"shared GPU UUID(s) {sorted(shared_gpus)}")
+                raise DuplicatePhysicalHostError(msg)
+            if boot_a and boot_b and boot_a == boot_b:
+                msg = (f"nodes {name_a} and {name_b} point to the same physical host: "
+                       f"identical boot_id {boot_a}")
+                raise DuplicatePhysicalHostError(msg)
+
+    return findings
+
+
 def _host(node: Node) -> str:
     return str(node.host).rsplit("@", 1)[-1].strip().lower()
 
@@ -110,9 +301,34 @@ def _address(node: Node) -> str | None:
         return str(address)
 
 
-def same_machine(a: Node, a_inventory: str | None, b: Node, b_inventory: str | None) -> bool:
+def same_machine(a: Node, a_inventory: str | None, b: Node, b_inventory: str | None,
+                 *, ssh_config: str | Path | None = None) -> bool:
     """One machine (module doc): one SSH host (any user), one address, or one name of one inventory."""
+    id_a = resolve_ssh_identity(a, ssh_config=ssh_config)
+    id_b = resolve_ssh_identity(b, ssh_config=ssh_config)
+
+    # 1. Distinct explicit HostKeyAliases mean distinct endpoints
+    if id_a[3] is not None and id_b[3] is not None:
+        if id_a[3] != id_b[3]:
+            return False
+        if id_a[3] == id_b[3] and id_a[0] == id_b[0] and id_a[1] == id_b[1]:
+            return True
+
+    # 2. Shared gateway handling: same hostname and port
+    if id_a[0] == id_b[0] and id_a[1] == id_b[1]:
+        # Distinct users on gateway port (!= 22) or when either has HostKeyAlias
+        if id_a[2] != id_b[2] and (id_a[1] != 22 or id_a[3] is not None or id_b[3] is not None):
+            return False
+        # Exact match on all resolved static identity elements
+        if id_a == id_b:
+            return True
+        # Traditional same machine check on standard port 22 without HostKeyAlias
+        if id_a[1] == 22 and id_a[3] is None and id_b[3] is None:
+            return True
+
     if _host(a) == _host(b):
+        if (id_a[3] and id_b[3] and id_a[3] != id_b[3]) or (id_a[2] != id_b[2] and id_a[1] != 22):
+            return False
         return True
     if _address(a) is not None and _address(a) == _address(b):
         return True
@@ -236,12 +452,21 @@ def _trainer_findings(pools: Sequence[OwnPool], side: TrainerSide,
 
 
 def findings(pools: Sequence[tuple[str, Mapping[str, Any]]], sides: Sequence[TrainerSide] = (), *,
-             quarantined: Callable[[TrainerSide], set[str]] | None = None) -> list[Finding]:
+             quarantined: Callable[[TrainerSide], set[str]] | None = None,
+             ssh_config: str | Path | None = None) -> list[Finding]:
     """The checks of the module doc for the run's ``(pool name, pool config)`` against
     its trainer side ``sides`` (:func:`trainer_sides`). ``quarantined``: the quarantined
     nodes of a leased side (default :func:`lease_quarantines`; read only when a pool
     may share its nodes)."""
     own, out = _own_pools_with_errors(pools)
+    all_nodes: list[Node] = []
+    for p in own:
+        all_nodes.extend(p.nodes)
+    for s in sides:
+        all_nodes.extend(s.nodes)
+        all_nodes.extend(s.spares)
+    if all_nodes:
+        out += check_gateway_host_key_alias(all_nodes, ssh_config=ssh_config)
     for i, a in enumerate(own):
         for b in own[i + 1:]:
             found = _pool_pair(a, b)
