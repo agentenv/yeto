@@ -7,6 +7,8 @@ Enforces:
 2. General reasoning non-inferiority against baseline.
 3. Target-domain uplift over baseline.
 Signs and writes stage1_attestation.json on PASS; triggers StageGateError on FAIL.
+The candidates' metrics come only from a real evaluation output (CLI ``--metrics-json``,
+whose path + SHA-256 are signed into the attestation); nothing is signed without one.
 """
 
 from __future__ import annotations
@@ -114,8 +116,13 @@ class Stage1MoEGate:
         candidates: List[Stage1Candidate],
         output_path: Optional[str | Path] = None,
         secret_key: Optional[str] = None,
+        metrics_provenance: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Evaluate all candidates, select the best passing configuration, and write attestation."""
+        """Evaluate all candidates, select the best passing configuration, and write attestation.
+
+        ``metrics_provenance`` (the measured metrics file's path and SHA-256) is signed
+        into the attestation when given; the CLI always gives it.
+        """
         if not candidates:
             raise StageGateError("Stage 1 MoE gate failed: candidate list is empty.")
 
@@ -193,6 +200,8 @@ class Stage1MoEGate:
                 "failed_records": failed_records,
             },
         }
+        if metrics_provenance is not None:
+            payload["metrics_provenance"] = dict(metrics_provenance)
 
         signature = compute_attestation_signature(payload, secret_key=secret_key)
         attestation = {**payload, "attestation_sha256": signature}
@@ -211,9 +220,15 @@ class Stage1MoEGate:
 
 
 def verify_stage1_attestation(
-    attestation: Dict[str, Any] | str | Path, secret_key: Optional[str] = None
+    attestation: Dict[str, Any] | str | Path,
+    secret_key: Optional[str] = None,
+    require_metrics_provenance: bool = False,
 ) -> bool:
-    """Verify cryptographic integrity and invariant requirements of a Stage 1 attestation."""
+    """Verify cryptographic integrity and invariant requirements of a Stage 1 attestation.
+
+    ``require_metrics_provenance`` also requires the signed path + SHA-256 of the
+    measured metrics file (an attestation the CLI issued from ``--metrics-json``).
+    """
     if isinstance(attestation, (str, Path)):
         att_path = Path(attestation)
         if not att_path.exists():
@@ -241,57 +256,137 @@ def verify_stage1_attestation(
     if drift > thresh:
         raise StageGateError(f"Stage 1 attestation records think drift {drift:.4%} exceeding threshold {thresh:.4%}")
 
+    if require_metrics_provenance:
+        prov = data.get("metrics_provenance") or {}
+        if not prov.get("sha256") or not prov.get("path"):
+            raise StageGateError(
+                "Stage 1 attestation carries no measured-metrics provenance (not issued from --metrics-json)."
+            )
+
     return True
 
 
-def get_standard_stage1_candidates() -> List[Stage1Candidate]:
-    """Return standard evaluated candidate configurations for CLI execution."""
-    return [
-        Stage1Candidate(
-            candidate_id="cand_forward_kl",
-            kl_mode="forward_kl",
-            student_think_len=1020.0,
-            teacher_think_len=1000.0,
-            general_reasoning_score=0.74,
-            baseline_general_score=0.73,
-            target_domain_score=0.82,
-            baseline_target_score=0.79,
-        ),
-        Stage1Candidate(
-            candidate_id="cand_reverse_kl",
-            kl_mode="reverse_kl",
-            student_think_len=1035.0,
-            teacher_think_len=1000.0,
-            general_reasoning_score=0.735,
-            baseline_general_score=0.73,
-            target_domain_score=0.81,
-            baseline_target_score=0.79,
-        ),
-        Stage1Candidate(
-            candidate_id="cand_jsd",
-            kl_mode="jsd",
-            student_think_len=1010.0,
-            teacher_think_len=1000.0,
-            general_reasoning_score=0.738,
-            baseline_general_score=0.73,
-            target_domain_score=0.805,
-            baseline_target_score=0.79,
-        ),
-    ]
+DEFAULT_MODEL = "Qwen3-30B-A3B"
+DEFAULT_HARDWARE = "8xB200"
+KNOWN_KL_MODES = ("reverse_kl", "forward_kl", "jsd")
+STAGE1_NUMERIC_FIELDS = (
+    "student_think_len",
+    "teacher_think_len",
+    "general_reasoning_score",
+    "baseline_general_score",
+    "target_domain_score",
+    "baseline_target_score",
+)
+
+
+def require_number(record: Dict[str, Any], key: str, where: str) -> float:
+    """A finite number field of a measured-metrics record (a bool or a string is refused)."""
+    if key not in record:
+        raise StageGateError(f"{where}: missing required measured field '{key}'")
+    value = record[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise StageGateError(f"{where}: field '{key}' must be a number, got {value!r}")
+    if value != value or value in (float("inf"), float("-inf")):
+        raise StageGateError(f"{where}: field '{key}' must be finite, got {value!r}")
+    return float(value)
+
+
+def require_bool(record: Dict[str, Any], key: str, where: str) -> bool:
+    """A JSON boolean field of a measured-metrics record."""
+    if key not in record:
+        raise StageGateError(f"{where}: missing required measured field '{key}'")
+    value = record[key]
+    if not isinstance(value, bool):
+        raise StageGateError(f"{where}: field '{key}' must be a JSON boolean, got {value!r}")
+    return value
+
+
+def read_metrics_json(path: str | Path) -> Tuple[Any, Dict[str, Any]]:
+    """``(document, provenance)`` of a measured-metrics JSON file; refuses a missing or bad file."""
+    p = Path(path)
+    if not p.is_file():
+        raise StageGateError(f"measured metrics file not found: {p}")
+    raw = p.read_bytes()
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+        raise StageGateError(f"measured metrics file {p} is not valid JSON: {err}") from err
+    provenance = {"path": str(p.resolve()), "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
+    return doc, provenance
+
+
+def load_stage1_metrics(path: str | Path) -> Tuple[List[Stage1Candidate], Dict[str, Any], Dict[str, Any]]:
+    """``(candidates, header, provenance)`` of a Stage 1 evaluation output JSON.
+
+    Schema: ``{"model": str?, "hardware": str?, "candidates": [{candidate_id, kl_mode,
+    student_think_len, teacher_think_len, general_reasoning_score, baseline_general_score,
+    target_domain_score, baseline_target_score, metadata?}, ...]}`` (a bare list of
+    candidates is accepted too). Every candidate field is required.
+    """
+    doc, provenance = read_metrics_json(path)
+    header: Dict[str, Any] = {}
+    if isinstance(doc, list):
+        records = doc
+    elif isinstance(doc, dict):
+        records = doc.get("candidates")
+        header = {k: doc[k] for k in ("model", "hardware") if doc.get(k) is not None}
+    else:
+        records = None
+    if not isinstance(records, list) or not records:
+        raise StageGateError(f"Stage 1 metrics {path}: no 'candidates' list of measured evaluations")
+
+    candidates: List[Stage1Candidate] = []
+    seen: set = set()
+    for i, rec in enumerate(records):
+        where = f"Stage 1 metrics {path} candidates[{i}]"
+        if not isinstance(rec, dict):
+            raise StageGateError(f"{where}: must be an object, got {type(rec).__name__}")
+        cid, mode = rec.get("candidate_id"), rec.get("kl_mode")
+        if not isinstance(cid, str) or not cid:
+            raise StageGateError(f"{where}: missing required measured field 'candidate_id'")
+        if cid in seen:
+            raise StageGateError(f"{where}: duplicate candidate_id '{cid}'")
+        seen.add(cid)
+        if mode not in KNOWN_KL_MODES:
+            raise StageGateError(f"{where}: kl_mode {mode!r} not one of {list(KNOWN_KL_MODES)}")
+        nums = {k: require_number(rec, k, where) for k in STAGE1_NUMERIC_FIELDS}
+        if nums["teacher_think_len"] <= 0.0:
+            raise StageGateError(f"{where}: teacher_think_len must be positive, got {nums['teacher_think_len']}")
+        meta = rec.get("metadata", {})
+        candidates.append(
+            Stage1Candidate(candidate_id=cid, kl_mode=mode, metadata=dict(meta) if isinstance(meta, dict) else {},
+                            **nums)
+        )
+    return candidates, header, provenance
 
 
 def run_stage1_gate(
-    model: str = "Qwen3-30B-A3B",
-    hardware: str = "8xB200",
+    model: str = DEFAULT_MODEL,
+    hardware: str = DEFAULT_HARDWARE,
     output_path: Optional[str | Path] = None,
     candidates: Optional[List[Stage1Candidate]] = None,
     secret_key: Optional[str] = None,
+    metrics_provenance: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Execute Stage 1 MoE Gate evaluation and write attestation."""
+    """Execute Stage 1 MoE Gate evaluation over measured candidates and write attestation.
+
+    There is no built-in candidate set: the candidates come from a real evaluation.
+    """
+    if not candidates:
+        raise StageGateError(
+            "Stage 1 MoE gate refuses to sign: no measured candidates (pass the evaluation output JSON)."
+        )
     cfg = Stage1GateConfig(target_model=model, target_hardware=hardware)
     gate = Stage1MoEGate(config=cfg)
-    cands = candidates if candidates is not None else get_standard_stage1_candidates()
-    return gate.select_and_attest(cands, output_path=output_path, secret_key=secret_key)
+    return gate.select_and_attest(
+        candidates, output_path=output_path, secret_key=secret_key, metrics_provenance=metrics_provenance
+    )
+
+
+def _resolve(cli: Optional[str], measured: Optional[str], default: str, what: str) -> str:
+    if cli and measured and cli != measured:
+        raise StageGateError(f"--{what} {cli!r} disagrees with the metrics file's {what} {measured!r}")
+    return cli or measured or default
 
 
 def build_cli_parser() -> argparse.ArgumentParser:
@@ -299,19 +394,29 @@ def build_cli_parser() -> argparse.ArgumentParser:
     from yeto.exact_argparse import ExactArgumentParser
 
     parser = ExactArgumentParser(
-        description="Stage 1 MoE Gate evaluation for Qwen3-30B-A3B candidates on 8xB200."
+        description=(
+            "Stage 1 MoE Gate: select the KL mode from a real Qwen3-30B-A3B evaluation "
+            "(--metrics-json) and sign the attestation; refuses without measured metrics."
+        )
+    )
+    parser.add_argument(
+        "--metrics-json",
+        type=str,
+        default=None,
+        metavar="PATH",
+        help="Measured evaluation output JSON (required to sign): {'candidates': [...]}.",
     )
     parser.add_argument(
         "--model",
         type=str,
-        default="Qwen3-30B-A3B",
-        help="Evaluated candidate model identifier (default: %(default)s).",
+        default=None,
+        help=f"Evaluated model (default: the metrics file's, else {DEFAULT_MODEL}); must match the file.",
     )
     parser.add_argument(
         "--hardware",
         type=str,
-        default="8xB200",
-        help="Target hardware topology (default: %(default)s).",
+        default=None,
+        help=f"Hardware topology (default: the metrics file's, else {DEFAULT_HARDWARE}); must match the file.",
     )
     parser.add_argument(
         "--output",
@@ -324,7 +429,7 @@ def build_cli_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         metavar="PATH",
-        help="Verify cryptographic signature and invariants of an existing attestation JSON and exit.",
+        help="Verify signature, invariants and metrics provenance of an existing attestation JSON and exit.",
     )
     return parser
 
@@ -336,18 +441,28 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.verify_only:
         try:
-            verify_stage1_attestation(args.verify_only)
+            verify_stage1_attestation(args.verify_only, require_metrics_provenance=True)
             print(f"Stage 1 attestation verified: {args.verify_only}")
             return 0
         except StageGateError as err:
             print(f"Error: {err}", file=sys.stderr)
             return 1
 
+    if not args.metrics_json:
+        print(
+            "Error: Stage 1 gate refuses to sign without measured metrics: pass --metrics-json <evaluation output>.",
+            file=sys.stderr,
+        )
+        return 2
+
     try:
+        candidates, header, provenance = load_stage1_metrics(args.metrics_json)
         att = run_stage1_gate(
-            model=args.model,
-            hardware=args.hardware,
+            model=_resolve(args.model, header.get("model"), DEFAULT_MODEL, "model"),
+            hardware=_resolve(args.hardware, header.get("hardware"), DEFAULT_HARDWARE, "hardware"),
             output_path=args.output,
+            candidates=candidates,
+            metrics_provenance=provenance,
         )
         print(f"Stage 1 Gate PASSED: selected candidate '{att['selected_candidate']['candidate_id']}'")
         if args.output:

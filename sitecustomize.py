@@ -68,6 +68,15 @@ if os.environ.get("YETO_SGLANG_MXFP4_INPLACE") == "1":
 
     _install_mxfp4_inplace()
 
+
+if os.environ.get("YETO_SGLANG_PRM_V6") == "1":
+    # PRM-V6 sampler image: SGLang learns the --enable-prm-v6 / --prm-* flags, RadixCache gets
+    # the anti-poisoning key transform and Kimi-K3.x mounts the PRM overlay (every SGLang
+    # process, including the spawned schedulers). The hooks stay inert without --enable-prm-v6.
+    from yeto.sglang_prm_v6.site_hook import install_runtime_hooks as _install_prm_v6_runtime_hooks
+
+    _install_prm_v6_runtime_hooks()
+
 def _install_tms_post_pause_hold() -> None:
     """Hold a Miles trainer actor after TMS pause for crash attribution.
 

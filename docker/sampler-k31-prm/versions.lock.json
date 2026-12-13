@@ -35,6 +35,8 @@
   "overlay": {
     "package": "yeto.sglang_prm_v6",
     "files": [
+      "sitecustomize.py",
+      "yeto/exact_argparse.py",
       "yeto/sglang_prm_v6/__init__.py",
       "yeto/sglang_prm_v6/archive_loader.py",
       "yeto/sglang_prm_v6/csrc/prm_ddr5_prefetch.cu",
@@ -42,12 +44,15 @@
       "yeto/sglang_prm_v6/int4_peer_swiglu.py",
       "yeto/sglang_prm_v6/io_protocol.py",
       "yeto/sglang_prm_v6/kimi_k31_prm_v6.py",
+      "yeto/sglang_prm_v6/opd_rollout_runner.py",
       "yeto/sglang_prm_v6/prm_radix_wrapper.py",
       "yeto/sglang_prm_v6/router_hyb13.py",
       "yeto/sglang_prm_v6/site_hook.py"
     ]
   },
   "required_files": [
+    "/opt/yeto/src/sitecustomize.py",
+    "/opt/yeto/src/yeto/exact_argparse.py",
     "/opt/yeto/src/yeto/sglang_prm_v6/__init__.py",
     "/opt/yeto/src/yeto/sglang_prm_v6/archive_loader.py",
     "/opt/yeto/src/yeto/sglang_prm_v6/csrc/prm_ddr5_prefetch.cu",
@@ -55,6 +60,7 @@
     "/opt/yeto/src/yeto/sglang_prm_v6/int4_peer_swiglu.py",
     "/opt/yeto/src/yeto/sglang_prm_v6/io_protocol.py",
     "/opt/yeto/src/yeto/sglang_prm_v6/kimi_k31_prm_v6.py",
+    "/opt/yeto/src/yeto/sglang_prm_v6/opd_rollout_runner.py",
     "/opt/yeto/src/yeto/sglang_prm_v6/prm_radix_wrapper.py",
     "/opt/yeto/src/yeto/sglang_prm_v6/router_hyb13.py",
     "/opt/yeto/src/yeto/sglang_prm_v6/site_hook.py"
@@ -63,6 +69,7 @@
     "base: SGLANG_SAMPLER_BASE_IMAGE_CUDA (lmsysorg/sglang@sha256:ba9957853ac72aa18c0eb6a043079a40762656befd17b04f8a1173670b894307), identical to upstream nightly pinned in yeto.rl.sampler_pins.",
     "overlay: standalone crane-append overlay layer adding yeto.sglang_prm_v6 runtime package under /opt/yeto/src, without modifying existing SGLANG_SAMPLER_IMAGE_CUDA pin.",
     "source_overlay: packages Python modules and JIT-compiled csrc/prm_ddr5_prefetch.cu source without rebuilding upstream SGLang native kernels.",
-    "opt-in: runtime PRM-V6 features gated behind --enable-prm-v6 or YETO_SGLANG_ENABLE_PRM_V6=1, leaving unflagged SGLang requests and baseline K3.1 sampler 100% untouched."
+    "opt-in: runtime PRM-V6 features gated behind --enable-prm-v6 or YETO_SGLANG_ENABLE_PRM_V6=1, leaving unflagged SGLang requests and baseline K3.1 sampler 100% untouched.",
+    "runtime_hooks: /opt/yeto/src/sitecustomize.py calls yeto.sglang_prm_v6.site_hook.install_runtime_hooks() only when YETO_SGLANG_PRM_V6=1 (requires /opt/yeto/src on PYTHONPATH); it registers the PRM-V6 ServerArgs flags, wraps RadixCache.match_prefix/insert and mounts the Kimi-K3.x overlay, all inert until --enable-prm-v6."
   ]
 }

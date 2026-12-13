@@ -358,7 +358,8 @@ def test_opd_bank_stratifier_ratios_and_deficit_boosting() -> None:
         assert shard.injected_flags["return_routed_experts"] is True
         assert shard.injected_flags["return_prm_routing"] is True
         assert shard.injected_flags["prm_cache_mode"] == "salt"
-        assert "--return-routed-experts" in shard.cli_args
+        assert "--enable-return-routed-experts" in shard.cli_args
+        assert "--return-prm-routing" not in shard.cli_args
         assert "--prm-cache-mode" in shard.cli_args
 
 
@@ -483,13 +484,21 @@ def test_wave_orchestrator_stage2_gate_blocks_wave1_if_attestation_missing(tmp_p
 
 def test_wave_orchestrator_wave1_lifecycle_and_seal(tmp_path: Path) -> None:
     """Wave 1 lifecycle should run fill, polish, export, rollout, OPD, and seal pre_attn."""
-    # Create valid Stage 2 attestation
-    cal_gate = Stage2K31CalibrationGate()
+    # Create a valid Stage 2 attestation issued from measured metrics (the gate
+    # requires the signed metrics provenance)
+    from yeto.prm_v6 import stage2_k31_calibration
+
     att_file = tmp_path / "stage2_attestation.json"
-    cal_gate.calibrate_and_attest(
-        Stage2CalibrationInput(l27_dx_cosine_sim=0.9995),
-        output_path=att_file,
-    )
+    cal_cfg = tmp_path / "cal.yaml"
+    cal_cfg.write_text("cluster:\n  num_nodes: 8\n  gpus_per_node: 8\n")
+    metrics = tmp_path / "stage2_500step.json"
+    metrics.write_text(json.dumps({
+        "l27_dx_cosine_sim": 0.9995, "router_active_banks": 256, "router_load_max_mean_ratio": 1.75,
+        "teacher_pointer_swap_max_delta_logit": 0.0, "sustained_steps": 500, "oom_detected": False,
+        "measured_tokens_per_sec": 215000.0, "peak_hbm_gib": 168.5, "peak_cgroup_ram_tib": 2.15,
+        "tmp_data_watermark_gib": 1650.0, "w4a8_fwd_active": True, "mxfp8_dx_active": True}))
+    assert stage2_k31_calibration.main(["--config", str(cal_cfg), "--metrics-json", str(metrics),
+                                        "--output", str(att_file)]) == 0
 
     pre_attn_file = tmp_path / "pre_attn.pt"
     pre_attn_file.write_bytes(b"INITIAL_K31_PRE_ATTN_WEIGHTS_16_LAYERS")
@@ -506,7 +515,13 @@ def test_wave_orchestrator_wave1_lifecycle_and_seal(tmp_path: Path) -> None:
         pre_attn_file=pre_attn_file,
     )
 
-    orch.run_wave_1()
+    orch.run_wave_1(
+        cpt_fill_fn=MagicMock(),
+        cpt_polish_fn=MagicMock(),
+        export_fn=MagicMock(),
+        opd_rollout_fn=MagicMock(),
+        opd_train_fn=MagicMock(return_value=0.021),
+    )
 
     state = OrchestratorState.load(tmp_path / "state.json")
     assert state.is_step_done("WAVE_1_CPT_FILL_50PCT")
@@ -588,7 +603,9 @@ def test_wave_orchestrator_crash_resume_idempotency(tmp_path: Path) -> None:
     orch.run_wave_n(
         wave_id=2,
         cpt_train_fn=mock_cpt,
+        export_fn=MagicMock(),
         opd_rollout_fn=mock_rollout,
+        opd_train_fn=MagicMock(return_value=0.022),
     )
 
     # Completed step WAVE_2_CPT must NOT have been re-run
@@ -640,9 +657,28 @@ def test_snapshot_backup_and_single_node_loss_recovery(tmp_path: Path) -> None:
     assert lost_shard.read_bytes() == b"STEP_1000_SHARD_DATA_7"
 
 
+def _write_real_wave_archive(export_dir: Path, wave_id: int, banks: List[int], salt: str = "") -> None:
+    """Write a wave archive in the miles export_prm_manifest_and_archive layout."""
+    import hashlib
+
+    export_dir.mkdir(parents=True, exist_ok=True)
+    shards = []
+    for bank in banks:
+        data = hashlib.sha256(f"{salt}w{wave_id}b{bank}".encode()).digest() * 4  # 128 B = 2 slots x 64 B
+        name = f"prm_wave{wave_id}_layer27_bank{bank:03d}.bin"
+        (export_dir / name).write_bytes(data)
+        shards.append({"layer_idx": 27, "bank_id": bank, "file": name, "byte_offset": 0, "num_slots": 2,
+                       "byte_size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+    manifest = {"format": "prm_v6_int4_sym_g32", "version": 1, "wave_id": wave_id, "hidden_size": 64,
+                "group_size": 32, "num_slots_per_bank": 2, "total_banks": 256, "active_bank_ids": sorted(banks),
+                "mount_layers": [27], "slot_stride_bytes": 64, "shards": shards}
+    (export_dir / "prm_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+
 def test_stage_5_merge_audit_and_subset_tempering(tmp_path: Path) -> None:
-    """Stage 5 merges 256 banks; 3 exceeding banks are tempered while 253 stay untouched."""
+    """Stage 5 merges the 4 real wave archives; 3 exceeding banks are tempered, 253 stay untouched."""
     plan = WavePlan(
+        workspace_dir=str(tmp_path / "workspace"),
         stage5_merge_dir=str(tmp_path / "stage5_final"),
         kl_acceptance_threshold=0.030,
     )
@@ -652,16 +688,13 @@ def test_stage_5_merge_audit_and_subset_tempering(tmp_path: Path) -> None:
         pre_attn_file=tmp_path / "pre_attn.pt",
     )
     orch.state.sealed_pre_attn_sha256 = "sealed_pre_attn_hash_stage5"
+    for w in range(1, 5):
+        _write_real_wave_archive(plan.wave_export_dir(w), w, list(range((w - 1) * 64, w * 64)))
 
     target_dir = tmp_path / "stage5_final"
-    target_dir.mkdir(parents=True, exist_ok=True)
-
-    # Initialize 256 bank files
-    initial_hashes: Dict[int, str] = {}
-    for b in range(256):
-        b_file = target_dir / f"bank_{b:03d}.bin"
-        b_file.write_bytes(f"ORIGINAL_BANK_BYTES_{b:03d}".encode("utf-8"))
-        initial_hashes[b] = compute_file_sha256(b_file)
+    baseline = orch.run_stage_5(per_bank_kl_metrics={b: 0.021 for b in range(256)}, merge_output_dir=target_dir)
+    initial_hashes: Dict[str, str] = {s["file"]: s["sha256"] for s in baseline["shards"]}
+    assert len(initial_hashes) == 256
 
     # Simulate 3 banks exceeding threshold (e.g., Bank 12, 85, 201)
     per_bank_kl: Dict[int, float] = {b: 0.021 for b in range(256)}
@@ -669,25 +702,33 @@ def test_stage_5_merge_audit_and_subset_tempering(tmp_path: Path) -> None:
     for eb in exceeding_subset:
         per_bank_kl[eb] = 0.038  # > 0.030 threshold
 
+    # Without a tempering executor Stage 5 refuses to fake tempered weights.
+    with pytest.raises(Exception, match="no tempering executor"):
+        orch.run_stage_5(per_bank_kl_metrics=per_bank_kl, merge_output_dir=target_dir)
+
+    def tempering_fn(banks: List[int]) -> Path:
+        out = tmp_path / "tempered_archive"
+        _write_real_wave_archive(out, 5, banks, salt="tempered")
+        return out
+
     final_manifest = orch.run_stage_5(
         per_bank_kl_metrics=per_bank_kl,
         merge_output_dir=target_dir,
+        tempering_fn=tempering_fn,
     )
 
     assert final_manifest["total_banks"] == 256
     assert final_manifest["tempered_subset"] == [12, 85, 201]
 
-    # Verify that the 3 exceeding banks were updated
-    for eb in exceeding_subset:
-        b_file = target_dir / f"bank_{eb:03d}.bin"
-        assert compute_file_sha256(b_file) != initial_hashes[eb]
-
-    # Verify that ALL other 253 banks are 100% byte-for-byte and hash identical!
-    for b in range(256):
-        if b not in exceeding_subset:
-            b_file = target_dir / f"bank_{b:03d}.bin"
-            current_h = compute_file_sha256(b_file)
-            assert current_h == initial_hashes[b], f"Compliant Bank {b} was altered!"
+    for shard in final_manifest["shards"]:
+        current_h = compute_file_sha256(target_dir / shard["file"])
+        assert current_h == shard["sha256"]
+        if shard["bank_id"] in exceeding_subset:
+            # The 3 exceeding banks carry the tempered archive's bytes.
+            assert shard["file"].startswith("tempered_") and current_h not in initial_hashes.values()
+        else:
+            # ALL other 253 banks are 100% byte-for-byte and hash identical!
+            assert current_h == initial_hashes[shard["file"]], f"Compliant Bank {shard['bank_id']} was altered!"
 
 
 def test_stage1_moe_gate_cli(tmp_path: Path):
@@ -697,9 +738,17 @@ def test_stage1_moe_gate_cli(tmp_path: Path):
     parser = stage1_moe_gate.build_cli_parser()
     assert parser.description is not None
 
-    # 2. Test execution and output
+    # 2. Test execution and output: signing needs the measured evaluation output
     att_path = tmp_path / "stage1_cli_out.json"
     rc = stage1_moe_gate.main(["--model", "Qwen3-30B-A3B", "--hardware", "8xB200", "--output", str(att_path)])
+    assert rc != 0 and not att_path.exists()
+    metrics = tmp_path / "stage1_eval.json"
+    metrics.write_text(json.dumps({"candidates": [{
+        "candidate_id": "cand_reverse_kl", "kl_mode": "reverse_kl", "student_think_len": 1035.0,
+        "teacher_think_len": 1000.0, "general_reasoning_score": 0.735, "baseline_general_score": 0.73,
+        "target_domain_score": 0.81, "baseline_target_score": 0.79}]}))
+    rc = stage1_moe_gate.main(["--model", "Qwen3-30B-A3B", "--hardware", "8xB200", "--metrics-json", str(metrics),
+                               "--output", str(att_path)])
     assert rc == 0
     assert att_path.exists()
 
@@ -715,13 +764,24 @@ def test_stage2_calibration_cli(tmp_path: Path):
     parser = stage2_k31_calibration.build_cli_parser()
     assert parser.description is not None
 
-    # 2. Test execution and output
+    # 2. Test execution and output: signing needs the measured 500-step metrics
     cfg_file = tmp_path / "plan.yaml"
-    cfg_file.write_text("schedule:\n  total_reserved_cpt_tokens: 400000000000\n  total_reserved_opd_tokens: 4000000000\n")
+    cfg_file.write_text("cluster:\n  num_nodes: 8\n  gpus_per_node: 8\n"
+                        "schedule:\n  total_reserved_cpt_tokens: 400000000000\n  total_reserved_opd_tokens: 4000000000\n")
     att_path = tmp_path / "stage2_cli_out.json"
     rc = stage2_k31_calibration.main(["--config", str(cfg_file), "--output", str(att_path)])
+    assert rc != 0 and not att_path.exists()
+    metrics = tmp_path / "stage2_500step.json"
+    metrics.write_text(json.dumps({
+        "l27_dx_cosine_sim": 0.9994, "router_active_banks": 256, "router_load_max_mean_ratio": 1.75,
+        "teacher_pointer_swap_max_delta_logit": 0.0, "sustained_steps": 500, "oom_detected": False,
+        "measured_tokens_per_sec": 215000.0, "peak_hbm_gib": 168.5, "peak_cgroup_ram_tib": 2.15,
+        "tmp_data_watermark_gib": 1650.0, "w4a8_fwd_active": True, "mxfp8_dx_active": True}))
+    rc = stage2_k31_calibration.main(["--config", str(cfg_file), "--metrics-json", str(metrics),
+                                      "--output", str(att_path)])
     assert rc == 0
     assert att_path.exists()
+    assert json.loads(att_path.read_text())["cluster"] == "8x8_B200_64GPU"
 
     # 3. Test --verify-only
     rc_verify = stage2_k31_calibration.main(["--verify-only", str(att_path)])

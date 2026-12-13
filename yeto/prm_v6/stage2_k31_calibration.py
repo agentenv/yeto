@@ -1,6 +1,9 @@
-"""Stage 2 K3.1 64-GPU 500-Step Production-Path Calibration Gate.
+"""Stage 2 K3.1 500-Step Production-Path Calibration Gate.
 
-Verifies all 4 invariants across 8x8 B200 nodes before Wave 1 can unlock:
+Verifies all 4 invariants across the configured N x 8 B200 cluster (production
+24 x 8 = 192 GPUs) before Wave 1 can unlock:
+0. Native Blackwell acceleration really ran: W4A8 forward (``w4a8_fwd_active``) and
+   FP8/MXFP8 backward dX (``mxfp8_dx_active``; a BF16 dX needs the operator override).
 1. Frozen backbone mixed-precision L27 dX cosine similarity >= 0.999
    (unless explicit operator override allow_bf16_dx_fallback=True is enabled).
 2. Hyb1+3 M=256 router fit producing active_banks >= 64, load max/mean <= 2.5,
@@ -11,7 +14,10 @@ Verifies all 4 invariants across 8x8 B200 nodes before Wave 1 can unlock:
    peak HBM GiB (<= 175 GiB), peak host cgroup RAM GiB (< 2.40 TiB),
    /tmp/data watermark, and projected 20-23 day schedule for 400B CPT + 4B OPD.
 
-Generates and cryptographically signs stage2_attestation.json.
+Generates and cryptographically signs stage2_attestation.json. The CLI reads every
+measured value from the 500-step run's metrics JSON (``--metrics-json``; its path and
+SHA-256 are signed in) and names the cluster from the real configuration
+(e.g. ``24x8_B200_192GPU``); without that file nothing is signed.
 """
 
 from __future__ import annotations
@@ -26,11 +32,18 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import yaml
 
-from yeto.prm_v6.stage1_moe_gate import StageGateError, compute_attestation_signature
+from yeto.prm_v6.cluster_preflight import DEFAULT_GPU_MODEL, EXPECTED_GPUS_PER_NODE, cluster_label
+from yeto.prm_v6.stage1_moe_gate import (
+    StageGateError,
+    compute_attestation_signature,
+    read_metrics_json,
+    require_bool,
+    require_number,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -94,12 +107,21 @@ def validate_partition_table(partition_table: Dict[str, List[int]]) -> None:
 
 @dataclasses.dataclass(frozen=True)
 class Stage2CalibrationInput:
-    """Inputs and measured metrics from the 64-GPU Stage 2 calibration run."""
+    """Inputs and measured metrics from the Stage 2 calibration run.
+
+    The field defaults serve in-process unit tests only: the CLI fills every measured
+    field from the run's metrics JSON (:func:`load_stage2_metrics`) and never falls
+    back to them.
+    """
 
     # Invariant 1: Frozen backbone L27 dX cosine similarity
     l27_dx_cosine_sim: float
     allow_bf16_dx_fallback: bool = False
     used_bf16_dx_fallback: bool = False
+
+    # Invariant 0: native Blackwell acceleration (None: not measured, in-process only)
+    w4a8_fwd_active: Optional[bool] = None
+    mxfp8_dx_active: Optional[bool] = None
 
     # Invariant 2: Hyb1+3 M=256 router fit
     active_banks: int = 256
@@ -126,6 +148,17 @@ class Stage2CalibrationInput:
     config_fingerprint: str = ""
     code_fingerprint: str = ""
 
+    # Real cluster topology the run used (None: unspecified, in-process only)
+    num_nodes: Optional[int] = None
+    gpus_per_node: int = EXPECTED_GPUS_PER_NODE
+    gpu_type: str = DEFAULT_GPU_MODEL
+
+    @property
+    def cluster_id(self) -> str:
+        if self.num_nodes is None:
+            return "unspecified"
+        return cluster_label(self.num_nodes, self.gpus_per_node, self.gpu_type)
+
 
 class Stage2K31CalibrationGate:
     """Evaluates the 4 Stage 2 calibration invariants and signs stage2_attestation.json."""
@@ -150,6 +183,25 @@ class Stage2K31CalibrationGate:
         """Verify all 4 invariants and calculate schedule projection."""
         invariant_reports: Dict[str, Any] = {}
 
+        # 0. Native Blackwell acceleration: W4A8 forward always; MXFP8 dX unless overridden
+        if cal.w4a8_fwd_active is False:
+            raise StageGateError(
+                "Stage 2 Invariant 0 failed: w4a8_fwd_active=False (the frozen MoE forward did not run "
+                "the native W4A8 kernel)."
+            )
+        bf16_dx_by_kernel = cal.mxfp8_dx_active is False
+        if bf16_dx_by_kernel and not cal.allow_bf16_dx_fallback:
+            raise StageGateError(
+                "Stage 2 Invariant 0 failed: mxfp8_dx_active=False (backward dX did not run FP8/MXFP8) "
+                "and allow_bf16_dx_fallback=False."
+            )
+        invariant_reports["invariant_0_hardware_accel"] = {
+            "passed": True,
+            "w4a8_fwd_active": cal.w4a8_fwd_active,
+            "mxfp8_dx_active": cal.mxfp8_dx_active,
+            "measured": cal.w4a8_fwd_active is not None and cal.mxfp8_dx_active is not None,
+        }
+
         # 1. Invariant 1: L27 dX cosine similarity >= 0.999
         inv1_passed = True
         inv1_note = "Cosine similarity meets threshold >= 0.999"
@@ -172,7 +224,9 @@ class Stage2K31CalibrationGate:
             "measured_cosine_sim": cal.l27_dx_cosine_sim,
             "threshold": self.min_l27_cosine_sim,
             "allow_bf16_dx_fallback": cal.allow_bf16_dx_fallback,
-            "used_bf16_dx_fallback": cal.used_bf16_dx_fallback or (cal.allow_bf16_dx_fallback and cal.l27_dx_cosine_sim < self.min_l27_cosine_sim),
+            "used_bf16_dx_fallback": cal.used_bf16_dx_fallback
+            or bf16_dx_by_kernel
+            or (cal.allow_bf16_dx_fallback and cal.l27_dx_cosine_sim < self.min_l27_cosine_sim),
             "note": inv1_note,
         }
 
@@ -261,6 +315,7 @@ class Stage2K31CalibrationGate:
         cal: Stage2CalibrationInput,
         output_path: Optional[str | Path] = None,
         secret_key: Optional[str] = None,
+        metrics_provenance: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Verify calibration invariants and produce signed stage2_attestation.json."""
         verification = self.verify_invariants(cal)
@@ -268,7 +323,13 @@ class Stage2K31CalibrationGate:
         payload: Dict[str, Any] = {
             "stage": "stage2_k31_calibration",
             "status": "PASS",
-            "cluster": "8x8_B200_64GPU",
+            "cluster": cal.cluster_id,
+            "cluster_topology": {
+                "num_nodes": cal.num_nodes,
+                "gpus_per_node": cal.gpus_per_node,
+                "gpu_type": cal.gpu_type,
+                "world_size": cal.num_nodes * cal.gpus_per_node if cal.num_nodes else None,
+            },
             "created_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "config_fingerprint": cal.config_fingerprint,
             "code_fingerprint": cal.code_fingerprint,
@@ -281,6 +342,8 @@ class Stage2K31CalibrationGate:
                 "measured_tokens_per_sec": cal.measured_tokens_per_sec,
             },
         }
+        if metrics_provenance is not None:
+            payload["metrics_provenance"] = dict(metrics_provenance)
 
         signature = compute_attestation_signature(payload, secret_key=secret_key)
         attestation = {**payload, "attestation_sha256": signature}
@@ -303,8 +366,13 @@ def verify_stage2_attestation(
     expected_config_fingerprint: Optional[str] = None,
     expected_code_fingerprint: Optional[str] = None,
     secret_key: Optional[str] = None,
+    require_metrics_provenance: bool = False,
 ) -> bool:
-    """Verify cryptographic integrity and all invariant checks in Stage 2 attestation."""
+    """Verify cryptographic integrity and all invariant checks in Stage 2 attestation.
+
+    ``require_metrics_provenance`` also requires the signed metrics-file provenance,
+    measured hardware-acceleration flags and a named cluster (a CLI-issued attestation).
+    """
     if isinstance(attestation, (str, Path)):
         att_path = Path(attestation)
         if not att_path.exists():
@@ -344,7 +412,171 @@ def verify_stage2_attestation(
     partition_table = data.get("partition_table", {})
     validate_partition_table(partition_table)
 
+    if require_metrics_provenance:
+        prov = data.get("metrics_provenance") or {}
+        if not prov.get("sha256") or not prov.get("path"):
+            raise StageGateError(
+                "Stage 2 attestation carries no measured-metrics provenance (not issued from --metrics-json)."
+            )
+        hw = data.get("invariants", {}).get("invariant_0_hardware_accel", {})
+        if hw.get("w4a8_fwd_active") is not True or hw.get("mxfp8_dx_active") is None:
+            raise StageGateError("Stage 2 attestation lacks measured w4a8_fwd_active / mxfp8_dx_active flags.")
+        if data.get("cluster") in (None, "", "unspecified"):
+            raise StageGateError("Stage 2 attestation names no cluster topology.")
+
     return True
+
+
+STAGE2_FLOAT_FIELDS = (
+    "l27_dx_cosine_sim",
+    "router_load_max_mean_ratio",
+    "teacher_pointer_swap_max_delta_logit",
+    "measured_tokens_per_sec",
+    "peak_hbm_gib",
+    "peak_cgroup_ram_tib",
+    "tmp_data_watermark_gib",
+)
+STAGE2_INT_FIELDS = ("sustained_steps",)
+STAGE2_BOOL_FIELDS = ("oom_detected", "w4a8_fwd_active", "mxfp8_dx_active")
+DEFAULT_CPT_TOKENS = 400e9
+DEFAULT_OPD_TOKENS = 4e9
+
+
+def _require_int(rec: Dict[str, Any], key: str, where: str) -> int:
+    value = require_number(rec, key, where)
+    if not float(value).is_integer():
+        raise StageGateError(f"{where}: field '{key}' must be an integer, got {value!r}")
+    return int(value)
+
+
+def _partition_of(rec: Dict[str, Any], where: str) -> Optional[Dict[str, List[int]]]:
+    """The measured router fit's partition table, or one from its per-bank load scores."""
+    table = rec.get("partition_table")
+    if table is not None:
+        if not isinstance(table, dict):
+            raise StageGateError(f"{where}: 'partition_table' must be an object")
+        try:
+            return {str(k): [int(b) for b in v] for k, v in table.items()}
+        except (TypeError, ValueError) as err:
+            raise StageGateError(f"{where}: 'partition_table' has a non-integer bank id: {err}") from err
+    scores = rec.get("bank_load_scores")
+    if scores is not None:
+        if not isinstance(scores, dict) or not scores:
+            raise StageGateError(f"{where}: 'bank_load_scores' must be a non-empty object")
+        try:
+            return generate_hyb13_wave_partition_table({int(k): float(v) for k, v in scores.items()})
+        except (TypeError, ValueError) as err:
+            raise StageGateError(f"{where}: 'bank_load_scores' is not {{bank_id: load}}: {err}") from err
+    return None
+
+
+def resolve_cluster_topology(
+    *,
+    cli: Dict[str, Any],
+    config_cluster: Dict[str, Any],
+    measured_cluster: Dict[str, Any],
+) -> Dict[str, Any]:
+    """``{num_nodes, gpus_per_node, gpu_type}``: CLI > plan config > metrics file.
+
+    The metrics file's own cluster (where the 500-step run really ran) must agree with
+    the resolved one; ``num_nodes`` must come from somewhere (never guessed).
+    """
+    keys = {"num_nodes": ("num_nodes",), "gpus_per_node": ("gpus_per_node",), "gpu_type": ("gpu_type", "gpu_model")}
+
+    def pick(src: Dict[str, Any], names: Tuple[str, ...]) -> Any:
+        for n in names:
+            if src.get(n) is not None:
+                return src[n]
+        return None
+
+    out: Dict[str, Any] = {}
+    for key, names in keys.items():
+        value = pick(cli, names)
+        if value is None:
+            value = pick(config_cluster, names)
+        measured = pick(measured_cluster, names)
+        if value is None:
+            value = measured
+        elif measured is not None and str(measured) != str(value):
+            raise StageGateError(
+                f"Stage 2 metrics were measured on {key}={measured!r} but the configured cluster has "
+                f"{key}={value!r}: calibrate on the cluster the waves will run on."
+            )
+        out[key] = value
+    if out["num_nodes"] is None:
+        raise StageGateError(
+            "Stage 2 cannot name the cluster: give --num-nodes, a --config with cluster.num_nodes, "
+            "or cluster.num_nodes in the metrics JSON."
+        )
+    try:
+        out["num_nodes"] = int(out["num_nodes"])
+        out["gpus_per_node"] = int(out["gpus_per_node"] or EXPECTED_GPUS_PER_NODE)
+    except (TypeError, ValueError) as err:
+        raise StageGateError(f"Stage 2 cluster topology is not numeric: {err}") from err
+    out["gpu_type"] = str(out["gpu_type"] or DEFAULT_GPU_MODEL)
+    if out["num_nodes"] < 1 or out["gpus_per_node"] < 1:
+        raise StageGateError(f"Stage 2 cluster topology must be positive: {out}")
+    return out
+
+
+def load_stage2_metrics(
+    path: str | Path,
+    *,
+    allow_bf16_dx_fallback: bool = False,
+    cli_cluster: Optional[Dict[str, Any]] = None,
+    config_cluster: Optional[Dict[str, Any]] = None,
+    cpt_tokens_total: float = DEFAULT_CPT_TOKENS,
+    opd_tokens_total: float = DEFAULT_OPD_TOKENS,
+    config_fingerprint: str = "",
+) -> Tuple[Stage2CalibrationInput, Dict[str, Any]]:
+    """``(calibration input, provenance)`` of the 500-step run's measured metrics JSON.
+
+    Every invariant's measured field is required (no default fills a gap):
+    ``l27_dx_cosine_sim``, ``router_active_banks`` (or ``active_banks``),
+    ``router_load_max_mean_ratio``, ``teacher_pointer_swap_max_delta_logit``,
+    ``sustained_steps``, ``oom_detected``, ``measured_tokens_per_sec``, ``peak_hbm_gib``,
+    ``peak_cgroup_ram_tib``, ``tmp_data_watermark_gib``, ``w4a8_fwd_active``,
+    ``mxfp8_dx_active``. Optional: ``used_bf16_dx_fallback``, ``partition_table`` or
+    ``bank_load_scores``, ``cluster`` {num_nodes, gpus_per_node, gpu_type},
+    ``code_fingerprint``. The fields may sit at the top level or under ``metrics``.
+    """
+    doc, provenance = read_metrics_json(path)
+    if not isinstance(doc, dict):
+        raise StageGateError(f"Stage 2 metrics {path}: must be a JSON object")
+    rec = doc.get("metrics") if isinstance(doc.get("metrics"), dict) else doc
+    where = f"Stage 2 metrics {path}"
+
+    floats = {k: require_number(rec, k, where) for k in STAGE2_FLOAT_FIELDS}
+    ints = {k: _require_int(rec, k, where) for k in STAGE2_INT_FIELDS}
+    bools = {k: require_bool(rec, k, where) for k in STAGE2_BOOL_FIELDS}
+    bank_key = "router_active_banks" if "router_active_banks" in rec else "active_banks"
+    active_banks = _require_int(rec, bank_key, where)
+    used_fallback = require_bool(rec, "used_bf16_dx_fallback", where) if "used_bf16_dx_fallback" in rec else False
+
+    measured_cluster = doc.get("cluster") if isinstance(doc.get("cluster"), dict) else {}
+    if not measured_cluster and isinstance(rec.get("cluster"), dict):
+        measured_cluster = rec["cluster"]
+    topo = resolve_cluster_topology(
+        cli=cli_cluster or {}, config_cluster=config_cluster or {}, measured_cluster=measured_cluster
+    )
+    code_fp = doc.get("code_fingerprint", rec.get("code_fingerprint", ""))
+
+    cal = Stage2CalibrationInput(
+        allow_bf16_dx_fallback=allow_bf16_dx_fallback,
+        used_bf16_dx_fallback=used_fallback,
+        active_banks=active_banks,
+        router_active_banks=active_banks,
+        partition_table=_partition_of(rec, where),
+        cpt_tokens_total=cpt_tokens_total,
+        opd_tokens_total=opd_tokens_total,
+        config_fingerprint=config_fingerprint,
+        code_fingerprint=str(code_fp or ""),
+        **floats,
+        **ints,
+        **bools,
+        **topo,
+    )
+    return cal, provenance
 
 
 def build_cli_parser() -> argparse.ArgumentParser:
@@ -352,14 +584,27 @@ def build_cli_parser() -> argparse.ArgumentParser:
     from yeto.exact_argparse import ExactArgumentParser
 
     parser = ExactArgumentParser(
-        description="Stage 2 K3.1 500-step 64-GPU calibration gate on 8x8 B200 cluster."
+        description=(
+            "Stage 2 K3.1 500-step calibration gate: verify the run's measured metrics "
+            "(--metrics-json) on the configured N x 8 B200 cluster and sign the attestation."
+        )
+    )
+    parser.add_argument(
+        "--metrics-json",
+        type=str,
+        default=None,
+        metavar="PATH",
+        help="Measured 500-step calibration output JSON (required to sign).",
     )
     parser.add_argument(
         "--config",
         type=str,
-        default="examples/k31_prm_v6/wave_plan.yaml",
-        help="Path to wave plan YAML configuration (default: %(default)s).",
+        default=None,
+        help="Wave plan YAML (cluster.num_nodes / gpus_per_node / gpu_type, schedule token budgets).",
     )
+    parser.add_argument("--num-nodes", type=int, default=None, help="Cluster nodes (overrides --config).")
+    parser.add_argument("--gpus-per-node", type=int, default=None, help="GPUs per node (overrides --config).")
+    parser.add_argument("--gpu-type", type=str, default=None, help="GPU model, e.g. B200 (overrides --config).")
     parser.add_argument(
         "--output",
         type=str,
@@ -369,14 +614,14 @@ def build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--allow-bf16-dx-fallback",
         action="store_true",
-        help="Allow operator fallback to BF16 dX cosine similarity >= 0.999.",
+        help="Operator override: accept a BF16 backward dX (mxfp8_dx_active=False or cosine < 0.999).",
     )
     parser.add_argument(
         "--verify-only",
         type=str,
         default=None,
         metavar="PATH",
-        help="Verify cryptographic signature and invariants of an existing attestation JSON and exit.",
+        help="Verify signature, invariants and metrics provenance of an existing attestation JSON and exit.",
     )
     return parser
 
@@ -388,48 +633,54 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.verify_only:
         try:
-            verify_stage2_attestation(args.verify_only)
+            verify_stage2_attestation(args.verify_only, require_metrics_provenance=True)
             print(f"Stage 2 attestation verified: {args.verify_only}")
             return 0
         except StageGateError as err:
             print(f"Error: {err}", file=sys.stderr)
             return 1
 
-    cpt_tokens = 400e9
-    opd_tokens = 4e9
+    if not args.metrics_json:
+        print(
+            "Error: Stage 2 gate refuses to sign without the real 500-step calibration metrics: "
+            "pass --metrics-json <calibration output>.",
+            file=sys.stderr,
+        )
+        return 2
+
+    cpt_tokens, opd_tokens = DEFAULT_CPT_TOKENS, DEFAULT_OPD_TOKENS
     config_fingerprint = ""
-    cfg_path = Path(args.config)
-    if cfg_path.exists():
-        with open(cfg_path, "r", encoding="utf-8") as f:
-            cfg_data = yaml.safe_load(f) or {}
-        sched = cfg_data.get("schedule", {})
-        cpt_tokens = float(sched.get("total_reserved_cpt_tokens", 400e9))
-        opd_tokens = float(sched.get("total_reserved_opd_tokens", 4e9))
+    config_cluster: Dict[str, Any] = {}
+    if args.config:
+        cfg_path = Path(args.config)
+        if not cfg_path.is_file():
+            print(f"Error: wave plan config not found: {cfg_path}", file=sys.stderr)
+            return 1
+        cfg_data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        sched = cfg_data.get("schedule", {}) or {}
+        cpt_tokens = float(sched.get("total_reserved_cpt_tokens", DEFAULT_CPT_TOKENS))
+        opd_tokens = float(sched.get("total_reserved_opd_tokens", DEFAULT_OPD_TOKENS))
+        config_cluster = cfg_data.get("cluster", {}) or {}
         config_fingerprint = hashlib.sha256(cfg_path.read_bytes()).hexdigest()
 
-    cal_input = Stage2CalibrationInput(
-        l27_dx_cosine_sim=0.9994,
-        allow_bf16_dx_fallback=args.allow_bf16_dx_fallback,
-        used_bf16_dx_fallback=False,
-        active_banks=256,
-        router_load_max_mean_ratio=1.75,
-        teacher_pointer_swap_max_delta_logit=0.0,
-        sustained_steps=500,
-        oom_detected=False,
-        measured_tokens_per_sec=215000.0,
-        peak_hbm_gib=168.5,
-        peak_cgroup_ram_tib=2.15,
-        tmp_data_watermark_gib=1650.0,
-        cpt_tokens_total=cpt_tokens,
-        opd_tokens_total=opd_tokens,
-        config_fingerprint=config_fingerprint,
-    )
-
     try:
+        cal_input, provenance = load_stage2_metrics(
+            args.metrics_json,
+            allow_bf16_dx_fallback=args.allow_bf16_dx_fallback,
+            cli_cluster={"num_nodes": args.num_nodes, "gpus_per_node": args.gpus_per_node,
+                         "gpu_type": args.gpu_type},
+            config_cluster=config_cluster,
+            cpt_tokens_total=cpt_tokens,
+            opd_tokens_total=opd_tokens,
+            config_fingerprint=config_fingerprint,
+        )
         gate = Stage2K31CalibrationGate()
-        att = gate.calibrate_and_attest(cal_input, output_path=args.output)
+        att = gate.calibrate_and_attest(cal_input, output_path=args.output, metrics_provenance=provenance)
         proj_days = att["schedule_projection"]["projected_days"]
-        print(f"Stage 2 Calibration PASSED: 4 invariants verified, projected schedule: {proj_days:.1f} days")
+        print(
+            f"Stage 2 Calibration PASSED on {att['cluster']}: invariants verified, "
+            f"projected schedule: {proj_days:.1f} days"
+        )
         if args.output:
             print(f"Attestation written to: {args.output}")
         return 0

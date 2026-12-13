@@ -1,4 +1,4 @@
-"""OPD Bank Stratifier and Dispatcher for 4x(2x8 B200) SGLang Samplers.
+"""OPD Bank Stratifier and Dispatcher for N x (2x8 B200) SGLang Samplers.
 
 Partitions candidate OPD prompts across task modes in:
 - 40% thinking
@@ -9,8 +9,8 @@ ratio while guaranteeing every active wave bank (64 banks) receives at least
 min_tokens_per_bank (default 15,000,000 tokens in production, configurable)
 primary-routed tokens via deficit boosting/oversampling for cold vertical banks.
 
-Dispatches balanced shards for 4 parallel (2x8 B200) SGLang HBM sampler groups
-and injects return_routed_experts=True, return_prm_routing=True, and
+Dispatches balanced shards to parallel (2x8 B200) SGLang HBM sampler groups cut
+from any cluster host list (24 hosts -> 12 groups, 8 hosts -> 4 groups) and injects return_routed_experts=True, return_prm_routing=True, and
 --prm-cache-mode salt.
 """
 
@@ -39,9 +39,10 @@ INJECTED_SAMPLER_FLAGS: Dict[str, Any] = {
     "prm_cache_mode": "salt",
 }
 
+# SGLang server launch flags. return_prm_routing (and return_routed_experts) are
+# request-level parameters (INJECTED_SAMPLER_FLAGS), not server flags.
 SAMPLER_CLI_ARGS: List[str] = [
-    "--return-routed-experts",
-    "--return-prm-routing",
+    "--enable-return-routed-experts",
     "--prm-cache-mode",
     "salt",
 ]
@@ -128,14 +129,48 @@ class StratifiedRolloutPlan:
             f.write("\n")
 
 
+DEFAULT_NODES_PER_SAMPLER_GROUP = 2
+
+
+def build_sampler_groups(
+    hosts: Sequence[str],
+    nodes_per_group: int = DEFAULT_NODES_PER_SAMPLER_GROUP,
+) -> List[List[str]]:
+    """Split the cluster host list into consecutive ``nodes_per_group``-node sampler groups.
+
+    Every host lands in exactly one group (24 hosts -> 12 groups of ``2x8 B200``, 8 hosts
+    -> 4 groups). A host count that does not divide evenly is rejected rather than
+    silently dropping the tail nodes.
+    """
+    host_list = [str(h).strip() for h in hosts if str(h).strip()]
+    if nodes_per_group < 1:
+        raise ValueError(f"nodes_per_group must be >= 1, got {nodes_per_group}")
+    if not host_list:
+        raise ValueError("Sampler group split needs at least one host")
+    if len(set(host_list)) != len(host_list):
+        raise ValueError(f"Duplicate hosts in sampler host list: {host_list}")
+    if len(host_list) % nodes_per_group != 0:
+        raise ValueError(
+            f"{len(host_list)} hosts cannot form whole {nodes_per_group}-node sampler groups"
+        )
+    return [host_list[i : i + nodes_per_group] for i in range(0, len(host_list), nodes_per_group)]
+
+
 class OPDBankStratifier:
-    """Stratifies and balances candidate prompts for OPD rollouts."""
+    """Stratifies and balances candidate prompts for OPD rollouts.
+
+    Sampler groups come from ``hosts`` (each ``nodes_per_group`` consecutive hosts form
+    one ``2x8 B200`` SGLang group). Without ``hosts``, ``num_sampler_groups`` groups are
+    labelled by node rank (``node_rank_0`` ...).
+    """
 
     def __init__(
         self,
         mode_ratios: Optional[Dict[str, float]] = None,
         min_tokens_per_bank: int = 15_000_000,
-        num_sampler_groups: int = 4,
+        num_sampler_groups: Optional[int] = None,
+        hosts: Optional[Sequence[str]] = None,
+        nodes_per_group: int = DEFAULT_NODES_PER_SAMPLER_GROUP,
     ) -> None:
         self.mode_ratios = mode_ratios or copy.deepcopy(DEFAULT_MODE_RATIOS)
         # Normalize ratios
@@ -143,7 +178,25 @@ class OPDBankStratifier:
         if abs(total_ratio - 1.0) > 1e-4:
             self.mode_ratios = {k: v / total_ratio for k, v in self.mode_ratios.items()}
         self.min_tokens_per_bank = min_tokens_per_bank
-        self.num_sampler_groups = num_sampler_groups
+
+        if hosts is not None:
+            groups = build_sampler_groups(hosts, nodes_per_group)
+            if num_sampler_groups is not None and num_sampler_groups != len(groups):
+                raise ValueError(
+                    f"num_sampler_groups={num_sampler_groups} contradicts {len(groups)} groups "
+                    f"from {len(list(hosts))} hosts"
+                )
+        elif num_sampler_groups is not None:
+            if num_sampler_groups < 1:
+                raise ValueError(f"num_sampler_groups must be >= 1, got {num_sampler_groups}")
+            groups = build_sampler_groups(
+                [f"node_rank_{i}" for i in range(num_sampler_groups * nodes_per_group)],
+                nodes_per_group,
+            )
+        else:
+            raise ValueError("OPDBankStratifier needs the cluster hosts (or num_sampler_groups)")
+        self.sampler_groups: List[List[str]] = groups
+        self.num_sampler_groups = len(groups)
 
     def stratify(
         self,
@@ -234,8 +287,7 @@ class OPDBankStratifier:
                     deficit -= tok
                     boost_idx += 1
 
-        # 3. Balanced dispatch into 4 sampler shards (2x8 B200 groups)
-        # Groups: 0: [node0, node1], 1: [node2, node3], 2: [node4, node5], 3: [node6, node7]
+        # 3. Balanced dispatch into one shard per sampler group (2x8 B200 each)
         shard_prompts: List[List[PromptCandidate]] = [[] for _ in range(self.num_sampler_groups)]
         shard_token_counts: List[int] = [0] * self.num_sampler_groups
         shard_mode_counts: List[Dict[str, int]] = [
@@ -260,8 +312,7 @@ class OPDBankStratifier:
 
         shards: List[SamplerShard] = []
         for i in range(self.num_sampler_groups):
-            node_start = i * 2
-            nodes = [f"b200-{node_start + 1}", f"b200-{node_start + 2}"]
+            nodes = list(self.sampler_groups[i])
             shards.append(
                 SamplerShard(
                     shard_id=i,
