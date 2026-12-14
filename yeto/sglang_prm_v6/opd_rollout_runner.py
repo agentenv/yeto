@@ -4,7 +4,11 @@ Fans prompts out to several SGLang endpoint groups concurrently (production: 24 
 12 groups of ``2x8 B200``, one HTTP endpoint per group), requests
 ``return_routed_experts=True`` + ``return_prm_routing=True``, validates every response through
 ``io_protocol.deserialize_opd_rollout_meta`` and streams one replay record per sample to
-``opd_rollouts.jsonl`` plus a per-bank coverage report ``opd_rollout_summary.json``.
+``opd_rollouts.jsonl`` (or ``--output-jsonl``, e.g. ``/workspace/prm_opd/wave_N_opd_rollouts.jsonl``)
+plus a per-bank coverage report ``opd_rollout_summary.json``. Rejected samples go to
+``opd_rollout_rejects.ndjson``: not ``*.jsonl``, so a directory-level replay glob never
+feeds them to OPD. A retried request gets a fresh ``rid`` (``<sample_id>__retry<k>``) so it
+never collides with the server's still-running earlier attempt.
 
 OPD replay JSONL contract (one JSON object per line, exactly these keys in this order):
 
@@ -90,7 +94,7 @@ OPD_REPLAY_FIELDS: tuple[str, ...] = (
     "mode",
 )
 OPD_REPLAY_JSONL = "opd_rollouts.jsonl"
-OPD_REJECTS_JSONL = "opd_rollout_rejects.jsonl"
+OPD_REJECTS_JSONL = "opd_rollout_rejects.ndjson"
 OPD_SUMMARY_JSON = "opd_rollout_summary.json"
 SUMMARY_SCHEMA = "yeto.sglang_prm_v6.opd_rollout_summary/v1"
 ROUTED_EXPERTS_ENCODINGS = ("list", "b64")
@@ -265,6 +269,8 @@ class OPDRolloutConfig:
     min_tokens_per_bank: int = 0
     resume: bool = True
     writer_queue_size: int = 256
+    # Replay JSONL path; empty: <output_dir>/opd_rollouts.jsonl. Rejects and summary stay in output_dir.
+    output_jsonl: str = ""
 
     def __post_init__(self) -> None:
         if not self.endpoints:
@@ -361,7 +367,7 @@ class OPDRolloutRunner:
         self.config = config
         self.transport: Transport = transport or http_generate
         self.output_dir = Path(config.output_dir)
-        self.jsonl_path = self.output_dir / OPD_REPLAY_JSONL
+        self.jsonl_path = Path(config.output_jsonl) if config.output_jsonl else self.output_dir / OPD_REPLAY_JSONL
         self.rejects_path = self.output_dir / OPD_REJECTS_JSONL
         self.summary_path = self.output_dir / OPD_SUMMARY_JSON
         self._coverage = _Coverage(config.wave_active_banks)
@@ -381,7 +387,13 @@ class OPDRolloutRunner:
         p = len(prompt.prompt_token_ids)
         return [(prompt.system_prefix_len, p)] if p > prompt.system_prefix_len else []
 
-    def build_payload(self, prompt: OPDPromptSpec, sample_idx: int) -> dict[str, Any]:
+    @staticmethod
+    def request_rid(prompt: OPDPromptSpec, sample_idx: int, attempt: int = 0) -> str:
+        """SGLang request id: the sample id, with ``__retry<k>`` on the k-th retry."""
+        sample_id = f"{prompt.prompt_id}#{sample_idx}"
+        return sample_id if attempt <= 0 else f"{sample_id}__retry{attempt}"
+
+    def build_payload(self, prompt: OPDPromptSpec, sample_idx: int, attempt: int = 0) -> dict[str, Any]:
         sampling = dict(self.config.sampling_params)
         sampling.update(prompt.sampling_params)
         prm_ctx: dict[str, Any] = {
@@ -394,7 +406,7 @@ class OPDRolloutRunner:
             prm_ctx["stage1_banks"] = [list(b) for b in prompt.stage1_banks]
         payload: dict[str, Any] = {
             "input_ids": list(prompt.prompt_token_ids),
-            "rid": f"{prompt.prompt_id}#{sample_idx}",
+            "rid": self.request_rid(prompt, sample_idx, attempt),
             "return_routed_experts": True,
             KEY_RETURN_PRM_ROUTING: True,
         }
@@ -506,10 +518,11 @@ class OPDRolloutRunner:
         return record
 
     def _sample_once(self, endpoint: str, prompt: OPDPromptSpec, sample_idx: int) -> dict[str, Any]:
-        payload = self.build_payload(prompt, sample_idx)
         last_exc: BaseException | None = None
         response: dict[str, Any] | None = None
         for attempt in range(self.config.max_retries + 1):
+            # A timed-out request may still run on the server: each retry uses its own rid.
+            payload = self.build_payload(prompt, sample_idx, attempt)
             try:
                 response = self.transport(endpoint, payload, self.config.request_timeout_s)
                 break
@@ -576,6 +589,7 @@ class OPDRolloutRunner:
 
     def run(self, prompts: Sequence[OPDPromptSpec]) -> dict[str, Any]:
         self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
         started = time.time()
         done = self._load_existing()
         resumed = len(done)
@@ -702,7 +716,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--endpoints", required=True, help="Comma-separated SGLang URLs, one per sampler group (e.g. 12 for 24 nodes).")
     parser.add_argument("--prompts", required=True, help="Prompts JSONL, or an opd_bank_stratifier plan .json.")
-    parser.add_argument("--output-dir", required=True)
+    parser.add_argument("--output-dir", required=True, help="Directory of the rejects NDJSON and the summary JSON.")
+    parser.add_argument(
+        "--output-jsonl",
+        default=None,
+        help="Replay JSONL path (default: <output-dir>/opd_rollouts.jsonl), e.g. "
+        "/workspace/prm_opd/wave_1_opd_rollouts.jsonl as the wave plan's opd_replay_jsonl.",
+    )
     parser.add_argument("--wave-id", type=int, default=1)
     parser.add_argument("--wave-active-banks", default=None, help="Bank set of this wave, e.g. '0-63'.")
     parser.add_argument("--n-samples", type=int, default=8)
@@ -721,6 +741,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-reject-fraction", type=float, default=0.01)
     parser.add_argument("--no-resume", action="store_true", help="Overwrite instead of resuming an existing JSONL.")
     parser.add_argument("--tokenizer", default=None, help="HF tokenizer path, only needed for prompts given as text.")
+    parser.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="Opt in to running the tokenizer repository's custom code (off by default).",
+    )
     return parser
 
 
@@ -731,7 +756,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.tokenizer:
         from transformers import AutoTokenizer
 
-        tokenizer = AutoTokenizer.from_pretrained(args.tokenizer, trust_remote_code=True)
+        tokenizer = AutoTokenizer.from_pretrained(args.tokenizer, trust_remote_code=args.trust_remote_code)
     config = OPDRolloutConfig(
         endpoints=[e.strip() for e in args.endpoints.split(",") if e.strip()],
         output_dir=args.output_dir,
@@ -749,6 +774,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_retries=args.max_retries,
         min_tokens_per_bank=args.min_tokens_per_bank,
         resume=not args.no_resume,
+        output_jsonl=args.output_jsonl or "",
     )
     prompts = load_prompts(args.prompts, tokenizer=tokenizer)
     summary = OPDRolloutRunner(config).run(prompts)

@@ -20,7 +20,6 @@ import copy
 import dataclasses
 import json
 import logging
-import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set
 
@@ -61,6 +60,27 @@ class PromptCandidate:
     metadata: Dict[str, Any] = dataclasses.field(default_factory=dict)
 
 
+# Metadata keys the OPD rollout runner consumes from the top level of a prompt record.
+PROMPT_PASSTHROUGH_KEYS = ("prompt_token_ids", "system_prefix_len", "turn_spans", "stage1_banks")
+
+
+def prompt_to_dict(prompt: PromptCandidate) -> Dict[str, Any]:
+    """One prompt record of a shard: every field, plus the runner-facing metadata
+    (``prompt_token_ids`` / ``system_prefix_len`` / ``turn_spans`` / ``stage1_banks``) lifted to the top level."""
+    record: Dict[str, Any] = {
+        "prompt_id": prompt.prompt_id,
+        "mode": prompt.mode,
+        "token_count": int(prompt.token_count),
+        "primary_bank": int(prompt.primary_bank),
+        "prompt_text": prompt.prompt_text,
+        "secondary_banks": [int(b) for b in prompt.secondary_banks],
+        "metadata": copy.deepcopy(prompt.metadata),
+    }
+    for key in PROMPT_PASSTHROUGH_KEYS:
+        if prompt.metadata.get(key) is not None:
+            record[key] = copy.deepcopy(prompt.metadata[key])
+    return record
+
 @dataclasses.dataclass
 class SamplerShard:
     """A balanced shard of prompts assigned to one 2x8 B200 sampler group."""
@@ -76,11 +96,13 @@ class SamplerShard:
     cli_args: List[str]
 
     def to_dict(self) -> Dict[str, Any]:
+        """Shard JSON, including every prompt (what ``opd_rollout_runner --prompts plan.json`` samples)."""
         return {
             "shard_id": self.shard_id,
             "group_name": self.group_name,
             "node_ids": self.node_ids,
             "prompt_count": len(self.prompts),
+            "prompts": [prompt_to_dict(p) for p in self.prompts],
             "total_tokens": self.total_tokens,
             "mode_token_counts": self.mode_token_counts,
             "bank_token_counts": {str(k): v for k, v in self.bank_token_counts.items()},

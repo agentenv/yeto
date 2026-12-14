@@ -66,9 +66,24 @@ class Stage1GateConfig:
     target_model: str = "Qwen3-30B-A3B"
 
 
+ATTESTATION_HMAC_KEY_ENV = "YETO_PRM_ATTESTATION_HMAC_KEY"
+
+
+def resolve_attestation_secret(secret_key: Optional[str] = None) -> Optional[str]:
+    """The explicit HMAC key, else ``$YETO_PRM_ATTESTATION_HMAC_KEY`` (unset/empty: plain SHA-256)."""
+    if secret_key is not None:
+        return secret_key
+    return os.environ.get(ATTESTATION_HMAC_KEY_ENV) or None
+
+
 def compute_attestation_signature(payload: Dict[str, Any], secret_key: Optional[str] = None) -> str:
-    """Compute deterministic cryptographic signature for attestation payload."""
+    """Compute deterministic cryptographic signature for attestation payload.
+
+    Without an explicit ``secret_key`` the key comes from ``$YETO_PRM_ATTESTATION_HMAC_KEY``,
+    so signing and verification on the same deployment agree without passing it around.
+    """
     canonical_bytes = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    secret_key = resolve_attestation_secret(secret_key)
     if secret_key:
         return hmac.new(secret_key.encode("utf-8"), canonical_bytes, hashlib.sha256).hexdigest()
     return hashlib.sha256(canonical_bytes).hexdigest()
@@ -250,11 +265,7 @@ def verify_stage1_attestation(
     if not hmac.compare_digest(stored_sig, expected_sig):
         raise StageGateError("Stage 1 attestation signature mismatch: content has been altered.")
 
-    sel = data.get("selected_candidate", {})
-    drift = sel.get("think_length_drift", 1.0)
-    thresh = data.get("gate_thresholds", {}).get("max_think_drift_ratio", 0.05)
-    if drift > thresh:
-        raise StageGateError(f"Stage 1 attestation records think drift {drift:.4%} exceeding threshold {thresh:.4%}")
+    _recheck_stage1_invariants(data)
 
     if require_metrics_provenance:
         prov = data.get("metrics_provenance") or {}
@@ -262,8 +273,72 @@ def verify_stage1_attestation(
             raise StageGateError(
                 "Stage 1 attestation carries no measured-metrics provenance (not issued from --metrics-json)."
             )
+        verify_metrics_provenance_file(prov, "Stage 1")
 
     return True
+
+
+def _att_number(record: Dict[str, Any], key: str, where: str) -> float:
+    value = record.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+        raise StageGateError(f"{where}: attestation field '{key}' is missing or not a finite number ({value!r})")
+    return float(value)
+
+
+def _recheck_stage1_invariants(data: Dict[str, Any]) -> None:
+    """Re-derive every Stage 1 criterion from the signed numbers (a re-signed edit cannot pass).
+
+    The effective thresholds are the gate defaults, made only stricter by the recorded ones.
+    """
+    sel = data.get("selected_candidate")
+    if not isinstance(sel, dict):
+        raise StageGateError("Stage 1 attestation has no selected_candidate record")
+    where = "Stage 1 attestation selected_candidate"
+    defaults = Stage1GateConfig()
+    recorded = data.get("gate_thresholds") or {}
+    max_drift = min(float(recorded.get("max_think_drift_ratio", defaults.max_think_drift_ratio)),
+                    defaults.max_think_drift_ratio)
+    ni_margin = min(float(recorded.get("ni_margin", defaults.ni_margin)), defaults.ni_margin)
+    min_uplift = max(float(recorded.get("min_target_uplift", defaults.min_target_uplift)),
+                     defaults.min_target_uplift)
+
+    student = _att_number(sel, "student_think_len", where)
+    teacher = _att_number(sel, "teacher_think_len", where)
+    if teacher <= 0.0:
+        raise StageGateError(f"{where}: teacher_think_len must be positive, got {teacher}")
+    drift = abs(student - teacher) / teacher
+    stored_drift = _att_number(sel, "think_length_drift", where)
+    if abs(stored_drift - drift) > 1e-9:
+        raise StageGateError(
+            f"{where}: recorded think_length_drift {stored_drift!r} disagrees with the recorded lengths ({drift!r})"
+        )
+    if drift > max_drift:
+        raise StageGateError(f"Stage 1 attestation records think drift {drift:.4%} exceeding threshold {max_drift:.4%}")
+    general = _att_number(sel, "general_reasoning_score", where)
+    base_general = _att_number(sel, "baseline_general_score", where)
+    if general < base_general - ni_margin:
+        raise StageGateError(
+            f"Stage 1 attestation general reasoning {general:.4f} is inferior to baseline {base_general:.4f}"
+        )
+    target = _att_number(sel, "target_domain_score", where)
+    base_target = _att_number(sel, "baseline_target_score", where)
+    if target < base_target + min_uplift:
+        raise StageGateError(
+            f"Stage 1 attestation target score {target:.4f} lacks the {min_uplift} uplift over {base_target:.4f}"
+        )
+
+
+def verify_metrics_provenance_file(prov: Dict[str, Any], stage: str) -> None:
+    """When the signed metrics file is still on disk its SHA-256 must match the signed one."""
+    path = Path(str(prov.get("path", "")))
+    if not path.is_file():
+        logger.warning("%s metrics file %s is not on this host; only the signed SHA-256 is checked.", stage, path)
+        return
+    actual = hashlib.sha256(path.read_bytes()).hexdigest()
+    if not hmac.compare_digest(actual, str(prov.get("sha256", ""))):
+        raise StageGateError(
+            f"{stage} measured metrics file {path} changed after signing: SHA-256 {actual} != signed {prov['sha256']}"
+        )
 
 
 DEFAULT_MODEL = "Qwen3-30B-A3B"

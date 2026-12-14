@@ -120,6 +120,8 @@ class FakeNode:
             "meminfo": (0, f"MemTotal:       {self.memtotal_kb} kB"),
             "memlock": (0, self.memlock),
             "cpus": (0, "Cpus_allowed_list:\t0-223"),
+            # hostname -I: loopback is skipped, the first routable IPv4 wins
+            "node_ip": (0, f"127.0.1.1 10.20.0.{int(self.name.rsplit('-', 1)[-1])} 172.17.0.1 fe80::1"),
         }
 
     def answer(self, script: str) -> str:
@@ -202,7 +204,7 @@ def test_24_node_ssh_probe_parses_and_emits_24_per_node_hca_allowlists(tmp_path)
     env = cp.build_preflight_env(reports)
     assert env["cluster"]["num_nodes"] == 24 and env["cluster"]["world_size"] == 192
     assert env["cluster"]["cluster_label"] == "24x8_B200_192GPU"
-    assert env["cluster"]["master_addr"] == "b200-01"
+    assert env["cluster"]["master_addr"] == "10.20.0.1"  # node 0's own IPv4, not its SSH alias
     assert len(env["nodes"]) == 24
     std = "=" + ",".join(f"mlx5_{i}" for i in range(8))
     for i, (name, node) in enumerate(env["nodes"].items()):
@@ -233,7 +235,10 @@ def test_cli_ssh_hosts_writes_preflight_env_json_and_node_env_files(tmp_path, mo
     exported = (env_dir / "b200-17.env").read_text()
     assert "export NCCL_IB_HCA==mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7" in exported
     assert "node_rank 16" in exported
-    assert len(json.loads(out.read_text())) == 24
+    doc = json.loads(out.read_text())
+    assert doc["passed"] is True and doc["cluster_failures"] == [] and len(doc["nodes"]) == 24
+    assert doc["nodes"]["b200-17"]["node_ip"] == "10.20.0.17"
+    assert env["cluster"]["master_addr"] == "10.20.0.1" and env["nodes"]["b200-05"]["node_ip"] == "10.20.0.5"
 
     # the recorded probes replay offline to the same verdict
     assert cp.main(["--replay-dir", str(tmp_path / "raw"), "--expected-nodes", "24",
@@ -268,7 +273,8 @@ def test_one_of_24_nodes_with_a_100g_or_down_hca_trips_the_breaker_precisely(tmp
     assert rc == 1
     assert needle in capsys.readouterr().err
     report = json.loads(out.read_text())
-    assert [n for n, r in report.items() if not r["passed"]] == ["b200-17"]
+    assert report["passed"] is False and needle in report["cluster_failures"]
+    assert [n for n, r in report["nodes"].items() if not r["passed"]] == ["b200-17"]
     assert not (tmp_path / "preflight_env.json").exists() and not (tmp_path / "envs").exists()
 
 
@@ -280,7 +286,8 @@ def test_one_of_24_nodes_with_a_100g_or_down_hca_trips_the_breaker_precisely(tmp
     ({"nvme_missing": True}, "Node b200-03: df -B1 /tmp/data unreadable (rc 1"),
     ({"shared_gib": 10.0}, "Node b200-03: /workspace free space 10.0 GiB < 1000.0 GiB"),
     ({"cgroup": str(512 * GIB)}, "Node b200-03: host memory 512.0 GiB (cgroup memory.max) < 1536.0 GiB"),
-    ({"memlock": "65536"}, "Node b200-03: memlock (ulimit -l) is '67108864'; requires 'unlimited'"),
+    ({"memlock": "65536"},
+     "Node b200-03: memlock (ulimit -l) is '67108864' bytes; requires 'unlimited' or >= 64 GiB (68719476736 bytes)"),
     ({"shm_gib": 8.0}, "Node b200-03: /dev/shm capacity 8.0 GiB < 32.0 GiB"),
     ({"ssh_rc": 255}, "Node b200-03: SSH probe failed (rc 255): ssh: connect to host b200-03"),
 ])

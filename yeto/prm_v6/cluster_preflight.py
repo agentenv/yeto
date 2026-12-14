@@ -6,8 +6,8 @@ Two input paths feed one set of checks (:func:`run_node_preflight`):
   over concurrent SSH (``nvidia-smi`` GPUs + memory, ``ibstat`` / ``ibv_devinfo -v``
   ports, ``nvidia-smi topo -m`` GPU <-> HCA affinity, ``df -B1`` of the local NVMe /
   shared / ``/dev/shm`` dirs, cgroup v2 ``memory.max`` (``/proc/meminfo`` fallback),
-  ``ulimit -l`` and the allowed CPU list) and :func:`parse_node_probe_output` turns the
-  recorded text into a node record;
+  ``ulimit -l``, the allowed CPU list and the node's real IPv4 from ``hostname -I``) and
+  :func:`parse_node_probe_output` turns the recorded text into a node record;
 * offline (unit tests / replay): an inventory YAML of the same node records
   (``--inventory``), or a directory of recorded probe outputs (``--replay-dir``).
 
@@ -18,11 +18,17 @@ non-PIX GPU, or too little GPU memory, host memory, disk, ``/dev/shm`` or memloc
 the breaker with the node name, HCA name and GPU index. The node count is whatever the
 host list holds (1 / 2 / 4 / 8 / 24 ...; production is 24 x 8 B200); ``expected_nodes``
 pins it exactly.
+
+Each node report carries ``node_ip``: the first non-loopback IPv4 the node itself reports,
+which the launcher uses as the torchrun ``MASTER_ADDR`` (an SSH alias, e.g. an SSHPiper
+gateway entry, is not reachable from the other nodes). The JSON report is
+``{"passed": bool, "cluster_failures": [...], "nodes": {name: report}}``.
 """
 
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import re
 import shlex
@@ -47,7 +53,7 @@ from yeto.hw.host_probe import (
 )
 
 # Standard PRM-V6 hardware targets (all overridable through PreflightThresholds / the CLI)
-DEFAULT_PRODUCTION_NODES = 24  # 24 x 8 B200 = 192 GPUs (EP=32, DP=6)
+DEFAULT_PRODUCTION_NODES = 24  # 24 x 8 B200 = 192 GPUs (EP=32, EDP=6, DP=24, TP=8)
 EXPECTED_GPUS_PER_NODE = 8
 EXPECTED_IB_HCAS_PER_NODE = 8
 MIN_IB_RATE_GBPS = 400.0
@@ -57,7 +63,7 @@ MIN_TMP_DATA_FREE_GIB = 1800.0  # 1.8 TB local NVMe for dual rolling optimizer s
 MIN_WORKSPACE_FREE_GIB = 1000.0  # 1.0 TB JuiceFS safety reserve
 MIN_SHM_SIZE_GIB = 32.0
 MIN_GPU_MEMORY_GIB = 175.0  # a B200 reports ~179 GiB (183359 MiB) of HBM3e
-# Host DDR the run needs: ~0.83 TB of bank shards per node (EP=32 x DP=6) plus the
+# Host DDR the run needs: ~0.83 TB of bank shards per node (EP=32 x EDP=6) plus the
 # HostSparseAdamW state and the loader / page cache headroom.
 MIN_HOST_MEMORY_GIB = 1536.0
 MIN_MEMLOCK_BYTES = 64 * (1024**3)
@@ -72,6 +78,7 @@ GPU_QUERY = "index,name,memory.total"
 TOPO_RANK = {"PIX": 0, "PXB": 1, "PHB": 2, "NODE": 3, "SYS": 4}
 RAW_SUFFIX = ".probe.txt"
 ENV_SCHEMA = "yeto.prm_v6.preflight_env/v1"
+REPORT_SCHEMA = "yeto.prm_v6.preflight_report/v2"
 
 
 class PreflightBreakerError(RuntimeError):
@@ -164,6 +171,7 @@ class NodePreflightReport:
     gpu_hca_pairs: dict[int, str] = field(default_factory=dict)
     excluded_hcas: list[str] = field(default_factory=list)
     host_memory_source: str = ""
+    node_ip: str = ""
 
 
 # ----------------------------------------------------------------------------- checks
@@ -352,7 +360,8 @@ def verify_node_environment(
     memlock = data.get("memlock")
     if not _memlock_ok(memlock, t.min_memlock_bytes):
         failures.append(
-            f"Node {node_name}: memlock (ulimit -l) is {memlock!r}; requires 'unlimited'"
+            f"Node {node_name}: memlock (ulimit -l) is {memlock!r} bytes; requires 'unlimited' or "
+            f">= {t.min_memlock_bytes / 1024**3:.0f} GiB ({t.min_memlock_bytes} bytes)"
         )
 
     # 2. /dev/shm capacity
@@ -494,6 +503,7 @@ def run_node_preflight(
         gpu_hca_pairs=dict(sorted(pairs.items())),
         excluded_hcas=excluded,
         host_memory_source=str(node_data.get("host_memory_source", "") or ""),
+        node_ip=str(node_data.get("node_ip", "") or ""),
     )
 
 
@@ -588,6 +598,7 @@ def build_preflight_env(
             "nccl_ib_hca": rep.nccl_env.get("NCCL_IB_HCA", ""),
             "gpu_hca_pairs": {str(g): h for g, h in rep.gpu_hca_pairs.items()},
             "excluded_hcas": list(rep.excluded_hcas),
+            "node_ip": rep.node_ip,
         }
     return {
         "schema": ENV_SCHEMA,
@@ -598,7 +609,7 @@ def build_preflight_env(
             "world_size": n * gpus_per_node,
             "gpu_model": model,
             "cluster_label": cluster_label(n, gpus_per_node, model) if n else "",
-            "master_addr": next(iter(reports), ""),
+            "master_addr": next((r.node_ip or name for name, r in reports.items()), ""),
         },
         "nccl_common": {"NCCL_IB_GID_INDEX": "0", "NCCL_NET_GDR_LEVEL": "PIX", "NCCL_CROSS_NIC": "0"},
         "thresholds": asdict(thresholds),
@@ -655,6 +666,7 @@ def probe_sections(thresholds: PreflightThresholds = DEFAULT_THRESHOLDS) -> list
         ("meminfo", "grep -E '^MemTotal:' /proc/meminfo"),
         ("memlock", "ulimit -l"),
         ("cpus", "grep -E '^Cpus_allowed_list:' /proc/self/status"),
+        ("node_ip", "hostname -I 2>/dev/null || ip -4 -o addr show scope global"),
     ]
 
 
@@ -676,6 +688,18 @@ def _df_line(text: str) -> tuple[int, int, str] | None:
         if m:
             return int(m.group(2)), int(m.group(4)), m.group(6)
     return None
+
+
+def parse_node_ip(text: str) -> str:
+    """First non-loopback, non-link-local IPv4 of ``hostname -I`` (or ``ip -4 -o addr``) output."""
+    for token in re.split(r"[\s/]+", text or ""):
+        try:
+            addr = ipaddress.ip_address(token)
+        except ValueError:
+            continue
+        if addr.version == 4 and not (addr.is_loopback or addr.is_link_local or addr.is_unspecified):
+            return str(addr)
+    return ""
 
 
 def _tail(text: str, n: int = 160) -> str:
@@ -858,6 +882,9 @@ def parse_node_probe_output(
         node["cpu_affinity_mask"] = m.group(1) if m else ""
     else:
         node["cpu_affinity_mask"] = ""
+
+    # The node's own routable IPv4 (MASTER_ADDR candidate); optional, never a breaker.
+    node["node_ip"] = parse_node_ip(secs["node_ip"].text) if section_ok(secs.get("node_ip")) else ""
 
     node["probe_failures"] = probe_failures
     return node
@@ -1046,11 +1073,25 @@ def _inventory_nodes(path: Path) -> list[dict[str, Any]]:
     return []
 
 
-def _write_report(path: str, reports: Mapping[str, NodePreflightReport]) -> None:
+def build_report_document(
+    reports: Mapping[str, NodePreflightReport], cluster_failures: Sequence[str]
+) -> dict[str, Any]:
+    """The ``--output`` JSON: top-level verdict, every breaker failure, per-node reports."""
+    failures = [str(f) for f in cluster_failures]
+    return {
+        "schema": REPORT_SCHEMA,
+        "generated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "passed": not failures and all(r.passed for r in reports.values()) and bool(reports),
+        "cluster_failures": failures,
+        "nodes": {k: asdict(v) for k, v in reports.items()},
+    }
+
+
+def _write_report(path: str, reports: Mapping[str, NodePreflightReport], cluster_failures: Sequence[str]) -> None:
     out_file = Path(path)
     out_file.parent.mkdir(parents=True, exist_ok=True)
-    serializable = {k: asdict(v) for k, v in reports.items()}
-    out_file.write_text(json.dumps(serializable, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    doc = build_report_document(reports, cluster_failures)
+    out_file.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1118,7 +1159,7 @@ def main(argv: list[str] | None = None) -> int:
         reports, failures = evaluate_cluster(nodes, expected_nodes=args.expected_nodes, thresholds=thresholds)
 
     if args.output:
-        _write_report(args.output, reports)
+        _write_report(args.output, reports, failures)
         print(f"Preflight report written to: {args.output}")
 
     if failures:

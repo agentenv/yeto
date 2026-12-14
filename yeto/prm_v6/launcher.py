@@ -20,10 +20,18 @@ expert / PRM-bank replica count (``world / EP``). Global batch sizes must divide
 both.
 
 Process control is exact-PID only. Each local ``ssh`` client is recorded in a
-per-host :class:`PIDSessionManager` state file, and the remote ``torchrun`` writes
-its own PID (``echo $$; exec torchrun``) to a pid file. Teardown signals only
-those recorded PIDs after checking their command line. Name-pattern process
-matching is never used.
+per-host :class:`PIDSessionManager` state file, and the remote ``torchrun`` runs as
+the leader of its own session (``setsid -w``) and writes its PID, which is also its
+process-group id, to a pid file (``echo $$; exec torchrun``). Teardown checks that the
+recorded PID still is ``torchrun``, sends ``SIGTERM`` to that process group (torchrun
+and every trainer rank it forked), polls, and escalates to ``SIGKILL`` on the same
+group. Name-pattern process matching is never used.
+
+``MASTER_ADDR`` resolution: an explicit ``launcher.master_addr``, else the ``node_ip``
+the preflight report recorded for node 0 (its own ``hostname -I``), else ``hosts[0]``.
+In the last case a real launch first asks ``ssh -G`` whether ``hosts[0]`` is an alias of
+another host name (e.g. an SSHPiper gateway entry) and refuses to start when it is:
+the other nodes would rendezvous on an address only this machine can resolve.
 """
 
 from __future__ import annotations
@@ -33,6 +41,7 @@ import json
 import logging
 import math
 import shlex
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -51,6 +60,9 @@ TRAINER_MODULE = "miles.backends.megatron_utils.prm_cpt_trainer"
 LAUNCH_PHASES = ("cpt", "opd")
 
 # Fixed B200 acceleration environment. NCCL_IB_HCA is per node (preflight allowlist).
+# MILES_PRM_BLOCK_FP8_BACKBONE / MILES_REQUIRE_NATIVE_BLACKWELL_ACCEL follow the config
+# booleans (block_fp8_backbone / require_native_blackwell_accel); the values here are the
+# production defaults.
 B200_ACCEL_ENV: Dict[str, str] = {
     "MILES_ENABLE_PRM_V6": "1",
     "MILES_K3_MOE_A2A_OVERLAP": "1",
@@ -64,6 +76,11 @@ B200_ACCEL_ENV: Dict[str, str] = {
     "CUDA_DEVICE_MAX_CONNECTIONS": "1",
 }
 REQUIRED_NODE_ENV_KEYS = tuple(B200_ACCEL_ENV) + ("NCCL_IB_HCA",)
+# Env switches derived from PRMLaunchConfig booleans: {env key: config field}.
+CONFIG_DERIVED_ENV: Dict[str, str] = {
+    "MILES_PRM_BLOCK_FP8_BACKBONE": "block_fp8_backbone",
+    "MILES_REQUIRE_NATIVE_BLACKWELL_ACCEL": "require_native_blackwell_accel",
+}
 # Switches that must never reach a PRM-V6 node. MILES_K31_KDA_BLOCK_FP8 takes the old
 # linear_attn.py path (dequantize back to BF16, and it also quantizes f_a_proj); the
 # frozen backbone goes Block-FP8 via MILES_PRM_BLOCK_FP8_BACKBONE in PRMCPTTrainer.
@@ -182,16 +199,40 @@ def derive_parallel_topology(num_nodes: int, gpus_per_node: int) -> ParallelTopo
 # ----------------------------------------------------------------------------------
 
 
-def load_preflight_hca_allowlist(path: str | Path) -> Dict[str, str]:
-    """Read the per-node ``NCCL_IB_HCA`` allowlist from a cluster_preflight JSON report.
+@dataclasses.dataclass(frozen=True)
+class PreflightInfo:
+    """What the launcher takes from a cluster_preflight report."""
 
-    Accepts ``{node: {"nccl_env": {"NCCL_IB_HCA": ...}}}``, the same mapping under a
-    top-level ``"nodes"`` key, or a list of node reports carrying ``node_name``/``name``.
+    hca_allowlist: Dict[str, str]
+    node_ips: Dict[str, str]
+
+
+def load_preflight_report(path: str | Path) -> PreflightInfo:
+    """Read a cluster_preflight JSON report: per-node ``NCCL_IB_HCA`` allowlist and ``node_ip``.
+
+    Accepts the current ``{"passed", "cluster_failures", "nodes": {node: report}}`` document,
+    the legacy flat ``{node: report}`` mapping, or a list of node reports carrying
+    ``node_name``/``name``. A report whose top-level ``passed`` is not true, that lists any
+    ``cluster_failures``, or in which any node failed is refused.
     """
     p = Path(path)
     if not p.is_file():
         raise LaunchConfigError(f"Preflight report not found: {p}")
     data = json.loads(p.read_text(encoding="utf-8"))
+    if isinstance(data, dict) and ("passed" in data or "cluster_failures" in data or "schema" in data):
+        failures = data.get("cluster_failures")
+        if failures is None or not isinstance(failures, list):
+            raise LaunchConfigError(f"Preflight report {p} has no cluster_failures list")
+        if failures:
+            raise LaunchConfigError(
+                f"Preflight report {p} lists {len(failures)} cluster failure(s), e.g. {failures[0]!r}"
+            )
+        if data.get("passed") is not True:
+            raise LaunchConfigError(
+                f"Preflight report {p}: cluster preflight did not pass (passed={data.get('passed')!r})"
+            )
+    elif isinstance(data, dict) and "nodes" not in data:
+        logger.warning("Preflight report %s is a legacy per-node mapping without a cluster verdict", p)
     nodes: Any = data.get("nodes", data) if isinstance(data, dict) else data
     if isinstance(nodes, list):
         nodes = {str(n.get("node_name") or n.get("name")): n for n in nodes if isinstance(n, dict)}
@@ -199,6 +240,7 @@ def load_preflight_hca_allowlist(path: str | Path) -> Dict[str, str]:
         raise LaunchConfigError(f"Preflight report {p} has no node mapping")
 
     allowlist: Dict[str, str] = {}
+    node_ips: Dict[str, str] = {}
     for name, report in nodes.items():
         if not isinstance(report, dict):
             continue
@@ -208,7 +250,33 @@ def load_preflight_hca_allowlist(path: str | Path) -> Dict[str, str]:
         hca = env.get("NCCL_IB_HCA") or report.get("nccl_ib_hca")
         if hca:
             allowlist[str(name)] = str(hca)
-    return allowlist
+        if report.get("node_ip"):
+            node_ips[str(name)] = str(report["node_ip"])
+    return PreflightInfo(hca_allowlist=allowlist, node_ips=node_ips)
+
+
+def load_preflight_hca_allowlist(path: str | Path) -> Dict[str, str]:
+    """The per-node ``NCCL_IB_HCA`` allowlist of a cluster_preflight report (see :func:`load_preflight_report`)."""
+    return load_preflight_report(path).hca_allowlist
+
+
+def ssh_config_hostname(host: str, run_fn: Callable[..., Any], ssh_user: str = "") -> Optional[str]:
+    """The ``hostname`` ``ssh -G`` resolves ``host`` to, or ``None`` when it cannot tell (non-fatal)."""
+    if shutil.which("ssh") is None:
+        return None
+    argv = ["ssh", "-G", f"{ssh_user}@{host}" if ssh_user else host]
+    try:
+        proc = run_fn(argv, capture_output=True, text=True, check=False, timeout=15)
+    except Exception as err:  # noqa: BLE001 - an unprobeable alias is reported, not fatal
+        logger.warning("ssh -G %s failed: %s", host, err)
+        return None
+    if getattr(proc, "returncode", 1) != 0:
+        return None
+    for line in str(getattr(proc, "stdout", "") or "").splitlines():
+        key, _, value = line.strip().partition(" ")
+        if key.lower() == "hostname" and value.strip():
+            return value.strip()
+    return None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -262,6 +330,8 @@ class WaveLaunchSpec:
     polish_steps: int
     opd_steps: int
     opd_replay_path: str = ""
+    # The wave's bank ids (passed as --prm-active-banks); empty: the trainer's contiguous default.
+    active_banks: List[int] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass
@@ -311,6 +381,8 @@ class PRMLaunchConfig:
     pid_state_dir: str = "/tmp/data/yeto_prm_state/launcher"
     poll_interval_s: float = 5.0
     teardown_grace_s: float = 30.0
+    # Where MASTER_ADDR came from: "explicit", "preflight_node_ip" or "hosts[0]" (set in __post_init__).
+    master_addr_source: str = dataclasses.field(default="", init=False)
 
     def __post_init__(self) -> None:
         self.hosts = [str(h).strip() for h in self.hosts if str(h).strip()]
@@ -318,10 +390,18 @@ class PRMLaunchConfig:
             raise LaunchConfigError("PRMLaunchConfig needs at least one host")
         if len(set(self.hosts)) != len(self.hosts):
             raise LaunchConfigError(f"Duplicate hosts in launch config: {self.hosts}")
-        if not self.master_addr:
-            self.master_addr = self.hosts[0]
-        if self.preflight_report_path and not self.nccl_ib_hca_per_node:
-            self.nccl_ib_hca_per_node = load_preflight_hca_allowlist(self.preflight_report_path)
+        node_ips: Dict[str, str] = {}
+        if self.preflight_report_path:
+            info = load_preflight_report(self.preflight_report_path)
+            node_ips = info.node_ips
+            if not self.nccl_ib_hca_per_node:
+                self.nccl_ib_hca_per_node = info.hca_allowlist
+        if self.master_addr:
+            self.master_addr_source = "explicit"
+        elif node_ips.get(self.hosts[0]):
+            self.master_addr, self.master_addr_source = node_ips[self.hosts[0]], "preflight_node_ip"
+        else:
+            self.master_addr, self.master_addr_source = self.hosts[0], "hosts[0]"
 
     @property
     def num_nodes(self) -> int:
@@ -396,7 +476,7 @@ class PRMLaunchConfig:
         local_nvme = str(storage.get("local_nvme_dir", "/tmp/data")).rstrip("/")
         workspace = str(storage.get("workspace_shared_dir", "/workspace")).rstrip("/")
 
-        known = {f.name for f in dataclasses.fields(cls)}
+        known = {f.name for f in dataclasses.fields(cls) if f.init}
         kwargs: Dict[str, Any] = {k: v for k, v in launcher.items() if k in known}
         unknown = sorted(set(launcher) - known)
         if unknown:
@@ -490,14 +570,27 @@ class MultiNodeTorchrunLauncher:
         bad = {k: FORBIDDEN_NODE_ENV[k] for k in config.extra_env if k in FORBIDDEN_NODE_ENV}
         if bad:
             raise LaunchConfigError(f"Forbidden node environment {bad}")
+        derived = self.derived_env()
+        clash = {k: (v, derived[k]) for k, v in config.extra_env.items() if k in derived and str(v) != derived[k]}
+        if clash:
+            raise LaunchConfigError(
+                f"Plan env contradicts the launcher switches (plan value, config-derived value): {clash}; "
+                "set launcher.block_fp8_backbone / launcher.require_native_blackwell_accel instead"
+            )
 
     # ---- rendering --------------------------------------------------------------
 
+    def derived_env(self) -> Dict[str, str]:
+        """``"1"`` / ``"0"`` of the env switches that mirror config booleans."""
+        return {key: "1" if getattr(self.config, field) else "0" for key, field in CONFIG_DERIVED_ENV.items()}
+
     def node_env(self, host: str, node_rank: int) -> Dict[str, str]:
-        """Fixed B200 set, then the plan's ``env`` (may override non-forbidden defaults,
-        e.g. ``NCCL_NVLS_ENABLE``), then the per-node HCA allowlist and rendezvous vars."""
+        """Fixed B200 set with the config-derived switches, then the plan's ``env`` (may
+        override non-forbidden defaults, e.g. ``NCCL_NVLS_ENABLE``), then the per-node HCA
+        allowlist and rendezvous vars."""
         cfg = self.config
         env: Dict[str, str] = dict(B200_ACCEL_ENV)
+        env.update(self.derived_env())
         env.update(cfg.extra_env)
         hca = cfg.node_hca(host)
         env["NCCL_IB_HCA"] = hca if hca else UNRESOLVED_HCA_MARKER
@@ -511,7 +604,16 @@ class MultiNodeTorchrunLauncher:
         )
         return env
 
-    def trainer_args(self, wave: WaveLaunchSpec, phase: str, *, resume: bool = False) -> List[str]:
+    def metrics_jsonl_path(self, wave_id: int, phase: str) -> str:
+        return f"{self.config.remote_log_dir.rstrip('/')}/wave{wave_id}_{phase}_metrics.jsonl"
+
+    def opd_kl_report_path(self, wave_id: int) -> str:
+        return f"{self.config.wave_export_dir(wave_id).rstrip('/')}/{self.config.opd_kl_report_name}"
+
+    def trainer_args(self, wave: WaveLaunchSpec, phase: str, *, resume: bool = True) -> List[str]:
+        """Trainer argv of one phase. Both phases always pass ``--resume``: the trainer starts
+        clean when no rank holds a checkpoint (CPT: ``allow_fresh=fill_steps > 0``) and
+        otherwise continues from the newest common step after a node failure."""
         if phase not in LAUNCH_PHASES:
             raise LaunchConfigError(f"Unknown launch phase {phase!r}; expected one of {LAUNCH_PHASES}")
         if not wave.jsonl_data_path:
@@ -527,7 +629,12 @@ class MultiNodeTorchrunLauncher:
             # OPD resumes the wave checkpoint left by the CPT run (phase export_done).
             fill, polish, opd = 0, 0, wave.opd_steps
             gbs = cfg.opd_global_batch_size
-            resume = True
+        resume = True
+        if wave.active_banks and len(set(int(b) for b in wave.active_banks)) != cfg.banks_per_wave:
+            raise LaunchConfigError(
+                f"Wave {wave.wave_id} lists {len(set(wave.active_banks))} active banks, "
+                f"banks_per_wave is {cfg.banks_per_wave}"
+            )
         args = [
             "--enable-prm-v6",
             "--wave-id", str(wave.wave_id),
@@ -549,7 +656,11 @@ class MultiNodeTorchrunLauncher:
             "--dp-size", str(topo.dp),
             "--edp-size", str(topo.edp),
             "--tp-size", str(topo.tp),
+            "--opd-kl-report-path", self.opd_kl_report_path(wave.wave_id),
+            "--metrics-jsonl", self.metrics_jsonl_path(wave.wave_id, phase),
         ]
+        if wave.active_banks:
+            args += ["--prm-active-banks", ",".join(str(b) for b in sorted({int(b) for b in wave.active_banks}))]
         if cfg.hf_checkpoint:
             args += ["--hf-checkpoint", cfg.hf_checkpoint]
         if cfg.prm_router_path:
@@ -577,7 +688,7 @@ class MultiNodeTorchrunLauncher:
         return args
 
     def render_node(
-        self, node_rank: int, wave: WaveLaunchSpec, phase: str, *, resume: bool = False
+        self, node_rank: int, wave: WaveLaunchSpec, phase: str, *, resume: bool = True
     ) -> NodeLaunchSpec:
         cfg = self.config
         host = cfg.hosts[node_rank]
@@ -600,11 +711,13 @@ class MultiNodeTorchrunLauncher:
         pidfile = f"{log_dir}/torchrun_{tag}_node{node_rank}.pid"
         logfile = f"{log_dir}/torchrun_{tag}_node{node_rank}.log"
         exports = " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items())
+        # setsid -w: torchrun leads its own session/process group (PID == PGID, recorded in the
+        # pid file) and ssh still waits for its exit status.
+        inner = f"echo $$ > {shlex.quote(pidfile)}; exec {shlex.join(torchrun_argv)}"
         script = (
             f"set -euo pipefail; mkdir -p {shlex.quote(log_dir)}; "
             f"cd {shlex.quote(cfg.miles_root)}; export {exports}; "
-            f"echo $$ > {shlex.quote(pidfile)}; "
-            f"exec {shlex.join(torchrun_argv)} >> {shlex.quote(logfile)} 2>&1"
+            f"exec setsid -w bash -c {shlex.quote(inner)} >> {shlex.quote(logfile)} 2>&1"
         )
         return NodeLaunchSpec(
             host=host,
@@ -618,7 +731,7 @@ class MultiNodeTorchrunLauncher:
             ssh_argv=self.ssh_argv(host, script),
         )
 
-    def render_all(self, wave: WaveLaunchSpec, phase: str, *, resume: bool = False) -> List[NodeLaunchSpec]:
+    def render_all(self, wave: WaveLaunchSpec, phase: str, *, resume: bool = True) -> List[NodeLaunchSpec]:
         return [self.render_node(r, wave, phase, resume=resume) for r in range(self.config.num_nodes)]
 
     def ssh_argv(self, host: str, remote_script: str) -> List[str]:
@@ -642,7 +755,8 @@ class MultiNodeTorchrunLauncher:
         rows = [
             f"cluster       : {topo.num_nodes} nodes x {topo.gpus_per_node} GPUs = {topo.world_size}",
             f"parallelism   : EP={topo.ep} EDP={topo.edp} DP={topo.dp} TP={topo.tp} PP={topo.pp}",
-            f"rendezvous    : static {cfg.master_addr}:{cfg.master_port} (node_rank = hostfile order)",
+            f"rendezvous    : static {cfg.master_addr}:{cfg.master_port} (node_rank = hostfile order; "
+            f"MASTER_ADDR from {cfg.master_addr_source})",
             f"batch         : CPT {cfg.global_batch_size} x {cfg.seq_len} = "
             f"{cfg.global_batch_size * cfg.seq_len / 1e6:.2f}M tok/step, OPD {cfg.opd_global_batch_size} x "
             f"{cfg.seq_len} = {cfg.opd_global_batch_size * cfg.seq_len / 1e6:.2f}M tok/step",
@@ -651,9 +765,14 @@ class MultiNodeTorchrunLauncher:
             f"hf checkpoint : {cfg.hf_checkpoint or 'UNSET'}; prm router: {cfg.prm_router_path or 'trainer default'}",
             f"sealed state  : {cfg.sealed_sha256_path} + {cfg.sealed_dense_state_path}",
         ]
+        derived = self.derived_env()
         for key in B200_ACCEL_ENV:
-            value = cfg.extra_env.get(key, B200_ACCEL_ENV[key])
-            note = " (plan override)" if value != B200_ACCEL_ENV[key] else ""
+            default = derived.get(key, B200_ACCEL_ENV[key])
+            value = cfg.extra_env.get(key, default)
+            if key in derived:
+                note = f" (from launcher.{CONFIG_DERIVED_ENV[key]})"
+            else:
+                note = " (plan override)" if value != B200_ACCEL_ENV[key] else ""
             rows.append(f"{key:<36}= {value}{note}")
         for key in sorted(cfg.extra_env):
             if key not in B200_ACCEL_ENV:
@@ -670,6 +789,23 @@ class MultiNodeTorchrunLauncher:
     def _pid_manager(self, host: str) -> PIDSessionManager:
         return PIDSessionManager(state_dir=Path(self.config.pid_state_dir) / host)
 
+    def check_master_addr(self) -> None:
+        """Refuse an SSH alias as MASTER_ADDR (see the module docstring)."""
+        cfg = self.config
+        if cfg.master_addr_source != "hosts[0]":
+            return
+        resolved = ssh_config_hostname(cfg.hosts[0], self._run, cfg.ssh_user)
+        if resolved is None:
+            logger.warning("Could not resolve %s with ssh -G; using it as MASTER_ADDR unchecked", cfg.hosts[0])
+            return
+        if resolved.strip().lower() != cfg.hosts[0].strip().lower():
+            raise LaunchError(
+                f"MASTER_ADDR would be {cfg.hosts[0]!r}, but ssh -G maps it to HostName {resolved!r} (an SSH alias, "
+                "e.g. an SSHPiper gateway entry, that the other nodes cannot use for the torchrun rendezvous). "
+                "Set launcher.master_addr to node 0's internal/IB IP, or pass a --preflight-report whose node "
+                "reports carry node_ip (python -m yeto.prm_v6.cluster_preflight --output ...)."
+            )
+
     def _check_ready(self, specs: Sequence[NodeLaunchSpec]) -> None:
         unresolved = [s.host for s in specs if s.env.get("NCCL_IB_HCA", "") in ("", UNRESOLVED_HCA_MARKER)]
         if unresolved:
@@ -678,6 +814,7 @@ class MultiNodeTorchrunLauncher:
                 "`python -m yeto.prm_v6.cluster_preflight` and pass its report via --preflight-report "
                 "(or set launcher.nccl_ib_hca_default)."
             )
+        self.check_master_addr()
         for spec in specs:
             if not self.config.hf_checkpoint:
                 raise LaunchError("No --hf-checkpoint: set launcher.hf_checkpoint or bootstrap.weights.local_dir")
@@ -701,7 +838,7 @@ class MultiNodeTorchrunLauncher:
             if proc.returncode != 0:
                 raise LaunchError(f"sparse_adamw_avx512 precompile failed on {host}: {proc.stderr.strip()[-500:]}")
 
-    def launch_phase(self, wave: WaveLaunchSpec, phase: str, *, resume: bool = False) -> LaunchResult:
+    def launch_phase(self, wave: WaveLaunchSpec, phase: str, *, resume: bool = True) -> LaunchResult:
         """Run one trainer phase on all hosts; block until every node exits 0."""
         specs = self.render_all(wave, phase, resume=resume)
         for row in self.accel_selfcheck_table():
@@ -733,7 +870,7 @@ class MultiNodeTorchrunLauncher:
                     started_at_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                     extra_metadata={
                         "node_rank": spec.node_rank,
-                        "remote_pidfile": spec.remote_pidfile,
+                        "remote_pidfile": spec.remote_pidfile,  # torchrun PID == its process-group id
                         "remote_logfile": spec.remote_logfile,
                     },
                 )
@@ -770,12 +907,22 @@ class MultiNodeTorchrunLauncher:
         )
 
     def render_remote_terminate(self, host: str, remote_pidfile: str) -> List[str]:
-        """SIGTERM exactly the PID in the pid file, only if its cmdline is torchrun."""
+        """Stop exactly the recorded torchrun process group.
+
+        The pid file holds torchrun's PID, which ``setsid`` made its process-group id. Only
+        when that PID still runs ``torchrun``: ``SIGTERM`` the group (torchrun and every rank),
+        poll it for ``teardown_grace_s`` seconds, then ``SIGKILL`` whatever of the group is left.
+        """
         pf = shlex.quote(remote_pidfile)
+        grace = max(0, int(math.ceil(self.config.teardown_grace_s)))
         script = (
             f"pid=$(cat {pf} 2>/dev/null || true); "
             'if [ -n "$pid" ] && [ -r /proc/$pid/cmdline ] && '
-            "tr '\\0' ' ' < /proc/$pid/cmdline | grep -q torchrun; then kill -TERM \"$pid\"; fi"
+            "tr '\\0' ' ' < /proc/$pid/cmdline | grep -q torchrun; then "
+            'kill -TERM -- "-$pid" 2>/dev/null || true; '
+            f"i=0; while [ $i -lt {grace} ] && kill -0 -- \"-$pid\" 2>/dev/null; do sleep 1; i=$((i+1)); done; "
+            'if kill -0 -- "-$pid" 2>/dev/null; then kill -KILL -- "-$pid" 2>/dev/null || true; fi; '
+            "fi"
         )
         return self.ssh_argv(host, script)
 
@@ -791,7 +938,7 @@ class MultiNodeTorchrunLauncher:
             if pidfile:
                 try:
                     self._run(self.render_remote_terminate(host, pidfile), capture_output=True, text=True,
-                              check=False, timeout=60)
+                              check=False, timeout=self.config.teardown_grace_s + 60)
                 except Exception as err:  # keep tearing down the other nodes
                     logger.warning("Remote terminate on %s failed: %s", host, err)
             try:

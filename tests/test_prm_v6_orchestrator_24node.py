@@ -48,12 +48,15 @@ TRAINER_FLAGS = [
     "--export-dir", "--sealed-sha256-path", "--distributed-backend", "--ep-size", "--dp-size", "--edp-size", "--tp-size",
     "--require-native-blackwell-accel", "--no-moe-recompute", "--sealed-dense-state-path", "--hf-checkpoint",
     "--prm-router-path", "--sequence-parallel", "--block-fp8-backbone", "--sparse-grad", "--checkpoint-interval",
+    "--prm-active-banks", "--opd-kl-report-path", "--metrics-jsonl", "--resume",
 ]
 
 
-def _write_preflight(path: Path, hosts: List[str]) -> Dict[str, str]:
+def _write_preflight(path: Path, hosts: List[str], node_ips: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     hcas = {h: "=" + ",".join(f"mlx5_{i + (n % 2)}" for i in range(8)) for n, h in enumerate(hosts)}
-    report = {h: {"node_name": h, "passed": True, "nccl_env": {"NCCL_IB_HCA": hcas[h]}} for h in hosts}
+    nodes = {h: {"node_name": h, "passed": True, "nccl_env": {"NCCL_IB_HCA": hcas[h]},
+                 "node_ip": (node_ips or {}).get(h, "")} for h in hosts}
+    report = {"schema": "yeto.prm_v6.preflight_report/v2", "passed": True, "cluster_failures": [], "nodes": nodes}
     path.write_text(json.dumps(report), encoding="utf-8")
     return hcas
 
@@ -71,7 +74,8 @@ SLOTS = 2
 MOUNT_LAYERS = [27, 30]
 
 
-def write_wave_archive(export_dir: Path, wave_id: int, banks: List[int], salt: str = "") -> Dict:
+def write_wave_archive(export_dir: Path, wave_id: int, banks: List[int], salt: str = "",
+                       phase: Optional[str] = None, opd_steps: Optional[int] = None) -> Dict:
     export_dir.mkdir(parents=True, exist_ok=True)
     shards = []
     for layer in MOUNT_LAYERS:
@@ -89,8 +93,24 @@ def write_wave_archive(export_dir: Path, wave_id: int, banks: List[int], salt: s
         "total_banks": 256, "active_bank_ids": sorted(banks), "mount_layers": MOUNT_LAYERS,
         "raw_slot_bytes": 72, "slot_stride_bytes": STRIDE, "shards": shards,
     }
+    if phase is not None:
+        manifest["phase"] = phase
+    if opd_steps is not None:
+        manifest["opd_steps"] = opd_steps
     (export_dir / "prm_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     return manifest
+
+
+def opd_kl_report(wave_id: int, banks: List[int], kl: float = 0.021, **overrides) -> Dict:
+    """The miles OPD acceptance report (prm_whitebox_opd.OPDKLAccumulator.report schema)."""
+    report = {
+        "schema": "miles.prm_v6.opd_kl_report/v1", "wave_id": wave_id, "p95_kl": kl, "global_p95_kl": kl,
+        "max_bank_p95_kl": kl, "per_bank_p95_kl": {str(b): kl for b in banks},
+        "global": {"all_tokens": 4096, "active_tokens": 3500, "p95_kl": kl},
+        "failing_banks": [], "banks_without_tokens": [], "opd_steps": 255,
+    }
+    report.update(overrides)
+    return report
 
 
 def _wave_banks(w: int) -> List[int]:
@@ -141,7 +161,11 @@ class FakeClusterLauncher(MultiNodeTorchrunLauncher):
         if phase == "cpt":
             write_wave_archive(export_dir, wave.wave_id, _wave_banks(wave.wave_id))
         else:
-            (export_dir / self.config.opd_kl_report_name).write_text(json.dumps({"p95_kl": 0.021}))
+            # the trainer re-exports after OPD (manifest phase opd_done) and writes its KL report
+            write_wave_archive(export_dir, wave.wave_id, _wave_banks(wave.wave_id), salt="opd",
+                               phase="opd_done", opd_steps=wave.opd_steps)
+            (export_dir / self.config.opd_kl_report_name).write_text(
+                json.dumps(opd_kl_report(wave.wave_id, _wave_banks(wave.wave_id))))
             if wave.wave_id == 1:
                 sealed = Path(self.config.sealed_sha256_path)
                 sealed.write_text(json.dumps({"wave_id": 1, "sha256": {"pre_attn.L27": "ab" * 32}}))
@@ -215,7 +239,10 @@ def test_wave_plan_24nodes_renders_all_nodes_with_full_accel_env(tmp_path: Path)
         args = node.trainer_argv
         for flag in TRAINER_FLAGS:
             assert flag in args, flag
-        assert "--resume" not in args
+        assert "--resume" in args  # the trainer starts clean without a checkpoint (allow_fresh)
+        assert _arg_value(args, "--prm-active-banks") == ",".join(str(b) for b in range(64))
+        assert _arg_value(args, "--opd-kl-report-path") == "/workspace/prm_waves/wave_1_int4_g32/opd_kl_report.json"
+        assert _arg_value(args, "--metrics-jsonl") == "/tmp/data/yeto_prm_logs/wave1_cpt_metrics.jsonl"
         assert _arg_value(args, "--distributed-backend") == "nccl"
         assert [_arg_value(args, f) for f in ("--ep-size", "--dp-size", "--edp-size", "--tp-size")] == ["32", "24", "6", "8"]
         assert "--cpt-only" in args and "--opd-replay-jsonl" not in args
@@ -240,6 +267,7 @@ def test_wave_plan_24nodes_renders_all_nodes_with_full_accel_env(tmp_path: Path)
         assert node.env["MILES_K3_ATTN_RES_FUSED"] == "1" and node.env["MILES_K3_SITU_TRITON"] == "1"
         assert node.ssh_argv[0] == "ssh" and node.host in node.ssh_argv
         assert f"echo $$ > {node.remote_pidfile}" in node.remote_script and "exec torchrun" in node.remote_script
+        assert "exec setsid -w bash -c" in node.remote_script
         assert "pkill" not in node.remote_script and "pgrep" not in node.remote_script
 
     opd = launcher.render_node(0, spec, "opd")
@@ -437,9 +465,13 @@ def test_cli_wave_all_merges_real_binary_shards_without_attribute_error(tmp_path
     FakeClusterLauncher.calls = []
     base = ["--plan", str(plan_path), "--state-file", str(state_file), "--preflight-report", str(tmp_path / "pf.json")]
 
-    # Without the KL report Stage 5 stops with a clear error after the waves finish.
-    assert wave_orchestrator.main(base + ["--wave", "all"], launcher_factory=_fake_factory) == 1
-    assert not OrchestratorState.load(state_file).is_completed
+    # Without --per-bank-kl-report Stage 5 merges the four waves' own 64-bank OPD reports.
+    assert wave_orchestrator.main(base + ["--wave", "all"], launcher_factory=_fake_factory) == 0
+    state = OrchestratorState.load(state_file)
+    assert state.is_completed and state.is_step_done("STAGE_5_MERGE_AUDIT_TEMPER_DONE")
+    merged_manifest = json.loads((tmp_path / "workspace" / "prm_final" / "merged" / "prm_manifest.json").read_text())
+    assert {b["p95_kl"] for b in merged_manifest["banks"].values()} == {0.021}
+    # An explicit 256-bank report still wins.
     rc = wave_orchestrator.main(base + ["--wave", "all", "--per-bank-kl-report", str(kl_report)],
                                 launcher_factory=_fake_factory)
     assert rc == 0

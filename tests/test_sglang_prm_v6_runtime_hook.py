@@ -615,7 +615,12 @@ def test_registry_hook_mounts_overlay_and_forward_participates(tmp_path, monkeyp
     input_ids = torch.randint(0, 1024, (T,))
     positions = torch.arange(T)
     with torch.no_grad():
-        base = model(input_ids, positions, _batch())  # no PRM inputs: plain forward
+        # PRM-V6 active + no PRM inputs: fail closed instead of silently serving the base model.
+        with pytest.raises(RuntimeError, match="received no PRM inputs"):
+            model(input_ids, positions, _batch())
+        monkeypatch.delenv(site_hook.ENV_ENABLE_PRM)
+        base = model(input_ids, positions, _batch())  # PRM off: plain forward
+        monkeypatch.setenv(site_hook.ENV_ENABLE_PRM, "1")
         forced = torch.tensor([[0, 1, 2, 3]] * T)
         mask = torch.ones(T, dtype=torch.bool)
         mask[:4] = False
@@ -1043,7 +1048,8 @@ def make_fake_output_classes():
     return SchedulerOutputProcessorMixin, TokenizerManager
 
 
-def test_response_channel_lands_prm_routing_in_meta_info():
+def test_response_channel_lands_prm_routing_in_meta_info(monkeypatch):
+    monkeypatch.setenv(site_hook.ENV_ENABLE_PRM, "1")
     sched_cls, tok_cls = make_fake_output_classes()
     assert site_hook.patch_response_meta_info_for_prm_v6(sched_cls, tok_cls) is True
     assert site_hook.patch_response_meta_info_for_prm_v6(sched_cls, tok_cls) is False  # idempotent
@@ -1083,8 +1089,9 @@ def test_response_channel_lands_prm_routing_in_meta_info():
     assert "_yeto_prm_v6_patched" not in sched_cls.__dict__ and "_yeto_prm_v6_patched" not in tok_cls.__dict__
 
 
-def test_response_channel_feeds_opd_rollout_runner(tmp_path):
+def test_response_channel_feeds_opd_rollout_runner(tmp_path, monkeypatch):
     """Runner -> (request through the patched scheduler/tokenizer output path) -> JSONL."""
+    monkeypatch.setenv(site_hook.ENV_ENABLE_PRM, "1")
     sched_mod, tok_mod = ModuleType("fake_sched_out"), ModuleType("fake_tok_mgr")
     sched_mod.SchedulerOutputProcessorMixin, tok_mod.TokenizerManager = make_fake_output_classes()
     status = site_hook.install_runtime_hooks(

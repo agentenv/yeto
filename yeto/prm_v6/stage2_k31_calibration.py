@@ -29,6 +29,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -43,9 +44,31 @@ from yeto.prm_v6.stage1_moe_gate import (
     read_metrics_json,
     require_bool,
     require_number,
+    verify_metrics_provenance_file,
 )
 
 logger = logging.getLogger(__name__)
+
+_GPU_MODEL_RE = re.compile(r"\b(GB\d{3}|[BHA]\d{3}|MI\d{3}[A-Z]?|L40S?|L4)\b", re.IGNORECASE)
+
+
+def _normalize_gpu_type(raw: Any) -> str:
+    """Canonical GPU model of a free-form name: ``"NVIDIA B200"`` / ``" b200 "`` -> ``"B200"``.
+
+    Known model tokens (B200, B300, H100, H200, GB200, MI355X, ...) are extracted; anything
+    else drops a leading vendor word and its spaces so it stays usable in a cluster label.
+    """
+    text = " ".join(str(raw or "").split())
+    if not text:
+        return ""
+    m = _GPU_MODEL_RE.search(text)
+    if m:
+        return m.group(1).upper()
+    for vendor in ("NVIDIA", "AMD"):
+        if text.upper().startswith(vendor + " "):
+            text = text[len(vendor) + 1:]
+            break
+    return text.replace(" ", "")
 
 
 def generate_hyb13_wave_partition_table(
@@ -157,7 +180,8 @@ class Stage2CalibrationInput:
     def cluster_id(self) -> str:
         if self.num_nodes is None:
             return "unspecified"
-        return cluster_label(self.num_nodes, self.gpus_per_node, self.gpu_type)
+        gpu_model = _normalize_gpu_type(self.gpu_type) or DEFAULT_GPU_MODEL
+        return cluster_label(self.num_nodes, self.gpus_per_node, gpu_model)
 
 
 class Stage2K31CalibrationGate:
@@ -327,7 +351,7 @@ class Stage2K31CalibrationGate:
             "cluster_topology": {
                 "num_nodes": cal.num_nodes,
                 "gpus_per_node": cal.gpus_per_node,
-                "gpu_type": cal.gpu_type,
+                "gpu_type": _normalize_gpu_type(cal.gpu_type) or DEFAULT_GPU_MODEL,
                 "world_size": cal.num_nodes * cal.gpus_per_node if cal.num_nodes else None,
             },
             "created_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -424,7 +448,78 @@ def verify_stage2_attestation(
         if data.get("cluster") in (None, "", "unspecified"):
             raise StageGateError("Stage 2 attestation names no cluster topology.")
 
+    _recheck_stage2_invariants(data, require_measured_accel=require_metrics_provenance)
+    if require_metrics_provenance:
+        verify_metrics_provenance_file(data["metrics_provenance"], "Stage 2")
+
     return True
+
+
+def _att_value(section: Dict[str, Any], key: str, where: str) -> float:
+    value = section.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+        raise StageGateError(f"Stage 2 attestation {where}.{key} is missing or not a finite number ({value!r})")
+    return float(value)
+
+
+def _recheck_stage2_invariants(data: Dict[str, Any], *, require_measured_accel: bool) -> None:
+    """Re-check every signed Stage 2 measurement against the gate's fixed limits.
+
+    A hand-edited and re-signed attestation (plain SHA-256 needs no key) cannot carry a
+    failing number past the gate: the limits are :class:`Stage2K31CalibrationGate`'s.
+    """
+    gate = Stage2K31CalibrationGate()
+    inv = data.get("invariants")
+    if not isinstance(inv, dict):
+        raise StageGateError("Stage 2 attestation has no invariants record")
+
+    def section(name: str) -> Dict[str, Any]:
+        sec = inv.get(name)
+        if not isinstance(sec, dict) or sec.get("passed") is not True:
+            raise StageGateError(f"Stage 2 attestation invariant {name} is missing or not passed")
+        return sec
+
+    hw = section("invariant_0_hardware_accel")
+    inv1 = section("invariant_1_l27_dx")
+    allow_bf16 = inv1.get("allow_bf16_dx_fallback") is True
+    if hw.get("w4a8_fwd_active") is False or (require_measured_accel and hw.get("w4a8_fwd_active") is not True):
+        raise StageGateError("Stage 2 attestation: w4a8_fwd_active is not True (native W4A8 forward not proven)")
+    if hw.get("mxfp8_dx_active") is False and not allow_bf16:
+        raise StageGateError("Stage 2 attestation: mxfp8_dx_active=False without the BF16 dX operator override")
+    cosine = _att_value(inv1, "measured_cosine_sim", "invariant_1_l27_dx")
+    if cosine < gate.min_l27_cosine_sim and not allow_bf16:
+        raise StageGateError(
+            f"Stage 2 attestation: L27 dX cosine {cosine:.5f} < {gate.min_l27_cosine_sim} without the BF16 override"
+        )
+
+    inv2 = section("invariant_2_router_fit")
+    banks = _att_value(inv2, "active_banks", "invariant_2_router_fit")
+    if banks < gate.min_active_banks:
+        raise StageGateError(f"Stage 2 attestation: router active banks {banks:.0f} < {gate.min_active_banks}")
+    skew = _att_value(inv2, "router_load_max_mean_ratio", "invariant_2_router_fit")
+    if skew > gate.max_router_load_skew:
+        raise StageGateError(f"Stage 2 attestation: router load max/mean {skew:.3f} > {gate.max_router_load_skew}")
+
+    inv3 = section("invariant_3_teacher_pointer_swap")
+    delta = _att_value(inv3, "max_delta_logit", "invariant_3_teacher_pointer_swap")
+    if delta != 0.0:
+        raise StageGateError(f"Stage 2 attestation: teacher pointer-swap max |Delta_logit| {delta} != 0.0")
+
+    inv4 = section("invariant_4_sustained_benchmark")
+    where4 = "invariant_4_sustained_benchmark"
+    if inv4.get("oom_detected") is not False:
+        raise StageGateError("Stage 2 attestation: oom_detected is not False")
+    steps = _att_value(inv4, "sustained_steps", where4)
+    if steps < gate.min_steps:
+        raise StageGateError(f"Stage 2 attestation: sustained steps {steps:.0f} < {gate.min_steps}")
+    hbm = _att_value(inv4, "peak_hbm_gib", where4)
+    if hbm > gate.max_hbm_gib:
+        raise StageGateError(f"Stage 2 attestation: peak HBM {hbm:.2f} GiB > {gate.max_hbm_gib} GiB")
+    ram = _att_value(inv4, "peak_cgroup_ram_tib", where4)
+    if ram >= gate.max_cgroup_ram_tib:
+        raise StageGateError(f"Stage 2 attestation: peak cgroup RAM {ram:.2f} TiB >= {gate.max_cgroup_ram_tib} TiB")
+    if _att_value(inv4, "measured_tokens_per_sec", where4) <= 0.0:
+        raise StageGateError("Stage 2 attestation: measured tokens_per_sec must be positive")
 
 
 STAGE2_FLOAT_FIELDS = (
@@ -495,6 +590,9 @@ def resolve_cluster_topology(
         if value is None:
             value = pick(config_cluster, names)
         measured = pick(measured_cluster, names)
+        if key == "gpu_type":
+            value = _normalize_gpu_type(value) or None
+            measured = _normalize_gpu_type(measured) or None
         if value is None:
             value = measured
         elif measured is not None and str(measured) != str(value):
@@ -513,7 +611,7 @@ def resolve_cluster_topology(
         out["gpus_per_node"] = int(out["gpus_per_node"] or EXPECTED_GPUS_PER_NODE)
     except (TypeError, ValueError) as err:
         raise StageGateError(f"Stage 2 cluster topology is not numeric: {err}") from err
-    out["gpu_type"] = str(out["gpu_type"] or DEFAULT_GPU_MODEL)
+    out["gpu_type"] = _normalize_gpu_type(out["gpu_type"]) or DEFAULT_GPU_MODEL
     if out["num_nodes"] < 1 or out["gpus_per_node"] < 1:
         raise StageGateError(f"Stage 2 cluster topology must be positive: {out}")
     return out

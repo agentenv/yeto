@@ -23,6 +23,18 @@ Two entry points:
      finished request that asked for ``return_prm_routing`` ships its serialized routing
      through SGLang's ``Req.customized_info`` -> ``BatchTokenIDOutput.customized_info``
      channel, and the tokenizer side lands it as a dict in ``meta_info["prm_routing"]``.
+  5. ``sglang.srt.model_executor.forward_batch_info``: ``ForwardBatch.init_new`` (the batch
+     the ``ModelRunner`` hands to ``model.forward``) is the per-token input producer. From
+     each request's context (``Req.custom_params["prm_v6"]`` / banks recorded with
+     ``set_request_prm_routing`` or locked by the RadixCache transform) it writes
+     ``prm_stage1_bank_ids`` [T, 4], ``prm_active_mask`` [T] and ``prm_system_prefix_len``
+     onto the ForwardBatch, or the online Stage-1 routing inputs for a single request.
+
+Fail-closed rules (only once ``--enable-prm-v6`` is really active): a PRM-mounted model
+forward without PRM inputs raises instead of silently serving the base model; a batch
+whose PRM inputs cannot be produced raises; an SGLang internal a hook needs that is
+missing (API drift) raises when the PRM model is built. Without ``--enable-prm-v6`` a
+missing internal only logs a warning and every wrapper calls straight through.
 
 * ``install()`` -- the original narrow hook (RadixCache only, gated on
   ``YETO_SGLANG_ENABLE_PRM_V6`` / ``--enable-prm-v6``), kept for backward compatibility.
@@ -82,12 +94,14 @@ TARGET_RADIX_CACHE = "sglang.srt.mem_cache.radix_cache"
 TARGET_MODEL_REGISTRY = "sglang.srt.models.registry"
 TARGET_SCHEDULER_OUTPUT = "sglang.srt.managers.scheduler_output_processor_mixin"
 TARGET_TOKENIZER_MANAGER = "sglang.srt.managers.tokenizer_manager"
+TARGET_FORWARD_BATCH = "sglang.srt.model_executor.forward_batch_info"
 DEFAULT_TARGET_MODULES: tuple[str, ...] = (
     TARGET_SERVER_ARGS,
     TARGET_RADIX_CACHE,
     TARGET_MODEL_REGISTRY,
     TARGET_SCHEDULER_OUTPUT,
     TARGET_TOKENIZER_MANAGER,
+    TARGET_FORWARD_BATCH,
 )
 # Scheduler -> tokenizer carrier key in SGLang's per-request ``customized_info`` channel.
 PRM_ROUTING_INFO_KEY = "prm_routing"
@@ -114,6 +128,35 @@ _runtime_lock = threading.RLock()
 _runtime_patched_modules: set = set()
 # (owner, attribute, previous value or _MISSING) in patch order, for uninstall_runtime_hooks().
 _restore_log: list[tuple[Any, str, Any]] = []
+# "<Class>.<attr>" -> why: SGLang internals a hook needed but did not find (API drift).
+_missing_hooks: dict[str, str] = {}
+
+
+def _hook_target(owner: Any, attr: str) -> Any:
+    """``getattr(owner, attr, None)``; a missing or non-callable target is recorded and warned about."""
+    target = getattr(owner, attr, None)
+    if not callable(target):
+        name = f"{getattr(owner, '__name__', type(owner).__name__)}.{attr}"
+        _missing_hooks[name] = "missing" if target is None else f"not callable ({type(target).__name__})"
+        logger.warning("PRM-V6 hook target %s is %s (SGLang API drift?); that hook is not installed. "
+                       "This is fatal only once --enable-prm-v6 is active.", name, _missing_hooks[name])
+        return None
+    return target
+
+
+def missing_runtime_hooks() -> dict[str, str]:
+    """SGLang internals the PRM-V6 hooks could not patch, ``{"Class.attr": reason}``."""
+    return dict(_missing_hooks)
+
+
+def assert_runtime_hooks_complete() -> None:
+    """Raise when PRM-V6 is active but some hook could not be installed (fail closed)."""
+    if _missing_hooks and is_runtime_enabled():
+        raise RuntimeError(
+            "PRM-V6 is enabled (--enable-prm-v6) but these SGLang internals were missing when the hooks were "
+            f"installed: {sorted(_missing_hooks.items())}. The PRM path would be incomplete; use the pinned "
+            "SGLang of docker/sampler-k31-prm or update yeto/sglang_prm_v6/site_hook.py."
+        )
 
 
 # ----------------------------------------------------------------------------
@@ -206,6 +249,8 @@ def patch_server_args_module(module: ModuleType) -> bool:
 
     from yeto.sglang_prm_v6.kimi_k31_prm_v6 import register_prm_v6_args
 
+    if _hook_target(server_args_cls, "add_cli_args") is None:
+        return False
     raw_add = server_args_cls.__dict__.get("add_cli_args")
     orig_add = raw_add.__func__ if isinstance(raw_add, staticmethod) else server_args_cls.add_cli_args
 
@@ -576,9 +621,11 @@ def patch_radix_cache_module(module: ModuleType, mode: str | None = None, force_
     if radix_cls is None or radix_cls.__dict__.get("_yeto_prm_v6_patched", False):
         return False
 
-    original_init = radix_cls.__init__
-    original_match = radix_cls.match_prefix
-    original_insert = radix_cls.insert
+    original_init = _hook_target(radix_cls, "__init__")
+    original_match = _hook_target(radix_cls, "match_prefix")
+    original_insert = _hook_target(radix_cls, "insert")
+    if original_init is None or original_match is None or original_insert is None:
+        return False
 
     def wrapped_init(self: Any, *args: Any, **kwargs: Any) -> None:
         original_init(self, *args, **kwargs)
@@ -912,21 +959,31 @@ def patch_model_class_for_prm_v6(model_cls: type, force_enable: bool | None = No
     """Patch a model class so instances mount the PRM-V6 overlay and run its forward hooks."""
     if model_cls.__dict__.get("_yeto_prm_v6_patched", False):
         return False
-    original_init = model_cls.__init__
-    original_forward = model_cls.forward
+    original_init = _hook_target(model_cls, "__init__")
+    original_forward = _hook_target(model_cls, "forward")
+    if original_init is None or original_forward is None:
+        return False
 
     def wrapped_init(self: Any, *args: Any, **kwargs: Any) -> None:
         original_init(self, *args, **kwargs)
         enabled = is_runtime_enabled() if force_enable is None else force_enable
         if enabled:
+            assert_runtime_hooks_complete()
             attach_prm_overlay_to_model(self)
 
     def wrapped_forward(self: Any, *args: Any, **kwargs: Any) -> Any:
         overlay = self.__dict__.get(OVERLAY_ATTR)
         if overlay is None:
             return original_forward(self, *args, **kwargs)
-        inputs = _FWD_INPUTS.get() or _forward_inputs_from_batch(_find_forward_batch(args, kwargs))
+        forward_batch = _find_forward_batch(args, kwargs)
+        inputs = _FWD_INPUTS.get() or _forward_inputs_from_batch(forward_batch)
         if inputs is None:
+            if is_runtime_enabled():
+                raise RuntimeError(
+                    f"PRM-V6 is enabled but {type(self).__name__}.forward received no PRM inputs "
+                    "(ForwardBatch.prm_stage1_bank_ids / prm_system_prefix_len unset): the ForwardBatch producer "
+                    f"hook ({TARGET_FORWARD_BATCH}) did not run. Refusing to serve the base model silently."
+                )
             return original_forward(self, *args, **kwargs)
         input_ids = kwargs.get("input_ids", args[0] if args else None)
         state = _ForwardState(overlay=overlay, inputs=inputs, input_ids=input_ids)
@@ -946,6 +1003,8 @@ def patch_model_class_for_prm_v6(model_cls: type, force_enable: bool | None = No
                 "system_prefix_len": inputs.system_prefix_len,
                 "delta_layers": list(state.delta_layers),
             }
+            if inputs.stage1_bank_ids is None:
+                _lock_online_routed_banks(forward_batch, state.bank_ids)
         return result
 
     for fn, orig in ((wrapped_init, original_init), (wrapped_forward, original_forward)):
@@ -1143,6 +1202,8 @@ def _stage_prm_routing(reqs: Sequence[Any]) -> None:
     the batch carries the key every request gets an entry (``None`` padding) to keep the
     per-index alignment. The payload sits on the last output position, inside the slice.
     """
+    if not is_runtime_enabled():
+        return
     payloads: list[tuple[Any, dict[str, Any]]] = []
     for req in reqs:
         if req is None or not _is_finished(req):
@@ -1197,8 +1258,10 @@ def patch_response_meta_info_for_prm_v6(scheduler_output_cls: Any = None, tokeni
     """
     changed = False
     sched = getattr(scheduler_output_cls, "SchedulerOutputProcessorMixin", scheduler_output_cls)
+    original_stream = None
     if isinstance(sched, type) and not sched.__dict__.get("_yeto_prm_v6_patched", False):
-        original_stream = sched.stream_output_generation
+        original_stream = _hook_target(sched, "stream_output_generation")
+    if original_stream is not None:
 
         def stream_output_generation(self: Any, reqs: Any, *args: Any, **kwargs: Any) -> Any:
             try:
@@ -1214,8 +1277,10 @@ def patch_response_meta_info_for_prm_v6(scheduler_output_cls: Any = None, tokeni
         changed = True
 
     tok = getattr(tokenizer_manager_cls, "TokenizerManager", tokenizer_manager_cls)
+    original_handle = None
     if isinstance(tok, type) and not tok.__dict__.get("_yeto_prm_v6_patched", False):
-        original_handle = tok._handle_batch_output
+        original_handle = _hook_target(tok, "_handle_batch_output")
+    if original_handle is not None:
 
         def _handle_batch_output(self: Any, recv_obj: Any, *args: Any, **kwargs: Any) -> Any:
             _unwrap_prm_routing_entries(recv_obj)
@@ -1227,6 +1292,231 @@ def patch_response_meta_info_for_prm_v6(scheduler_output_cls: Any = None, tokeni
         _set_patched(tok, "_yeto_prm_v6_patched", True)
         changed = True
     return changed
+
+
+# ----------------------------------------------------------------------------
+# 5. ForwardBatch producer: per-token PRM inputs from the request contexts
+# ----------------------------------------------------------------------------
+FWD_REQS_ATTR = "_yeto_prm_reqs"
+FWD_WINDOW_ATTR = "_yeto_prm_windows"
+
+
+def _mode_is(forward_mode: Any, name: str) -> bool:
+    probe = getattr(forward_mode, name, None)
+    if callable(probe):
+        try:
+            return bool(probe())
+        except Exception:  # noqa: BLE001
+            return False
+    return str(forward_mode).lower().endswith(name[3:])
+
+
+_Turn = tuple[int, int, "tuple[int, int, int, int] | None", bool]
+
+
+def _request_turns(req: Any, ctx: PRMRequestCacheContext) -> list[_Turn]:
+    """``(start, end, banks or None, extends)`` of each PRM turn. ``extends``: the last turn ends
+    at the prompt end and continues over the generated tokens (an OPD turn covers its answer)."""
+    explicit = getattr(req, REQ_ROUTING_ATTR, None)
+    if isinstance(explicit, Mapping) and explicit.get("turn_spans") is not None:
+        spans = [(int(s), int(e)) for s, e in explicit["turn_spans"]]
+        banks = [tuple(sorted(int(b) for b in bs)) for bs in explicit.get("stage1_banks") or []]
+        return [(s, e, banks[i] if i < len(banks) else None, False)  # type: ignore[misc]
+                for i, (s, e) in enumerate(spans)]
+    prompt_len = len(getattr(req, "origin_input_ids", None) or [])
+    out: list[_Turn] = []
+    for idx, (start, end) in enumerate(ctx.turn_spans):
+        banks = ctx.locked_banks.get(idx)
+        if banks is None and idx < len(ctx.stage1_banks):
+            banks = ctx.stage1_banks[idx]
+        extends = idx == len(ctx.turn_spans) - 1 and end == prompt_len
+        out.append((start, end, banks, extends))
+    return out
+
+
+def _turn_covers(turn: _Turn, pos: int) -> bool:
+    start, end, _, extends = turn
+    return start <= pos and (pos < end or extends)
+
+
+def _turn_touches(turn: _Turn, w_start: int, w_end: int) -> bool:
+    start, end, _, extends = turn
+    return start < w_end and (end > w_start or extends)
+
+
+def _forward_windows(batch: Any, n_reqs: int) -> list[tuple[int, int]]:
+    """``[start, end)`` absolute positions every request contributes to this forward."""
+    mode = getattr(batch, "forward_mode", None)
+    seq_lens = getattr(batch, "seq_lens_cpu", None)
+    if seq_lens is None:
+        seq_lens = getattr(batch, "seq_lens", None)
+    seq = [int(x) for x in (seq_lens.tolist() if hasattr(seq_lens, "tolist") else list(seq_lens or []))]
+    if _mode_is(mode, "is_decode") or _mode_is(mode, "is_idle"):
+        if len(seq) != n_reqs:
+            raise RuntimeError(f"PRM-V6 producer: {len(seq)} seq_lens for {n_reqs} decode requests")
+        return [(n - 1, n) for n in seq]
+    prefix = list(getattr(batch, "extend_prefix_lens", None) or [])
+    extend = list(getattr(batch, "extend_seq_lens", None) or [])
+    if len(prefix) != n_reqs or len(extend) != n_reqs:
+        raise RuntimeError(
+            f"PRM-V6 producer: forward mode {mode!r} has {len(prefix)} prefix / {len(extend)} extend lengths "
+            f"for {n_reqs} requests (unsupported batch layout, e.g. speculative decoding)"
+        )
+    return [(int(p), int(p) + int(e)) for p, e in zip(prefix, extend)]
+
+
+def build_forward_batch_prm_inputs(reqs: Sequence[Any], windows: Sequence[tuple[int, int]]) -> dict[str, Any]:
+    """PRM inputs of one forward from its requests (pure; plain Python lists).
+
+    Returns ``{"prm_stage1_bank_ids": [[b0..b3]] * T, "prm_active_mask": [bool] * T,
+    "prm_system_prefix_len": int | None, "prm_turn_boundaries": None}`` when every PRM-active
+    token's banks are known (requests without a PRM context are all-inactive), or the online
+    Stage-1 inputs ``{"prm_stage1_bank_ids": None, "prm_active_mask": None,
+    "prm_system_prefix_len": s, "prm_turn_boundaries": [(start, prompt_end, end)]}`` (positions
+    relative to the window) for a single request whose unknown-bank turns lie whole inside
+    its window. Anything else raises ``RuntimeError`` (fail closed).
+    """
+    if len(reqs) != len(windows):
+        raise RuntimeError(f"PRM-V6 producer: {len(reqs)} requests but {len(windows)} token windows")
+    banks_out: list[list[int]] = []
+    mask_out: list[bool] = []
+    unknown: list[tuple[int, Any, PRMRequestCacheContext, list[tuple[int, int]]]] = []
+    sys_lens: list[int] = []
+    for idx, (req, (w_start, w_end)) in enumerate(zip(reqs, windows)):
+        ctx = request_context_from_req(req)
+        if ctx is None:
+            banks_out.extend([[0, 0, 0, 0]] * (w_end - w_start))
+            mask_out.extend([False] * (w_end - w_start))
+            continue
+        sys_lens.append(ctx.system_prefix_len)
+        turns = _request_turns(req, ctx)
+        missing_turns = [t for t in turns if t[2] is None and _turn_touches(t, w_start, w_end)]
+        if missing_turns:
+            unknown.append((idx, req, ctx, missing_turns))
+        for pos in range(w_start, w_end):
+            hit = next((t for t in turns if _turn_covers(t, pos)), None)
+            if hit is None or hit[2] is None:
+                banks_out.append([0, 0, 0, 0])
+                mask_out.append(False)
+            else:
+                banks_out.append(list(hit[2]))
+                mask_out.append(True)
+    if not unknown:
+        return {
+            "prm_stage1_bank_ids": banks_out,
+            "prm_active_mask": mask_out,
+            "prm_system_prefix_len": sys_lens[0] if len(reqs) == 1 and sys_lens else None,
+            "prm_turn_boundaries": None,
+        }
+    idx, req, ctx, missing_turns = unknown[0]
+    w_start, w_end = windows[idx]
+    rid = getattr(req, "rid", "?")
+    missing_spans = [(t[0], t[1]) for t in missing_turns]
+    if len(reqs) != 1:
+        raise RuntimeError(
+            f"PRM-V6: request {rid} has turns {missing_spans} without Stage-1 banks in a {len(reqs)}-request batch; "
+            "online Stage-1 routing needs the request alone in its prefill. Send stage1_banks in "
+            "custom_params['prm_v6'] or run the PRM sampler with one prefill per batch."
+        )
+    inside = [t for t in _request_turns(req, ctx) if _turn_touches(t, w_start, w_end)]
+    if any(t[2] is not None for t in inside) or any(s < w_start or e > w_end for s, e in missing_spans):
+        raise RuntimeError(
+            f"PRM-V6: request {rid} needs online Stage-1 routing for turns {missing_spans}, but forward window "
+            f"[{w_start}, {w_end}) does not hold them whole (chunked prefill / prefix-cache hit inside a turn / "
+            "decode of a never-routed turn / mixed known turns). Send stage1_banks or disable chunked prefill "
+            "for the PRM sampler."
+        )
+    boundaries = [(s - w_start, e - w_start, e - w_start) for s, e, _, _ in inside]
+    return {
+        "prm_stage1_bank_ids": None,
+        "prm_active_mask": None,
+        "prm_system_prefix_len": max(0, ctx.system_prefix_len - w_start),
+        "prm_turn_boundaries": boundaries,
+    }
+
+
+def stage_forward_batch_prm_inputs(forward_batch: Any, model_worker_batch: Any, device: Any = None) -> bool:
+    """Write the PRM inputs of ``model_worker_batch.reqs`` onto ``forward_batch`` (no-op unless enabled)."""
+    if not is_runtime_enabled():
+        return False
+    reqs = list(getattr(model_worker_batch, "reqs", None) or [])
+    if not reqs:
+        ids = getattr(forward_batch, "input_ids", None)
+        n_tokens = int(ids.shape[0]) if hasattr(ids, "shape") and len(ids.shape) else len(ids or [])
+        values: dict[str, Any] = {
+            "prm_stage1_bank_ids": [[0, 0, 0, 0]] * n_tokens,
+            "prm_active_mask": [False] * n_tokens,
+            "prm_system_prefix_len": None,
+            "prm_turn_boundaries": None,
+        }
+        windows: list[tuple[int, int]] = []
+    else:
+        windows = _forward_windows(model_worker_batch, len(reqs))
+        values = build_forward_batch_prm_inputs(reqs, windows)
+    import torch
+
+    if device is None:
+        ids = getattr(forward_batch, "input_ids", None)
+        device = ids.device if isinstance(ids, torch.Tensor) else torch.device("cpu")
+    if values["prm_stage1_bank_ids"] is not None:
+        values["prm_stage1_bank_ids"] = torch.tensor(
+            values["prm_stage1_bank_ids"], dtype=torch.long, device=device
+        ).reshape(-1, 4)
+        values["prm_active_mask"] = torch.tensor(values["prm_active_mask"], dtype=torch.bool, device=device)
+    values[FWD_REQS_ATTR] = reqs
+    values[FWD_WINDOW_ATTR] = windows
+    for key, value in values.items():
+        try:
+            setattr(forward_batch, key, value)
+        except (AttributeError, TypeError):
+            object.__setattr__(forward_batch, key, value)
+    return True
+
+
+def _lock_online_routed_banks(forward_batch: Any, bank_ids: Any) -> None:
+    """After an online-routed forward, lock each routed turn's banks into the request context
+    so its decode steps (and the returned prm_routing) use exactly those banks."""
+    reqs = getattr(forward_batch, FWD_REQS_ATTR, None) or []
+    windows = getattr(forward_batch, FWD_WINDOW_ATTR, None) or []
+    if len(reqs) != 1 or len(windows) != 1:
+        return
+    req, (w_start, w_end) = reqs[0], windows[0]
+    ctx = request_context_from_req(req)
+    if ctx is None:
+        return
+    rows = bank_ids.reshape(-1, bank_ids.shape[-1]).tolist() if hasattr(bank_ids, "reshape") else list(bank_ids)
+    for idx, (start, end) in enumerate(ctx.turn_spans):
+        if idx in ctx.locked_banks or not (w_start <= start < w_end):
+            continue
+        row = rows[start - w_start]
+        if len(row) == 4:
+            ctx.locked_banks[idx] = tuple(sorted(int(b) for b in row))  # type: ignore[assignment]
+
+
+def patch_forward_batch_for_prm_v6(module_or_cls: Any) -> bool:
+    """Wrap ``ForwardBatch.init_new(batch, model_runner)`` with the PRM input producer (idempotent)."""
+    fb_cls = getattr(module_or_cls, "ForwardBatch", module_or_cls)
+    if not isinstance(fb_cls, type) or fb_cls.__dict__.get("_yeto_prm_v6_patched", False):
+        return False
+    if _hook_target(fb_cls, "init_new") is None:
+        return False
+    raw = fb_cls.__dict__.get("init_new")
+    orig = raw.__func__ if isinstance(raw, classmethod) else getattr(fb_cls.init_new, "__func__", None)
+    if orig is None:
+        _missing_hooks[f"{fb_cls.__name__}.init_new"] = "not a classmethod"
+        logger.warning("PRM-V6: %s.init_new is not a classmethod; producer hook not installed", fb_cls.__name__)
+        return False
+
+    def init_new(cls: Any, batch: Any, model_runner: Any, *args: Any, **kwargs: Any) -> Any:
+        ret = orig(cls, batch, model_runner, *args, **kwargs)
+        stage_forward_batch_prm_inputs(ret, batch, device=getattr(model_runner, "device", None))
+        return ret
+
+    init_new.__wrapped__ = orig  # type: ignore[attr-defined]
+    init_new.__name__ = "init_new"
+    _set_patched(fb_cls, "init_new", classmethod(init_new))
+    _set_patched(fb_cls, "_yeto_prm_v6_patched", True)
+    return True
 
 
 # ----------------------------------------------------------------------------
@@ -1247,6 +1537,7 @@ _PATCHERS: dict[str, Callable[[ModuleType], Any]] = {
     TARGET_MODEL_REGISTRY: _patch_model_registry_module,
     TARGET_SCHEDULER_OUTPUT: lambda module: patch_response_meta_info_for_prm_v6(scheduler_output_cls=module),
     TARGET_TOKENIZER_MANAGER: lambda module: patch_response_meta_info_for_prm_v6(tokenizer_manager_cls=module),
+    TARGET_FORWARD_BATCH: lambda module: patch_forward_batch_for_prm_v6(module),
 }
 _pending_lazy: dict[str, Callable[[ModuleType], Any]] = {}
 
@@ -1364,6 +1655,7 @@ def uninstall_runtime_hooks() -> None:
         _pending_lazy.clear()
         sys.meta_path[:] = [f for f in sys.meta_path if not isinstance(f, _PRMRuntimeFinder)]
         _runtime_patched_modules.clear()
+        _missing_hooks.clear()
 
 
 # ----------------------------------------------------------------------------

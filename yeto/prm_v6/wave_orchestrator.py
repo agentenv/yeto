@@ -15,8 +15,15 @@ production: ``EP=32, EDP=6, DP=24, TP=8, PP=1``; 8 nodes / 64 GPUs: ``EP=32, EDP
   ``WAVE_<n>_CPT_DONE_AWAITING_OPD``; a later run without it resumes at OPD.
 - Periodic neighbor-node / object store backup and single-node failure recovery.
 - Stage 5: read every wave's real ``prm_manifest.json`` + ``.bin`` shards (size and
-  SHA-256 checked), merge all 256 banks, audit the per-bank p95 D_KL report, and
+  SHA-256 checked), merge all 256 banks, audit the per-bank p95 D_KL report (one
+  256-bank report, or the four waves' 64-bank ``opd_kl_report.json`` merged), and
   temper only the exceeding subset (compliant banks byte-for-byte untouched).
+
+Artifact checks the CLI binds: the CPT export manifest must not claim a post-OPD phase;
+the post-OPD re-export manifest must say ``phase == "opd_done"`` with ``opd_steps > 0``
+(otherwise the wave's only post-OPD weights may not exist yet, and the run stops before
+the NVMe wipe); the OPD KL report must be fresh (not older than the OPD launch), name
+the wave, cover every wave bank with tokens and list no failing bank.
 
 Every step needs a bound executor. The CLI binds :class:`MultiNodeTorchrunLauncher`
 (SSH + ``torchrun``); library callers pass callbacks. A step whose executor is
@@ -71,6 +78,10 @@ MERGE_INVARIANT_KEYS = (
     "slot_stride_bytes",
 )
 STAGE5_MAX_TEMPER_BANKS = 64
+POST_OPD_MANIFEST_PHASE = "opd_done"
+CPT_MANIFEST_PHASES = (None, "cpt_done", "export_done")
+# Allowed clock / mtime-granularity skew between the OPD launch start and its KL report.
+KL_REPORT_MTIME_SLACK_S = 60.0
 
 
 class WaveOrchestratorError(Exception):
@@ -151,6 +162,8 @@ class WavePlan:
     stage5_serving_mode: str = "2x8 B200 ddr5_offload"
     hosts: List[str] = dataclasses.field(default_factory=list)
     export_root: str = ""
+    # True when the plan names gates.stage1_attestation_path: the attestation must then exist.
+    require_stage1_attestation: bool = False
     raw: Dict[str, Any] = dataclasses.field(default_factory=dict, repr=False)
 
     def wave_export_dir(self, wave_id: int) -> Path:
@@ -220,6 +233,9 @@ class WavePlan:
             stage5_serving_mode=str(stage5_cfg.get("final_serving_mode", "2x8 B200 ddr5_offload")),
             hosts=[str(h) for h in (cluster_cfg.get("hosts") or [])],
             export_root=str(launcher_cfg.get("export_root", f"{workspace.rstrip('/')}/prm_waves")),
+            require_stage1_attestation=bool(
+                gates_cfg.get("require_stage1_attestation", bool(gates_cfg.get("stage1_attestation_path")))
+            ),
             raw=dict(data),
         )
 
@@ -399,6 +415,18 @@ def _copy_verified(src: Path, dst: Path, sha256: str) -> None:
     os.replace(tmp, dst)
 
 
+def ensure_shared_dir(path: Path, what: str) -> None:
+    """``mkdir -p`` a shared-storage directory, with an actionable error when it is unreachable."""
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError as err:
+        raise WaveOrchestratorError(
+            f"Cannot create {what} {path} on this host ({type(err).__name__}: {err}). The orchestrator reads the "
+            "wave archives and OPD reports the trainer writes to shared storage: run it on a node that mounts "
+            "the plan's cluster.storage.workspace_shared_dir (e.g. node 0), or fix that mount."
+        ) from err
+
+
 class WaveOrchestrator:
     """State machine driving PRM-V6 4-Wave CPT + OPD and Stage 5 Merge & Audit."""
 
@@ -458,10 +486,30 @@ class WaveOrchestrator:
         stage1_path = Path(self.plan.stage1_attestation_path) if self.plan.stage1_attestation_path else None
         if stage1_path is not None and stage1_path.exists():
             verify_stage1_attestation(stage1_path, require_metrics_provenance=True)
+        elif stage1_path is not None and self.plan.require_stage1_attestation:
+            raise StageGateError(
+                f"Stage 1 attestation not found at {stage1_path} (the plan sets gates.stage1_attestation_path). "
+                "Wave 1 is locked."
+            )
         verify_stage2_attestation(att_path, require_metrics_provenance=True)
+        self._check_partition_matches_plan(json.loads(att_path.read_text(encoding="utf-8")))
         self.state.mark_step_done(step_id)
         self.state.save(self.state_file)
         logger.info("Stage 2 attestation verified successfully. Wave 1 unlocked.")
+
+    def _check_partition_matches_plan(self, attestation: Mapping[str, Any]) -> None:
+        """Every wave the plan defines must train exactly the banks the Stage 2 router fit assigned."""
+        table = attestation.get("partition_table") or {}
+        for key, wave in sorted(self.plan.waves.items()):
+            signed = table.get(f"wave_{wave.wave_id}")
+            if signed is None:
+                raise StageGateError(f"Stage 2 partition_table has no wave_{wave.wave_id} (plan {key})")
+            if sorted(int(b) for b in signed) != sorted(int(b) for b in wave.banks):
+                diff = sorted(set(int(b) for b in signed) ^ set(int(b) for b in wave.banks))
+                raise StageGateError(
+                    f"Plan {key} banks differ from the Stage 2 partition_table wave_{wave.wave_id} "
+                    f"({len(diff)} bank(s) differ, e.g. {diff[:5]}); copy the attested partition into the plan."
+                )
 
     def run_wave_1(
         self,
@@ -474,12 +522,15 @@ class WaveOrchestrator:
         cpt_fn: Optional[Callable[[], None]] = None,
         wipe_fn: Optional[Callable[[], None]] = None,
         cpt_only: bool = False,
+        reexport_fn: Optional[Callable[[Path], None]] = None,
     ) -> None:
         """Execute Wave 1 lifecycle.
 
         ``cpt_fn`` runs Fill and Polish as one trainer lifecycle (how the Miles
         PRMCPTTrainer runs them) and marks both steps; it excludes the per-step
-        ``cpt_fill_fn`` / ``cpt_polish_fn``.
+        ``cpt_fill_fn`` / ``cpt_polish_fn``. ``reexport_fn`` verifies the post-OPD
+        re-export (default: ``export_fn``); it must raise unless the archive really is
+        the post-OPD one, because the NVMe wipe follows it.
         """
         self.check_stage2_gate()
         wave = self.plan.waves.get("wave_1")
@@ -495,6 +546,7 @@ class WaveOrchestrator:
         step_morph_opd = "WAVE_1_WHITE_BOX_OPD"
         step_reexport = "WAVE_1_POST_OPD_REEXPORT"
 
+        reexport = reexport_fn or export_fn
         needed: Dict[str, Optional[Callable[..., Any]]] = {
             step_fill: cpt_fn or cpt_fill_fn,
             step_polish: cpt_fn or cpt_polish_fn,
@@ -504,7 +556,7 @@ class WaveOrchestrator:
             needed.update({
                 step_morph_sampler: opd_rollout_fn,
                 step_morph_opd: opd_train_fn,
-                step_reexport: export_fn,
+                step_reexport: reexport,
             })
         self._require_executors(1, needed)
 
@@ -529,7 +581,7 @@ class WaveOrchestrator:
         export_dir = self.plan.wave_export_dir(1)
         if not self.state.is_step_done(step_export):
             logger.info("Executing Wave 1 Step 3: Host int4_sym_g32 Export to %s", export_dir)
-            export_dir.mkdir(parents=True, exist_ok=True)
+            ensure_shared_dir(export_dir, "the Wave 1 export directory")
             export_fn(export_dir)  # type: ignore[misc]
             self.state.wave_exports["wave_1"] = str(export_dir)
             self._mark(step_export)
@@ -559,7 +611,7 @@ class WaveOrchestrator:
         # Step 1.6: Post-OPD int4_sym_g32 Re-export
         if not self.state.is_step_done(step_reexport):
             logger.info("Executing Wave 1 Step 6: Post-OPD int4_sym_g32 Re-export")
-            export_fn(export_dir)  # type: ignore[misc]
+            reexport(export_dir)  # type: ignore[misc]
             self._mark(step_reexport)
 
         # Step 1.7: Compute & Seal SEALED_PRE_ATTN_SHA256
@@ -608,8 +660,9 @@ class WaveOrchestrator:
         *,
         wipe_fn: Optional[Callable[[], None]] = None,
         cpt_only: bool = False,
+        reexport_fn: Optional[Callable[[Path], None]] = None,
     ) -> None:
-        """Execute lifecycle for Waves 2, 3, or 4 with pre_attn tamper guards."""
+        """Execute lifecycle for Waves 2, 3, or 4 with pre_attn tamper guards (``reexport_fn``: see ``run_wave_1``)."""
         wave_key = f"wave_{wave_id}"
         wave = self.plan.waves.get(wave_key)
         if not wave:
@@ -623,12 +676,13 @@ class WaveOrchestrator:
         step_morph_sampler = f"WAVE_{wave_id}_MORPH_SAMPLER_OPD"
         step_morph_opd = f"WAVE_{wave_id}_WHITE_BOX_OPD"
         step_reexport = f"WAVE_{wave_id}_POST_OPD_REEXPORT"
+        reexport = reexport_fn or export_fn
         needed: Dict[str, Optional[Callable[..., Any]]] = {step_cpt: cpt_train_fn, step_export: export_fn}
         if not cpt_only:
             needed.update({
                 step_morph_sampler: opd_rollout_fn,
                 step_morph_opd: opd_train_fn,
-                step_reexport: export_fn,
+                step_reexport: reexport,
             })
         self._require_executors(wave_id, needed)
 
@@ -642,7 +696,7 @@ class WaveOrchestrator:
         # Step n.2: Export int4_sym_g32
         export_dir = self.plan.wave_export_dir(wave_id)
         if not self.state.is_step_done(step_export):
-            export_dir.mkdir(parents=True, exist_ok=True)
+            ensure_shared_dir(export_dir, f"the Wave {wave_id} export directory")
             export_fn(export_dir)  # type: ignore[misc]
             self.state.wave_exports[wave_key] = str(export_dir)
             self._mark(step_export)
@@ -669,7 +723,7 @@ class WaveOrchestrator:
 
         # Step n.5: Post-OPD re-export
         if not self.state.is_step_done(step_reexport):
-            export_fn(export_dir)  # type: ignore[misc]
+            reexport(export_dir)  # type: ignore[misc]
             self._mark(step_reexport)
 
         # Step n.6: Post-check pre_attn hash
@@ -834,7 +888,7 @@ class WaveOrchestrator:
             )
 
         # 2. Copy every verified shard into the merge directory.
-        target_dir.mkdir(parents=True, exist_ok=True)
+        ensure_shared_dir(target_dir, "the Stage 5 merge directory")
         merged_shards: Dict[int, List[Dict[str, Any]]] = {b: [] for b in all_banks}
         for wave_id, manifest in wave_manifests.items():
             for shard in manifest["shards"]:
@@ -955,14 +1009,90 @@ def wave_launch_spec(plan: WavePlan, wave: WaveConfig, launch_cfg: PRMLaunchConf
         polish_steps=wave.polish_steps if wave.polish_steps is not None else steps.polish,
         opd_steps=wave.opd_steps if wave.opd_steps is not None else steps.opd,
         opd_replay_path=replay,
+        active_banks=list(wave.banks),
     )
 
 
-def read_opd_kl(report_path: Path) -> float:
-    """Wave acceptance KL from the trainer's OPD report (max per-bank p95 when given per bank)."""
+def _report_total_tokens(data: Mapping[str, Any]) -> Optional[int]:
+    glob = data.get("global")
+    if isinstance(glob, Mapping) and glob.get("all_tokens") is not None:
+        return int(glob["all_tokens"])
+    if data.get("total_tokens") is not None:
+        return int(data["total_tokens"])
+    return None
+
+
+def check_opd_kl_report(
+    report_path: Path,
+    data: Mapping[str, Any],
+    *,
+    expected_wave_id: Optional[int] = None,
+    expected_banks: Optional[Sequence[int]] = None,
+    min_mtime: Optional[float] = None,
+    mtime_slack_s: float = KL_REPORT_MTIME_SLACK_S,
+) -> None:
+    """Refuse an OPD report that cannot prove a real distillation of this wave.
+
+    It must count ``> 0`` tokens (``global.all_tokens`` or ``total_tokens``), list empty
+    ``banks_without_tokens`` and ``failing_banks``, name ``expected_wave_id`` (when it names
+    a wave), cover ``expected_banks`` in ``per_bank_p95_kl`` and, with ``min_mtime``, be no
+    older than the OPD launch (minus ``mtime_slack_s``): a stale report of an earlier run.
+    """
+    if min_mtime is not None:
+        mtime = report_path.stat().st_mtime
+        if mtime < float(min_mtime) - mtime_slack_s:
+            raise WaveOrchestratorError(
+                f"OPD D_KL report {report_path} is stale: written at {mtime:.0f}, before this OPD launch "
+                f"started at {float(min_mtime):.0f}."
+            )
+    tokens = _report_total_tokens(data)
+    if tokens is None or tokens <= 0:
+        raise WaveOrchestratorError(
+            f"OPD D_KL report {report_path} counts {tokens!r} distilled tokens (global.all_tokens / total_tokens): "
+            "an empty OPD proves nothing."
+        )
+    for key in ("banks_without_tokens", "failing_banks"):
+        if key not in data:
+            raise WaveOrchestratorError(f"OPD D_KL report {report_path} lacks '{key}'")
+        if list(data[key] or []):
+            raise WaveOrchestratorError(
+                f"OPD D_KL report {report_path}: {key} = {sorted(int(b) for b in data[key])[:8]} "
+                f"({len(data[key])} bank(s))"
+            )
+    if expected_wave_id is not None and data.get("wave_id") is not None:
+        if int(data["wave_id"]) != int(expected_wave_id):
+            raise WaveOrchestratorError(
+                f"OPD D_KL report {report_path} is for wave {data['wave_id']}, expected wave {expected_wave_id}"
+            )
+    if expected_banks is not None:
+        per_bank = data.get("per_bank_p95_kl")
+        covered = {int(b) for b in per_bank} if isinstance(per_bank, Mapping) else set()
+        missing = sorted({int(b) for b in expected_banks} - covered)
+        if missing:
+            raise WaveOrchestratorError(
+                f"OPD D_KL report {report_path} has no per-bank p95 for {len(missing)} wave bank(s), e.g. {missing[:5]}"
+            )
+
+
+def read_opd_kl(
+    report_path: Path,
+    *,
+    expected_wave_id: Optional[int] = None,
+    expected_banks: Optional[Sequence[int]] = None,
+    min_mtime: Optional[float] = None,
+) -> float:
+    """Wave acceptance KL from the trainer's OPD report (max per-bank p95 when given per bank).
+
+    The report is first checked by :func:`check_opd_kl_report` (non-empty, complete, fresh).
+    """
     if not report_path.is_file():
         raise WaveOrchestratorError(f"OPD D_KL report not found: {report_path}; refusing to assume a KL value.")
     data = json.loads(report_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise WaveOrchestratorError(f"OPD D_KL report {report_path} is not a JSON object")
+    check_opd_kl_report(
+        report_path, data, expected_wave_id=expected_wave_id, expected_banks=expected_banks, min_mtime=min_mtime
+    )
     for key in ("p95_kl", "global_p95_kl", "max_bank_p95_kl"):
         if key in data:
             return float(data[key])
@@ -970,6 +1100,37 @@ def read_opd_kl(report_path: Path) -> float:
     if isinstance(per_bank, dict) and per_bank:
         return max(float(v) for v in per_bank.values())
     raise WaveOrchestratorError(f"OPD D_KL report {report_path} has no p95 KL field")
+
+
+def merge_wave_kl_reports(plan: WavePlan, report_name: str = "opd_kl_report.json") -> Dict[int, float]:
+    """The 256-bank p95 D_KL table merged from every wave's own 64-bank OPD report.
+
+    Each ``<wave export dir>/<report_name>`` must pass :func:`check_opd_kl_report` for its
+    wave and banks; a bank reported by two waves is refused.
+    """
+    merged: Dict[int, float] = {}
+    owner: Dict[int, int] = {}
+    for wave_id in (1, 2, 3, 4):
+        path = plan.wave_export_dir(wave_id) / report_name
+        if not path.is_file():
+            raise WaveOrchestratorError(
+                f"Stage 5: wave {wave_id} OPD D_KL report not found at {path}; pass --per-bank-kl-report "
+                "or rerun that wave's OPD."
+            )
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise WaveOrchestratorError(f"Stage 5: {path} is not a JSON object")
+        banks = plan.expected_wave_banks(wave_id)
+        check_opd_kl_report(path, data, expected_wave_id=wave_id, expected_banks=banks)
+        table = {int(k): float(v) for k, v in data["per_bank_p95_kl"].items()}
+        for bank in (int(b) for b in banks):
+            if bank in owner:
+                raise WaveOrchestratorError(
+                    f"Stage 5: bank {bank} is reported by wave {owner[bank]} and wave {wave_id}"
+                )
+            owner[bank] = wave_id
+            merged[bank] = table[bank]
+    return merged
 
 
 class LauncherWaveExecutor:
@@ -990,12 +1151,35 @@ class LauncherWaveExecutor:
             self.launcher.launch_phase(self.spec(wave_id), "cpt")
         return _run
 
-    def verify_export(self, wave_id: int) -> Callable[[Path], None]:
+    def verify_export(self, wave_id: int, expected_phase: Optional[str] = None) -> Callable[[Path], None]:
+        """Archive check. ``expected_phase=None`` (CPT export): the manifest may carry no phase,
+        ``cpt_done`` or ``export_done``. ``"opd_done"`` (post-OPD re-export, the step before the
+        NVMe wipe): ``phase`` must be ``opd_done`` and ``opd_steps > 0``."""
         def _verify(export_dir: Path) -> None:
             manifest = load_verified_wave_manifest(
                 export_dir, expected_wave_id=wave_id, expected_banks=self.plan.expected_wave_banks(wave_id)
             )
-            logger.info("Wave %d archive verified: %d shards in %s", wave_id, len(manifest["shards"]), export_dir)
+            phase = manifest.get("phase")
+            if expected_phase is None:
+                if phase not in CPT_MANIFEST_PHASES:
+                    raise WaveOrchestratorError(
+                        f"Wave {wave_id} CPT export {export_dir} has manifest phase {phase!r}, "
+                        f"expected one of {list(CPT_MANIFEST_PHASES)}"
+                    )
+            else:
+                try:
+                    opd_steps = int(manifest.get("opd_steps", 0) or 0)
+                except (TypeError, ValueError):
+                    opd_steps = 0
+                if phase != expected_phase or (expected_phase == POST_OPD_MANIFEST_PHASE and opd_steps <= 0):
+                    raise WaveOrchestratorError(
+                        f"Wave {wave_id} archive {export_dir} is not the post-OPD re-export: "
+                        f"manifest phase={phase!r}, opd_steps={manifest.get('opd_steps')!r} "
+                        f"(expected phase={expected_phase!r} and opd_steps > 0). "
+                        "Refusing to continue (the next step wipes the wave's NVMe checkpoints)."
+                    )
+            logger.info("Wave %d archive verified: %d shards in %s (phase %s)",
+                        wave_id, len(manifest["shards"]), export_dir, phase)
         return _verify
 
     def opd_rollout(self, wave_id: int) -> Callable[[], None]:
@@ -1014,9 +1198,15 @@ class LauncherWaveExecutor:
 
     def opd_train(self, wave_id: int) -> Callable[[], float]:
         def _run() -> float:
+            started = time.time()
             self.launcher.launch_phase(self.spec(wave_id), "opd")
             export_dir = Path(self.launcher.config.wave_export_dir(wave_id))
-            return read_opd_kl(export_dir / self.launcher.config.opd_kl_report_name)
+            return read_opd_kl(
+                export_dir / self.launcher.config.opd_kl_report_name,
+                expected_wave_id=wave_id,
+                expected_banks=self.plan.expected_wave_banks(wave_id),
+                min_mtime=started,
+            )
         return _run
 
     def wipe(self, wave_id: int) -> Callable[[], None]:
@@ -1090,7 +1280,8 @@ def build_cli_parser() -> argparse.ArgumentParser:
         "--per-bank-kl-report",
         type=str,
         default=None,
-        help="Per-bank p95 D_KL JSON report required by Stage 5 (--wave all).",
+        help="Per-bank p95 D_KL JSON report (256 banks) for Stage 5 (--wave all); default: merge the four "
+        "waves' own <export dir>/opd_kl_report.json.",
     )
     return parser
 
@@ -1170,7 +1361,7 @@ def main(argv: list[str] | None = None, *, launcher_factory: Optional[LauncherFa
                     launcher.launch_phase(spec, "opd")
             if args.wave == "all" and not args.cpt_only:
                 print("[dry-run] Stage 5 merges the 4 verified wave archives into "
-                      f"{plan.stage5_merge_dir} (needs --per-bank-kl-report)")
+                      f"{plan.stage5_merge_dir} (D_KL: --per-bank-kl-report or the waves' merged reports)")
             print("Dry run complete: no process launched, no state written.")
             return 0
 
@@ -1179,6 +1370,7 @@ def main(argv: list[str] | None = None, *, launcher_factory: Optional[LauncherFa
             print(f"Executing Wave {wave_id}{' (CPT only)' if args.cpt_only else ''}...")
             common = dict(
                 export_fn=executor.verify_export(wave_id),
+                reexport_fn=executor.verify_export(wave_id, expected_phase=POST_OPD_MANIFEST_PHASE),
                 opd_rollout_fn=executor.opd_rollout(wave_id),
                 opd_train_fn=executor.opd_train(wave_id),
                 wipe_fn=executor.wipe(wave_id),
@@ -1191,12 +1383,12 @@ def main(argv: list[str] | None = None, *, launcher_factory: Optional[LauncherFa
 
         if args.wave == "all" and not args.cpt_only:
             print("Executing Stage 5 Merge, Audit, and Subset Tempering...")
-            if not args.per_bank_kl_report:
-                raise WaveOrchestratorError(
-                    "Stage 5 needs --per-bank-kl-report (real per-bank p95 D_KL); completed waves are "
-                    "skipped when you rerun with it."
-                )
-            orchestrator.run_stage_5(per_bank_kl_metrics=load_per_bank_kl_report(args.per_bank_kl_report))
+            if args.per_bank_kl_report:
+                kl_table = load_per_bank_kl_report(args.per_bank_kl_report)
+            else:
+                kl_table = merge_wave_kl_reports(plan, launch_cfg.opd_kl_report_name)
+                print(f"Stage 5: merged {len(kl_table)} banks from the four waves' OPD D_KL reports")
+            orchestrator.run_stage_5(per_bank_kl_metrics=kl_table)
 
         print("Wave Orchestrator completed successfully.")
         return 0
