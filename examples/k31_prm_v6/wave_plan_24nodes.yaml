@@ -1,0 +1,205 @@
+# Kimi K3.1 PRM-V6 4-Wave (4x64 Banks) production plan: 24 nodes x 8 B200 (192 GPUs).
+#
+# Parallel layout: EP=32 (one 64-bank EP group per 4 nodes), EDP=6 expert/bank
+# replicas, dense DP=24 (192 / TP=8), TP=8 with sequence parallel, PP=1. The launcher re-derives this from (num_nodes, gpus_per_node) and
+# refuses to start if this block disagrees.
+#
+# Morning CPT start (Fill + Polish + int4_sym_g32 export, no SGLang/OPD morph):
+#   python -m yeto.prm_v6.wave_orchestrator --plan examples/k31_prm_v6/wave_plan_24nodes.yaml \
+#     --wave 1 --cpt-only --hostfile hosts_24.txt --preflight-report preflight_24.json
+# Add --dry-run first to print all 24 per-node torchrun commands without launching.
+
+cluster:
+  num_nodes: 24
+  gpus_per_node: 8
+  total_gpus: 192
+  gpu_type: "B200"
+  hbm_per_gpu_gib: 179.0
+  interconnect: "8x400G NDR InfiniBand (1:1 PIX)"
+  # Node-rank order. Override with --hosts / --hostfile when the real names differ.
+  hosts:
+    - b200-1
+    - b200-2
+    - b200-3
+    - b200-4
+    - b200-5
+    - b200-6
+    - b200-7
+    - b200-8
+    - b200-9
+    - b200-10
+    - b200-11
+    - b200-12
+    - b200-13
+    - b200-14
+    - b200-15
+    - b200-16
+    - b200-17
+    - b200-18
+    - b200-19
+    - b200-20
+    - b200-21
+    - b200-22
+    - b200-23
+    - b200-24
+  storage:
+    local_nvme_dir: "/tmp/data"
+    workspace_shared_dir: "/workspace"
+
+parallelism:
+  ep: 32
+  edp: 6    # expert / PRM-bank replicas = 192 / EP
+  dp: 24    # dense data parallel = 192 / (TP * PP)
+  tp: 8
+  pp: 1
+  sequence_parallel: true
+
+# Native Blackwell acceleration contract (printed in the launch selfcheck table and
+# enforced by the trainer through --require-native-blackwell-accel).
+acceleration:
+  require_native_blackwell_accel: true
+  frozen_routed_experts: "MXFP4 W4A8 forward (tl.dot_scaled e4m3 x e2m1) + on-chip transposed FP8/MXFP8 dX, zero wgrad"
+  frozen_kda_mla_shared_latent: "Block-FP8 E4M3 forward + dX, zero wgrad"
+  bf16_islands: ["ShardedShortConv", "chunk_kda", "RMSNorm", "pre_attn (16 mount layers)", "PRM-V6"]
+  moe_activation_recompute: false
+  early_layer_no_grad_cutoff: "L0..L26"
+  deepep:
+    hierarchical: true
+    dispatch_dtype: "fp8"
+    combine_dtype: "bf16"
+  moe_a2a_overlap: true
+  dual_microbatch_overlap: true
+  kda_cp_sp_pipeline: true
+  fused_attn_res: true
+  triton_situ_glu: true
+  ib_fabric: "8x400G NDR IB, 1:1 GPU-HCA PIX allowlist per node (cluster_preflight)"
+  nccl_nvls: true
+
+# Extra environment on every node; it may override the launcher's fixed defaults
+# (e.g. NCCL_NVLS_ENABLE: "0" while tuning). The launcher always adds the fixed B200 set
+# (MILES_ENABLE_PRM_V6, MILES_K3_MOE_A2A_OVERLAP, MILES_PRM_BLOCK_FP8_BACKBONE,
+# MILES_K31_MXFP4_REDEQUANT_BACKWARD, MILES_REQUIRE_NATIVE_BLACKWELL_ACCEL,
+# NCCL_IB_GID_INDEX=0, NCCL_NET_GDR_LEVEL=PIX, NCCL_CROSS_NIC=0, NCCL_NVLS_ENABLE=1,
+# CUDA_DEVICE_MAX_CONNECTIONS=1) and each node's NCCL_IB_HCA allowlist from the
+# preflight report. MILES_K31_KDA_BLOCK_FP8 is refused: it takes the old linear_attn.py
+# BF16-dequant path (and quantizes f_a_proj); PRMCPTTrainer quantizes the frozen
+# backbone to Block-FP8 itself under MILES_PRM_BLOCK_FP8_BACKBONE=1.
+env:
+  MILES_K3_ATTN_RES_FUSED: "1"   # Fused AttnRes
+  MILES_K3_SITU_TRITON: "1"      # Triton SiTU-GLU
+
+launcher:
+  master_port: 29500
+  torchrun_bin: "torchrun"
+  python_bin: "python3"
+  trainer_module: "miles.backends.megatron_utils.prm_cpt_trainer"
+  miles_root: "/opt/miles"
+  hidden_size: 7168
+  seq_len: 8192
+  # Batches must divide by dense DP=24 and EDP=6.
+  # CPT batch: 2040 (24 x 85) x 8192 = 16.71M tokens/step, ~21 s/step at ~800k tok/s,
+  # so the HostSparseAdamW update (~3.5 s) + EDP=6 sparse grad sync (~1.5-2 s) stay
+  # hidden. Scale-up option: 3072 (24 x 128) x 8192 = 25.2M tokens/step.
+  global_batch_size: 2040
+  # OPD has its own batch: 480 (24 x 20) x 8192 = 3.93M tokens/step.
+  opd_global_batch_size: 480
+  total_waves: 4
+  banks_per_wave: 64
+  checkpoint_root: "/tmp/data/prm_ckpt"
+  export_root: "/workspace/prm_waves"
+  sealed_sha256_path: "/workspace/prm_waves/sealed_pre_attn_sha256.json"
+  # Written after Wave 1 OPD acceptance, loaded by Waves 2-4 (paired with the digest above).
+  sealed_dense_state_path: "/workspace/prm_waves/sealed_pre_attn_dense.pt"
+  # Empty -> bootstrap.weights.local_dir is passed as --hf-checkpoint.
+  hf_checkpoint: ""
+  prm_router_path: "/workspace/prm_attestations/router_hyb13.pt"
+  opd_kl_report_name: "opd_kl_report.json"
+  require_native_blackwell_accel: true
+  no_moe_recompute: true
+  block_fp8_backbone: true       # --block-fp8-backbone
+  sparse_grad: true              # --sparse-grad (dense PRM-table grads are ~69 GB per layer)
+  # --checkpoint-interval: dual-slot rolling 0.83 TB NVMe snapshot every 250 steps (~1.5 h at ~21 s/step).
+  checkpoint_interval: 250
+  # ssh_port unset: each host's Port / HostKeyAlias comes from ~/.ssh/config (SSHPiper friendly).
+  precompile_sparse_adamw: true
+  # Leave empty: each node's NCCL_IB_HCA comes from the cluster_preflight report.
+  nccl_ib_hca_default: ""
+
+bootstrap:
+  miles_repository: "https://github.com/agentenv/miles.git"
+  # Branch carrying the 24-node PRM-V6 trainer; pin an exact commit with --miles-ref.
+  miles_ref: "k31/prm-v6-24node-prod"
+  # The old trainer image pins k31/mxfp4-sr 0001c88f, which predates PRM-V6; the
+  # bootstrap installs the PRM-V6 Miles in place over it.
+  superseded_image_commit: "0001c88f65b00aa7af3191372f88822a2d75855f"
+  weights:
+    local_dir: "/workspace/prm_models/k31_pro"
+    r2_uri: ""
+  expected_gpu_name: "B200"
+  expected_compute_capability: "10.0"
+
+schedule:
+  total_reserved_cpt_tokens: 400000000000 # 400B
+  total_reserved_opd_tokens: 4000000000   # 4B
+  backup_interval_hours: 12.0
+
+gates:
+  stage1_attestation_path: "/workspace/prm_attestations/stage1_attestation.json"
+  stage2_attestation_path: "/workspace/prm_attestations/stage2_attestation.json"
+  kl_acceptance_threshold: 0.030
+
+# Steps derive from token budgets, rounded up: CPT ceil(tokens / (global_batch_size *
+# seq_len)), OPD ceil(tokens / (opd_global_batch_size * seq_len)).
+# 100B CPT -> 5984 steps (Wave 1: 2992 Fill + 2992 Polish); 1.0B OPD -> 255 steps.
+# Set fill_steps / polish_steps / opd_steps on a wave to override.
+waves:
+  wave_1:
+    wave_id: 1
+    banks: [0, 63]
+    cpt_tokens_budget: 100000000000
+    opd_tokens_budget: 1000000000
+    fill_fraction: 0.50
+    jsonl_data_path: "/workspace/prm_data/wave_1/*.jsonl"
+    opd_replay_jsonl: "/workspace/prm_opd/wave_1_opd_rollouts.jsonl"  # OPD phase only
+    active_banks_count: 64
+    freeze_pre_attn_during_fill: true
+    seal_pre_attn_after_opd: true
+
+  wave_2:
+    wave_id: 2
+    banks: [64, 127]
+    cpt_tokens_budget: 100000000000
+    opd_tokens_budget: 1000000000
+    fill_fraction: 1.00
+    jsonl_data_path: "/workspace/prm_data/wave_2/*.jsonl"
+    opd_replay_jsonl: "/workspace/prm_opd/wave_2_opd_rollouts.jsonl"  # OPD phase only
+    active_banks_count: 64
+    enforce_sealed_pre_attn: true
+
+  wave_3:
+    wave_id: 3
+    banks: [128, 191]
+    cpt_tokens_budget: 100000000000
+    opd_tokens_budget: 1000000000
+    fill_fraction: 1.00
+    jsonl_data_path: "/workspace/prm_data/wave_3/*.jsonl"
+    opd_replay_jsonl: "/workspace/prm_opd/wave_3_opd_rollouts.jsonl"  # OPD phase only
+    active_banks_count: 64
+    enforce_sealed_pre_attn: true
+
+  wave_4:
+    wave_id: 4
+    banks: [192, 255]
+    cpt_tokens_budget: 100000000000
+    opd_tokens_budget: 1000000000
+    fill_fraction: 1.00
+    jsonl_data_path: "/workspace/prm_data/wave_4/*.jsonl"
+    opd_replay_jsonl: "/workspace/prm_opd/wave_4_opd_rollouts.jsonl"  # OPD phase only
+    active_banks_count: 64
+    enforce_sealed_pre_attn: true
+
+stage5:
+  merge_target_dir: "/workspace/prm_final/merged_256_banks_int4_g32"
+  global_kl_threshold: 0.030
+  tempering_max_banks: 64
+  final_serving_mode: "2x8 B200 ddr5_offload"

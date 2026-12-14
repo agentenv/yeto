@@ -7,6 +7,8 @@ This module provides:
    - --prm-archive-dir: Path to directory containing prm_manifest.json and binary shards.
    - --prm-storage-mode: Placement policy for sparse memory table ("hbm" or "ddr5_offload").
    - --prm-pre-attn-override: Optional checkpoint path overriding 16 deep MLA pre_attn weights.
+   - --prm-active-banks: Optional wave bank set served by this engine (e.g. "0-63").
+   - --prm-radix-mode (alias --prm-cache-mode): Anti-poisoning prefix-cache isolation mode.
    - --nnodes: Multi-node topology (e.g. 2 for 16 GPUs, 3 for 24 GPUs) without Ray.
    - --node-rank: Zero-based node rank in the cluster.
 2. KimiK31PRMV6Config:
@@ -22,7 +24,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -96,6 +98,29 @@ CLI_ARGUMENTS_SPEC = [
         ),
     },
     {
+        "name": "--prm-active-banks",
+        "type": str,
+        "default": None,
+        "help": (
+            "Optional Stage-1 bank set served by this engine, as a comma list and/or inclusive "
+            "ranges (e.g. '0-63' for Wave 1 or '0-255' for the merged table). OPD replay export "
+            "rejects samples routed outside this set."
+        ),
+    },
+    {
+        "name": "--prm-radix-mode",
+        "aliases": ["--prm-cache-mode"],
+        "type": str,
+        "choices": ["salt", "turn_composite"],
+        "default": "turn_composite",
+        "help": (
+            "PRM-V6 anti-poisoning RadixCache isolation mode. 'salt': per-request cache_salt "
+            "namespace (wave OPD n=8 rollouts). 'turn_composite': 51-bit composite token keys so "
+            "[System + Tools] prefix pages are shared while content turns routed to different "
+            "Stage-1 banks never share KV pages."
+        ),
+    },
+    {
         "name": "--nnodes",
         "type": int,
         "default": 1,
@@ -113,12 +138,62 @@ CLI_ARGUMENTS_SPEC = [
 ]
 
 
-def register_prm_v6_args(parser: argparse.ArgumentParser) -> None:
-    """Register all PRM-V6 CLI arguments to an argparse parser."""
+def _arg_dest(spec: Dict[str, Any]) -> str:
+    return str(spec["name"]).lstrip("-").replace("-", "_")
+
+
+def register_prm_v6_args(parser: argparse.ArgumentParser) -> List[str]:
+    """Register all PRM-V6 CLI arguments to an argparse parser.
+
+    Options the parser already defines (SGLang's own ``--nnodes`` / ``--node-rank``) are
+    skipped instead of raising an argparse conflict, so this is safe to chain after
+    ``ServerArgs.add_cli_args``. Returns the dest names this call registered.
+    """
+    existing = set(getattr(parser, "_option_string_actions", {}).keys())
+    registered: List[str] = []
     for spec in CLI_ARGUMENTS_SPEC:
         kwargs = dict(spec)
         name = kwargs.pop("name")
-        parser.add_argument(name, **kwargs)
+        aliases = [a for a in kwargs.pop("aliases", []) if a not in existing]
+        if name in existing:
+            continue
+        parser.add_argument(name, *aliases, dest=_arg_dest(spec), **kwargs)
+        registered.append(_arg_dest(spec))
+    return registered
+
+
+def prm_v6_arg_defaults() -> Dict[str, Any]:
+    """Return ``{dest: default}`` for every PRM-V6 CLI argument."""
+    return {_arg_dest(spec): spec.get("default") for spec in CLI_ARGUMENTS_SPEC}
+
+
+def parse_prm_active_banks(value: Union[None, str, Sequence[int]]) -> Optional[Tuple[int, ...]]:
+    """Parse ``--prm-active-banks`` ("0-63", "0,5,9-12" or an int sequence) into sorted bank IDs."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        banks: set = set()
+        for part in text.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if "-" in part:
+                lo_s, hi_s = part.split("-", 1)
+                lo, hi = int(lo_s), int(hi_s)
+                if hi < lo:
+                    raise ValueError(f"Invalid bank range '{part}': end < start")
+                banks.update(range(lo, hi + 1))
+            else:
+                banks.add(int(part))
+    else:
+        banks = {int(b) for b in value}
+    for b in banks:
+        if not 0 <= b <= 255:
+            raise ValueError(f"Bank ID {b} outside uint8 range [0, 255]")
+    return tuple(sorted(banks))
 
 
 @dataclass
@@ -140,6 +215,29 @@ class KimiK31PRMV6Config:
     slots_per_bank: int = SLOTS_PER_BANK
     mounted_layers: Tuple[int, ...] = MOUNTED_LAYERS
     active_slots_per_layer: int = ACTIVE_SLOTS_PER_LAYER
+    active_banks: Optional[Tuple[int, ...]] = None
+    radix_mode: str = "turn_composite"
+
+    @classmethod
+    def from_server_args(cls, server_args: Any, **overrides: Any) -> "KimiK31PRMV6Config":
+        """Build the runtime config from a (patched) SGLang ``ServerArgs`` or argparse namespace."""
+        defaults = prm_v6_arg_defaults()
+
+        def _get(name: str) -> Any:
+            return getattr(server_args, name, defaults.get(name))
+
+        kwargs: Dict[str, Any] = {
+            "enabled": bool(_get("enable_prm_v6")),
+            "archive_dir": _get("prm_archive_dir"),
+            "storage_mode": _get("prm_storage_mode") or "hbm",
+            "pre_attn_override_path": _get("prm_pre_attn_override"),
+            "nnodes": int(_get("nnodes") or 1),
+            "node_rank": int(_get("node_rank") or 0),
+            "active_banks": parse_prm_active_banks(_get("prm_active_banks")),
+            "radix_mode": _get("prm_radix_mode") or "turn_composite",
+        }
+        kwargs.update(overrides)
+        return cls(**kwargs)
 
 
 class KimiK31PRMModelOverlay(nn.Module):

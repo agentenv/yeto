@@ -1,29 +1,112 @@
-"""Per-node hardware & fabric hard-lock preflight for 8x8 NVIDIA B200 cluster."""
+"""Per-node hardware & fabric hard-lock preflight for N x 8 NVIDIA B200 PRM-V6 clusters.
+
+Two input paths feed one set of checks (:func:`run_node_preflight`):
+
+* online (production): :func:`probe_cluster_over_ssh` runs one read-only probe per host
+  over concurrent SSH (``nvidia-smi`` GPUs + memory, ``ibstat`` / ``ibv_devinfo -v``
+  ports, ``nvidia-smi topo -m`` GPU <-> HCA affinity, ``df -B1`` of the local NVMe /
+  shared / ``/dev/shm`` dirs, cgroup v2 ``memory.max`` (``/proc/meminfo`` fallback),
+  ``ulimit -l``, the allowed CPU list and the node's real IPv4 from ``hostname -I``) and
+  :func:`parse_node_probe_output` turns the recorded text into a node record;
+* offline (unit tests / replay): an inventory YAML of the same node records
+  (``--inventory``), or a directory of recorded probe outputs (``--replay-dir``).
+
+Per node the preflight keeps only the HCAs that are InfiniBand, ``ACTIVE`` at
+>= 400 Gb/s *and* 1:1 PIX-paired with a local GPU, and derives that node's own
+``NCCL_IB_HCA`` allowlist from them. A missing GPU, a degraded / DOWN target HCA, a
+non-PIX GPU, or too little GPU memory, host memory, disk, ``/dev/shm`` or memlock trips
+the breaker with the node name, HCA name and GPU index. The node count is whatever the
+host list holds (1 / 2 / 4 / 8 / 24 ...; production is 24 x 8 B200); ``expected_nodes``
+pins it exactly.
+
+Each node report carries ``node_ip``: the first non-loopback IPv4 the node itself reports,
+which the launcher uses as the torchrun ``MASTER_ADDR`` (an SSH alias, e.g. an SSHPiper
+gateway entry, is not reachable from the other nodes). The JSON report is
+``{"passed": bool, "cluster_failures": [...], "nodes": {name: report}}``.
+"""
 
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+import ipaddress
 import json
-from pathlib import Path
+import re
+import shlex
+import subprocess
 import sys
+import time
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any
 
 import yaml
 
-# Standard PRM-V6 hardware targets
-EXPECTED_NODES_COUNT = 8
+from yeto.hw.host_probe import (
+    IbPort,
+    natural_order,
+    parse_sections,
+    ports_of,
+    probe_script,
+    section_ok,
+)
+
+# Standard PRM-V6 hardware targets (all overridable through PreflightThresholds / the CLI)
+DEFAULT_PRODUCTION_NODES = 24  # 24 x 8 B200 = 192 GPUs (EP=32, EDP=6, DP=24, TP=8)
 EXPECTED_GPUS_PER_NODE = 8
 EXPECTED_IB_HCAS_PER_NODE = 8
 MIN_IB_RATE_GBPS = 400.0
+DEFAULT_NVME_DIR = "/tmp/data"
+DEFAULT_SHARED_DIR = "/workspace"
 MIN_TMP_DATA_FREE_GIB = 1800.0  # 1.8 TB local NVMe for dual rolling optimizer slots
 MIN_WORKSPACE_FREE_GIB = 1000.0  # 1.0 TB JuiceFS safety reserve
 MIN_SHM_SIZE_GIB = 32.0
+MIN_GPU_MEMORY_GIB = 175.0  # a B200 reports ~179 GiB (183359 MiB) of HBM3e
+# Host DDR the run needs: ~0.83 TB of bank shards per node (EP=32 x EDP=6) plus the
+# HostSparseAdamW state and the loader / page cache headroom.
+MIN_HOST_MEMORY_GIB = 1536.0
+MIN_MEMLOCK_BYTES = 64 * (1024**3)
+DEFAULT_GPU_MODEL = "B200"
+
+SSH_OPTIONS = ("-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=15",
+               "-o", "ServerAliveCountMax=3")
+DEFAULT_SSH_TIMEOUT_S = 120.0
+DEFAULT_MAX_PARALLEL = 32
+SECTION_TIMEOUT_S = 30
+GPU_QUERY = "index,name,memory.total"
+TOPO_RANK = {"PIX": 0, "PXB": 1, "PHB": 2, "NODE": 3, "SYS": 4}
+RAW_SUFFIX = ".probe.txt"
+ENV_SCHEMA = "yeto.prm_v6.preflight_env/v1"
+REPORT_SCHEMA = "yeto.prm_v6.preflight_report/v2"
 
 
 class PreflightBreakerError(RuntimeError):
     """Cluster preflight hard-lock breaker tripped."""
+
+
+@dataclass(frozen=True)
+class PreflightThresholds:
+    """Every hardware floor of the preflight (one place: the CLI flags map 1:1 here)."""
+
+    gpus_per_node: int = EXPECTED_GPUS_PER_NODE
+    ib_hcas_per_node: int = EXPECTED_IB_HCAS_PER_NODE
+    min_ib_rate_gbps: float = MIN_IB_RATE_GBPS
+    nvme_dir: str = DEFAULT_NVME_DIR
+    min_nvme_free_gib: float = MIN_TMP_DATA_FREE_GIB
+    shared_dir: str = DEFAULT_SHARED_DIR
+    min_shared_free_gib: float = MIN_WORKSPACE_FREE_GIB
+    min_shm_gib: float = MIN_SHM_SIZE_GIB
+    min_gpu_memory_gib: float = MIN_GPU_MEMORY_GIB
+    min_host_memory_gib: float = MIN_HOST_MEMORY_GIB
+    min_memlock_bytes: int = MIN_MEMLOCK_BYTES
+
+    def __post_init__(self) -> None:
+        if self.gpus_per_node < 1 or self.ib_hcas_per_node < 1:
+            raise ValueError("gpus_per_node and ib_hcas_per_node must be >= 1")
+
+
+DEFAULT_THRESHOLDS = PreflightThresholds()
 
 
 @dataclass(frozen=True)
@@ -35,14 +118,14 @@ class IBHCAStatus:
     rate_gbps: float  # e.g. 400.0, 100.0
     port: int = 1
     is_ethernet: bool = False
+    physical_state: str = ""  # e.g. "LinkUp", "Polling", "Disabled"
+
+    def meets(self, min_rate_gbps: float) -> bool:
+        return self.state.upper() == "ACTIVE" and self.rate_gbps >= min_rate_gbps and not self.is_ethernet
 
     @property
     def is_active_400g_ndr(self) -> bool:
-        return (
-            self.state.upper() == "ACTIVE"
-            and self.rate_gbps >= MIN_IB_RATE_GBPS
-            and not self.is_ethernet
-        )
+        return self.meets(MIN_IB_RATE_GBPS)
 
 
 @dataclass(frozen=True)
@@ -56,6 +139,15 @@ class GPUTopoAffinity:
     @property
     def is_pix(self) -> bool:
         return self.topo_relation.upper() == "PIX"
+
+
+@dataclass(frozen=True)
+class GPUInfo:
+    """One GPU of ``nvidia-smi --query-gpu``."""
+
+    index: int
+    name: str
+    memory_gib: float
 
 
 @dataclass(frozen=True)
@@ -75,64 +167,110 @@ class NodePreflightReport:
     workspace_free_gib: float = 0.0
     cpu_affinity_mask: str = ""
     failures: list[str] = field(default_factory=list)
+    gpus: list[GPUInfo] = field(default_factory=list)
+    gpu_hca_pairs: dict[int, str] = field(default_factory=dict)
+    excluded_hcas: list[str] = field(default_factory=list)
+    host_memory_source: str = ""
+    node_ip: str = ""
+
+
+# ----------------------------------------------------------------------------- checks
+
+
+def _hca_status(r: Mapping[str, Any] | IBHCAStatus) -> IBHCAStatus:
+    if isinstance(r, IBHCAStatus):
+        return r
+    return IBHCAStatus(
+        name=str(r.get("name")),
+        state=str(r.get("state", "UNKNOWN")).upper(),
+        rate_gbps=float(r.get("rate_gbps") or 0.0),
+        port=int(r.get("port", 1)),
+        is_ethernet=bool(r.get("is_ethernet", False)),
+        physical_state=str(r.get("physical_state", "") or ""),
+    )
+
+
+def _gpu_tag(gpus: Sequence[int] | None) -> str:
+    if not gpus:
+        return ""
+    return " [GPU " + ",".join(str(g) for g in sorted(gpus)) + "]"
+
+
+def classify_ib_hcas(
+    node_name: str,
+    hca_records: Sequence[Mapping[str, Any] | IBHCAStatus],
+    *,
+    target_hcas: Mapping[str, Sequence[int]] | None = None,
+    thresholds: PreflightThresholds = DEFAULT_THRESHOLDS,
+) -> tuple[list[str], list[str], list[IBHCAStatus], list[str]]:
+    """``(allowlist, failures, statuses, excluded)`` of a node's HCAs.
+
+    ``target_hcas`` maps the HCAs PIX-paired with a GPU to their GPU indices; ``None``
+    (no topology known) makes every InfiniBand HCA a target. A target that is not
+    ``ACTIVE`` at ``min_ib_rate_gbps`` is a failure naming the HCA and its GPU; an
+    Ethernet port, or a non-target port (healthy or not), only stays off the allowlist.
+    """
+    statuses = [_hca_status(r) for r in hca_records]
+    allow: list[str] = []
+    failures: list[str] = []
+    excluded: list[str] = []
+    rate = thresholds.min_ib_rate_gbps
+    for hca in statuses:
+        if hca.is_ethernet:
+            excluded.append(f"{hca.name}: Ethernet link layer")
+            continue
+        is_target = target_hcas is None or hca.name in target_hcas
+        gpus = list(target_hcas.get(hca.name, ())) if target_hcas is not None else []
+        if hca.state.upper() != "ACTIVE":
+            phys = f" (physical: {hca.physical_state})" if hca.physical_state else ""
+            msg = f"Node {node_name}: HCA {hca.name} is in non-ACTIVE state: {hca.state.upper()}{phys}{_gpu_tag(gpus)}"
+        elif hca.rate_gbps < rate:
+            msg = (
+                f"Node {node_name}: HCA {hca.name} is degraded at {hca.rate_gbps:.0f} Gb/s "
+                f"(requires >= {rate:.0f} Gb/s NDR){_gpu_tag(gpus)}"
+            )
+        else:
+            msg = ""
+        if not is_target:
+            excluded.append(f"{hca.name}: no PIX GPU" + (f" ({msg.split(': ', 1)[1]})" if msg else ""))
+        elif msg:
+            failures.append(msg)
+        elif hca.name not in allow:
+            allow.append(hca.name)
+
+    if len(allow) < thresholds.ib_hcas_per_node:
+        failures.append(
+            f"Node {node_name}: found only {len(allow)} active {rate:.0f}G NDR HCAs "
+            f"(requires {thresholds.ib_hcas_per_node})"
+        )
+    return sorted(allow, key=_natural_key), failures, statuses, excluded
 
 
 def verify_ib_hcas(
     node_name: str,
     hca_records: Sequence[Mapping[str, Any] | IBHCAStatus],
+    *,
+    target_hcas: Mapping[str, Sequence[int]] | None = None,
+    thresholds: PreflightThresholds = DEFAULT_THRESHOLDS,
 ) -> tuple[list[str], list[str], list[IBHCAStatus]]:
-    """Verify 8 active 400 Gb/s NDR InfiniBand HCAs.
+    """Verify the node's active >= 400 Gb/s NDR InfiniBand HCAs.
 
     Filters out any Ethernet, 50G, 100G degraded, or DOWN ports.
     Returns (active_hcas, failures, hca_statuses).
     """
-    statuses: list[IBHCAStatus] = []
-    for r in hca_records:
-        if isinstance(r, IBHCAStatus):
-            statuses.append(r)
-        else:
-            statuses.append(
-                IBHCAStatus(
-                    name=str(r.get("name")),
-                    state=str(r.get("state", "UNKNOWN")).upper(),
-                    rate_gbps=float(r.get("rate_gbps", 0.0)),
-                    port=int(r.get("port", 1)),
-                    is_ethernet=bool(r.get("is_ethernet", False)),
-                )
-            )
-
-    active_400g: list[str] = []
-    failures: list[str] = []
-
-    for hca in statuses:
-        if hca.is_ethernet:
-            continue
-        if hca.state != "ACTIVE":
-            failures.append(
-                f"Node {node_name}: HCA {hca.name} is in non-ACTIVE state: {hca.state}"
-            )
-        elif hca.rate_gbps < MIN_IB_RATE_GBPS:
-            failures.append(
-                f"Node {node_name}: HCA {hca.name} is degraded at {hca.rate_gbps:.0f} Gb/s "
-                f"(requires >= {MIN_IB_RATE_GBPS:.0f} Gb/s NDR)"
-            )
-        else:
-            active_400g.append(hca.name)
-
-    if len(active_400g) < EXPECTED_IB_HCAS_PER_NODE:
-        failures.append(
-            f"Node {node_name}: found only {len(active_400g)} active 400G NDR HCAs "
-            f"(requires {EXPECTED_IB_HCAS_PER_NODE})"
-        )
-
-    return sorted(active_400g), failures, statuses
+    allow, failures, statuses, _ = classify_ib_hcas(
+        node_name, hca_records, target_hcas=target_hcas, thresholds=thresholds
+    )
+    return allow, failures, statuses
 
 
 def verify_gpu_hca_pix_affinity(
     node_name: str,
     affinity_records: Sequence[Mapping[str, Any] | GPUTopoAffinity],
+    *,
+    thresholds: PreflightThresholds = DEFAULT_THRESHOLDS,
 ) -> tuple[list[GPUTopoAffinity], list[str]]:
-    """Verify 1:1 PIX topology affinity between GPU 0..7 and HCAs."""
+    """Verify 1:1 PIX topology affinity between GPU 0..N-1 and HCAs."""
     affinities: list[GPUTopoAffinity] = []
     failures: list[str] = []
 
@@ -152,9 +290,24 @@ def verify_gpu_hca_pix_affinity(
                 f"(found {aff.topo_relation}, expected PIX)"
             )
 
-    # Verify coverage of GPU 0..7
-    covered_gpus = {aff.gpu_index for aff in affinities if aff.is_pix}
-    missing_gpus = set(range(EXPECTED_GPUS_PER_NODE)) - covered_gpus
+    # 1:1: one PIX HCA per GPU and one GPU per PIX HCA
+    by_gpu: dict[int, list[str]] = {}
+    by_hca: dict[str, list[int]] = {}
+    for aff in affinities:
+        if aff.is_pix:
+            by_gpu.setdefault(aff.gpu_index, []).append(aff.hca_name)
+            by_hca.setdefault(aff.hca_name, []).append(aff.gpu_index)
+    for gpu, hcas in sorted(by_gpu.items()):
+        if len(hcas) > 1:
+            failures.append(
+                f"Node {node_name}: GPU {gpu} is PIX-paired with {len(hcas)} HCAs {sorted(hcas)} (not 1:1)"
+            )
+    for hca, gpus in sorted(by_hca.items()):
+        if len(gpus) > 1:
+            failures.append(f"Node {node_name}: HCA {hca} is PIX-shared by GPUs {sorted(gpus)} (not 1:1)")
+
+    # Coverage of GPU 0..N-1
+    missing_gpus = set(range(thresholds.gpus_per_node)) - set(by_gpu)
     if missing_gpus:
         failures.append(
             f"Node {node_name}: GPUs {sorted(missing_gpus)} lack 1:1 PIX HCA affinity mapping"
@@ -165,7 +318,7 @@ def verify_gpu_hca_pix_affinity(
 
 def generate_nccl_ib_hca_env(active_400g_hcas: Sequence[str]) -> dict[str, str]:
     """Generate exact strict allowlist and enforced NCCL environment variables."""
-    hca_allowlist = "=" + ",".join(sorted(active_400g_hcas))
+    hca_allowlist = "=" + ",".join(sorted(active_400g_hcas, key=_natural_key))
     return {
         "NCCL_IB_HCA": hca_allowlist,
         "NCCL_IB_GID_INDEX": "0",
@@ -174,135 +327,669 @@ def generate_nccl_ib_hca_env(active_400g_hcas: Sequence[str]) -> dict[str, str]:
     }
 
 
-def verify_node_environment(node_name: str, data: Mapping[str, Any]) -> list[str]:
-    """Verify ulimit -l, /dev/shm, cgroup memory, storage partitions, and CPU affinity."""
-    failures: list[str] = []
+def _memlock_ok(memlock: Any, min_bytes: int) -> bool:
+    if memlock is None:
+        return False
+    val = str(memlock).strip().lower()
+    if val in ("unlimited", "-1", "infinity"):
+        return True
+    try:
+        return int(val) >= min_bytes
+    except ValueError:
+        return False
 
-    # 1. ulimit -l (memlock)
+
+def _first_float(data: Mapping[str, Any], *keys: str) -> float:
+    for key in keys:
+        if data.get(key) is not None:
+            return float(data[key])
+    return 0.0
+
+
+def verify_node_environment(
+    node_name: str,
+    data: Mapping[str, Any],
+    *,
+    thresholds: PreflightThresholds = DEFAULT_THRESHOLDS,
+) -> list[str]:
+    """Verify ulimit -l, /dev/shm, host memory, storage partitions, and CPU affinity."""
+    failures: list[str] = []
+    t = thresholds
+
+    # 1. ulimit -l (memlock): bytes, or "unlimited"
     memlock = data.get("memlock")
-    is_unlimited = False
-    if memlock is not None:
-        val = str(memlock).strip().lower()
-        if val in ("unlimited", "-1"):
-            is_unlimited = True
-        else:
-            try:
-                # Require at least 64 GiB if numeric
-                is_unlimited = int(val) >= 64 * (1024 ** 3)
-            except ValueError:
-                is_unlimited = False
-    if not is_unlimited:
+    if not _memlock_ok(memlock, t.min_memlock_bytes):
         failures.append(
-            f"Node {node_name}: memlock (ulimit -l) is {memlock!r}; requires 'unlimited'"
+            f"Node {node_name}: memlock (ulimit -l) is {memlock!r} bytes; requires 'unlimited' or "
+            f">= {t.min_memlock_bytes / 1024**3:.0f} GiB ({t.min_memlock_bytes} bytes)"
         )
 
     # 2. /dev/shm capacity
-    shm_gib = float(data.get("shm_gib", 0.0))
-    if shm_gib < MIN_SHM_SIZE_GIB:
+    shm_gib = float(data.get("shm_gib") or 0.0)
+    if shm_gib < t.min_shm_gib:
         failures.append(
-            f"Node {node_name}: /dev/shm capacity {shm_gib:.1f} GiB < {MIN_SHM_SIZE_GIB:.1f} GiB"
+            f"Node {node_name}: /dev/shm capacity {shm_gib:.1f} GiB < {t.min_shm_gib:.1f} GiB"
         )
 
-    # 3. /tmp/data local NVMe free space (>= 1.8 TB for dual rolling slots)
-    tmp_data_free_gib = float(data.get("tmp_data_free_gib", 0.0))
-    if tmp_data_free_gib < MIN_TMP_DATA_FREE_GIB:
+    # 3. local NVMe free space (dual rolling optimizer slots)
+    nvme_free = _first_float(data, "tmp_data_free_gib", "nvme_free_gib")
+    if nvme_free < t.min_nvme_free_gib:
         failures.append(
-            f"Node {node_name}: /tmp/data free space {tmp_data_free_gib:.1f} GiB < "
-            f"{MIN_TMP_DATA_FREE_GIB:.1f} GiB (1.8 TB required for dual rolling optimizer slots)"
+            f"Node {node_name}: {t.nvme_dir} free space {nvme_free:.1f} GiB < "
+            f"{t.min_nvme_free_gib:.1f} GiB (local NVMe for dual rolling optimizer slots)"
         )
 
-    # 4. /workspace shared storage headroom (>= 1.0 TB safety reserve)
-    ws_free_gib = float(data.get("workspace_free_gib", 0.0))
-    if ws_free_gib < MIN_WORKSPACE_FREE_GIB:
+    # 4. shared storage headroom
+    shared_free = _first_float(data, "workspace_free_gib", "shared_free_gib")
+    if shared_free < t.min_shared_free_gib:
         failures.append(
-            f"Node {node_name}: /workspace free space {ws_free_gib:.1f} GiB < "
-            f"{MIN_WORKSPACE_FREE_GIB:.1f} GiB (1.0 TB required safety reserve)"
+            f"Node {node_name}: {t.shared_dir} free space {shared_free:.1f} GiB < "
+            f"{t.min_shared_free_gib:.1f} GiB (shared storage safety reserve)"
         )
 
-    # 5. Dual-socket CPU affinity mask / cpulist
-    cpu_mask = str(data.get("cpu_affinity_mask", "")).strip()
+    # 5. Host memory (cgroup v2 memory.max, else MemTotal) when known
+    host_mem = data.get("cgroup_memory_max_gib")
+    if host_mem is not None and float(host_mem) < t.min_host_memory_gib:
+        src = data.get("host_memory_source") or "cgroup memory.max"
+        failures.append(
+            f"Node {node_name}: host memory {float(host_mem):.1f} GiB ({src}) < {t.min_host_memory_gib:.1f} GiB"
+        )
+
+    # 6. CPU affinity mask / cpulist
+    cpu_mask = str(data.get("cpu_affinity_mask", "") or "").strip()
     if not cpu_mask:
         failures.append(f"Node {node_name}: missing or unconfigured CPU affinity mask")
 
     return failures
 
 
-def run_node_preflight(node_data: Mapping[str, Any]) -> NodePreflightReport:
-    """Run full hardware, fabric, and environment preflight on one node."""
-    node_name = str(node_data.get("name", "unknown_node"))
-    all_failures: list[str] = []
+def _gpu_infos(records: Sequence[Mapping[str, Any] | GPUInfo]) -> list[GPUInfo]:
+    out = []
+    for r in records:
+        if isinstance(r, GPUInfo):
+            out.append(r)
+        else:
+            mem = r.get("memory_gib")
+            if mem is None and r.get("memory_total_mib") is not None:
+                mem = float(r["memory_total_mib"]) / 1024.0
+            out.append(GPUInfo(index=int(r["index"]), name=str(r.get("name", "")), memory_gib=float(mem or 0.0)))
+    return out
 
-    # IB HCA verification
-    hca_records = node_data.get("hcas", [])
-    active_hcas, hca_fails, hca_statuses = verify_ib_hcas(node_name, hca_records)
-    all_failures.extend(hca_fails)
+
+def verify_gpus(
+    node_name: str,
+    gpus: Sequence[GPUInfo],
+    *,
+    thresholds: PreflightThresholds = DEFAULT_THRESHOLDS,
+) -> list[str]:
+    """GPU count (a lost GPU names its index) and per-GPU memory floor."""
+    failures: list[str] = []
+    seen = {g.index for g in gpus}
+    if len(gpus) != thresholds.gpus_per_node:
+        missing = sorted(set(range(thresholds.gpus_per_node)) - seen)
+        extra = f"; missing GPU indices {missing}" if missing else ""
+        failures.append(
+            f"Node {node_name}: found {len(gpus)} GPUs (requires {thresholds.gpus_per_node}){extra}"
+        )
+    for g in sorted(gpus, key=lambda g: g.index):
+        if g.memory_gib < thresholds.min_gpu_memory_gib:
+            failures.append(
+                f"Node {node_name}: GPU {g.index} ({g.name}) memory {g.memory_gib:.1f} GiB < "
+                f"{thresholds.min_gpu_memory_gib:.1f} GiB"
+            )
+    return failures
+
+
+def run_node_preflight(
+    node_data: Mapping[str, Any],
+    *,
+    thresholds: PreflightThresholds = DEFAULT_THRESHOLDS,
+) -> NodePreflightReport:
+    """Run full hardware, fabric, and environment preflight on one node."""
+    node_name = str(node_data.get("name") or node_data.get("node_name") or "unknown_node")
+    all_failures: list[str] = [str(f) for f in node_data.get("probe_failures", []) or []]
+
+    # GPU inventory (only when the record carries one: the SSH probe always does)
+    gpus = _gpu_infos(node_data.get("gpus", []) or [])
+    if "gpus" in node_data:
+        all_failures.extend(verify_gpus(node_name, gpus, thresholds=thresholds))
 
     # GPU-HCA 1:1 PIX affinity verification
-    topo_records = node_data.get("topo_affinity", [])
-    topo_statuses, topo_fails = verify_gpu_hca_pix_affinity(node_name, topo_records)
+    topo_records = node_data.get("topo_affinity", []) or []
+    topo_statuses, topo_fails = verify_gpu_hca_pix_affinity(node_name, topo_records, thresholds=thresholds)
+    target: dict[str, list[int]] | None = None
+    if topo_statuses:
+        target = {}
+        for aff in topo_statuses:
+            if aff.is_pix:
+                target.setdefault(aff.hca_name, []).append(aff.gpu_index)
+
+    # IB HCA verification: only the PIX-paired, ACTIVE, >= 400G InfiniBand HCAs are allowed
+    hca_records = node_data.get("hcas", []) or []
+    active_hcas, hca_fails, hca_statuses, excluded = classify_ib_hcas(
+        node_name, hca_records, target_hcas=target, thresholds=thresholds
+    )
+    all_failures.extend(hca_fails)
     all_failures.extend(topo_fails)
 
     # Environment verification
-    env_fails = verify_node_environment(node_name, node_data)
-    all_failures.extend(env_fails)
+    all_failures.extend(verify_node_environment(node_name, node_data, thresholds=thresholds))
 
     nccl_env = generate_nccl_ib_hca_env(active_hcas) if active_hcas else {}
+    pairs = {
+        aff.gpu_index: aff.hca_name
+        for aff in topo_statuses
+        if aff.is_pix and aff.hca_name in active_hcas
+    }
 
     memlock_val = str(node_data.get("memlock", "")).strip().lower()
-    memlock_ok = memlock_val in ("unlimited", "-1")
-
-    passed = len(all_failures) == 0
+    host_mem = node_data.get("cgroup_memory_max_gib")
 
     return NodePreflightReport(
         node_name=node_name,
-        passed=passed,
+        passed=len(all_failures) == 0,
         hcas=hca_statuses,
         active_400g_hcas=active_hcas,
         topo_affinity=topo_statuses,
         nccl_env=nccl_env,
-        memlock_unlimited=memlock_ok,
-        shm_gib=float(node_data.get("shm_gib", 0.0)),
-        cgroup_memory_max_gib=(
-            float(node_data["cgroup_memory_max_gib"])
-            if node_data.get("cgroup_memory_max_gib") is not None
-            else None
-        ),
-        tmp_data_free_gib=float(node_data.get("tmp_data_free_gib", 0.0)),
-        workspace_free_gib=float(node_data.get("workspace_free_gib", 0.0)),
-        cpu_affinity_mask=str(node_data.get("cpu_affinity_mask", "")),
+        memlock_unlimited=memlock_val in ("unlimited", "-1", "infinity"),
+        shm_gib=float(node_data.get("shm_gib") or 0.0),
+        cgroup_memory_max_gib=float(host_mem) if host_mem is not None else None,
+        tmp_data_free_gib=_first_float(node_data, "tmp_data_free_gib", "nvme_free_gib"),
+        workspace_free_gib=_first_float(node_data, "workspace_free_gib", "shared_free_gib"),
+        cpu_affinity_mask=str(node_data.get("cpu_affinity_mask", "") or ""),
         failures=all_failures,
+        gpus=gpus,
+        gpu_hca_pairs=dict(sorted(pairs.items())),
+        excluded_hcas=excluded,
+        host_memory_source=str(node_data.get("host_memory_source", "") or ""),
+        node_ip=str(node_data.get("node_ip", "") or ""),
     )
+
+
+def evaluate_cluster(
+    cluster_nodes: Sequence[Mapping[str, Any]],
+    *,
+    expected_nodes: int | None = None,
+    thresholds: PreflightThresholds = DEFAULT_THRESHOLDS,
+) -> tuple[dict[str, NodePreflightReport], list[str]]:
+    """Every node's report (host-list order) and the cluster's breaker failures."""
+    reports: dict[str, NodePreflightReport] = {}
+    failures: list[str] = []
+    if expected_nodes is not None and expected_nodes < 1:
+        failures.append(f"expected_nodes must be >= 1, got {expected_nodes}")
+    if not cluster_nodes:
+        failures.append("Cluster has 0 nodes; PRM-V6 preflight needs at least 1 node")
+
+    for node_data in cluster_nodes:
+        report = run_node_preflight(node_data, thresholds=thresholds)
+        if report.node_name in reports:
+            failures.append(f"Node {report.node_name}: listed more than once in the host list")
+            continue
+        reports[report.node_name] = report
+        failures.extend(report.failures)
+
+    if expected_nodes is not None and len(cluster_nodes) != expected_nodes:
+        failures.append(
+            f"Cluster has {len(cluster_nodes)} nodes; PRM-V6 requires exactly {expected_nodes} nodes "
+            f"({expected_nodes}x{thresholds.gpus_per_node} B200)"
+        )
+
+    models = {n: gpu_model_of(r.gpus) for n, r in reports.items() if r.gpus}
+    if len(set(models.values())) > 1:
+        failures.append(f"Cluster mixes GPU models: {dict(sorted(models.items()))}")
+    return reports, failures
 
 
 def run_cluster_preflight(
     cluster_nodes: Sequence[Mapping[str, Any]],
+    *,
+    expected_nodes: int | None = None,
+    thresholds: PreflightThresholds = DEFAULT_THRESHOLDS,
 ) -> dict[str, NodePreflightReport]:
-    """Run full cluster preflight across all 8 nodes for 8x8 B200 cluster.
+    """Run full cluster preflight across every node of the host list.
 
+    The node count is the host list's own unless ``expected_nodes`` pins it.
     Raises PreflightBreakerError if any node fails any preflight check.
     """
-    reports: dict[str, NodePreflightReport] = {}
-    breaker_failures: list[str] = []
-
-    for node_data in cluster_nodes:
-        report = run_node_preflight(node_data)
-        reports[report.node_name] = report
-        if not report.passed:
-            breaker_failures.extend(report.failures)
-
-    if len(cluster_nodes) < EXPECTED_NODES_COUNT:
-        msg = (
-            f"Cluster has {len(cluster_nodes)} nodes; PRM-V6 requires exactly "
-            f"{EXPECTED_NODES_COUNT} nodes (8x8 B200)"
-        )
-        breaker_failures.append(msg)
-
+    reports, breaker_failures = evaluate_cluster(
+        cluster_nodes, expected_nodes=expected_nodes, thresholds=thresholds
+    )
     if breaker_failures:
         header = f"Cluster preflight failed with {len(breaker_failures)} breaker error(s):"
         bullet_list = "\n".join(f"  - {f}" for f in breaker_failures)
         raise PreflightBreakerError(f"{header}\n{bullet_list}")
-
     return reports
+
+
+# ----------------------------------------------------------------------------- env output
+
+
+def gpu_model_of(gpus: Sequence[GPUInfo]) -> str:
+    """``B200`` of ``NVIDIA B200`` (the first model token of the first GPU), else the name."""
+    for g in gpus:
+        m = re.search(r"\b([A-Z]{1,3}\d{2,4}[A-Za-z]*)\b", g.name)
+        return m.group(1) if m else g.name.strip()
+    return ""
+
+
+def cluster_label(num_nodes: int, gpus_per_node: int, gpu_model: str = DEFAULT_GPU_MODEL) -> str:
+    """``24x8_B200_192GPU``: the cluster id the Stage 2 attestation and the env carry."""
+    if num_nodes < 1 or gpus_per_node < 1:
+        raise ValueError(f"cluster label needs positive sizes, got {num_nodes}x{gpus_per_node}")
+    return f"{num_nodes}x{gpus_per_node}_{gpu_model}_{num_nodes * gpus_per_node}GPU"
+
+
+def build_preflight_env(
+    reports: Mapping[str, NodePreflightReport],
+    *,
+    thresholds: PreflightThresholds = DEFAULT_THRESHOLDS,
+) -> dict[str, Any]:
+    """The ``preflight_env.json`` document: per-node NCCL env in node-rank order."""
+    gpus_per_node = thresholds.gpus_per_node
+    models = [gpu_model_of(r.gpus) for r in reports.values() if r.gpus]
+    model = models[0] if models else DEFAULT_GPU_MODEL
+    n = len(reports)
+    nodes: dict[str, Any] = {}
+    for rank, (name, rep) in enumerate(reports.items()):
+        nodes[name] = {
+            "node_rank": rank,
+            "env": dict(rep.nccl_env),
+            "nccl_ib_hca": rep.nccl_env.get("NCCL_IB_HCA", ""),
+            "gpu_hca_pairs": {str(g): h for g, h in rep.gpu_hca_pairs.items()},
+            "excluded_hcas": list(rep.excluded_hcas),
+            "node_ip": rep.node_ip,
+        }
+    return {
+        "schema": ENV_SCHEMA,
+        "generated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "cluster": {
+            "num_nodes": n,
+            "gpus_per_node": gpus_per_node,
+            "world_size": n * gpus_per_node,
+            "gpu_model": model,
+            "cluster_label": cluster_label(n, gpus_per_node, model) if n else "",
+            "master_addr": next((r.node_ip or name for name, r in reports.items()), ""),
+        },
+        "nccl_common": {"NCCL_IB_GID_INDEX": "0", "NCCL_NET_GDR_LEVEL": "PIX", "NCCL_CROSS_NIC": "0"},
+        "thresholds": asdict(thresholds),
+        "nodes": nodes,
+    }
+
+
+def write_preflight_env(env_doc: Mapping[str, Any], path: str | Path) -> Path:
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(out.name + ".tmp")
+    tmp.write_text(json.dumps(env_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(out)
+    return out
+
+
+def write_node_env_files(env_doc: Mapping[str, Any], env_dir: str | Path) -> list[Path]:
+    """``<env_dir>/<node>.env``: ``export`` lines a launcher sources on that node."""
+    d = Path(env_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    out = []
+    for name, node in env_doc.get("nodes", {}).items():
+        lines = [f"# yeto PRM-V6 preflight env for {name} (node_rank {node['node_rank']})"]
+        lines += [f"export {k}={shlex.quote(str(v))}" for k, v in sorted(node["env"].items())]
+        p = d / f"{_safe_file(name)}.env"
+        p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        out.append(p)
+    return out
+
+
+# ----------------------------------------------------------------------------- SSH probe
+
+
+def _natural_key(name: str) -> list[Any]:
+    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", name)]
+
+
+def _safe_file(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._@-]", "_", name)
+
+
+def probe_sections(thresholds: PreflightThresholds = DEFAULT_THRESHOLDS) -> list[tuple[str, str]]:
+    """The read-only ``(section, command)`` pairs of one node's probe."""
+    nvme, shared = shlex.quote(thresholds.nvme_dir), shlex.quote(thresholds.shared_dir)
+    return [
+        ("gpu", f"$T nvidia-smi --query-gpu={GPU_QUERY} --format=csv,noheader,nounits"),
+        ("topo", "$T nvidia-smi topo -m"),
+        ("ibstat", "$T ibstat"),
+        ("ibv_devinfo", "$T ibv_devinfo -v"),
+        ("df_nvme", f"$T df -B1 -P {nvme}"),
+        ("df_shared", f"$T df -B1 -P {shared}"),
+        ("df_shm", "$T df -B1 -P /dev/shm"),
+        ("cgroup_mem", "cat /sys/fs/cgroup/memory.max"),
+        ("meminfo", "grep -E '^MemTotal:' /proc/meminfo"),
+        ("memlock", "ulimit -l"),
+        ("cpus", "grep -E '^Cpus_allowed_list:' /proc/self/status"),
+        ("node_ip", "hostname -I 2>/dev/null || ip -4 -o addr show scope global"),
+    ]
+
+
+def build_probe_script(thresholds: PreflightThresholds = DEFAULT_THRESHOLDS) -> str:
+    """The single read-only bash script one SSH session runs on a node."""
+    prelude = (
+        f"if command -v timeout >/dev/null 2>&1; then T='timeout -k 5 {SECTION_TIMEOUT_S}'; else T=''; fi\n"
+    )
+    return prelude + probe_script(probe_sections(thresholds))
+
+
+_DF = re.compile(r"^(.*?)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)%\s+(.+)$")
+
+
+def _df_line(text: str) -> tuple[int, int, str] | None:
+    """``(size_bytes, avail_bytes, mount)`` of ``df -B1 -P``."""
+    for line in reversed(text.splitlines()):
+        m = _DF.match(line.strip())
+        if m:
+            return int(m.group(2)), int(m.group(4)), m.group(6)
+    return None
+
+
+def parse_node_ip(text: str) -> str:
+    """First non-loopback, non-link-local IPv4 of ``hostname -I`` (or ``ip -4 -o addr``) output."""
+    for token in re.split(r"[\s/]+", text or ""):
+        try:
+            addr = ipaddress.ip_address(token)
+        except ValueError:
+            continue
+        if addr.version == 4 and not (addr.is_loopback or addr.is_link_local or addr.is_unspecified):
+            return str(addr)
+    return ""
+
+
+def _tail(text: str, n: int = 160) -> str:
+    t = " ".join((text or "").split())
+    return t if len(t) <= n else "..." + t[-n:]
+
+
+def parse_gpu_query(text: str) -> list[GPUInfo]:
+    out = []
+    for line in text.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 3 or not parts[0].isdigit():
+            continue
+        try:
+            mem_mib = float(parts[-1])
+        except ValueError:
+            continue
+        out.append(GPUInfo(index=int(parts[0]), name=",".join(parts[1:-1]), memory_gib=mem_mib / 1024.0))
+    return out
+
+
+def parse_topo_matrix(text: str) -> dict[int, dict[str, str]]:
+    """``{gpu_index: {hca_name: relation}}`` of ``nvidia-smi topo -m`` (NIC legend resolved)."""
+    from yeto.launch.preflight.cluster import parse_topo  # the yeto preflight's parser
+
+    topo = parse_topo(text)
+    out: dict[int, dict[str, str]] = {}
+    for g in topo.gpus:
+        idx = int(g[3:])
+        out[idx] = {topo.nic_names.get(n, n): topo.link.get((g, n), "?").upper() for n in topo.nics}
+    return out
+
+
+def derive_topo_affinity(
+    matrix: Mapping[int, Mapping[str, str]],
+    hcas: Sequence[IBHCAStatus],
+    *,
+    thresholds: PreflightThresholds = DEFAULT_THRESHOLDS,
+) -> list[dict[str, Any]]:
+    """One affinity record per GPU: its PIX InfiniBand HCA.
+
+    Several PIX candidates: the healthy one (several healthy ones are all kept, which
+    the 1:1 check fails); no healthy one: the first PIX one (its failure then names the
+    GPU); no PIX one: the nearest InfiniBand HCA with its relation (a non-PIX failure).
+    """
+    ib = {h.name: h for h in hcas if not h.is_ethernet}
+
+    def relations(gpu: int) -> dict[str, str]:
+        # topo names the CA (mlx5_0); a multi-port CA's records are mlx5_0:1, mlx5_0:2
+        return {h: matrix[gpu][h.split(":", 1)[0]] for h in ib if h.split(":", 1)[0] in matrix[gpu]}
+
+    pix_owned = {h for g in matrix for h, r in relations(g).items() if r == "PIX"}
+    records: list[dict[str, Any]] = []
+    for gpu in sorted(matrix):
+        rel = relations(gpu)
+        pix = sorted((h for h, r in rel.items() if r == "PIX"), key=_natural_key)
+        healthy = [h for h in pix if ib[h].meets(thresholds.min_ib_rate_gbps)]
+        if healthy:
+            chosen = [(h, "PIX") for h in healthy]
+        elif pix:
+            chosen = [(pix[0], "PIX")]
+        elif rel:
+            # the nearest HCA no other GPU owns at PIX: the likely mis-seated partner
+            near = min(rel, key=lambda h: (TOPO_RANK.get(rel[h], 9), h in pix_owned, _natural_key(h)))
+            chosen = [(near, rel[near])]
+        else:
+            chosen = []
+        records += [{"gpu_index": gpu, "hca_name": h, "topo_relation": r} for h, r in chosen]
+    return records
+
+
+def _hca_records(ports: Sequence[IbPort]) -> list[dict[str, Any]]:
+    multi = {p.ca for p in ports if sum(q.ca == p.ca for q in ports) > 1}
+    out = []
+    for p in natural_order(ports):
+        out.append(
+            {
+                # a multi-port CA is addressed port by port (NCCL_IB_HCA=mlx5_0:1)
+                "name": f"{p.ca}:{p.port}" if p.ca in multi else p.ca,
+                "state": (p.state or "UNKNOWN").upper(),
+                "rate_gbps": float(p.rate_gbps or 0.0),
+                "port": p.port,
+                "is_ethernet": p.link_layer.lower() == "ethernet",
+                "physical_state": p.physical,
+            }
+        )
+    return out
+
+
+def parse_node_probe_output(
+    host: str,
+    stdout: str,
+    *,
+    thresholds: PreflightThresholds = DEFAULT_THRESHOLDS,
+) -> dict[str, Any]:
+    """The node record (the inventory schema) of one node's recorded probe output.
+
+    Pure: no SSH. A section that could not be read becomes a ``probe_failures`` entry
+    naming the host and the tool, so the breaker reports it like any other failure.
+    """
+    secs = parse_sections(stdout)
+    probe_failures: list[str] = []
+    node: dict[str, Any] = {"name": host}
+    if not secs:
+        return {"name": host, "probe_failures": [f"Node {host}: probe produced no output ({_tail(stdout)})"]}
+
+    def bad(name: str, what: str) -> None:
+        sec = secs.get(name)
+        why = "missing" if sec is None else f"rc {sec.rc}: {_tail(sec.text)}"
+        probe_failures.append(f"Node {host}: {what} unreadable ({why})")
+
+    # GPUs
+    gpus: list[GPUInfo] = []
+    if section_ok(secs.get("gpu")):
+        gpus = parse_gpu_query(secs["gpu"].text)
+    else:
+        bad("gpu", "nvidia-smi GPU query")
+    node["gpus"] = [asdict(g) for g in gpus]
+
+    # IB ports: ibstat, else ibv_devinfo -v
+    ports = ports_of(secs)
+    if not ports:
+        probe_failures.append(f"Node {host}: no IB port read (ibstat / ibv_devinfo -v)")
+    hca_recs = _hca_records(ports)
+    node["hcas"] = hca_recs
+
+    # GPU <-> HCA affinity
+    if section_ok(secs.get("topo")):
+        matrix = parse_topo_matrix(secs["topo"].text)
+        if not matrix:
+            probe_failures.append(f"Node {host}: nvidia-smi topo -m has no GPU rows")
+        node["topo_affinity"] = derive_topo_affinity(
+            matrix, [_hca_status(r) for r in hca_recs], thresholds=thresholds
+        )
+    else:
+        bad("topo", "nvidia-smi topo -m")
+        node["topo_affinity"] = []
+
+    # Disks
+    for sec_name, key, path in (
+        ("df_nvme", "tmp_data_free_gib", thresholds.nvme_dir),
+        ("df_shared", "workspace_free_gib", thresholds.shared_dir),
+        ("df_shm", "shm_gib", "/dev/shm"),
+    ):
+        parsed = _df_line(secs[sec_name].text) if section_ok(secs.get(sec_name)) else None
+        if parsed is None:
+            bad(sec_name, f"df -B1 {path}")
+            node[key] = 0.0
+            continue
+        size, avail, _mount = parsed
+        node[key] = (size if key == "shm_gib" else avail) / float(1024**3)
+
+    # Host memory: min(cgroup v2 memory.max, MemTotal)
+    mem_total = None
+    if section_ok(secs.get("meminfo")):
+        m = re.search(r"MemTotal:\s*(\d+)\s*kB", secs["meminfo"].text)
+        mem_total = int(m.group(1)) * 1024 if m else None
+    cg = None
+    if section_ok(secs.get("cgroup_mem")):
+        val = secs["cgroup_mem"].text.strip().splitlines()[-1].strip() if secs["cgroup_mem"].text.strip() else ""
+        cg = int(val) if val.isdigit() else None  # "max": no cgroup limit
+    if cg is not None and (mem_total is None or cg <= mem_total):
+        node["cgroup_memory_max_gib"], node["host_memory_source"] = cg / float(1024**3), "cgroup memory.max"
+    elif mem_total is not None:
+        node["cgroup_memory_max_gib"], node["host_memory_source"] = mem_total / float(1024**3), "/proc/meminfo MemTotal"
+    else:
+        node["cgroup_memory_max_gib"], node["host_memory_source"] = 0.0, "unreadable"
+        probe_failures.append(f"Node {host}: host memory unreadable (cgroup memory.max and /proc/meminfo)")
+
+    # ulimit -l: KiB (or unlimited) -> bytes
+    if section_ok(secs.get("memlock")):
+        val = secs["memlock"].text.strip().splitlines()[-1].strip().lower() if secs["memlock"].text.strip() else ""
+        node["memlock"] = "unlimited" if val == "unlimited" else (str(int(val) * 1024) if val.isdigit() else val)
+    else:
+        bad("memlock", "ulimit -l")
+        node["memlock"] = None
+
+    if section_ok(secs.get("cpus")):
+        m = re.search(r"Cpus_allowed_list:\s*(\S+)", secs["cpus"].text)
+        node["cpu_affinity_mask"] = m.group(1) if m else ""
+    else:
+        node["cpu_affinity_mask"] = ""
+
+    # The node's own routable IPv4 (MASTER_ADDR candidate); optional, never a breaker.
+    node["node_ip"] = parse_node_ip(secs["node_ip"].text) if section_ok(secs.get("node_ip")) else ""
+
+    node["probe_failures"] = probe_failures
+    return node
+
+
+Runner = Callable[[str, str, float], tuple[int, str, str]]
+
+
+def ssh_runner(ssh_options: Sequence[str] = ()) -> Runner:
+    """``(host, script, timeout) -> (rc, stdout, stderr)`` over ``ssh -T host bash -s``."""
+
+    def run(host: str, script: str, timeout: float) -> tuple[int, str, str]:
+        argv = ["ssh", *SSH_OPTIONS, *ssh_options, host, "bash", "-s"]
+        done = subprocess.run(argv, input=script, capture_output=True, text=True, timeout=timeout, check=False)
+        return done.returncode, done.stdout or "", done.stderr or ""
+
+    return run
+
+
+def validate_hosts(hosts: Sequence[str]) -> list[str]:
+    out = []
+    for h in hosts:
+        h = h.strip()
+        if not h:
+            continue
+        if h.startswith("-") or any(c.isspace() for c in h):
+            raise ValueError(f"invalid SSH host {h!r}")
+        out.append(h)
+    dupes = sorted({h for h in out if out.count(h) > 1})
+    if dupes:
+        raise ValueError(f"duplicate hosts in the host list: {dupes}")
+    return out
+
+
+def read_hostfile(path: str | Path) -> list[str]:
+    """Hosts of a hostfile: one per line, the first token (``host slots=8`` works), ``#`` comments."""
+    hosts = []
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        line = line.split("#", 1)[0].strip()
+        if line:
+            hosts.append(line.split()[0])
+    return hosts
+
+
+def probe_cluster_over_ssh(
+    hosts: Sequence[str],
+    *,
+    thresholds: PreflightThresholds = DEFAULT_THRESHOLDS,
+    runner: Runner | None = None,
+    ssh_options: Sequence[str] = (),
+    max_parallel: int = DEFAULT_MAX_PARALLEL,
+    timeout_s: float = DEFAULT_SSH_TIMEOUT_S,
+    raw_dir: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Probe every host concurrently (one read-only SSH session each); node records in host order.
+
+    A host that does not answer (SSH error, timeout) gets a record whose only content
+    is the failure, so the breaker names it instead of the run crashing.
+    """
+    hosts = validate_hosts(hosts)
+    run = runner or ssh_runner(ssh_options)
+    script = build_probe_script(thresholds)
+
+    def one(host: str) -> dict[str, Any]:
+        try:
+            rc, out, err = run(host, script, timeout_s)
+        except subprocess.TimeoutExpired:
+            return {"name": host, "probe_failures": [f"Node {host}: SSH probe timed out after {timeout_s:.0f} s"]}
+        except Exception as exc:  # noqa: BLE001 - an unreachable node is a finding, not a crash
+            return {"name": host, "probe_failures": [f"Node {host}: SSH probe failed: {type(exc).__name__}: {exc}"]}
+        if raw_dir is not None:
+            d = Path(raw_dir)
+            d.mkdir(parents=True, exist_ok=True)
+            (d / f"{_safe_file(host)}{RAW_SUFFIX}").write_text(out, encoding="utf-8")
+        if rc != 0 and not parse_sections(out):
+            return {"name": host, "probe_failures": [f"Node {host}: SSH probe failed (rc {rc}): {_tail(err or out)}"]}
+        return parse_node_probe_output(host, out, thresholds=thresholds)
+
+    if not hosts:
+        return []
+    with ThreadPoolExecutor(max_workers=max(1, min(max_parallel, len(hosts)))) as pool:
+        return list(pool.map(one, hosts))
+
+
+def replay_probe_dir(
+    replay_dir: str | Path,
+    *,
+    hosts: Sequence[str] | None = None,
+    thresholds: PreflightThresholds = DEFAULT_THRESHOLDS,
+) -> list[dict[str, Any]]:
+    """Node records of recorded probe outputs (``--raw-dir`` of an earlier run)."""
+    d = Path(replay_dir)
+    files = {p.name[: -len(RAW_SUFFIX)]: p for p in d.glob(f"*{RAW_SUFFIX}")}
+    names = list(hosts) if hosts else sorted(files, key=_natural_key)
+    out = []
+    for h in names:
+        p = files.get(_safe_file(h))
+        if p is None:
+            out.append({"name": h, "probe_failures": [f"Node {h}: no recorded probe in {d}"]})
+        else:
+            out.append(parse_node_probe_output(h, p.read_text(encoding="utf-8"), thresholds=thresholds))
+    return out
+
+
+# ----------------------------------------------------------------------------- CLI
 
 
 def build_cli_parser() -> argparse.ArgumentParser:
@@ -310,33 +997,132 @@ def build_cli_parser() -> argparse.ArgumentParser:
     from yeto.exact_argparse import ExactArgumentParser
 
     parser = ExactArgumentParser(
-        description="Cluster hardware & InfiniBand fabric preflight for 8x8 B200 nodes."
+        description=(
+            "Cluster hardware & InfiniBand fabric preflight for N x 8 B200 PRM-V6 nodes "
+            f"(production: {DEFAULT_PRODUCTION_NODES} nodes). Online: --ssh-hosts / --hostfile; "
+            "offline: --inventory / --replay-dir."
+        )
     )
-    parser.add_argument(
-        "--inventory",
-        type=str,
-        default=None,
-        help="Path to cluster inventory YAML file containing node specifications.",
-    )
-    parser.add_argument(
-        "--output",
-        type=str,
-        default=None,
-        help="Path to write the preflight JSON report file.",
-    )
-    parser.add_argument(
-        "--check-node",
-        type=str,
-        default=None,
-        help="Check only a specific node name from the inventory.",
-    )
+    src = parser.add_argument_group("node source (one of)")
+    src.add_argument("--inventory", type=str, default=None,
+                     help="Offline: cluster inventory YAML of node records (tests / replay).")
+    src.add_argument("--ssh-hosts", type=str, action="append", default=None, metavar="H1,H2,...",
+                     help="Online: comma-separated SSH hosts (repeatable); order = node rank.")
+    src.add_argument("--hostfile", type=str, default=None,
+                     help="Online: hostfile, one SSH host per line (first token; '#' comments).")
+    src.add_argument("--replay-dir", type=str, default=None,
+                     help="Offline: re-check the probe outputs a --raw-dir run recorded.")
+
+    lim = parser.add_argument_group("thresholds")
+    lim.add_argument("--expected-nodes", type=int, default=None,
+                     help="Require exactly this many nodes (default: the host list's own count).")
+    lim.add_argument("--gpus-per-node", type=int, default=EXPECTED_GPUS_PER_NODE)
+    lim.add_argument("--ib-hcas-per-node", type=int, default=EXPECTED_IB_HCAS_PER_NODE)
+    lim.add_argument("--min-ib-rate-gbps", type=float, default=MIN_IB_RATE_GBPS)
+    lim.add_argument("--nvme-dir", type=str, default=DEFAULT_NVME_DIR, help="Local NVMe dir (default: %(default)s).")
+    lim.add_argument("--min-nvme-free-gib", type=float, default=MIN_TMP_DATA_FREE_GIB)
+    lim.add_argument("--shared-dir", type=str, default=DEFAULT_SHARED_DIR,
+                     help="Shared storage dir (default: %(default)s).")
+    lim.add_argument("--min-shared-free-gib", type=float, default=MIN_WORKSPACE_FREE_GIB)
+    lim.add_argument("--min-shm-gib", type=float, default=MIN_SHM_SIZE_GIB)
+    lim.add_argument("--min-gpu-memory-gib", type=float, default=MIN_GPU_MEMORY_GIB)
+    lim.add_argument("--min-host-memory-gib", type=float, default=MIN_HOST_MEMORY_GIB)
+
+    ssh = parser.add_argument_group("ssh")
+    ssh.add_argument("--ssh-option", type=str, action="append", default=None,
+                     help="Extra ssh argv words, shell-split (repeatable), e.g. '-o ProxyJump=bastion'.")
+    ssh.add_argument("--ssh-timeout", type=float, default=DEFAULT_SSH_TIMEOUT_S)
+    ssh.add_argument("--max-parallel", type=int, default=DEFAULT_MAX_PARALLEL)
+    ssh.add_argument("--raw-dir", type=str, default=None, help="Save each host's raw probe output here.")
+
+    out = parser.add_argument_group("output")
+    out.add_argument("--output", type=str, default=None,
+                     help="Path to write the preflight JSON report file (written on PASS and FAIL).")
+    out.add_argument("--env-out", type=str, default=None,
+                     help="preflight_env.json path (PASS only; default: next to --output).")
+    out.add_argument("--env-dir", type=str, default=None,
+                     help="Write <node>.env export files (PASS only) into this dir.")
+    out.add_argument("--check-node", type=str, default=None,
+                     help="Check only a specific node name from the inventory.")
     return parser
+
+
+def _thresholds_of(args: argparse.Namespace) -> PreflightThresholds:
+    return PreflightThresholds(
+        gpus_per_node=args.gpus_per_node,
+        ib_hcas_per_node=args.ib_hcas_per_node,
+        min_ib_rate_gbps=args.min_ib_rate_gbps,
+        nvme_dir=args.nvme_dir,
+        min_nvme_free_gib=args.min_nvme_free_gib,
+        shared_dir=args.shared_dir,
+        min_shared_free_gib=args.min_shared_free_gib,
+        min_shm_gib=args.min_shm_gib,
+        min_gpu_memory_gib=args.min_gpu_memory_gib,
+        min_host_memory_gib=args.min_host_memory_gib,
+    )
+
+
+def _inventory_nodes(path: Path) -> list[dict[str, Any]]:
+    with open(path, "r", encoding="utf-8") as f:
+        data = yaml.safe_load(f) or {}
+    raw_nodes = data.get("nodes", [])
+    if isinstance(raw_nodes, list):
+        return raw_nodes
+    if isinstance(raw_nodes, dict):
+        return [{"name": k, **v} for k, v in raw_nodes.items()]
+    return []
+
+
+def build_report_document(
+    reports: Mapping[str, NodePreflightReport], cluster_failures: Sequence[str]
+) -> dict[str, Any]:
+    """The ``--output`` JSON: top-level verdict, every breaker failure, per-node reports."""
+    failures = [str(f) for f in cluster_failures]
+    return {
+        "schema": REPORT_SCHEMA,
+        "generated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "passed": not failures and all(r.passed for r in reports.values()) and bool(reports),
+        "cluster_failures": failures,
+        "nodes": {k: asdict(v) for k, v in reports.items()},
+    }
+
+
+def _write_report(path: str, reports: Mapping[str, NodePreflightReport], cluster_failures: Sequence[str]) -> None:
+    out_file = Path(path)
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    doc = build_report_document(reports, cluster_failures)
+    out_file.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for Cluster Preflight."""
     parser = build_cli_parser()
     args = parser.parse_args(argv)
+    try:
+        thresholds = _thresholds_of(args)
+    except ValueError as err:
+        print(f"Error: {err}", file=sys.stderr)
+        return 2
+
+    online = bool(args.ssh_hosts or args.hostfile)
+    sources = sum(bool(x) for x in (args.inventory, online, args.replay_dir))
+    if sources > 1:
+        print("Error: pass one node source: --inventory, --ssh-hosts/--hostfile, or --replay-dir.", file=sys.stderr)
+        return 2
+
+    hosts: list[str] = []
+    try:
+        for chunk in args.ssh_hosts or []:
+            hosts += chunk.split(",")
+        if args.hostfile:
+            if not Path(args.hostfile).exists():
+                print(f"Error: Hostfile not found: {args.hostfile}", file=sys.stderr)
+                return 1
+            hosts += read_hostfile(args.hostfile)
+        hosts = validate_hosts(hosts)
+    except ValueError as err:
+        print(f"Error: {err}", file=sys.stderr)
+        return 2
 
     nodes: list[dict[str, Any]] = []
     if args.inventory:
@@ -344,13 +1130,19 @@ def main(argv: list[str] | None = None) -> int:
         if not inv_path.exists():
             print(f"Error: Inventory file not found: {inv_path}", file=sys.stderr)
             return 1
-        with open(inv_path, "r", encoding="utf-8") as f:
-            data = yaml.safe_load(f) or {}
-        raw_nodes = data.get("nodes", [])
-        if isinstance(raw_nodes, list):
-            nodes = raw_nodes
-        elif isinstance(raw_nodes, dict):
-            nodes = [{"name": k, **v} for k, v in raw_nodes.items()]
+        nodes = _inventory_nodes(inv_path)
+    elif args.replay_dir:
+        nodes = replay_probe_dir(args.replay_dir, thresholds=thresholds)
+    elif online:
+        if not hosts:
+            print("Error: --ssh-hosts / --hostfile gave no host.", file=sys.stderr)
+            return 1
+        ssh_opts = [w for opt in (args.ssh_option or []) for w in shlex.split(opt)]
+        print(f"[prm-v6 preflight] probing {len(hosts)} node(s) over SSH (max {args.max_parallel} parallel)")
+        nodes = probe_cluster_over_ssh(
+            hosts, thresholds=thresholds, ssh_options=ssh_opts, max_parallel=args.max_parallel,
+            timeout_s=args.ssh_timeout, raw_dir=args.raw_dir,
+        )
 
     if not nodes:
         print("Error: No cluster nodes provided for preflight verification.", file=sys.stderr)
@@ -361,30 +1153,31 @@ def main(argv: list[str] | None = None) -> int:
         if not nodes:
             print(f"Error: Node '{args.check_node}' not found in inventory.", file=sys.stderr)
             return 1
+        report = run_node_preflight(nodes[0], thresholds=thresholds)
+        reports, failures = {report.node_name: report}, list(report.failures)
+    else:
+        reports, failures = evaluate_cluster(nodes, expected_nodes=args.expected_nodes, thresholds=thresholds)
 
-    try:
-        if args.check_node:
-            report = run_node_preflight(nodes[0])
-            if not report.passed:
-                print(f"Node preflight FAILED for {report.node_name}:", file=sys.stderr)
-                for failure in report.failures:
-                    print(f"  - {failure}", file=sys.stderr)
-                return 1
-            reports = {report.node_name: report}
-        else:
-            reports = run_cluster_preflight(nodes)
+    if args.output:
+        _write_report(args.output, reports, failures)
+        print(f"Preflight report written to: {args.output}")
 
-        print(f"Cluster preflight PASSED for {len(reports)} node(s).")
-        if args.output:
-            out_file = Path(args.output)
-            out_file.parent.mkdir(parents=True, exist_ok=True)
-            serializable = {k: asdict(v) for k, v in reports.items()}
-            out_file.write_text(json.dumps(serializable, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-            print(f"Preflight report written to: {args.output}")
-        return 0
-    except PreflightBreakerError as err:
-        print(f"Breaker Error: {err}", file=sys.stderr)
+    if failures:
+        print(f"Breaker Error: Cluster preflight failed with {len(failures)} breaker error(s):", file=sys.stderr)
+        for failure in failures:
+            print(f"  - {failure}", file=sys.stderr)
         return 1
+
+    print(f"Cluster preflight PASSED for {len(reports)} node(s).")
+    env_doc = build_preflight_env(reports, thresholds=thresholds)
+    env_out = args.env_out or (str(Path(args.output).with_name("preflight_env.json")) if args.output else None)
+    if env_out:
+        write_preflight_env(env_doc, env_out)
+        print(f"Preflight env written to: {env_out} ({env_doc['cluster']['cluster_label']})")
+    if args.env_dir:
+        files = write_node_env_files(env_doc, args.env_dir)
+        print(f"Per-node env files written: {len(files)} under {args.env_dir}")
+    return 0
 
 
 if __name__ == "__main__":
