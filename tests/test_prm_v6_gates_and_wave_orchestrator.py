@@ -359,6 +359,7 @@ def test_opd_bank_stratifier_ratios_and_deficit_boosting() -> None:
         assert shard.injected_flags["return_prm_routing"] is True
         assert shard.injected_flags["prm_cache_mode"] == "salt"
         assert "--enable-return-routed-experts" in shard.cli_args
+        assert "--disable-cuda-graph" in shard.cli_args  # PRM hooks do not run in a replayed CUDA graph
         assert "--return-prm-routing" not in shard.cli_args
         assert "--prm-cache-mode" in shard.cli_args
 

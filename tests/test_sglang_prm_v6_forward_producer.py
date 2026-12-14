@@ -273,6 +273,9 @@ def test_missing_sglang_internals_warn_at_install_and_fail_only_when_enabled(mon
         pass
 
     site_hook.patch_model_class_for_prm_v6(Model)
+    with pytest.raises(RuntimeError, match="--disable-cuda-graph"):
+        Model(num_layers=2)  # CUDA graphs on: refused before the weight load
+    monkeypatch.setenv(site_hook.ENV_DISABLE_CUDA_GRAPH, "1")
     with pytest.raises(RuntimeError, match="internals were missing"):
         Model(num_layers=2)  # building the PRM model is where the drift becomes fatal
 

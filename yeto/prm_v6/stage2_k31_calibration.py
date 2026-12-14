@@ -28,6 +28,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -41,6 +42,7 @@ from yeto.prm_v6.cluster_preflight import DEFAULT_GPU_MODEL, EXPECTED_GPUS_PER_N
 from yeto.prm_v6.stage1_moe_gate import (
     StageGateError,
     compute_attestation_signature,
+    finite_float,
     read_metrics_json,
     require_bool,
     require_number,
@@ -457,7 +459,7 @@ def verify_stage2_attestation(
 
 def _att_value(section: Dict[str, Any], key: str, where: str) -> float:
     value = section.get(key)
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise StageGateError(f"Stage 2 attestation {where}.{key} is missing or not a finite number ({value!r})")
     return float(value)
 
@@ -559,7 +561,11 @@ def _partition_of(rec: Dict[str, Any], where: str) -> Optional[Dict[str, List[in
         if not isinstance(scores, dict) or not scores:
             raise StageGateError(f"{where}: 'bank_load_scores' must be a non-empty object")
         try:
-            return generate_hyb13_wave_partition_table({int(k): float(v) for k, v in scores.items()})
+            loads = {int(k): finite_float(v, f"{where}: bank_load_scores[{k!r}]") for k, v in scores.items()}
+        except (TypeError, ValueError) as err:
+            raise StageGateError(f"{where}: 'bank_load_scores' is not {{bank_id: load}}: {err}") from err
+        try:
+            return generate_hyb13_wave_partition_table(loads)
         except (TypeError, ValueError) as err:
             raise StageGateError(f"{where}: 'bank_load_scores' is not {{bank_id: load}}: {err}") from err
     return None
@@ -756,8 +762,14 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         cfg_data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
         sched = cfg_data.get("schedule", {}) or {}
-        cpt_tokens = float(sched.get("total_reserved_cpt_tokens", DEFAULT_CPT_TOKENS))
-        opd_tokens = float(sched.get("total_reserved_opd_tokens", DEFAULT_OPD_TOKENS))
+        try:
+            cpt_tokens = finite_float(sched.get("total_reserved_cpt_tokens", DEFAULT_CPT_TOKENS),
+                                      f"{cfg_path} schedule.total_reserved_cpt_tokens")
+            opd_tokens = finite_float(sched.get("total_reserved_opd_tokens", DEFAULT_OPD_TOKENS),
+                                      f"{cfg_path} schedule.total_reserved_opd_tokens")
+        except StageGateError as err:
+            print(f"Error: {err}", file=sys.stderr)
+            return 1
         config_cluster = cfg_data.get("cluster", {}) or {}
         config_fingerprint = hashlib.sha256(cfg_path.read_bytes()).hexdigest()
 

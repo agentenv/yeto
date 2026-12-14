@@ -589,7 +589,7 @@ def test_stratifier_cuts_24_hosts_into_12_groups_covering_every_host() -> None:
     assert sorted(covered) == sorted(HOSTS_24) and len(set(covered)) == 24
     assert "b200-9" in covered and "b200-24" in covered
     assert all(s.total_tokens > 0 for s in plan.shards)
-    assert plan.cli_args == ["--enable-return-routed-experts", "--prm-cache-mode", "salt"]
+    assert plan.cli_args == ["--enable-return-routed-experts", "--prm-cache-mode", "salt", "--disable-cuda-graph"]
     assert plan.injected_flags["return_prm_routing"] is True  # request-level, not a server flag
 
     assert len(OPDBankStratifier(hosts=HOSTS_24[:8]).sampler_groups) == 4

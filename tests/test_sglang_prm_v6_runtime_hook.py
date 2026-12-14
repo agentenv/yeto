@@ -103,6 +103,7 @@ def make_fake_server_args_module() -> ModuleType:
         nnodes: int = 1
         node_rank: int = 0
         tp_size: int = 1
+        disable_cuda_graph: bool = False
 
         @staticmethod
         def add_cli_args(parser: argparse.ArgumentParser) -> None:
@@ -110,6 +111,7 @@ def make_fake_server_args_module() -> ModuleType:
             parser.add_argument("--nnodes", type=int, default=1)
             parser.add_argument("--node-rank", type=int, default=0)
             parser.add_argument("--tp-size", type=int, default=1)
+            parser.add_argument("--disable-cuda-graph", action="store_true")
 
         @classmethod
         def from_cli_args(cls, args: argparse.Namespace) -> ServerArgs:
@@ -590,6 +592,7 @@ def _batch(**kw):
 def test_registry_hook_mounts_overlay_and_forward_participates(tmp_path, monkeypatch):
     archive = make_archive(tmp_path, num_banks=4, zero=False)
     monkeypatch.setenv(site_hook.ENV_ENABLE_PRM, "1")
+    monkeypatch.setenv(site_hook.ENV_DISABLE_CUDA_GRAPH, "1")  # what from_cli_args exports for the schedulers
     monkeypatch.setenv(site_hook.ENV_ARG_PREFIX + "PRM_ARCHIVE_DIR", str(archive))
 
     class Model(KimiK31ForConditionalGeneration):
@@ -635,6 +638,47 @@ def test_registry_hook_mounts_overlay_and_forward_participates(tmp_path, monkeyp
     assert "_yeto_prm_v6_patched" not in nn.Linear.__dict__
     site_hook.uninstall_runtime_hooks()
     assert "_yeto_prm_v6_patched" not in Model.__dict__
+
+
+def test_prm_model_refuses_cuda_graphs(tmp_path, monkeypatch):
+    """CUDA graph replay skips ForwardBatch.init_new and the Python forward: PRM-V6 needs --disable-cuda-graph."""
+    archive = make_archive(tmp_path, num_banks=4, zero=False)
+    monkeypatch.setenv(site_hook.ENV_ARG_PREFIX + "PRM_ARCHIVE_DIR", str(archive))
+    server_args_mod = make_fake_server_args_module()
+    site_hook.install_runtime_hooks({site_hook.TARGET_SERVER_ARGS: server_args_mod})
+
+    # The parsed flag is mirrored for spawned schedulers (which may lack the global server args).
+    with_graphs = server_args_mod.prepare_server_args(["--enable-prm-v6", "--prm-archive-dir", str(archive)])
+    assert with_graphs.disable_cuda_graph is False and os.environ[site_hook.ENV_DISABLE_CUDA_GRAPH] == "0"
+    assert not site_hook.cuda_graph_disabled()
+    with pytest.raises(RuntimeError, match="--disable-cuda-graph"):
+        site_hook.assert_cuda_graph_disabled()
+
+    class Model(KimiK31ForConditionalGeneration):
+        pass
+
+    site_hook.patch_model_class_for_prm_v6(Model)
+    with pytest.raises(RuntimeError, match=r"CUDA graphs are on.*Relaunch the sampler with --disable-cuda-graph"):
+        Model()  # refused before the original __init__ (the weight load)
+
+    no_graphs = server_args_mod.prepare_server_args(
+        ["--enable-prm-v6", "--prm-archive-dir", str(archive), "--disable-cuda-graph"])
+    assert no_graphs.disable_cuda_graph is True and os.environ[site_hook.ENV_DISABLE_CUDA_GRAPH] == "1"
+    model = Model()
+    assert isinstance(model.__dict__[site_hook.OVERLAY_ATTR], KimiK31PRMModelOverlay)
+
+    # The global SGLang server args, when present, decide over the environment mirror.
+    monkeypatch.setattr(server_args_mod, "get_global_server_args", lambda: with_graphs)
+    monkeypatch.setitem(sys.modules, site_hook.TARGET_SERVER_ARGS, server_args_mod)
+    assert not site_hook.cuda_graph_disabled()
+    with pytest.raises(RuntimeError, match="--disable-cuda-graph"):
+        Model()
+    monkeypatch.setattr(server_args_mod, "get_global_server_args", lambda: no_graphs)
+    assert site_hook.cuda_graph_disabled() and site_hook.OVERLAY_ATTR in Model().__dict__
+    # PRM-V6 off: CUDA graphs are none of its business.
+    monkeypatch.setattr(server_args_mod, "get_global_server_args", lambda: SimpleNamespace(disable_cuda_graph=False))
+    os.environ.pop(site_hook.ENV_ENABLE_PRM)  # set by from_cli_args; the autouse fixture restores the env
+    assert site_hook.OVERLAY_ATTR not in Model().__dict__
 
 
 def test_overlay_step0_zero_table_is_bit_exact(tmp_path):

@@ -23,9 +23,12 @@ Process control is exact-PID only. Each local ``ssh`` client is recorded in a
 per-host :class:`PIDSessionManager` state file, and the remote ``torchrun`` runs as
 the leader of its own session (``setsid -w``) and writes its PID, which is also its
 process-group id, to a pid file (``echo $$; exec torchrun``). Teardown checks that the
-recorded PID still is ``torchrun``, sends ``SIGTERM`` to that process group (torchrun
-and every trainer rank it forked), polls, and escalates to ``SIGKILL`` on the same
-group. Name-pattern process matching is never used.
+recorded PID still is ``torchrun``, records torchrun's direct children (the trainer
+ranks, which torchrun starts with ``start_new_session=True``, so they lead their own
+process groups outside torchrun's), sends ``SIGTERM`` to torchrun's group, and waits
+longer than torchrun's own 30 s SIGTERM->SIGKILL rank grace. It then sends ``SIGKILL``
+to torchrun's group and to every recorded rank group that is still the same live process.
+Name-pattern process matching is never used.
 
 ``MASTER_ADDR`` resolution: an explicit ``launcher.master_addr``, else the ``node_ip``
 the preflight report recorded for node 0 (its own ``hostname -I``), else ``hosts[0]``.
@@ -36,6 +39,7 @@ the other nodes would rendezvous on an address only this machine can resolve.
 
 from __future__ import annotations
 
+import concurrent.futures
 import dataclasses
 import json
 import logging
@@ -88,6 +92,12 @@ FORBIDDEN_NODE_ENV: Dict[str, str] = {
     "MILES_K31_KDA_BLOCK_FP8": "old linear_attn.py BF16-dequant path; use MILES_PRM_BLOCK_FP8_BACKBONE=1",
 }
 UNRESOLVED_HCA_MARKER = "<unresolved: run cluster_preflight and pass --preflight-report>"
+
+# torchrun's own SIGTERM->SIGKILL grace for its ranks (torch.distributed.elastic PContext.close).
+TORCHRUN_RANK_KILL_GRACE_S = 30
+# Teardown never escalates before torchrun has had its full grace (strictly longer).
+TEARDOWN_MIN_WAIT_S = 45
+TEARDOWN_MAX_PARALLEL = 32
 
 DEFAULT_SSH_OPTIONS: List[str] = [
     "-o",
@@ -260,11 +270,22 @@ def load_preflight_hca_allowlist(path: str | Path) -> Dict[str, str]:
     return load_preflight_report(path).hca_allowlist
 
 
-def ssh_config_hostname(host: str, run_fn: Callable[..., Any], ssh_user: str = "") -> Optional[str]:
-    """The ``hostname`` ``ssh -G`` resolves ``host`` to, or ``None`` when it cannot tell (non-fatal)."""
+def ssh_config_hostname(
+    host: str,
+    run_fn: Callable[..., Any],
+    ssh_user: str = "",
+    ssh_options: Sequence[str] = (),
+    ssh_port: Optional[int] = None,
+) -> Optional[str]:
+    """The ``hostname`` ``ssh -G`` resolves ``host`` to, or ``None`` when it cannot tell (non-fatal).
+
+    ``ssh_options``/``ssh_port`` are the launcher's own, so a ``-F`` (e.g. an SSHPiper config)
+    is honoured exactly as the real launch ``ssh`` would.
+    """
     if shutil.which("ssh") is None:
         return None
-    argv = ["ssh", "-G", f"{ssh_user}@{host}" if ssh_user else host]
+    port = ["-p", str(ssh_port)] if ssh_port else []
+    argv = ["ssh", "-G", *ssh_options, *port, f"{ssh_user}@{host}" if ssh_user else host]
     try:
         proc = run_fn(argv, capture_output=True, text=True, check=False, timeout=15)
     except Exception as err:  # noqa: BLE001 - an unprobeable alias is reported, not fatal
@@ -794,7 +815,7 @@ class MultiNodeTorchrunLauncher:
         cfg = self.config
         if cfg.master_addr_source != "hosts[0]":
             return
-        resolved = ssh_config_hostname(cfg.hosts[0], self._run, cfg.ssh_user)
+        resolved = ssh_config_hostname(cfg.hosts[0], self._run, cfg.ssh_user, cfg.ssh_options, cfg.ssh_port)
         if resolved is None:
             logger.warning("Could not resolve %s with ssh -G; using it as MASTER_ADDR unchecked", cfg.hosts[0])
             return
@@ -906,45 +927,88 @@ class MultiNodeTorchrunLauncher:
             elapsed_s=time.time() - started,
         )
 
-    def render_remote_terminate(self, host: str, remote_pidfile: str) -> List[str]:
-        """Stop exactly the recorded torchrun process group.
+    def teardown_wait_s(self) -> int:
+        """Seconds teardown waits after ``SIGTERM`` before escalating to ``SIGKILL``.
 
-        The pid file holds torchrun's PID, which ``setsid`` made its process-group id. Only
-        when that PID still runs ``torchrun``: ``SIGTERM`` the group (torchrun and every rank),
-        poll it for ``teardown_grace_s`` seconds, then ``SIGKILL`` whatever of the group is left.
+        Never below :data:`TEARDOWN_MIN_WAIT_S`, which is strictly above torchrun's own
+        SIGTERM->SIGKILL rank grace, so torchrun gets to finish stopping its ranks first.
+        """
+        return max(int(math.ceil(max(0.0, float(self.config.teardown_grace_s)))), TEARDOWN_MIN_WAIT_S)
+
+    def render_remote_terminate(self, host: str, remote_pidfile: str) -> List[str]:
+        """Stop exactly the recorded torchrun and the trainer ranks it started.
+
+        The pid file holds torchrun's PID, which ``setsid`` made its process-group id. The ranks
+        are torchrun's direct children but run in their own sessions (torchrun starts them with
+        ``start_new_session=True``), so a signal to torchrun's group never reaches them. Only when
+        the recorded PID still runs ``torchrun``, the script:
+
+        1. records torchrun's direct children (``ps -o pid= --ppid``) with their ``/proc`` start
+           time, so a recycled PID is never mistaken for a rank later;
+        2. sends ``SIGTERM`` to torchrun's group (torchrun then sends ``SIGTERM`` to its ranks and
+           ``SIGKILL`` after its own 30 s);
+        3. waits up to :meth:`teardown_wait_s` (>= 45 s, strictly longer than torchrun's 30 s)
+           while torchrun's group or any recorded rank is alive;
+        4. sends ``SIGKILL`` to torchrun's group (or the bare PID), then to every recorded rank that
+           is still the same live process, by its group first (it leads one) and by PID otherwise.
         """
         pf = shlex.quote(remote_pidfile)
-        grace = max(0, int(math.ceil(self.config.teardown_grace_s)))
+        wait = self.teardown_wait_s()
         script = (
             f"pid=$(cat {pf} 2>/dev/null || true); "
             'if [ -n "$pid" ] && [ -r /proc/$pid/cmdline ] && '
             "tr '\\0' ' ' < /proc/$pid/cmdline | grep -q torchrun; then "
-            'kill -TERM -- "-$pid" 2>/dev/null || true; '
-            f"i=0; while [ $i -lt {grace} ] && kill -0 -- \"-$pid\" 2>/dev/null; do sleep 1; i=$((i+1)); done; "
-            'if kill -0 -- "-$pid" 2>/dev/null; then kill -KILL -- "-$pid" 2>/dev/null || true; fi; '
+            # /proc/<pid>/stat field 22 (start time); the comm field may hold spaces, so cut after ") ".
+            "st() { sed 's/.*) //' \"/proc/$1/stat\" 2>/dev/null | cut -d' ' -f20; }; "
+            'tst=$(st "$pid"); kids=""; for c in $(ps -o pid= --ppid "$pid" 2>/dev/null); do '
+            's=$(st "$c"); if [ -n "$s" ]; then kids="$kids $c:$s"; fi; done; '
+            'same_proc() { [ -n "$2" ] && kill -0 "$1" 2>/dev/null && [ "$(st "$1")" = "$2" ]; }; '
+            'any_kid() { for k in $kids; do if same_proc "${k%%:*}" "${k#*:}"; then return 0; fi; done; return 1; }; '
+            'kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true; '
+            f"i=0; while [ $i -lt {wait} ] && {{ kill -0 -- \"-$pid\" 2>/dev/null || any_kid; }}; do "
+            "sleep 1; i=$((i+1)); done; "
+            # Escalate on torchrun only while it is the same process or its group still exists.
+            'if same_proc "$pid" "$tst" || kill -0 -- "-$pid" 2>/dev/null; then '
+            'kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true; fi; '
+            'for k in $kids; do c=${k%%:*}; if same_proc "$c" "${k#*:}"; then '
+            'kill -KILL -- "-$c" 2>/dev/null || kill -KILL "$c" 2>/dev/null || true; fi; done; '
             "fi"
         )
         return self.ssh_argv(host, script)
 
-    def terminate_all(self, specs: Optional[Sequence[NodeLaunchSpec]] = None) -> None:
-        """Stop every recorded session: remote torchrun by pid file, local ssh by exact PID."""
-        hosts = [s.host for s in specs] if specs else list(self.config.hosts)
-        for host in hosts:
-            mgr = self._pid_manager(host)
-            record = mgr.load_active_session()
-            if record is None:
-                continue
-            pidfile = record.extra_metadata.get("remote_pidfile")
-            if pidfile:
-                try:
-                    self._run(self.render_remote_terminate(host, pidfile), capture_output=True, text=True,
-                              check=False, timeout=self.config.teardown_grace_s + 60)
-                except Exception as err:  # keep tearing down the other nodes
-                    logger.warning("Remote terminate on %s failed: %s", host, err)
+    def _terminate_host(self, host: str) -> None:
+        mgr = self._pid_manager(host)
+        record = mgr.load_active_session()
+        if record is None:
+            return
+        pidfile = record.extra_metadata.get("remote_pidfile")
+        if pidfile:
             try:
-                mgr.terminate_session(record, grace_period_s=self.config.teardown_grace_s)
-            except Exception as err:
-                logger.warning("Local session teardown on %s failed: %s", host, err)
+                self._run(self.render_remote_terminate(host, pidfile), capture_output=True, text=True,
+                          check=False, timeout=self.teardown_wait_s() + 60)
+            except Exception as err:  # keep tearing down the other nodes
+                logger.warning("Remote terminate on %s failed: %s", host, err)
+        try:
+            mgr.terminate_session(record, grace_period_s=self.config.teardown_grace_s)
+        except Exception as err:
+            logger.warning("Local session teardown on %s failed: %s", host, err)
+
+    def terminate_all(self, specs: Optional[Sequence[NodeLaunchSpec]] = None) -> None:
+        """Stop every recorded session: remote torchrun by pid file, local ssh by exact PID.
+
+        Nodes are torn down concurrently, so a 24-node teardown costs one node's wait, not 24.
+        """
+        hosts = [s.host for s in specs] if specs else list(self.config.hosts)
+        if not hosts:
+            return
+        workers = min(len(hosts), TEARDOWN_MAX_PARALLEL)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="prm-teardown") as pool:
+            futures = {pool.submit(self._terminate_host, host): host for host in hosts}
+            for fut in concurrent.futures.as_completed(futures):
+                try:
+                    fut.result()
+                except Exception as err:  # noqa: BLE001 - one node never blocks the others' teardown
+                    logger.warning("Teardown on %s failed: %s", futures[fut], err)
 
     def render_wipe(self, host: str, wave_id: int) -> List[str]:
         ckpt = self.config.wave_checkpoint_dir(wave_id)

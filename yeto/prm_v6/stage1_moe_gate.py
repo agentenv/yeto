@@ -19,6 +19,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import sys
 import time
@@ -278,9 +279,26 @@ def verify_stage1_attestation(
     return True
 
 
+def finite_float(value: Any, what: str) -> float:
+    """``float(value)`` when it is a finite number (or numeric string); else :class:`StageGateError`.
+
+    Refuses booleans, ``NaN`` and ``+/-Infinity`` (which JSON/YAML parsers accept), and turns a
+    non-numeric value's ``ValueError``/``TypeError`` into a gate error.
+    """
+    if isinstance(value, bool):
+        raise StageGateError(f"{what} must be a finite number, got {value!r}")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as err:
+        raise StageGateError(f"{what} must be a finite number, got {value!r}") from err
+    if not math.isfinite(number):
+        raise StageGateError(f"{what} must be a finite number, got {value!r}")
+    return number
+
+
 def _att_number(record: Dict[str, Any], key: str, where: str) -> float:
     value = record.get(key)
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise StageGateError(f"{where}: attestation field '{key}' is missing or not a finite number ({value!r})")
     return float(value)
 
@@ -296,11 +314,16 @@ def _recheck_stage1_invariants(data: Dict[str, Any]) -> None:
     where = "Stage 1 attestation selected_candidate"
     defaults = Stage1GateConfig()
     recorded = data.get("gate_thresholds") or {}
-    max_drift = min(float(recorded.get("max_think_drift_ratio", defaults.max_think_drift_ratio)),
-                    defaults.max_think_drift_ratio)
-    ni_margin = min(float(recorded.get("ni_margin", defaults.ni_margin)), defaults.ni_margin)
-    min_uplift = max(float(recorded.get("min_target_uplift", defaults.min_target_uplift)),
-                     defaults.min_target_uplift)
+    if not isinstance(recorded, dict):
+        raise StageGateError(f"Stage 1 attestation gate_thresholds must be an object, got {type(recorded).__name__}")
+
+    def threshold(key: str, default: float) -> float:
+        # A NaN would make every comparison False (min/max keep it), i.e. pass any number.
+        return finite_float(recorded.get(key, default), f"Stage 1 attestation gate_thresholds.{key}")
+
+    max_drift = min(threshold("max_think_drift_ratio", defaults.max_think_drift_ratio), defaults.max_think_drift_ratio)
+    ni_margin = min(threshold("ni_margin", defaults.ni_margin), defaults.ni_margin)
+    min_uplift = max(threshold("min_target_uplift", defaults.min_target_uplift), defaults.min_target_uplift)
 
     student = _att_number(sel, "student_think_len", where)
     teacher = _att_number(sel, "teacher_think_len", where)
@@ -361,7 +384,7 @@ def require_number(record: Dict[str, Any], key: str, where: str) -> float:
     value = record[key]
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise StageGateError(f"{where}: field '{key}' must be a number, got {value!r}")
-    if value != value or value in (float("inf"), float("-inf")):
+    if not math.isfinite(value):
         raise StageGateError(f"{where}: field '{key}' must be finite, got {value!r}")
     return float(value)
 

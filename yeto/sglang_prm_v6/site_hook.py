@@ -33,7 +33,9 @@ Two entry points:
 Fail-closed rules (only once ``--enable-prm-v6`` is really active): a PRM-mounted model
 forward without PRM inputs raises instead of silently serving the base model; a batch
 whose PRM inputs cannot be produced raises; an SGLang internal a hook needs that is
-missing (API drift) raises when the PRM model is built. Without ``--enable-prm-v6`` a
+missing (API drift) raises when the PRM model is built; so does a server without
+``--disable-cuda-graph`` (a replayed CUDA graph runs neither ``ForwardBatch.init_new`` nor the
+model's Python ``forward``, i.e. none of the PRM hooks). Without ``--enable-prm-v6`` a
 missing internal only logs a warning and every wrapper calls straight through.
 
 * ``install()`` -- the original narrow hook (RadixCache only, gated on
@@ -88,6 +90,9 @@ ENV_STAGE1_LAYER = "YETO_SGLANG_PRM_STAGE1_LAYER"
 ENV_ALLOW_UNPATCHED_CACHE = "YETO_SGLANG_PRM_ALLOW_UNPATCHED_CACHE"
 # Environment mirror of the parsed CLI flags, exported for spawned SGLang subprocesses.
 ENV_ARG_PREFIX = "YETO_SGLANG_PRM_ARG_"
+# SGLang's own --disable-cuda-graph, mirrored by export_prm_args_to_env for spawned schedulers.
+CLI_DISABLE_CUDA_GRAPH = "--disable-cuda-graph"
+ENV_DISABLE_CUDA_GRAPH = ENV_ARG_PREFIX + "DISABLE_CUDA_GRAPH"
 
 TARGET_SERVER_ARGS = "sglang.srt.server_args"
 TARGET_RADIX_CACHE = "sglang.srt.mem_cache.radix_cache"
@@ -188,6 +193,37 @@ def is_runtime_enabled() -> bool:
     return bool(getattr(_global_server_args(), "enable_prm_v6", False))
 
 
+def cuda_graph_disabled(server_args: Any = None) -> bool:
+    """Whether this SGLang process runs with ``--disable-cuda-graph``.
+
+    ``server_args`` (or the global SGLang server args) decides when it carries
+    ``disable_cuda_graph``; otherwise the environment mirror :data:`ENV_DISABLE_CUDA_GRAPH`
+    written by :func:`export_prm_args_to_env`, then the process argv.
+    """
+    args = server_args if server_args is not None else _global_server_args()
+    if args is not None and hasattr(args, "disable_cuda_graph"):
+        return bool(getattr(args, "disable_cuda_graph", False))
+    if os.environ.get(ENV_DISABLE_CUDA_GRAPH, "").strip().lower() in ("1", "true", "yes", "on"):
+        return True
+    return CLI_DISABLE_CUDA_GRAPH in sys.argv
+
+
+def assert_cuda_graph_disabled(server_args: Any = None) -> None:
+    """Refuse PRM-V6 serving with CUDA graphs on.
+
+    A captured CUDA graph replays decode without running ``ForwardBatch.init_new`` or the
+    model's Python ``forward``, so the PRM-V6 producer hook and the overlay's forward hooks
+    never run: decode would silently serve (or crash on) stale PRM inputs.
+    """
+    if not cuda_graph_disabled(server_args):
+        raise RuntimeError(
+            "PRM-V6 is enabled but SGLang CUDA graphs are on: CUDA graph capture/replay bypasses "
+            "ForwardBatch.init_new and the model's Python forward, so the PRM-V6 ForwardBatch producer "
+            "and overlay hooks would not run on replayed batches. Relaunch the sampler with "
+            f"{CLI_DISABLE_CUDA_GRAPH} (yeto.prm_v6.opd_bank_stratifier.SAMPLER_CLI_ARGS carries it)."
+        )
+
+
 def get_cache_mode() -> str:
     """Return configured PRM cache mode ('salt' or 'turn_composite')."""
     val = os.environ.get(ENV_CACHE_MODE, "").strip().lower()
@@ -232,6 +268,7 @@ def export_prm_args_to_env(server_args: Any) -> None:
     if not getattr(server_args, "enable_prm_v6", False):
         return
     os.environ[ENV_ENABLE_PRM] = "1"
+    os.environ[ENV_DISABLE_CUDA_GRAPH] = "1" if bool(getattr(server_args, "disable_cuda_graph", False)) else "0"
     mode = getattr(server_args, "prm_radix_mode", None)
     if mode in VALID_CACHE_MODES:
         os.environ[ENV_CACHE_MODE] = str(mode)
@@ -965,8 +1002,10 @@ def patch_model_class_for_prm_v6(model_cls: type, force_enable: bool | None = No
         return False
 
     def wrapped_init(self: Any, *args: Any, **kwargs: Any) -> None:
-        original_init(self, *args, **kwargs)
         enabled = is_runtime_enabled() if force_enable is None else force_enable
+        if enabled:
+            assert_cuda_graph_disabled()  # before the (slow) weight load
+        original_init(self, *args, **kwargs)
         if enabled:
             assert_runtime_hooks_complete()
             attach_prm_overlay_to_model(self)

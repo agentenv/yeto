@@ -40,10 +40,13 @@ INJECTED_SAMPLER_FLAGS: Dict[str, Any] = {
 
 # SGLang server launch flags. return_prm_routing (and return_routed_experts) are
 # request-level parameters (INJECTED_SAMPLER_FLAGS), not server flags.
+# --disable-cuda-graph is mandatory: a replayed CUDA graph skips ForwardBatch.init_new and the
+# model's Python forward, i.e. the PRM-V6 hooks (site_hook refuses to build the PRM model without it).
 SAMPLER_CLI_ARGS: List[str] = [
     "--enable-return-routed-experts",
     "--prm-cache-mode",
     "salt",
+    "--disable-cuda-graph",
 ]
 
 

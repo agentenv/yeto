@@ -9,7 +9,12 @@ import hashlib
 import json
 import os
 import shlex
+import shutil
+import signal
 import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from unittest.mock import MagicMock
@@ -206,10 +211,107 @@ def test_remote_script_leads_a_process_group_and_teardown_escalates():
     script = shlex.split(term)[-1]
     assert subprocess.run(["bash", "-n", "-c", script], check=False).returncode == 0
     assert 'kill -TERM -- "-$pid"' in script and 'kill -KILL -- "-$pid"' in script
-    assert "while [ $i -lt 7 ]" in script and "grep -q torchrun" in script
-    assert script.index("kill -TERM") < script.index("kill -KILL")
+    # A 7 s grace is raised to 45 s: strictly above torchrun's own 30 s rank SIGTERM->SIGKILL grace.
+    assert launcher.teardown_wait_s() == 45 > launcher_mod.TORCHRUN_RANK_KILL_GRACE_S
+    assert "while [ $i -lt 45 ]" in script and "grep -q torchrun" in script
+    # Ranks lead their own sessions (start_new_session=True): recorded before SIGTERM, killed by group.
+    assert 'ps -o pid= --ppid "$pid"' in script
+    assert 'kill -KILL -- "-$c" 2>/dev/null || kill -KILL "$c" 2>/dev/null || true' in script
+    assert (script.index("--ppid") < script.index("kill -TERM") < script.index('kill -KILL -- "-$pid"')
+            < script.index('kill -KILL -- "-$c"'))
     for word in ("pk" + "ill", "pg" + "rep", "kill" + "all"):
         assert word not in script
+    slow = MultiNodeTorchrunLauncher(PRMLaunchConfig(hosts=HOSTS_24[:2], teardown_grace_s=89.2), dry_run=True)
+    assert slow.teardown_wait_s() == 90
+    assert "while [ $i -lt 90 ]" in shlex.split(slow.render_remote_terminate("b200-1", "/p.pid")[-1])[-1]
+
+
+def _proc_alive(pid: int) -> bool:
+    """Alive and not a zombie (an orphan's zombie waits for its reaper)."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return False
+    return stat.rsplit(")", 1)[1].split()[0] != "Z"
+
+
+_FAKE_TORCHRUN = r"""
+import os, signal, subprocess, sys, time
+torchrun_exits_on_term, kids_file = sys.argv[1] == "1", sys.argv[2]
+rank = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(600)"
+kids = [subprocess.Popen([sys.executable, "-c", rank], start_new_session=True) for _ in range(2)]
+with open(kids_file, "w") as fh:
+    fh.write(" ".join(str(k.pid) for k in kids))
+signal.signal(signal.SIGTERM, (lambda *_: os._exit(0)) if torchrun_exits_on_term else signal.SIG_IGN)
+time.sleep(600)
+"""
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux") or shutil.which("ps") is None,
+                    reason="needs Linux /proc and procps ps --ppid")
+@pytest.mark.parametrize("torchrun_exits_on_term", [True, False])
+def test_remote_terminate_kills_ranks_in_their_own_sessions(tmp_path, monkeypatch, torchrun_exits_on_term):
+    """torchrun dies (or hangs) on SIGTERM; its SIGTERM-ignoring ranks, each in its own session,
+    must still be SIGKILLed instead of being orphaned."""
+    monkeypatch.setattr(launcher_mod, "TEARDOWN_MIN_WAIT_S", 2)
+    script_py, kids_file, pidfile = tmp_path / "torchrun_fake.py", tmp_path / "kids", tmp_path / "torchrun.pid"
+    script_py.write_text(_FAKE_TORCHRUN)
+    torchrun = subprocess.Popen([sys.executable, str(script_py), "1" if torchrun_exits_on_term else "0",
+                                 str(kids_file)], start_new_session=True)
+    reaper = threading.Thread(target=torchrun.wait, daemon=True)
+    reaper.start()
+    kids: List[int] = []
+    try:
+        deadline = time.time() + 20
+        while time.time() < deadline and not (kids_file.exists() and len(kids_file.read_text().split()) == 2):
+            time.sleep(0.05)
+        kids = [int(p) for p in kids_file.read_text().split()]
+        time.sleep(0.3)  # the fake torchrun has installed its SIGTERM handler
+        pidfile.write_text(f"{torchrun.pid}\n")
+        launcher = MultiNodeTorchrunLauncher(PRMLaunchConfig(hosts=HOSTS_24[:1], teardown_grace_s=0), dry_run=True)
+        assert launcher.teardown_wait_s() == 2
+        script = shlex.split(launcher.render_remote_terminate("b200-1", str(pidfile))[-1])[-1]
+        subprocess.run(["bash", "-c", script], check=True, timeout=30)
+        reaper.join(timeout=10)
+        deadline = time.time() + 10
+        while time.time() < deadline and any(_proc_alive(p) for p in kids):
+            time.sleep(0.05)
+        assert not any(_proc_alive(p) for p in kids), "rank processes were orphaned"
+        assert torchrun.poll() is not None
+    finally:
+        for pid in [torchrun.pid, *kids]:
+            if _proc_alive(pid):
+                os.kill(pid, signal.SIGKILL)
+
+
+def test_terminate_all_tears_nodes_down_concurrently(monkeypatch):
+    hosts = HOSTS_24[:8]
+    launcher = MultiNodeTorchrunLauncher(PRMLaunchConfig(hosts=hosts, teardown_grace_s=0))
+    record = MagicMock(extra_metadata={"remote_pidfile": "/tmp/t.pid"})
+    local = MagicMock()
+    local.load_active_session.return_value = record
+    monkeypatch.setattr(launcher, "_pid_manager", lambda _host: local)
+    lock, active, peak, seen = threading.Lock(), [0], [0], []
+
+    def remote(argv, **kw):
+        assert kw["timeout"] == launcher.teardown_wait_s() + 60
+        with lock:
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+            seen.append(argv[-2])
+        time.sleep(0.3)
+        with lock:
+            active[0] -= 1
+        if argv[-2] == hosts[3]:
+            raise subprocess.TimeoutExpired(argv, 1)  # one stuck node never blocks the others
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    launcher._run = remote
+    started = time.monotonic()
+    launcher.terminate_all()
+    assert sorted(seen) == sorted(hosts) and peak[0] > 1
+    assert time.monotonic() - started < 0.3 * len(hosts) / 2
+    assert local.terminate_session.call_count == len(hosts)
 
 
 # =================================================================================
@@ -249,7 +351,14 @@ def test_ssh_alias_master_addr_fails_closed(monkeypatch, tmp_path):
         MultiNodeTorchrunLauncher(cfg, run_fn=_ssh_g("gw.sshpiper.example")).check_master_addr()
     calls: List = []
     MultiNodeTorchrunLauncher(cfg, run_fn=_ssh_g("B200-1", calls=calls)).check_master_addr()  # same host
-    assert calls == [["ssh", "-G", "b200-1"]]
+    assert calls == [["ssh", "-G", *launcher_mod.DEFAULT_SSH_OPTIONS, "b200-1"]]
+    # The probe uses the launch's own ssh options/port, so a -F SSHPiper config resolves the same way.
+    calls.clear()
+    piper = PRMLaunchConfig(hosts=hosts, ssh_user="ops", ssh_port=2222, ssh_options=["-F", "/etc/yeto/piper.conf"])
+    with pytest.raises(LaunchError, match="SSHPiper"):
+        MultiNodeTorchrunLauncher(piper, run_fn=_ssh_g("gw.sshpiper.example", calls=calls)).check_master_addr()
+    assert calls == [["ssh", "-G", "-F", "/etc/yeto/piper.conf", "-p", "2222", "ops@b200-1"]]
+    calls.clear()
     MultiNodeTorchrunLauncher(cfg, run_fn=_ssh_g(None, rc=255)).check_master_addr()  # unknown: non-fatal
     # A preflight node_ip or an explicit address never asks ssh.
     _write_preflight(tmp_path / "pf.json", hosts, node_ips={"b200-1": "10.8.0.11"})
@@ -342,6 +451,76 @@ def test_read_opd_kl_accepts_a_complete_report_and_refuses_a_stale_one(tmp_path)
     with pytest.raises(WaveOrchestratorError, match="lacks 'failing_banks'"):
         read_opd_kl(_write_report(tmp_path / "bare.json", {"p95_kl": 0.01, "total_tokens": 5,
                                                          "banks_without_tokens": []}))
+
+
+class _OPDEndsWithSsh255Launcher(FakeClusterLauncher):
+    """First OPD launch: the trainer finishes and writes its D_KL report, then ssh exits 255.
+    Later OPD launches: Miles resumes in its ``completed`` phase and exits at once, so the
+    report is not rewritten."""
+
+    opd_launches: List[int] = []
+
+    def launch_phase(self, wave, phase, *, resume=False):
+        if phase != "opd":
+            return super().launch_phase(wave, phase, resume=resume)
+        type(self).opd_launches.append(wave.wave_id)
+        if len(type(self).opd_launches) == 1:
+            super().launch_phase(wave, phase, resume=resume)
+            raise LaunchError(f"Wave {wave.wave_id} opd: node {self.config.hosts[2]} exited with code 255")
+        FakeClusterLauncher.calls.append((wave.wave_id, phase, []))
+        return None
+
+
+def test_opd_rerun_keeps_the_first_launch_time_for_the_report_freshness_check(tmp_path, capsys):
+    plan_path = _tmp_plan(tmp_path)
+    _write_preflight(tmp_path / "pf.json", HOSTS_24)
+    state_file = tmp_path / "state.json"
+    _gate_passed_state(state_file)
+    replay = tmp_path / "workspace" / "prm_opd" / "wave_1_opd_rollouts.jsonl"
+    replay.parent.mkdir(parents=True)
+    replay.write_text('{"token_ids": [1, 2]}\n')
+    FakeClusterLauncher.calls, _OPDEndsWithSsh255Launcher.opd_launches = [], []
+    factory = lambda cfg, dry: _OPDEndsWithSsh255Launcher(cfg, dry_run=dry, echo=lambda _m: None)  # noqa: E731
+    base = ["--plan", str(plan_path), "--state-file", str(state_file), "--preflight-report", str(tmp_path / "pf.json"),
+            "--wave", "1"]
+
+    # 1) OPD trains and writes its report, then ssh exits 255: the step stays pending, the launch time is kept.
+    before = time.time()
+    assert wave_orchestrator.main(base, launcher_factory=factory) == 1
+    assert "exited with code 255" in capsys.readouterr().err
+    state = OrchestratorState.load(state_file)
+    assert not state.is_step_done("WAVE_1_WHITE_BOX_OPD")
+    first = state.opd_launch_started["wave_1"]
+    assert before <= first <= time.time()
+    report = tmp_path / "workspace" / "prm_waves" / "wave_1_int4_g32" / "opd_kl_report.json"
+    assert report.is_file()
+
+    # Pretend that launch was two hours ago (the report was written 100 s into it).
+    state.opd_launch_started["wave_1"] = first - 7200
+    state.save(state_file)
+    os.utime(report, (first - 7100, first - 7100))
+
+    # Rebinding min_mtime to the rerun's own start would call the untouched report stale forever.
+    plan = WavePlan.from_yaml(plan_path)
+    launch_cfg = launcher_mod.PRMLaunchConfig.from_plan(plan.raw, preflight_report_path=str(tmp_path / "pf.json"))
+    with pytest.raises(WaveOrchestratorError, match="stale"):
+        LauncherWaveExecutor(plan, factory(launch_cfg, False)).opd_train(1)()
+
+    # 2) A report older than the first launch is still refused, and the recorded start is not moved.
+    os.utime(report, (first - 7200 - 3600,) * 2)
+    assert wave_orchestrator.main(base, launcher_factory=factory) == 1
+    assert "is stale" in capsys.readouterr().err
+    assert OrchestratorState.load(state_file).opd_launch_started == {"wave_1": first - 7200}
+
+    # 3) The rerun (Miles exits from 'completed') accepts the report the first launch wrote.
+    os.utime(report, (first - 7100, first - 7100))
+    assert wave_orchestrator.main(base, launcher_factory=factory) == 0
+    state = OrchestratorState.load(state_file)
+    assert state.is_step_done("WAVE_1_WHITE_BOX_OPD") and state.wave_metrics["wave_1_kl"] == pytest.approx(0.021)
+    assert state.opd_launch_started == {}  # dropped once the OPD step is DONE
+    assert _OPDEndsWithSsh255Launcher.opd_launches == [1, 1, 1, 1]
+    assert [(w, p) for w, p, _ in FakeClusterLauncher.calls] == [(1, "cpt"), (1, "opd"), (1, "opd"), (1, "opd"),
+                                                                 (1, "opd"), (1, "wipe")]
 
 
 def test_stage5_merges_the_four_64_bank_wave_reports(tmp_path):
@@ -456,6 +635,70 @@ def test_stage1_resigned_numbers_and_changed_metrics_are_rejected(tmp_path):
     metrics.write_text(json.dumps(stage1_doc(drift_student=1010.0)))
     with pytest.raises(StageGateError, match="changed after signing"):
         stage1_moe_gate.verify_stage1_attestation(att, require_metrics_provenance=True)
+
+
+@pytest.mark.parametrize("mutate, needle", [
+    (lambda d: d["selected_candidate"].__setitem__("general_reasoning_score", float("inf")), "not a finite number"),
+    (lambda d: d["selected_candidate"].__setitem__("target_domain_score", float("nan")), "not a finite number"),
+    (lambda d: d["selected_candidate"].__setitem__("teacher_think_len", float("-inf")), "not a finite number"),
+    (lambda d: d["gate_thresholds"].__setitem__("ni_margin", float("nan")), "gate_thresholds.ni_margin"),
+    (lambda d: d["gate_thresholds"].__setitem__("min_target_uplift", float("-inf")), "min_target_uplift"),
+    (lambda d: d["gate_thresholds"].__setitem__("max_think_drift_ratio", "lots"), "max_think_drift_ratio"),
+    (lambda d: d["gate_thresholds"].__setitem__("ni_margin", [0.01]), "gate_thresholds.ni_margin"),
+    (lambda d: d.__setitem__("gate_thresholds", [1, 2]), "gate_thresholds must be an object"),
+])
+def test_stage1_resigned_non_finite_or_non_numeric_values_are_gate_errors(tmp_path, mutate, needle):
+    metrics = tmp_path / "stage1_eval.json"
+    metrics.write_text(json.dumps(stage1_doc()))
+    att = tmp_path / "stage1.json"
+    assert stage1_moe_gate.main(["--metrics-json", str(metrics), "--output", str(att)]) == 0
+    _resign(att, mutate)
+    with pytest.raises(StageGateError, match=needle):
+        stage1_moe_gate.verify_stage1_attestation(att)
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan"), "1e9", True])
+def test_stage_metrics_refuse_infinity_and_nan(value):
+    with pytest.raises(StageGateError, match="finite|must be a number"):
+        stage1_moe_gate.require_number({"x": value}, "x", "metrics")
+    assert stage1_moe_gate.finite_float("2.5", "x") == 2.5
+    if not isinstance(value, str):
+        with pytest.raises(StageGateError, match="finite number"):
+            stage1_moe_gate.finite_float(value, "x")
+
+
+@pytest.mark.parametrize("section, key, value", [
+    ("invariant_4_sustained_benchmark", "peak_hbm_gib", float("-inf")),  # -inf <= any HBM limit
+    ("invariant_4_sustained_benchmark", "sustained_steps", float("inf")),
+    ("invariant_2_router_fit", "active_banks", float("inf")),
+    ("invariant_1_l27_dx", "measured_cosine_sim", float("nan")),
+])
+def test_stage2_resigned_non_finite_numbers_are_rejected(tmp_path, section, key, value):
+    att, _ = _signed_stage2(tmp_path)
+    _resign(att, lambda d: d["invariants"][section].__setitem__(key, value))
+    with pytest.raises(StageGateError, match="not a finite number"):
+        stage2_k31_calibration.verify_stage2_attestation(att, require_metrics_provenance=True)
+
+
+def test_stage2_non_numeric_inputs_are_gate_errors_not_tracebacks(tmp_path, capsys):
+    metrics = tmp_path / "stage2_500step.json"
+    metrics.write_text(json.dumps(stage2_doc()))
+    plan = tmp_path / "cal_plan.yaml"
+    plan.write_text(yaml.safe_dump({"cluster": {"num_nodes": 24, "gpus_per_node": 8, "gpu_type": "B200"},
+                                    "schedule": {"total_reserved_cpt_tokens": "lots"}}))
+    assert stage2_k31_calibration.main(["--config", str(plan), "--metrics-json", str(metrics)]) == 1
+    assert "total_reserved_cpt_tokens must be a finite number" in capsys.readouterr().err
+    plan.write_text(yaml.safe_dump({"cluster": {"num_nodes": 24, "gpus_per_node": 8, "gpu_type": "B200"},
+                                    "schedule": {"total_reserved_opd_tokens": float("inf")}}))
+    assert stage2_k31_calibration.main(["--config", str(plan), "--metrics-json", str(metrics)]) == 1
+    assert "total_reserved_opd_tokens must be a finite number" in capsys.readouterr().err
+    doc = stage2_doc()
+    rec = doc.get("metrics") if isinstance(doc.get("metrics"), dict) else doc
+    rec.pop("partition_table", None)
+    rec["bank_load_scores"] = {str(b): (float("nan") if b == 7 else 1.0) for b in range(256)}
+    metrics.write_text(json.dumps(doc))
+    with pytest.raises(StageGateError, match=r"bank_load_scores\['7'\] must be a finite number"):
+        stage2_k31_calibration.load_stage2_metrics(metrics, cli_cluster={"num_nodes": 24})
 
 
 def test_gate_requires_configured_stage1_and_a_partition_matching_the_plan(tmp_path):

@@ -259,6 +259,9 @@ class OrchestratorState:
     backup_history: List[Dict[str, Any]] = dataclasses.field(default_factory=list)
     tempered_banks: List[int] = dataclasses.field(default_factory=list)
     awaiting_opd_waves: List[int] = dataclasses.field(default_factory=list)
+    # ``wave_<id>`` -> epoch seconds of that wave's first OPD launch, kept until its OPD step is
+    # DONE: a rerun checks the D_KL report's freshness against it, not against its own start.
+    opd_launch_started: Dict[str, float] = dataclasses.field(default_factory=dict)
     is_completed: bool = False
 
     def is_step_done(self, step_name: str) -> bool:
@@ -279,6 +282,7 @@ class OrchestratorState:
             "backup_history": self.backup_history,
             "tempered_banks": self.tempered_banks,
             "awaiting_opd_waves": self.awaiting_opd_waves,
+            "opd_launch_started": self.opd_launch_started,
             "is_completed": self.is_completed,
         }
 
@@ -294,6 +298,7 @@ class OrchestratorState:
             backup_history=list(data.get("backup_history", [])),
             tempered_banks=[int(b) for b in data.get("tempered_banks", [])],
             awaiting_opd_waves=[int(w) for w in data.get("awaiting_opd_waves", [])],
+            opd_launch_started={str(k): float(v) for k, v in (data.get("opd_launch_started") or {}).items()},
             is_completed=bool(data.get("is_completed", False)),
         )
 
@@ -466,6 +471,24 @@ class WaveOrchestrator:
     def _clear_awaiting_opd(self, wave_id: int) -> None:
         if wave_id in self.state.awaiting_opd_waves:
             self.state.awaiting_opd_waves.remove(wave_id)
+        self.state.opd_launch_started.pop(f"wave_{wave_id}", None)
+
+    def opd_launch_started_at(self, wave_id: int) -> float:
+        """When this wave's OPD was first launched (recorded and saved on the first call).
+
+        A rerun after the OPD trainer already finished (e.g. ssh exited 255 at the very end, or the
+        orchestrator died before marking the step) makes Miles skip from its ``completed`` phase
+        without rewriting ``opd_kl_report.json``; checking that report against the rerun's own start
+        time would call it stale forever. The first launch time is kept until the wave's OPD step is
+        DONE, so a report the original launch wrote passes and one from before it is still refused.
+        """
+        key = f"wave_{wave_id}"
+        started = self.state.opd_launch_started.get(key)
+        if started is None:
+            started = time.time()
+            self.state.opd_launch_started[key] = started
+            self.state.save(self.state_file)
+        return float(started)
 
     def check_stage2_gate(self) -> None:
         """Verify the Stage 2 (and, when present, Stage 1) attestation before Wave 1.
@@ -1196,9 +1219,15 @@ class LauncherWaveExecutor:
             logger.info("Wave %d OPD replay ready: %d JSONL file(s) in %s", wave_id, len(files), replay)
         return _check
 
-    def opd_train(self, wave_id: int) -> Callable[[], float]:
+    def opd_train(self, wave_id: int, started_at: Optional[Callable[[], float]] = None) -> Callable[[], float]:
+        """Launch the wave's OPD phase and read its D_KL report.
+
+        ``started_at`` returns the report's freshness bound (``min_mtime``); pass
+        :meth:`WaveOrchestrator.opd_launch_started_at` so a rerun keeps the first launch's time.
+        Without it the bound is this call's own start.
+        """
         def _run() -> float:
-            started = time.time()
+            started = float(started_at()) if started_at is not None else time.time()
             self.launcher.launch_phase(self.spec(wave_id), "opd")
             export_dir = Path(self.launcher.config.wave_export_dir(wave_id))
             return read_opd_kl(
@@ -1372,7 +1401,9 @@ def main(argv: list[str] | None = None, *, launcher_factory: Optional[LauncherFa
                 export_fn=executor.verify_export(wave_id),
                 reexport_fn=executor.verify_export(wave_id, expected_phase=POST_OPD_MANIFEST_PHASE),
                 opd_rollout_fn=executor.opd_rollout(wave_id),
-                opd_train_fn=executor.opd_train(wave_id),
+                opd_train_fn=executor.opd_train(
+                    wave_id, started_at=lambda w=wave_id: orchestrator.opd_launch_started_at(w)
+                ),
                 wipe_fn=executor.wipe(wave_id),
                 cpt_only=args.cpt_only,
             )
