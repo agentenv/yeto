@@ -630,6 +630,19 @@ def test_bootstrap_dry_run_renders_every_step_for_24_hosts(tmp_path: Path, capsy
     assert "EP=32 EDP=6 DP=24 TP=8 PP=1" in out and "UNRESOLVED" not in out
 
 
+def test_plan_pins_miles_to_an_immutable_commit(tmp_path: Path, capsys) -> None:
+    """bootstrap.miles_ref is a 40-hex commit (a branch can be deleted or moved), and the default
+    install step refuses any other checked-out HEAD."""
+    ref = yaml.safe_load(PLAN_24.read_text())["bootstrap"]["miles_ref"]
+    assert len(ref) == 40 and all(c in "0123456789abcdef" for c in ref), ref
+    bootstrap = _load_bootstrap()
+    _write_preflight(tmp_path / "pf.json", HOSTS_24)
+    assert bootstrap.main(["--dry-run", "--preflight-report", str(tmp_path / "pf.json")],
+                          run_fn=lambda *a, **k: pytest.fail("a dry run ran a command")) == 0
+    out = capsys.readouterr().out
+    assert f"@{ref}" in out and f"fetch --filter=blob:none origin {ref}" in out and f"expected {ref}" in out
+
+
 def test_bootstrap_stops_at_first_failing_step() -> None:
     bootstrap = _load_bootstrap()
 
