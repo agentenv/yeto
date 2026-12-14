@@ -127,8 +127,8 @@ launcher:
 
 bootstrap:
   miles_repository: "https://github.com/agentenv/miles.git"
-  # Branch carrying the 24-node PRM-V6 trainer; pin an exact commit with --miles-ref.
-  miles_ref: "k31/prm-v6-24node-prod"
+  # Immutable 40-hex commit of the 24-node PRM-V6 trainer (k31/mxfp4-sr); never a branch name.
+  miles_ref: "b041f48ab3638d7c12d8bb1c2c040ba3a4ca0774"
   # The old trainer image pins k31/mxfp4-sr 0001c88f, which predates PRM-V6; the
   # bootstrap installs the PRM-V6 Miles in place over it.
   superseded_image_commit: "0001c88f65b00aa7af3191372f88822a2d75855f"

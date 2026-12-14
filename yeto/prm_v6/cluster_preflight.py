@@ -19,6 +19,20 @@ the breaker with the node name, HCA name and GPU index. The node count is whatev
 host list holds (1 / 2 / 4 / 8 / 24 ...; production is 24 x 8 B200); ``expected_nodes``
 pins it exactly.
 
+The same probe also checks each host's GPU runtime stack (:func:`verify_host_stack`): the
+NVIDIA driver is >= ``580.82.07`` (the Blackwell Xid 119 fix) and the same on every GPU, the
+``nvidia-fabricmanager`` unit and the NVLSM process it starts run, the fabric manager's
+version is the driver's own and the NVLink stack packages are of the driver's branch (an
+NVLSM version can be pinned), the NVLink fabric is ``Completed/Success``, GPUDirect RDMA works
+(``nvidia_peermem`` loaded, or DMA-BUF: the open kernel module on a kernel >= 5.12), the
+container runtime can inject the GPUs (nvidia-container-toolkit with a docker ``nvidia``
+runtime, a CDI spec or the runtime hook) and the IB devices (``/dev/infiniband`` with
+``rdma_cm`` and a ``uverbs`` device per HCA), and ``ulimit -l`` is ``unlimited``. A record of
+the SSH probe (online or replayed) always carries ``host_stack`` and is always checked; an
+inventory record is checked when it carries ``host_stack``, or always under
+``require_host_stack`` (``--require-host-stack``; online runs force it), where a record
+without it fails. Across nodes, mixed driver / fabric manager / NVLSM versions fail.
+
 Each node report carries ``node_ip``: the first non-loopback IPv4 the node itself reports,
 which the launcher uses as the torchrun ``MASTER_ADDR`` (an SSH alias, e.g. an SSHPiper
 gateway entry, is not reachable from the other nodes). The JSON report is
@@ -45,7 +59,9 @@ import yaml
 
 from yeto.hw.host_probe import (
     IbPort,
+    Section,
     natural_order,
+    parse_fabric,
     parse_sections,
     ports_of,
     probe_script,
@@ -68,6 +84,9 @@ MIN_GPU_MEMORY_GIB = 175.0  # a B200 reports ~179 GiB (183359 MiB) of HBM3e
 MIN_HOST_MEMORY_GIB = 1536.0
 MIN_MEMLOCK_BYTES = 64 * (1024**3)
 DEFAULT_GPU_MODEL = "B200"
+# Host GPU runtime stack: the R580 driver that fixes Blackwell Xid 119
+MIN_DRIVER_VERSION = "580.82.07"
+MIN_DMABUF_KERNEL = (5, 12)  # DMA-BUF GPUDirect RDMA: open kernel module on Linux >= 5.12
 
 SSH_OPTIONS = ("-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=15",
                "-o", "ServerAliveCountMax=3")
@@ -79,6 +98,22 @@ TOPO_RANK = {"PIX": 0, "PXB": 1, "PHB": 2, "NODE": 3, "SYS": 4}
 RAW_SUFFIX = ".probe.txt"
 ENV_SCHEMA = "yeto.prm_v6.preflight_env/v1"
 REPORT_SCHEMA = "yeto.prm_v6.preflight_report/v2"
+
+
+_VERSION = re.compile(r"\d+(?:\.\d+)+")
+
+
+def dotted_version(text: Any) -> str:
+    """The first dotted version in ``text`` (``580.82.07`` of ``580.82.07-1`` or of
+    ``Fabric Manager version is : 580.82.07``), else ``""``."""
+    m = _VERSION.search(str(text or ""))
+    return m.group(0) if m else ""
+
+
+def version_tuple(text: Any) -> tuple[int, ...]:
+    """``(580, 82, 7)`` of ``580.82.07`` (numeric, so ``580.82.07 > 580.9.1``); ``()`` when none."""
+    v = dotted_version(text)
+    return tuple(int(x) for x in v.split(".")) if v else ()
 
 
 class PreflightBreakerError(RuntimeError):
@@ -100,10 +135,17 @@ class PreflightThresholds:
     min_gpu_memory_gib: float = MIN_GPU_MEMORY_GIB
     min_host_memory_gib: float = MIN_HOST_MEMORY_GIB
     min_memlock_bytes: int = MIN_MEMLOCK_BYTES
+    min_driver_version: str = MIN_DRIVER_VERSION
+    # NVLSM ships with its own (date) version; "" accepts the one installed, else it must match
+    nvlsm_version: str = ""
 
     def __post_init__(self) -> None:
         if self.gpus_per_node < 1 or self.ib_hcas_per_node < 1:
             raise ValueError("gpus_per_node and ib_hcas_per_node must be >= 1")
+        if not version_tuple(self.min_driver_version):
+            raise ValueError(f"min_driver_version must be a dotted version, got {self.min_driver_version!r}")
+        if self.nvlsm_version and not version_tuple(self.nvlsm_version):
+            raise ValueError(f"nvlsm_version must be a dotted version, got {self.nvlsm_version!r}")
 
 
 DEFAULT_THRESHOLDS = PreflightThresholds()
@@ -172,6 +214,8 @@ class NodePreflightReport:
     excluded_hcas: list[str] = field(default_factory=list)
     host_memory_source: str = ""
     node_ip: str = ""
+    # what the host GPU runtime stack check read (empty: not checked)
+    host_stack: dict[str, Any] = field(default_factory=dict)
 
 
 # ----------------------------------------------------------------------------- checks
@@ -440,12 +484,241 @@ def verify_gpus(
     return failures
 
 
+# ----------------------------------------------------------------------------- host GPU runtime stack
+
+
+def _memlock_unlimited(memlock: Any) -> bool:
+    return str(memlock if memlock is not None else "").strip().lower() in ("unlimited", "-1", "infinity")
+
+
+def _running(svc: Mapping[str, Any]) -> bool:
+    """A service record runs when its unit is ``active`` or a process of it was seen."""
+    return str(svc.get("state") or "").strip().lower() == "active" or bool(str(svc.get("pid") or "").strip())
+
+
+def _driver_versions_of(hs: Mapping[str, Any]) -> list[str]:
+    raw = hs.get("driver_versions")
+    if raw is None and hs.get("driver_version") is not None:
+        raw = [hs["driver_version"]]
+    if isinstance(raw, str):
+        raw = [raw]
+    return [v for v in (dotted_version(x) for x in raw or []) if v]
+
+
+def _fabric_entry(x: Any) -> tuple[str, str]:
+    """``(state, status)`` of a fabric record: ``[state, status]`` or ``{state, status}``."""
+    if isinstance(x, Mapping):
+        return str(x.get("state") or ""), str(x.get("status") or "")
+    if isinstance(x, (list, tuple)):
+        return (str(x[0]) if x else ""), (str(x[1]) if len(x) > 1 else "")
+    return str(x), ""
+
+
+def dmabuf_available(hs: Mapping[str, Any]) -> tuple[bool | None, str]:
+    """``(available, why)`` of DMA-BUF GPUDirect RDMA: the NVIDIA open kernel module on a kernel
+    >= 5.12 whose ``CONFIG_DMA_SHARED_BUFFER`` (when its config is readable) is ``y``. An
+    explicit ``dmabuf`` in the record wins; None when neither the module nor the kernel read."""
+    if hs.get("dmabuf") is not None:
+        return bool(hs["dmabuf"]), "dmabuf: " + ("yes" if hs["dmabuf"] else "no") + " (recorded)"
+    module, kernel = str(hs.get("kernel_module") or ""), str(hs.get("kernel") or "")
+    if not module and not kernel:
+        return None, "kernel module and kernel unread"
+    why = []
+    if "open kernel module" not in module.lower():
+        why.append("the NVIDIA kernel module is not the open one" if module else "NVIDIA kernel module unread")
+    kv = version_tuple(kernel)
+    if not kv:
+        why.append("kernel version unread")
+    elif kv[:2] < MIN_DMABUF_KERNEL:
+        why.append(f"kernel {kernel} < {'.'.join(map(str, MIN_DMABUF_KERNEL))}")
+    cfg = hs.get("dmabuf_kernel_config")
+    if cfg is not None and str(cfg).strip().lower() != "y":
+        why.append(f"CONFIG_DMA_SHARED_BUFFER={cfg or 'unset'}")
+    return (not why), ("; ".join(why) if why else "open kernel module, kernel " + kernel)
+
+
+def verify_host_stack(
+    node_name: str,
+    hs: Mapping[str, Any],
+    *,
+    memlock: Any = None,
+    thresholds: PreflightThresholds = DEFAULT_THRESHOLDS,
+) -> tuple[list[str], dict[str, Any]]:
+    """``(failures, summary)`` of one host's GPU runtime stack (``host_stack`` of a node record).
+
+    Every check names the node and what it read: the driver version (>= the floor, one
+    version on every GPU, the loaded kernel module's own), ``nvidia-fabricmanager`` and NVLSM
+    running, the fabric manager's version == the driver's, NVLSM's == the pinned one (when
+    pinned), the NVLink stack packages of the driver's branch, the NVLink fabric
+    ``Completed/Success`` (when read), GPUDirect RDMA (``nvidia_peermem`` or DMA-BUF), the
+    container runtime's GPU and IB device injection, and ``ulimit -l`` unlimited (a finite
+    value below the memlock floor is already the environment check's failure).
+    """
+    pre = f"Node {node_name}: "
+    unread: Mapping[str, str] = hs.get("unread") or {}
+    failures: list[str] = []
+    t = thresholds
+
+    def gone(section: str, default: str = "not collected") -> str:
+        return unread.get(section, default)
+
+    cont = hs.get("container") or {}
+    where = str(cont.get("in_container") or "").strip()
+    inside = (where and where.lower() != "none") or str(cont.get("container_marker") or "") == "1"
+    hint = (f" (the probe ran inside a container ({where or 'detected'}): the host's services are not visible; "
+            "probe the host itself)") if inside else ""
+
+    # 1. driver: >= the Blackwell Xid 119 fix, one version, the loaded module's own
+    versions = _driver_versions_of(hs)
+    drv = ""
+    if not versions:
+        failures.append(pre + f"NVIDIA driver version unreadable ({gone('driver')})")
+    else:
+        distinct = sorted(set(versions), key=version_tuple)
+        drv = distinct[0]
+        if len(distinct) > 1:
+            failures.append(pre + f"GPUs report mixed NVIDIA driver versions {distinct}")
+        if version_tuple(drv) < version_tuple(t.min_driver_version):
+            failures.append(
+                pre + f"NVIDIA driver {drv} < {t.min_driver_version} (required for the Blackwell Xid 119 fix); "
+                f"install driver >= {t.min_driver_version} with its matching fabric manager / NVLSM"
+            )
+        module_v = dotted_version(hs.get("kernel_module"))  # NVRM version: ... Kernel Module for x86_64  580.82.07
+        if module_v and module_v != drv:
+            failures.append(
+                pre + f"loaded NVIDIA kernel module {module_v} != driver {drv} (reboot or reload the driver)"
+            )
+
+    # 2. fabric manager + NVLSM: running, versions of the driver's release
+    fm = hs.get("fabricmanager")
+    if not isinstance(fm, Mapping):
+        failures.append(pre + f"nvidia-fabricmanager state unreadable ({gone('fabricmanager')})")
+        fm = {}
+    else:
+        if not _running(fm):
+            failures.append(
+                pre + f"nvidia-fabricmanager is not running (systemctl: {fm.get('state') or 'unknown'}, "
+                f"no nv-fabricmanager process){hint}"
+            )
+        fm_v = dotted_version(fm.get("version"))
+        if not fm_v:
+            failures.append(pre + "nvidia-fabricmanager version unreadable (package not installed?)")
+        elif drv and fm_v != drv:
+            failures.append(
+                pre + f"nvidia-fabricmanager {fm_v} does not match NVIDIA driver {drv} (install the same release)"
+            )
+    nv = hs.get("nvlsm")
+    if not isinstance(nv, Mapping):
+        failures.append(pre + f"NVLSM state unreadable ({gone('fabricmanager')})")
+        nv = {}
+    else:
+        if not _running(nv):
+            failures.append(
+                pre + "NVLSM (nvlsm) is not running (the nvidia-fabricmanager unit starts it on HGX B200; "
+                f"install nvlsm and restart nvidia-fabricmanager){hint}"
+            )
+        nv_v = dotted_version(nv.get("version"))
+        if not nv_v:
+            failures.append(pre + "NVLSM version unreadable (package nvlsm not installed?)")
+        elif t.nvlsm_version and version_tuple(nv_v) != version_tuple(t.nvlsm_version):
+            failures.append(pre + f"NVLSM {nv_v} != pinned {t.nvlsm_version} (the NVLink stack of driver {drv or '?'})")
+    for pkg in hs.get("nvlink_packages") or []:
+        m = re.fullmatch(r"nvlink\d*-(\d+)", str(pkg).strip())
+        if m and drv and int(m.group(1)) != version_tuple(drv)[0]:
+            failures.append(pre + f"NVLink stack package {pkg} is of driver branch {m.group(1)}, driver is {drv}")
+    if "fabric" in hs or "fabric" in unread:
+        real = [(a, b) for a, b in (_fabric_entry(x) for x in hs.get("fabric") or []) if a.upper() != "N/A"]
+        bad = [(a, b) for a, b in real if a.lower() != "completed" or (b and b.lower() != "success")]
+        if "fabric" in unread:
+            failures.append(pre + f"NVLink fabric state unreadable ({unread['fabric']})")
+        elif not real:
+            failures.append(pre + "NVLink fabric state not reported (nvidia-smi -q Fabric: N/A): "
+                            "fabric manager / NVLSM have not configured the NVSwitch fabric")
+        elif bad:
+            failures.append(
+                pre + f"{len(bad)}/{len(real)} GPUs NVLink fabric {bad[0][0]}/{bad[0][1] or '?'}, expected "
+                "Completed/Success (fabric manager / NVLSM / driver not initialized or mismatched)"
+            )
+
+    # 3. GPUDirect RDMA: nvidia_peermem, else DMA-BUF
+    peermem = hs.get("peermem")
+    dmabuf, dmabuf_why = dmabuf_available(hs)
+    if peermem is None and dmabuf is None:
+        failures.append(pre + f"GPUDirect RDMA state unreadable ({gone('gdr')})")
+    elif not peermem and not dmabuf:
+        pm = "nvidia_peermem not loaded" if peermem is not None else f"nvidia_peermem state unread ({gone('gdr')})"
+        failures.append(
+            pre + f"GPUDirect RDMA unavailable: {pm} and DMA-BUF unavailable ({dmabuf_why}); "
+            "modprobe nvidia_peermem, or run the open kernel module on a kernel >= 5.12"
+        )
+
+    # 4. container runtime: GPUs and the IB devices
+    toolkit = str(cont.get("toolkit") or "").strip()
+    runtimes = cont.get("docker_runtimes")
+    cdi = [str(x) for x in cont.get("cdi") or []]
+    hook = str(cont.get("hook") or "").strip()
+    podman = str(cont.get("podman") or "").strip()
+    if not isinstance(hs.get("container"), Mapping):
+        failures.append(pre + f"container runtime unreadable ({gone('container')})")
+    else:
+        if not toolkit:
+            failures.append(pre + "nvidia-container-toolkit not installed (no nvidia-ctk / nvidia-container-cli)")
+        if runtimes is None and not podman:
+            failures.append(pre + "no container engine answered (docker info / podman)")
+        elif not ((runtimes is not None and ("nvidia" in runtimes or hook or cdi)) or (podman and cdi)):
+            failures.append(
+                pre + "container runtime cannot inject GPUs: no docker 'nvidia' runtime, nvidia-container-runtime-hook "
+                "or CDI spec (nvidia-ctk runtime configure --runtime=docker, or nvidia-ctk cdi generate)"
+            )
+    dev = hs.get("dev_infiniband")
+    uverbs = [d for d in dev or [] if re.fullmatch(r"uverbs\d+", str(d))]
+    if dev is None:
+        failures.append(pre + f"/dev/infiniband unreadable ({gone('devib')})")
+    elif "rdma_cm" not in dev or len(uverbs) < t.ib_hcas_per_node:
+        missing = "" if "rdma_cm" in dev else ", no rdma_cm"
+        failures.append(
+            pre + f"/dev/infiniband has {len(uverbs)} uverbs device(s){missing} (requires >= {t.ib_hcas_per_node} "
+            "uverbs and rdma_cm to map the IB HCAs into the container with --device /dev/infiniband)"
+            + (f" ({unread['devib']})" if "devib" in unread else "")
+        )
+
+    # 5. memlock: unlimited (a finite value under the floor is verify_node_environment's failure)
+    if not _memlock_unlimited(memlock) and _memlock_ok(memlock, t.min_memlock_bytes):
+        failures.append(
+            pre + f"memlock (ulimit -l) is {memlock!r} bytes, not 'unlimited' (the host GPU runtime stack requires "
+            "unlimited locked memory for GPUDirect RDMA registrations)"
+        )
+
+    summary = {
+        "checked": True,
+        "driver_version": drv,
+        "kernel": str(hs.get("kernel") or ""),
+        "open_kernel_module": "open kernel module" in str(hs.get("kernel_module") or "").lower(),
+        "fabricmanager_running": _running(fm),
+        "fabricmanager_version": dotted_version(fm.get("version")),
+        "nvlsm_running": _running(nv),
+        "nvlsm_version": dotted_version(nv.get("version")),
+        "nvidia_peermem": bool(peermem),
+        "dmabuf": dmabuf,
+        "container_toolkit": toolkit,
+        "docker_runtimes": list(runtimes) if runtimes is not None else None,
+        "ib_uverbs_devices": len(uverbs),
+        "memlock_unlimited": _memlock_unlimited(memlock),
+    }
+    return failures, summary
+
+
 def run_node_preflight(
     node_data: Mapping[str, Any],
     *,
     thresholds: PreflightThresholds = DEFAULT_THRESHOLDS,
+    require_host_stack: bool = False,
 ) -> NodePreflightReport:
-    """Run full hardware, fabric, and environment preflight on one node."""
+    """Run full hardware, fabric, environment and host GPU runtime stack preflight on one node.
+
+    The host stack is checked when the record carries ``host_stack`` (every SSH probe
+    record does) or ``require_host_stack`` is set, where a record without it fails.
+    """
     node_name = str(node_data.get("name") or node_data.get("node_name") or "unknown_node")
     all_failures: list[str] = [str(f) for f in node_data.get("probe_failures", []) or []]
 
@@ -474,6 +747,21 @@ def run_node_preflight(
 
     # Environment verification
     all_failures.extend(verify_node_environment(node_name, node_data, thresholds=thresholds))
+
+    # Host GPU runtime stack (driver, fabric manager / NVLSM, GPUDirect RDMA, container runtime, memlock)
+    host_summary: dict[str, Any] = {}
+    hs = node_data.get("host_stack")
+    if isinstance(hs, Mapping):
+        hs_fails, host_summary = verify_host_stack(
+            node_name, hs, memlock=node_data.get("memlock"), thresholds=thresholds
+        )
+        all_failures.extend(hs_fails)
+    elif hs is not None or require_host_stack:
+        host_summary = {"checked": False}
+        all_failures.append(
+            f"Node {node_name}: host GPU runtime stack not collected (driver / fabric manager / NVLSM / "
+            "GPUDirect RDMA / container runtime / memlock); probe the node over SSH or add host_stack to its record"
+        )
 
     nccl_env = generate_nccl_ib_hca_env(active_hcas) if active_hcas else {}
     pairs = {
@@ -504,6 +792,7 @@ def run_node_preflight(
         excluded_hcas=excluded,
         host_memory_source=str(node_data.get("host_memory_source", "") or ""),
         node_ip=str(node_data.get("node_ip", "") or ""),
+        host_stack=host_summary,
     )
 
 
@@ -512,6 +801,7 @@ def evaluate_cluster(
     *,
     expected_nodes: int | None = None,
     thresholds: PreflightThresholds = DEFAULT_THRESHOLDS,
+    require_host_stack: bool = False,
 ) -> tuple[dict[str, NodePreflightReport], list[str]]:
     """Every node's report (host-list order) and the cluster's breaker failures."""
     reports: dict[str, NodePreflightReport] = {}
@@ -522,7 +812,7 @@ def evaluate_cluster(
         failures.append("Cluster has 0 nodes; PRM-V6 preflight needs at least 1 node")
 
     for node_data in cluster_nodes:
-        report = run_node_preflight(node_data, thresholds=thresholds)
+        report = run_node_preflight(node_data, thresholds=thresholds, require_host_stack=require_host_stack)
         if report.node_name in reports:
             failures.append(f"Node {report.node_name}: listed more than once in the host list")
             continue
@@ -538,6 +828,17 @@ def evaluate_cluster(
     models = {n: gpu_model_of(r.gpus) for n, r in reports.items() if r.gpus}
     if len(set(models.values())) > 1:
         failures.append(f"Cluster mixes GPU models: {dict(sorted(models.items()))}")
+    # one host GPU runtime stack across the cluster: the 24 probes must not differ
+    for key, what in (("driver_version", "NVIDIA driver"), ("fabricmanager_version", "nvidia-fabricmanager"),
+                      ("nvlsm_version", "NVLSM")):
+        by_version: dict[str, list[str]] = {}
+        for n, r in reports.items():
+            v = r.host_stack.get(key) if r.host_stack.get("checked") else ""
+            if v:
+                by_version.setdefault(v, []).append(n)
+        if len(by_version) > 1:
+            groups = {v: sorted(ns, key=_natural_key) for v, ns in sorted(by_version.items())}
+            failures.append(f"Cluster mixes {what} versions: {groups}")
     return reports, failures
 
 
@@ -546,6 +847,7 @@ def run_cluster_preflight(
     *,
     expected_nodes: int | None = None,
     thresholds: PreflightThresholds = DEFAULT_THRESHOLDS,
+    require_host_stack: bool = False,
 ) -> dict[str, NodePreflightReport]:
     """Run full cluster preflight across every node of the host list.
 
@@ -553,7 +855,7 @@ def run_cluster_preflight(
     Raises PreflightBreakerError if any node fails any preflight check.
     """
     reports, breaker_failures = evaluate_cluster(
-        cluster_nodes, expected_nodes=expected_nodes, thresholds=thresholds
+        cluster_nodes, expected_nodes=expected_nodes, thresholds=thresholds, require_host_stack=require_host_stack
     )
     if breaker_failures:
         header = f"Cluster preflight failed with {len(breaker_failures)} breaker error(s):"
@@ -651,6 +953,68 @@ def _safe_file(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9._@-]", "_", name)
 
 
+def _installed_version(deb_glob: str, rpm_name: str) -> str:
+    """Shell: the installed version of a package (dpkg, else rpm); nothing when not installed."""
+    return (
+        f"dpkg-query -W -f='${{db:Status-Abbrev}} ${{Version}}\\n' {deb_glob} 2>/dev/null "
+        "| sed -n 's/^ii *//p' | head -n1; "
+        f"rpm -q --qf '%{{VERSION}}\\n' {rpm_name} 2>/dev/null | grep -v 'not installed' | head -n1"
+    )
+
+
+# The host GPU runtime stack sections (read-only; key=value lines, each ends rc 0 unless cut off).
+# fabricmanager: the unit's state, the nv-fabricmanager and nvlsm processes (the unit starts both
+# on HGX B200), the installed fabric manager version (package, else the binary's --version), the
+# installed nvlsm version and the NVLink stack meta packages (nvlink5-<branch>).
+FM_PROBE = "\n".join((
+    'echo "unit=$(systemctl is-active nvidia-fabricmanager 2>/dev/null)"',
+    'echo "fm_pid=$(pidof nv-fabricmanager nv-fabricmanage 2>/dev/null)"',
+    'echo "nvlsm_pid=$(pidof nvlsm 2>/dev/null)"',
+    "v=$( { " + _installed_version("'nvidia-fabricmanager*'", "nvidia-fabric-manager") + "; } | head -n1)",
+    '[ -n "$v" ] || v=$($T nv-fabricmanager --version 2>/dev/null | head -n1)',
+    'echo "fm_version=$v"',
+    "v=$( { " + _installed_version("nvlsm", "nvlsm") + "; } | head -n1)",
+    'echo "nvlsm_version=$v"',
+    "echo \"nvlink_pkgs=$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\\n' 'nvlink5-*' 'nvlink-*' 2>/dev/null "
+    "| sed -n 's/^ii *//p' | tr '\\n' ' ')\"",
+    "true",
+))
+# gdr: nvidia_peermem (or the legacy nv_peer_mem) loaded, and the kernel's DMA-BUF config
+GDR_PROBE = "\n".join((
+    "if [ -d /sys/module/nvidia_peermem ] || [ -d /sys/module/nv_peer_mem ]; then echo peermem=1; "
+    "else echo peermem=0; fi",
+    'c="/boot/config-$(uname -r)"',
+    "if [ -r \"$c\" ]; then echo \"dmabuf_config=$(grep -E '^CONFIG_DMA_SHARED_BUFFER=' \"$c\" | cut -d= -f2)\"; fi",
+    "true",
+))
+# container: whether the probe itself runs in a container, nvidia-container-toolkit, the runtime
+# hook docker --gpus uses, docker's registered runtimes (sudo -n when the user is not in the
+# docker group), the CDI specs of the GPUs and podman.
+CONTAINER_PROBE = "\n".join((
+    'echo "in_container=$(systemd-detect-virt -c 2>/dev/null)"',
+    "if [ -e /.dockerenv ] || [ -e /run/.containerenv ]; then echo container_marker=1; fi",
+    'echo "ctk=$(nvidia-ctk --version 2>/dev/null | head -n1)"',
+    'echo "nvcli=$(nvidia-container-cli --version 2>/dev/null | head -n1)"',
+    'echo "hook=$(command -v nvidia-container-runtime-hook 2>/dev/null)"',
+    "r=$($T docker info --format '{{json .Runtimes}}' 2>/dev/null) "
+    "|| r=$($T sudo -n docker info --format '{{json .Runtimes}}' 2>/dev/null) || r=",
+    'echo "docker_runtimes=$r"',
+    "echo \"cdi=$(ls -1 /etc/cdi /var/run/cdi 2>/dev/null | grep -i nvidia | tr '\\n' ' ')\"",
+    'echo "podman=$(command -v podman 2>/dev/null)"',
+    "true",
+))
+HOST_STACK_SECTIONS = (
+    ("driver", "$T nvidia-smi --query-gpu=driver_version --format=csv,noheader"),
+    ("kernel", "uname -r"),
+    ("nvrm", "cat /proc/driver/nvidia/version"),
+    ("fabric", "set -o pipefail; $T nvidia-smi -q | grep -A3 -E '^ *Fabric *$'"),
+    ("fabricmanager", FM_PROBE),
+    ("gdr", GDR_PROBE),
+    ("container", CONTAINER_PROBE),
+    ("devib", "ls -1 /dev/infiniband"),
+)
+
+
 def probe_sections(thresholds: PreflightThresholds = DEFAULT_THRESHOLDS) -> list[tuple[str, str]]:
     """The read-only ``(section, command)`` pairs of one node's probe."""
     nvme, shared = shlex.quote(thresholds.nvme_dir), shlex.quote(thresholds.shared_dir)
@@ -667,6 +1031,7 @@ def probe_sections(thresholds: PreflightThresholds = DEFAULT_THRESHOLDS) -> list
         ("memlock", "ulimit -l"),
         ("cpus", "grep -E '^Cpus_allowed_list:' /proc/self/status"),
         ("node_ip", "hostname -I 2>/dev/null || ip -4 -o addr show scope global"),
+        *HOST_STACK_SECTIONS,
     ]
 
 
@@ -886,8 +1251,88 @@ def parse_node_probe_output(
     # The node's own routable IPv4 (MASTER_ADDR candidate); optional, never a breaker.
     node["node_ip"] = parse_node_ip(secs["node_ip"].text) if section_ok(secs.get("node_ip")) else ""
 
+    # Host GPU runtime stack: always recorded, so a probe record is always checked
+    node["host_stack"] = parse_host_stack(secs)
+
     node["probe_failures"] = probe_failures
     return node
+
+
+def _kv(text: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for line in (text or "").splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key.strip() and key.strip() not in out:
+            out[key.strip()] = value.strip()
+    return out
+
+
+def parse_host_stack(secs: Mapping[str, Section]) -> dict[str, Any]:
+    """The ``host_stack`` record (:func:`verify_host_stack`) of a probe's sections.
+
+    A section that did not read leaves its fields empty (``None`` / ``[]``) and its reason
+    in ``unread``, which the check reports as that item's failure.
+    """
+    from yeto.launch.preflight.cluster import driver_versions  # the yeto preflight's parser
+
+    unread: dict[str, str] = {}
+
+    def text(name: str) -> str | None:
+        sec = secs.get(name)
+        if section_ok(sec):
+            return sec.text
+        unread[name] = "missing" if sec is None else f"rc {sec.rc}: {_tail(sec.text)}"
+        return None
+
+    hs: dict[str, Any] = {}
+    drv = text("driver")
+    hs["driver_versions"] = driver_versions(drv) if drv is not None else []
+    if drv is not None and not hs["driver_versions"]:
+        unread["driver"] = f"no version in {_tail(drv)!r}"
+    kernel = text("kernel")
+    hs["kernel"] = kernel.strip().splitlines()[-1].strip() if kernel and kernel.strip() else ""
+    nvrm = text("nvrm")
+    hs["kernel_module"] = next((ln.strip() for ln in (nvrm or "").splitlines() if "NVRM" in ln), "")
+    fabric = text("fabric")
+    hs["fabric"] = [list(x) for x in parse_fabric(fabric)] if fabric is not None else []
+    fm = text("fabricmanager")
+    if fm is not None:
+        kv = _kv(fm)
+        hs["fabricmanager"] = {"state": kv.get("unit", ""), "pid": kv.get("fm_pid", ""),
+                               "version": kv.get("fm_version", "")}
+        hs["nvlsm"] = {"pid": kv.get("nvlsm_pid", ""), "version": kv.get("nvlsm_version", "")}
+        hs["nvlink_packages"] = kv.get("nvlink_pkgs", "").split()
+    else:
+        hs["fabricmanager"] = hs["nvlsm"] = None
+        hs["nvlink_packages"] = []
+    gdr = text("gdr")
+    gkv = _kv(gdr) if gdr is not None else {}
+    hs["peermem"] = (gkv.get("peermem") == "1") if "peermem" in gkv else None
+    hs["dmabuf_kernel_config"] = gkv.get("dmabuf_config")
+    cont = text("container")
+    if cont is not None:
+        ckv = _kv(cont)
+        runtimes: list[str] | None = None
+        try:
+            parsed = json.loads(ckv.get("docker_runtimes") or "null")
+            runtimes = sorted(parsed) if isinstance(parsed, dict) else None
+        except json.JSONDecodeError:
+            runtimes = None
+        hs["container"] = {
+            "in_container": ckv.get("in_container", ""),
+            "container_marker": ckv.get("container_marker", ""),
+            "toolkit": ckv.get("ctk") or ckv.get("nvcli") or "",
+            "hook": ckv.get("hook", ""),
+            "docker_runtimes": runtimes,
+            "cdi": ckv.get("cdi", "").split(),
+            "podman": ckv.get("podman", ""),
+        }
+    else:
+        hs["container"] = None
+    devib = text("devib")
+    hs["dev_infiniband"] = devib.split() if devib is not None else []
+    hs["unread"] = unread
+    return hs
 
 
 Runner = Callable[[str, str, float], tuple[int, str, str]]
@@ -1028,6 +1473,14 @@ def build_cli_parser() -> argparse.ArgumentParser:
     lim.add_argument("--min-gpu-memory-gib", type=float, default=MIN_GPU_MEMORY_GIB)
     lim.add_argument("--min-host-memory-gib", type=float, default=MIN_HOST_MEMORY_GIB)
 
+    host = parser.add_argument_group("host GPU runtime stack")
+    host.add_argument("--min-driver-version", type=str, default=MIN_DRIVER_VERSION,
+                      help="NVIDIA driver floor (default: %(default)s, the Blackwell Xid 119 fix).")
+    host.add_argument("--nvlsm-version", type=str, default="",
+                      help="Pin the NVLSM version every node must run (default: the installed one).")
+    host.add_argument("--require-host-stack", action="store_true",
+                      help="Offline: fail inventory records without host_stack (online probes always check it).")
+
     ssh = parser.add_argument_group("ssh")
     ssh.add_argument("--ssh-option", type=str, action="append", default=None,
                      help="Extra ssh argv words, shell-split (repeatable), e.g. '-o ProxyJump=bastion'.")
@@ -1059,6 +1512,8 @@ def _thresholds_of(args: argparse.Namespace) -> PreflightThresholds:
         min_shm_gib=args.min_shm_gib,
         min_gpu_memory_gib=args.min_gpu_memory_gib,
         min_host_memory_gib=args.min_host_memory_gib,
+        min_driver_version=args.min_driver_version,
+        nvlsm_version=args.nvlsm_version,
     )
 
 
@@ -1147,16 +1602,19 @@ def main(argv: list[str] | None = None) -> int:
     if not nodes:
         print("Error: No cluster nodes provided for preflight verification.", file=sys.stderr)
         return 1
+    # the online probe always checks the host GPU runtime stack; offline only when asked (or recorded)
+    require_host_stack = online or bool(args.require_host_stack)
 
     if args.check_node:
         nodes = [n for n in nodes if n.get("name") == args.check_node or n.get("node_name") == args.check_node]
         if not nodes:
             print(f"Error: Node '{args.check_node}' not found in inventory.", file=sys.stderr)
             return 1
-        report = run_node_preflight(nodes[0], thresholds=thresholds)
+        report = run_node_preflight(nodes[0], thresholds=thresholds, require_host_stack=require_host_stack)
         reports, failures = {report.node_name: report}, list(report.failures)
     else:
-        reports, failures = evaluate_cluster(nodes, expected_nodes=args.expected_nodes, thresholds=thresholds)
+        reports, failures = evaluate_cluster(nodes, expected_nodes=args.expected_nodes, thresholds=thresholds,
+                                             require_host_stack=require_host_stack)
 
     if args.output:
         _write_report(args.output, reports, failures)
