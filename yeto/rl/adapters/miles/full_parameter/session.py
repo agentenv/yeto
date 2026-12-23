@@ -9,7 +9,7 @@ args; :func:`build_full_parameter_sync` turns it into the engine-neutral
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from yeto.rl.adapters.miles.ext_args import ext_attr
@@ -22,6 +22,12 @@ from yeto.rl.engine.full_parameter_sync import (
     FullParameterSync,
     FullParameterSyncProfile,
     RolePairing,
+)
+from yeto.rl.engine.shape_free_layout import (
+    LAYOUT_MODES,
+    LAYOUT_SHAPE_BOUND,
+    LAYOUT_SHAPE_FREE,
+    Granularity,
 )
 from yeto.rl.trajectory_evidence import (
     TrajectoryBatchEvidence,
@@ -41,9 +47,50 @@ class FullParameterSyncConfig:
     # Lead cap (``--sweep-max-local-rounds-ahead``); None = off.
     # Island-local: not part of the session contract or the syncer profile.
     max_local_rounds_ahead: int | None = None
+    # Layout mode (``shape-bound`` default for zero drift; ``shape-free`` for
+    # heterogeneous parallel shapes across trainer islands).
+    layout_mode: str = LAYOUT_SHAPE_BOUND
+    granularity: Granularity | None = None
 
     def __post_init__(self) -> None:
+        if self.layout_mode not in LAYOUT_MODES:
+            raise ValueError(
+                f"full-parameter layout_mode must be one of {LAYOUT_MODES}, got {self.layout_mode!r}"
+            )
+        if self.granularity is not None and not isinstance(self.granularity, Granularity):
+            raise TypeError(
+                f"full-parameter granularity must be a Granularity or None, got {type(self.granularity).__name__}"
+            )
+        if self.layout_mode == LAYOUT_SHAPE_BOUND and self.granularity is not None:
+            raise ValueError("shape-free granularity requires layout_mode='shape-free'")
+        role_granularities = [role.shape_free for role in self.roles if role.shape_free is not None]
+        unique = set(role_granularities)
+        if len(unique) > 1:
+            raise ValueError(f"roles disagree on shape-free granularity: {sorted(unique, key=repr)}")
+        if role_granularities and len(role_granularities) != len(self.roles) and self.layout_mode == LAYOUT_SHAPE_BOUND:
+            raise ValueError("all roles in a full-parameter session must share the same layout mode")
+        if self.granularity is not None and unique and next(iter(unique)) != self.granularity:
+            raise ValueError(
+                f"session granularity {self.granularity} disagrees with role granularity {next(iter(unique))}"
+            )
         self.profile()
+
+    @property
+    def effective_layout_mode(self) -> str:
+        if self.layout_mode == LAYOUT_SHAPE_FREE or any(r.shape_free is not None for r in self.roles):
+            return LAYOUT_SHAPE_FREE
+        return LAYOUT_SHAPE_BOUND
+
+    @property
+    def effective_granularity(self) -> Granularity | None:
+        if self.effective_layout_mode != LAYOUT_SHAPE_FREE:
+            return None
+        if self.granularity is not None:
+            return self.granularity
+        for role in self.roles:
+            if role.shape_free is not None:
+                return role.shape_free
+        return Granularity()
 
     def profile(self) -> FullParameterSyncProfile:
         return FullParameterSyncProfile.from_configs(
@@ -75,7 +122,15 @@ def build_full_parameter_sync(
     if not isinstance(config, FullParameterSyncConfig):
         raise TypeError("Miles full-parameter sync configuration is missing")
     configs = config.by_role()
-    streams = {role: MilesFullParameterRoleStream(stream) for role, stream in configs.items()}
+    granularity = config.effective_granularity
+    streams = {
+        role: MilesFullParameterRoleStream(
+            stream
+            if granularity is None or stream.shape_free is not None
+            else replace(stream, shape_free=granularity)
+        )
+        for role, stream in configs.items()
+    }
     pairing = RolePairing(streams, config.profile())
     return FullParameterSync(
         pairing,

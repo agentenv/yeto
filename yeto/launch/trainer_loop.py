@@ -144,6 +144,11 @@ def add_arguments(group) -> None:
         f"on-demand and at the trainer precision ({TRAINER_PRECISION}). Repeat per node. "
         "Declaring every --gpu island convertible (NAME islandM) runs a convertible pool: "
         "the trainer scheduler converts the best node to trainer and back, no other switch")
+    group.add_argument(
+        "--rl-ssh-elastic-config", default=None, metavar="JSON",
+        help="with an ssh: convertible pool: JSON object configuring bidirectional elastic "
+        "hysteresis and bounds (min_trainers, max_trainers, min_rollout_nodes, "
+        "scale_up_backlog, scale_down_backlog, min_dwell_s, drain_mode, drain_timeout_s)")
 
 
 def node_specs(args) -> list[NodeSpec]:

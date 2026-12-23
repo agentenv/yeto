@@ -129,7 +129,8 @@ DISPENSE_DIR = f"{FLEET_DIR}/dispense"  # the fleet's task ledger root (store_di
 DISPENSE_MODES = ("fleet", "island")
 FLEET_KEYS = frozenset({"trainer_argv", "dispense", "step_s", "sandbox_usd_per_h", "fixed_roster", "min_islands",
                         "island_lease_s", "launch", "max_islands", "waiting_absent_after_s", "syncer_service",
-                        "takeover_margin_s", "sky_api_server"})
+                        "takeover_margin_s", "sky_api_server", "layout_mode", "shape_free_granularity",
+                        "num_experts", "ssh_elastic"})
 # fleet.syncer_service: the host of an on-site syncer run as a service (``yeto fleet service``):
 # a host name or IPv4 address, or an IPv6 address in brackets ([addr]), the islands dial, no
 # port (the syncer's ports are its own; "host:port" is built from it)
@@ -148,8 +149,9 @@ LEGACY_PLAN = "a plan written before fleet.fixed_roster"  # its launch had the f
 # moved while the fleet trains
 LAUNCH_SYNCED_GROUP, LAUNCH_PER_ISLAND = "synced_group", "per_island"
 LAUNCH_MODES = (LAUNCH_SYNCED_GROUP, LAUNCH_PER_ISLAND)
-ISLAND_KEYS = frozenset({"name", "trainer", "samplers"})
-ISLAND_TRAINER_KEYS = frozenset({"gpu", "usd_per_h", "argv", "step_s"})
+ISLAND_KEYS = frozenset({"name", "trainer", "samplers", "parallel", "shape", "ssh_elastic"})
+ISLAND_TRAINER_KEYS = frozenset({"gpu", "usd_per_h", "argv", "step_s", "parallel", "ssh_elastic",
+                                 "layout_mode", "shape_free_granularity"})
 # the only trainer flags an island sets for itself (each becomes --rl-island-<flag> k:N)
 ISLAND_FLAGS = {"--rl-release-every": "release_every", "--rl-max-policy-age": "max_policy_age",
                 "--rl-sample-wait-s": "sample_wait_s"}
@@ -261,6 +263,9 @@ class FleetIsland:
     # the widest first prompt its pools write (their agentic.max_prompt_len), on a backend that
     # sizes its buffer trainer's prompt rows (buffer_max_prompt_len); None: not given / not sized
     buffer_max_prompt_len: int | None = None
+    # optional per-island parallel shape (shape-free DiLoCo) and SSH bidirectional elastic pool config
+    parallel: dict[str, Any] | None = None
+    ssh_elastic: dict[str, Any] | None = None
 
     @property
     def learner(self) -> int:
@@ -287,7 +292,9 @@ class FleetIsland:
                 "miles_samplers": [m.to_json() for m in self.miles_samplers],
                 # a Miles fleet's plan stays byte for byte what it was
                 **({"buffer_max_prompt_len": self.buffer_max_prompt_len}
-                   if self.buffer_max_prompt_len is not None else {})}
+                   if self.buffer_max_prompt_len is not None else {}),
+                **({"parallel": dict(self.parallel)} if self.parallel is not None else {}),
+                **({"ssh_elastic": dict(self.ssh_elastic)} if self.ssh_elastic is not None else {})}
 
 
 @dataclass(frozen=True)
@@ -312,6 +319,11 @@ class FleetPlan:
     controller_poll_s: float | None = None  # the trainer argv's --controller-poll (None: not given, 30 s)
     # per_island: the host of the on-site syncer service (fleet.syncer_service; None: the launch's own syncer)
     syncer_service: str | None = None
+    # optional shape-free full-parameter DiLoCo layout mode & granularity (None when default shape-bound)
+    layout_mode: str | None = None
+    shape_free_granularity: dict[str, Any] | None = None
+    # optional fleet-level SSH bidirectional elastic pool config (None when omitted)
+    ssh_elastic: dict[str, Any] | None = None
 
     @property
     def absent_after_s(self) -> float:
@@ -339,6 +351,12 @@ class FleetPlan:
             out.update(launch=self.launch, max_islands=self.max_islands)
         if self.syncer_service:  # only a fleet with an on-site syncer service gets the key
             out["syncer"]["service"] = self.syncer_service
+        if self.layout_mode == "shape-free":  # shape-bound (default) plan stays byte for byte unchanged
+            out["layout_mode"] = self.layout_mode
+            if self.shape_free_granularity is not None:
+                out["shape_free_granularity"] = dict(self.shape_free_granularity)
+        if self.ssh_elastic is not None:
+            out["ssh_elastic"] = dict(self.ssh_elastic)
         return out
 
     def dumps(self) -> str:
@@ -389,6 +407,38 @@ class FleetPlan:
                            f"{', ' + p.engine if p.engine else ''}"
                            f"{', rollout_quant ' + str(p.rollout_quant) if p.rollout_quant is not None else ''}, "
                            f"shards {p.shard_base}-0..{p.shard_limit - 1}, run_prefix {p.run_prefix}")
+        if self.layout_mode == "shape-free":
+            g = self.shape_free_granularity or {}
+            out.append(
+                "fleet: layout_mode=shape-free "
+                f"(tp_units={g.get('tp_units', 1)}, expert_classes={g.get('expert_classes', 8)}, "
+                f"dense_groups={g.get('dense_groups', 8)}, "
+                f"split_layers={str(bool(g.get('split_layers', False))).lower()})"
+            )
+            for i in self.islands:
+                if i.parallel:
+                    dims = ", ".join(f"{k.upper()}={v}" for k, v in sorted(i.parallel.items()))
+                    out.append(f"fleet: island {i.index} ({i.name}) shape: {dims}")
+        if self.ssh_elastic is not None:
+            el = self.ssh_elastic
+            out.append(
+                f"fleet: ssh_elastic: trainers {el.get('min_trainers', 1)}..{el.get('max_trainers', 2)}, "
+                f"min_rollout_nodes {el.get('min_rollout_nodes', 1)}, "
+                f"drain {el.get('drain_mode', 'turn_cut')}, "
+                f"hysteresis up={el.get('scale_up_backlog', 4)}/down={el.get('scale_down_backlog', 1)}, "
+                f"min_dwell_s={el.get('min_dwell_s', 60.0)}"
+            )
+        for i in self.islands:
+            if i.ssh_elastic is not None:
+                el = i.ssh_elastic
+                out.append(
+                    f"fleet: island {i.index} ({i.name}) ssh_elastic: "
+                    f"trainers {el.get('min_trainers', 1)}..{el.get('max_trainers', 2)}, "
+                    f"min_rollout_nodes {el.get('min_rollout_nodes', 1)}, "
+                    f"drain {el.get('drain_mode', 'turn_cut')}, "
+                    f"hysteresis up={el.get('scale_up_backlog', 4)}/down={el.get('scale_down_backlog', 1)}, "
+                    f"min_dwell_s={el.get('min_dwell_s', 60.0)}"
+                )
         return out
 
     @classmethod
@@ -412,7 +462,9 @@ class FleetPlan:
                                              for m in i.get("miles_samplers") or ()),
                         # a plan written before Miles samplers: the island's price is its trainer's
                         trainer_usd_per_h=i.get("trainer_usd_per_h", i.get("usd_per_h")),
-                        buffer_max_prompt_len=i.get("buffer_max_prompt_len"))
+                        buffer_max_prompt_len=i.get("buffer_max_prompt_len"),
+                        parallel=dict(i["parallel"]) if isinstance(i.get("parallel"), dict) else None,
+                        ssh_elastic=dict(i["ssh_elastic"]) if isinstance(i.get("ssh_elastic"), dict) else None)
             for i in doc.get("islands") or ())
         syncer = doc.get("syncer") if isinstance(doc.get("syncer"), dict) else {}
         # a plan written before fleet.fixed_roster: its launch had the fixed roster
@@ -426,7 +478,13 @@ class FleetPlan:
                    island_lease_s=roster.get("lease_s"), roster_reason=roster.get("reason"),
                    launch=str(doc.get("launch") or LAUNCH_SYNCED_GROUP), max_islands=doc.get("max_islands"),
                    waiting_absent_after_s=roster.get("waiting_absent_after_s"),
-                   controller_poll_s=roster.get("controller_poll_s"), syncer_service=syncer.get("service"))
+                   controller_poll_s=roster.get("controller_poll_s"), syncer_service=syncer.get("service"),
+                   layout_mode=doc.get("layout_mode"),
+                   shape_free_granularity=(
+                       dict(doc["shape_free_granularity"])
+                       if isinstance(doc.get("shape_free_granularity"), dict) else None
+                   ),
+                   ssh_elastic=dict(doc["ssh_elastic"]) if isinstance(doc.get("ssh_elastic"), dict) else None)
 
 
 def plan_of(cfg: dict[str, Any]) -> FleetPlan | None:
@@ -570,7 +628,47 @@ def _fleet_section(cfg: dict[str, Any]) -> tuple[list[str], str]:
     syncer_service(section)
     takeover_margin_s(section)
     sky_api_server(section)
+    _validate_fleet_layout_fields(section)
+    _validate_ssh_elastic_field(section.get("ssh_elastic"), "fleet.ssh_elastic")
     return argv, str(dispense)
+
+
+def _validate_fleet_layout_fields(section: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
+    """Validate optional ``fleet.layout_mode`` and ``fleet.shape_free_granularity`` syntax.
+
+    Returns ``(None, None)`` when omitted or ``shape-bound`` (zero drift for existing configs).
+    """
+    from yeto.rl.engine.shape_free_layout import LAYOUT_MODES, LAYOUT_SHAPE_BOUND, LAYOUT_SHAPE_FREE  # noqa: PLC0415
+    from yeto.rl.engine.shape_free_preflight import (  # noqa: PLC0415
+        granularity_to_dict,
+        parse_shape_free_granularity,
+    )
+
+    mode = section.get("layout_mode")
+    raw_gran = section.get("shape_free_granularity")
+    if mode is None and raw_gran is None:
+        return None, None
+    eff_mode = LAYOUT_SHAPE_BOUND if mode is None else mode
+    if not isinstance(eff_mode, str) or eff_mode not in LAYOUT_MODES:
+        raise _err(f"fleet.layout_mode must be one of {list(LAYOUT_MODES)} (got {mode!r})")
+    if eff_mode == LAYOUT_SHAPE_BOUND:
+        if raw_gran is not None:
+            raise _err("fleet.shape_free_granularity requires fleet.layout_mode 'shape-free'")
+        return None, None
+    try:
+        parsed = parse_shape_free_granularity(raw_gran)
+    except ValueError as exc:
+        raise _err(f"fleet.shape_free_granularity: {exc}") from None
+    return LAYOUT_SHAPE_FREE, granularity_to_dict(parsed)
+
+
+def _validate_ssh_elastic_field(raw: Any, where: str) -> dict[str, Any] | None:
+    """Validate optional ``ssh_elastic`` config section shape (None when omitted)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise _err(f"{where} must be an object (got {raw!r})")
+    return dict(raw)
 
 
 def syncer_service(section: dict[str, Any]) -> str | None:
@@ -1441,12 +1539,30 @@ def compile_fleet(cfg: dict[str, Any], *, strict_breakers: bool = True) -> tuple
             raise _err(f"{where}: pool names repeat {seen} (Miles samplers included); set 'name' on each")
         parts = [price, *(m.usd_per_h for m in miles)]
         total = None if all(p is None for p in parts) else float(sum(p or 0.0 for p in parts))
+        tr_section = island["trainer"]
+        raw_parallel = (
+            tr_section.get("parallel")
+            if isinstance(tr_section.get("parallel"), dict)
+            else island.get("parallel")
+            if isinstance(island.get("parallel"), dict)
+            else island.get("shape")
+            if isinstance(island.get("shape"), dict)
+            else None
+        )
+        raw_elastic = (
+            tr_section.get("ssh_elastic")
+            if tr_section.get("ssh_elastic") is not None
+            else island.get("ssh_elastic")
+        )
+        island_elastic = _validate_ssh_elastic_field(raw_elastic, f"{where}.ssh_elastic")
         rows.append(FleetIsland(index=k, name=name, gpu=gpu, usd_per_h=total, store=substore_uri(store, substore(k)),
                                 release_every=flags.get("release_every"),
                                 max_policy_age=flags.get("max_policy_age"), pools=tuple(pools),
                                 miles_samplers=tuple(miles), trainer_usd_per_h=price,
                                 sample_wait_s=flags.get("sample_wait_s"),
-                                buffer_max_prompt_len=island_prompt_len(prompt_lens)))
+                                buffer_max_prompt_len=island_prompt_len(prompt_lens),
+                                parallel=dict(raw_parallel) if raw_parallel is not None else None,
+                                ssh_elastic=island_elastic))
     offsets = share_offsets(shared)
     for out in samplers:
         if out["name"] in offsets:  # a port range several pools share: one block of it each
@@ -1498,6 +1614,87 @@ def compile_fleet(cfg: dict[str, Any], *, strict_breakers: bool = True) -> tuple
             argv += ["--rl-island-sample-wait-s", f"{i.index}:{i.sample_wait_s:g}"]
         if i.buffer_max_prompt_len is not None:
             argv += [PROMPT_LEN_FLAG, f"{i.index}:{i.buffer_max_prompt_len}"]
+    fleet_layout_mode, fleet_granularity = _validate_fleet_layout_fields(cfg["fleet"])
+    explicit_mode = cfg["fleet"].get("layout_mode")
+    argv_layout = _argv_value(argv, "--rl-sync-layout")
+    if explicit_mode == "shape-bound" and argv_layout == "shape-free":
+        raise _err(
+            "fleet.layout_mode='shape-bound' conflicts with fleet.trainer_argv "
+            "--rl-sync-layout shape-free"
+        )
+    if fleet_layout_mode == "shape-free":
+        from yeto.rl.engine.shape_free_preflight import (  # noqa: PLC0415
+            parse_shape_free_granularity,
+            shape_free_argv_flags,
+        )
+
+        parsed_gran = parse_shape_free_granularity(fleet_granularity)
+        sf_flags = shape_free_argv_flags(fleet_layout_mode, parsed_gran)
+        if not parsed_gran.split_layers and "--rl-sync-shape-free-split-layers" in argv:
+            raise _err(
+                "fleet.shape_free_granularity.split_layers=false conflicts with "
+                "fleet.trainer_argv --rl-sync-shape-free-split-layers"
+            )
+        idx = 0
+        while idx < len(sf_flags):
+            tok = sf_flags[idx]
+            if tok == "--rl-sync-shape-free-split-layers":
+                if tok not in argv:
+                    argv.append(tok)
+                idx += 1
+            else:
+                want_val = sf_flags[idx + 1] if idx + 1 < len(sf_flags) else ""
+                existing_val = _argv_value(argv, tok)
+                if existing_val is not None:
+                    if str(existing_val) != str(want_val):
+                        raise _err(
+                            f"fleet shape-free configuration ({tok}={want_val!r}) conflicts with "
+                            f"fleet.trainer_argv {tok}={existing_val!r}: set it consistently in one place"
+                        )
+                else:
+                    argv.extend([tok, want_val])
+                idx += 2
+    fleet_elastic = _validate_ssh_elastic_field(cfg["fleet"].get("ssh_elastic"), "fleet.ssh_elastic")
+
+    def _elastic_payload(raw_el: Mapping[str, Any]) -> str:
+        return json.dumps(
+            {k: v for k, v in raw_el.items() if k not in ("inventory", "lease_store", "usd_per_node_hour", "nodes")},
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+
+    island_elastics = [(i.name, i.ssh_elastic) for i in rows if i.ssh_elastic is not None]
+    elastic_payload: str | None = None
+    if fleet_elastic is not None:
+        elastic_payload = _elastic_payload(fleet_elastic)
+        for iname, iel in island_elastics:
+            if _elastic_payload(iel) != elastic_payload:
+                raise _err(
+                    f"island {iname!r} ssh_elastic conflicts with fleet.ssh_elastic; "
+                    "align them or declare a single fleet.ssh_elastic"
+                )
+    elif len(island_elastics) == 1:
+        elastic_payload = _elastic_payload(island_elastics[0][1])
+    elif len(island_elastics) > 1:
+        payloads = [(iname, _elastic_payload(iel)) for iname, iel in island_elastics]
+        if len({p for _, p in payloads}) > 1:
+            names = ", ".join(iname for iname, _ in payloads)
+            raise _err(
+                f"multiple islands ({names}) declare differing ssh_elastic configurations "
+                "which cannot be forwarded via a single --rl-ssh-elastic-config flag; "
+                "align them or declare a single fleet.ssh_elastic"
+            )
+        elastic_payload = payloads[0][1]
+
+    if elastic_payload is not None:
+        existing_el = _argv_value(argv, "--rl-ssh-elastic-config")
+        if existing_el is not None:
+            if existing_el != elastic_payload:
+                raise _err(
+                    "fleet ssh_elastic conflicts with fleet.trainer_argv --rl-ssh-elastic-config"
+                )
+        else:
+            argv.extend(["--rl-ssh-elastic-config", elastic_payload])
     island_auto_backlog(rows, argv, samplers, dict(pool_docs))
     from yeto.breakers.fleet import syncer_placement  # noqa: PLC0415
 
@@ -1511,7 +1708,9 @@ def compile_fleet(cfg: dict[str, Any], *, strict_breakers: bool = True) -> tuple
                      fixed_roster=roster.fixed, min_islands=roster.min_islands,
                      island_lease_s=roster.lease_s, roster_reason=roster.reason,
                      launch=launch, max_islands=max_islands, waiting_absent_after_s=waiting_absent_after_s(cfg),
-                     controller_poll_s=controller_poll_s(argv), syncer_service=service)
+                     controller_poll_s=controller_poll_s(argv), syncer_service=service,
+                     layout_mode=fleet_layout_mode, shape_free_granularity=fleet_granularity,
+                     ssh_elastic=fleet_elastic)
     out = copy.deepcopy({k: v for k, v in cfg.items() if k != PLAN_KEY})
     out["trainer"] = {"argv": argv, "usd_per_h": None if all(p is None for p in prices)
                       else float(sum(p or 0.0 for p in prices))}
