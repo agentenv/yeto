@@ -51,7 +51,7 @@ import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -79,9 +79,30 @@ MIN_TMP_DATA_FREE_GIB = 1800.0  # 1.8 TB local NVMe for dual rolling optimizer s
 MIN_WORKSPACE_FREE_GIB = 1000.0  # 1.0 TB JuiceFS safety reserve
 MIN_SHM_SIZE_GIB = 32.0
 MIN_GPU_MEMORY_GIB = 175.0  # a B200 reports ~179 GiB (183359 MiB) of HBM3e
-# Host DDR the run needs: ~0.83 TB of bank shards per node (EP=32 x EDP=6) plus the
-# HostSparseAdamW state and the loader / page cache headroom.
+# Static host DDR floor of a B200 node (the hardware baseline). The floor a run really needs is
+# ``required_host_memory_gib``: the HostSparseAdamW host state of the EDP layout plus the reserve and
+# the safety factor below. ``PreflightThresholds.effective_min_host_memory_gib`` is the larger of the two.
 MIN_HOST_MEMORY_GIB = 1536.0
+# HostSparseAdamW host state, same bill as miles ``sharding.estimate_host_optimizer_bytes``: per slot
+# row three FP32 tensors (master weight, exp_avg, exp_avg_sq) of ``hidden_size`` and one int32 step
+# counter; every bank of a mounted layer holds two tables (u, v) striped over the node's GPUs.
+HOST_FP32_TENSORS_PER_SLOT = 3
+HOST_FP32_BYTES = 4
+HOST_STEP_COUNTER_BYTES = 4
+HOST_TABLES_PER_BANK = 2
+# 24-node production layout: EP=32 puts 16 of a wave's 64 banks on each node.
+HOST_STATE_BANKS_PER_NODE = 16
+HOST_STATE_SLOTS_PER_BANK = 194 * 194
+HOST_STATE_HIDDEN_SIZE = 7168
+HOST_STATE_MOUNT_LAYERS = 16
+HOST_STATE_STRIPE_WIDTH = 8
+# Host memory next to the optimizer state: data loader workers, page cache of the JSONL shards,
+# pinned staging buffers, the zero-copy teacher and 8 rank processes. An estimate until the Stage 2
+# 500-step benchmark's measured cgroup peak replaces it (--host-memory-reserve-gib).
+HOST_MEMORY_RESERVE_GIB = 256.0
+HOST_MEMORY_SAFETY_FACTOR = 1.10
+# World size of one EP group in the production layout; ``EDP = world / EP``.
+PRODUCTION_EP_SIZE = 32
 MIN_MEMLOCK_BYTES = 64 * (1024**3)
 DEFAULT_GPU_MODEL = "B200"
 # Host GPU runtime stack: the R580 driver that fixes Blackwell Xid 119
@@ -120,6 +141,102 @@ class PreflightBreakerError(RuntimeError):
     """Cluster preflight hard-lock breaker tripped."""
 
 
+def edp_host_slot_range(num_items: int, edp_rank: int, edp_world_size: int) -> tuple[int, int]:
+    """``[start, end)`` of the items EDP replica ``edp_rank`` owns (miles ``sharding.edp_host_slot_range``)."""
+    if edp_world_size < 1 or not 0 <= edp_rank < edp_world_size:
+        raise ValueError(f"Invalid EDP replica: edp_rank={edp_rank}, edp_world_size={edp_world_size}")
+    if num_items < 0:
+        raise ValueError(f"num_items must be >= 0, got {num_items}")
+    return num_items * edp_rank // edp_world_size, num_items * (edp_rank + 1) // edp_world_size
+
+
+def estimate_host_optimizer_bytes(
+    *,
+    edp_world_size: int = 1,
+    banks_per_node: int = HOST_STATE_BANKS_PER_NODE,
+    slots_per_bank: int = HOST_STATE_SLOTS_PER_BANK,
+    hidden_size: int = HOST_STATE_HIDDEN_SIZE,
+    num_mount_layers: int = HOST_STATE_MOUNT_LAYERS,
+    stripe_width: int = HOST_STATE_STRIPE_WIDTH,
+) -> int:
+    """Bytes of HostSparseAdamW host state on one node, for the EDP replica that owns the most rows.
+
+    The same arithmetic as miles ``sharding.estimate_host_optimizer_bytes`` (``edp_rank=None``):
+    ``edp_world_size=1`` is a trainer without EDP ZeRO-1 ownership, every node keeps the full state
+    (24-node layout: 1.66 TB); with ZeRO-1 slot ownership a node keeps ``1 / edp_world_size`` of it
+    (``2``: 0.83 TB, ``6``: 0.28 TB).
+    """
+    if min(banks_per_node, slots_per_bank, hidden_size, num_mount_layers, stripe_width) < 1:
+        raise ValueError("banks_per_node, slots_per_bank, hidden_size, num_mount_layers, stripe_width must be >= 1")
+    if edp_world_size < 1:
+        raise ValueError(f"edp_world_size must be >= 1, got {edp_world_size}")
+    bytes_per_row = HOST_FP32_TENSORS_PER_SLOT * hidden_size * HOST_FP32_BYTES + HOST_STEP_COUNTER_BYTES
+
+    def owned_rows(rank: int) -> int:
+        owned = 0
+        for stripe_rank in range(stripe_width):
+            local_slots = len(range(stripe_rank, slots_per_bank, stripe_width))
+            start, end = edp_host_slot_range(local_slots, rank, edp_world_size)
+            owned += end - start
+        return owned
+
+    worst_rows = max(owned_rows(rank) for rank in range(edp_world_size))
+    return worst_rows * bytes_per_row * HOST_TABLES_PER_BANK * banks_per_node * num_mount_layers
+
+
+def required_host_memory_gib(
+    edp_world_size: int,
+    *,
+    reserve_gib: float = HOST_MEMORY_RESERVE_GIB,
+    safety_factor: float = HOST_MEMORY_SAFETY_FACTOR,
+    **layout: int,
+) -> float:
+    """Host memory one node needs: ``(optimizer state + reserve) x safety factor``, in GiB."""
+    if reserve_gib < 0 or safety_factor < 1.0:
+        raise ValueError(f"reserve_gib must be >= 0 and safety_factor >= 1, got {reserve_gib}, {safety_factor}")
+    state_gib = estimate_host_optimizer_bytes(edp_world_size=edp_world_size, **layout) / float(1024**3)
+    return (state_gib + reserve_gib) * safety_factor
+
+
+def host_memory_bill(
+    edp_world_size: int | None,
+    *,
+    min_host_memory_gib: float = MIN_HOST_MEMORY_GIB,
+    reserve_gib: float = HOST_MEMORY_RESERVE_GIB,
+    safety_factor: float = HOST_MEMORY_SAFETY_FACTOR,
+) -> dict[str, Any]:
+    """The host memory floor and how it was derived (printed by the CLI, stored in ``preflight_env.json``)."""
+    bill: dict[str, Any] = {
+        "edp_world_size": edp_world_size,
+        "static_floor_gib": float(min_host_memory_gib),
+        "reserve_gib": float(reserve_gib),
+        "safety_factor": float(safety_factor),
+    }
+    if edp_world_size is None:
+        bill.update(optimizer_state_gib=None, optimizer_state_tb=None, required_gib=None,
+                    effective_floor_gib=float(min_host_memory_gib), host_state="not billed (static floor only)")
+        return bill
+    state_bytes = estimate_host_optimizer_bytes(edp_world_size=edp_world_size)
+    required = required_host_memory_gib(edp_world_size, reserve_gib=reserve_gib, safety_factor=safety_factor)
+    bill.update(
+        optimizer_state_gib=state_bytes / float(1024**3),
+        optimizer_state_tb=state_bytes / 1e12,
+        required_gib=required,
+        effective_floor_gib=max(float(min_host_memory_gib), required),
+        host_state="unsharded (every node keeps the full state)" if edp_world_size == 1
+        else f"EDP ZeRO-1 slot ownership, 1/{edp_world_size} per node",
+    )
+    return bill
+
+
+def production_edp_world_size(num_nodes: int, gpus_per_node: int = EXPECTED_GPUS_PER_NODE) -> int | None:
+    """``EDP = world / 32`` of the production ``EP=32`` layout (24x8 -> 6, 8x8 -> 2), else ``None``."""
+    world = num_nodes * gpus_per_node
+    if num_nodes < 4 or world % PRODUCTION_EP_SIZE != 0:
+        return None
+    return world // PRODUCTION_EP_SIZE
+
+
 @dataclass(frozen=True)
 class PreflightThresholds:
     """Every hardware floor of the preflight (one place: the CLI flags map 1:1 here)."""
@@ -138,10 +255,33 @@ class PreflightThresholds:
     min_driver_version: str = MIN_DRIVER_VERSION
     # NVLSM ships with its own (date) version; "" accepts the one installed, else it must match
     nvlsm_version: str = ""
+    # How the trainer splits the HostSparseAdamW host state over EDP replicas. None: only the static
+    # floor is checked. 1: no ZeRO-1 ownership, every node keeps the full 1.66 TB. 2 / 6: ZeRO-1 slot
+    # ownership, a node keeps 0.83 TB / 0.28 TB.
+    edp_world_size: int | None = None
+    host_memory_reserve_gib: float = HOST_MEMORY_RESERVE_GIB
+    host_memory_safety_factor: float = HOST_MEMORY_SAFETY_FACTOR
+
+    @property
+    def effective_min_host_memory_gib(self) -> float:
+        """The host memory floor: the static one, raised to the billed optimizer state + reserve + margin."""
+        return float(self.host_memory_bill()["effective_floor_gib"])
+
+    def host_memory_bill(self) -> dict[str, Any]:
+        return host_memory_bill(
+            self.edp_world_size,
+            min_host_memory_gib=self.min_host_memory_gib,
+            reserve_gib=self.host_memory_reserve_gib,
+            safety_factor=self.host_memory_safety_factor,
+        )
 
     def __post_init__(self) -> None:
         if self.gpus_per_node < 1 or self.ib_hcas_per_node < 1:
             raise ValueError("gpus_per_node and ib_hcas_per_node must be >= 1")
+        if self.edp_world_size is not None and self.edp_world_size < 1:
+            raise ValueError(f"edp_world_size must be >= 1, got {self.edp_world_size}")
+        if self.host_memory_reserve_gib < 0 or self.host_memory_safety_factor < 1.0:
+            raise ValueError("host_memory_reserve_gib must be >= 0 and host_memory_safety_factor >= 1")
         if not version_tuple(self.min_driver_version):
             raise ValueError(f"min_driver_version must be a dotted version, got {self.min_driver_version!r}")
         if self.nvlsm_version and not version_tuple(self.nvlsm_version):
@@ -433,10 +573,20 @@ def verify_node_environment(
 
     # 5. Host memory (cgroup v2 memory.max, else MemTotal) when known
     host_mem = data.get("cgroup_memory_max_gib")
-    if host_mem is not None and float(host_mem) < t.min_host_memory_gib:
+    host_floor = t.effective_min_host_memory_gib
+    if host_mem is not None and float(host_mem) < host_floor:
         src = data.get("host_memory_source") or "cgroup memory.max"
+        detail = ""
+        if t.edp_world_size is not None and host_floor > t.min_host_memory_gib:
+            bill = t.host_memory_bill()
+            detail = (
+                f" (HostSparseAdamW host state at edp_world_size={t.edp_world_size}: "
+                f"{bill['optimizer_state_tb']:.2f} TB = {bill['optimizer_state_gib']:.1f} GiB, "
+                f"+ {t.host_memory_reserve_gib:.0f} GiB reserve, x {t.host_memory_safety_factor:.2f}; "
+                f"{bill['host_state']})"
+            )
         failures.append(
-            f"Node {node_name}: host memory {float(host_mem):.1f} GiB ({src}) < {t.min_host_memory_gib:.1f} GiB"
+            f"Node {node_name}: host memory {float(host_mem):.1f} GiB ({src}) < {host_floor:.1f} GiB{detail}"
         )
 
     # 6. CPU affinity mask / cpulist
@@ -915,6 +1065,7 @@ def build_preflight_env(
         },
         "nccl_common": {"NCCL_IB_GID_INDEX": "0", "NCCL_NET_GDR_LEVEL": "PIX", "NCCL_CROSS_NIC": "0"},
         "thresholds": asdict(thresholds),
+        "host_memory_bill": thresholds.host_memory_bill(),
         "nodes": nodes,
     }
 
@@ -1471,7 +1622,18 @@ def build_cli_parser() -> argparse.ArgumentParser:
     lim.add_argument("--min-shared-free-gib", type=float, default=MIN_WORKSPACE_FREE_GIB)
     lim.add_argument("--min-shm-gib", type=float, default=MIN_SHM_SIZE_GIB)
     lim.add_argument("--min-gpu-memory-gib", type=float, default=MIN_GPU_MEMORY_GIB)
-    lim.add_argument("--min-host-memory-gib", type=float, default=MIN_HOST_MEMORY_GIB)
+    lim.add_argument("--min-host-memory-gib", type=float, default=MIN_HOST_MEMORY_GIB,
+                     help="Static host memory floor (default: %(default)s); the billed HostSparseAdamW host "
+                     "state + reserve + margin raises it (see --edp-world-size).")
+    lim.add_argument("--edp-world-size", type=int, default=None,
+                     help="EDP replicas the trainer splits the HostSparseAdamW host state over (ZeRO-1 slot "
+                     "ownership): 6 on 24 nodes (~0.28 TB/node), 2 on 8 nodes (0.83 TB/node). 1 bills a trainer "
+                     "without that ownership (the full 1.66 TB/node). Default: 1 on an EP=32 production layout "
+                     "(the conservative bill), no bill on other cluster shapes.")
+    lim.add_argument("--host-memory-reserve-gib", type=float, default=HOST_MEMORY_RESERVE_GIB,
+                     help="Host memory next to the optimizer state (default: %(default)s GiB).")
+    lim.add_argument("--host-memory-safety-factor", type=float, default=HOST_MEMORY_SAFETY_FACTOR,
+                     help="Margin over optimizer state + reserve (default: %(default)s).")
 
     host = parser.add_argument_group("host GPU runtime stack")
     host.add_argument("--min-driver-version", type=str, default=MIN_DRIVER_VERSION,
@@ -1514,7 +1676,31 @@ def _thresholds_of(args: argparse.Namespace) -> PreflightThresholds:
         min_host_memory_gib=args.min_host_memory_gib,
         min_driver_version=args.min_driver_version,
         nvlsm_version=args.nvlsm_version,
+        edp_world_size=args.edp_world_size,
+        host_memory_reserve_gib=args.host_memory_reserve_gib,
+        host_memory_safety_factor=args.host_memory_safety_factor,
     )
+
+
+def resolve_host_state_thresholds(thresholds: PreflightThresholds, num_nodes: int) -> PreflightThresholds:
+    """Fill ``edp_world_size`` for the cluster actually probed.
+
+    An explicit value must not exceed the layout's EDP (24x8: 6): a node cannot own less than
+    ``1 / EDP`` of the host state. Without one, an ``EP=32`` production layout is billed unsharded
+    (``edp_world_size=1``, the full 1.66 TB per node) so a trainer build without EDP ZeRO-1 ownership
+    never passes on too little DDR; other cluster shapes keep the static floor only.
+    """
+    layout_edp = production_edp_world_size(num_nodes, thresholds.gpus_per_node)
+    if thresholds.edp_world_size is not None:
+        if layout_edp is not None and thresholds.edp_world_size > layout_edp:
+            raise ValueError(
+                f"--edp-world-size {thresholds.edp_world_size} exceeds the layout's EDP={layout_edp} "
+                f"({num_nodes}x{thresholds.gpus_per_node} GPUs / EP={PRODUCTION_EP_SIZE})"
+            )
+        return thresholds
+    if layout_edp is None:
+        return thresholds
+    return replace(thresholds, edp_world_size=1)
 
 
 def _inventory_nodes(path: Path) -> list[dict[str, Any]]:
@@ -1602,6 +1788,19 @@ def main(argv: list[str] | None = None) -> int:
     if not nodes:
         print("Error: No cluster nodes provided for preflight verification.", file=sys.stderr)
         return 1
+    try:
+        thresholds = resolve_host_state_thresholds(thresholds, len(nodes))
+    except ValueError as err:
+        print(f"Error: {err}", file=sys.stderr)
+        return 2
+    bill = thresholds.host_memory_bill()
+    if bill["required_gib"] is not None:
+        print(
+            f"[prm-v6 preflight] host memory floor {bill['effective_floor_gib']:.1f} GiB/node: HostSparseAdamW "
+            f"host state {bill['optimizer_state_tb']:.2f} TB at edp_world_size={bill['edp_world_size']} "
+            f"({bill['host_state']}) + {bill['reserve_gib']:.0f} GiB reserve, x {bill['safety_factor']:.2f}; "
+            f"static floor {bill['static_floor_gib']:.0f} GiB"
+        )
     # the online probe always checks the host GPU runtime stack; offline only when asked (or recorded)
     require_host_stack = online or bool(args.require_host_stack)
 

@@ -28,8 +28,10 @@ from tests.test_prm_v6_orchestrator_24node import (
     FakeClusterLauncher,
     _gate_passed_state,
     _tmp_plan,
+    _arg_value,
     _wave_banks,
     _write_preflight,
+    long_context_report,
     opd_kl_report,
     write_wave_archive,
 )
@@ -62,6 +64,7 @@ from yeto.sglang_prm_v6 import opd_rollout_runner as runner_mod
 @pytest.fixture(autouse=True)
 def _no_hmac_env(monkeypatch):
     monkeypatch.delenv(stage1_moe_gate.ATTESTATION_HMAC_KEY_ENV, raising=False)
+    monkeypatch.delenv(stage1_moe_gate.ATTESTATION_REQUIRE_HMAC_ENV, raising=False)
 
 
 def _spec(**kw) -> WaveLaunchSpec:
@@ -125,11 +128,13 @@ def test_wave1_never_wipes_when_the_reexport_is_still_the_cpt_archive(tmp_path):
     with pytest.raises(WaveOrchestratorError, match="not the post-OPD re-export"):
         orch.run_wave_1(cpt_fn=cpt, export_fn=ex.verify_export(1), opd_rollout_fn=lambda: None,
                         opd_train_fn=lambda: 0.02, wipe_fn=wipe,
-                        reexport_fn=ex.verify_export(1, expected_phase="opd_done"))
+                        reexport_fn=ex.verify_export(1, expected_phase="opd_done"),
+                        long_context_gate_fn=long_context_report)
     wipe.assert_not_called()
     state = OrchestratorState.load(state_file)
     assert state.is_step_done("WAVE_1_WHITE_BOX_OPD")
-    for step in ("WAVE_1_POST_OPD_REEXPORT", "WAVE_1_SEAL_PRE_ATTN", "WAVE_1_WIPE_TMP_SLOTS"):
+    for step in ("WAVE_1_POST_OPD_REEXPORT", "WAVE_1_LONG_CONTEXT_GATE", "WAVE_1_SEAL_PRE_ATTN",
+                 "WAVE_1_WIPE_TMP_SLOTS"):
         assert not state.is_step_done(step), step
 
 
@@ -180,6 +185,66 @@ def test_both_phases_always_resume_and_pass_banks_report_and_metrics():
         assert args[args.index("--metrics-jsonl") + 1] == f"/tmp/data/yeto_prm_logs/wave3_{phase}_metrics.jsonl"
     with pytest.raises(LaunchConfigError, match="lists 63 active banks"):
         launcher.trainer_args(_spec(active_banks=list(range(63))), "cpt")
+
+
+def test_lr_pre_attn_and_opd_kl_mode_are_always_explicit():
+    """5.2 / 7.4: never the trainer's own defaults (--lr-pre-attn falls back to 1e-4 there)."""
+    launcher = MultiNodeTorchrunLauncher(PRMLaunchConfig(hosts=HOSTS_24))
+    for phase in ("cpt", "opd"):
+        args = launcher.trainer_args(_spec(), phase)
+        assert args.count("--lr-pre-attn") == 1 and float(_arg_value(args, "--lr-pre-attn")) == 1.5e-5
+        assert args.count("--opd-kl-mode") == 1 and _arg_value(args, "--opd-kl-mode") == "forward_kl"
+        # the Stage 1 selected mode on the wave spec wins over the config default
+        assert _arg_value(launcher.trainer_args(_spec(opd_kl_mode="reverse_kl"), phase), "--opd-kl-mode") == "reverse_kl"
+    raw = yaml.safe_load(PLAN_24.read_text(encoding="utf-8"))
+    assert raw["launcher"]["lr_pre_attn"] == 1.5e-5 and raw["launcher"]["opd_kl_mode"] == "forward_kl"
+    raw["launcher"].update(lr_pre_attn=2e-5, opd_kl_mode="jsd")
+    args = MultiNodeTorchrunLauncher(PRMLaunchConfig.from_plan(raw)).trainer_args(_spec(), "opd")
+    assert float(_arg_value(args, "--lr-pre-attn")) == 2e-5 and _arg_value(args, "--opd-kl-mode") == "jsd"
+    rows = MultiNodeTorchrunLauncher(PRMLaunchConfig.from_plan(raw)).accel_selfcheck_table()
+    assert any("lr_pre_attn=2e-05" in r and "opd_kl_mode=jsd" in r for r in rows)
+
+    for bad in ({"lr_pre_attn": 0.0}, {"lr_pre_attn": float("nan")}, {"lr_pre_attn": True}):
+        with pytest.raises(LaunchConfigError, match="lr_pre_attn"):
+            MultiNodeTorchrunLauncher(PRMLaunchConfig(hosts=HOSTS_24, **bad))
+    with pytest.raises(LaunchConfigError, match="opd_kl_mode"):
+        MultiNodeTorchrunLauncher(PRMLaunchConfig(hosts=HOSTS_24, opd_kl_mode="kl"))
+    with pytest.raises(LaunchConfigError, match="not one of"):
+        launcher.trainer_args(_spec(opd_kl_mode="symmetric"), "opd")
+
+
+def test_opd_samplers_and_rollout_runner_get_the_router_and_sealed_dense_paths():
+    raw = yaml.safe_load(PLAN_24.read_text(encoding="utf-8"))
+    launcher = MultiNodeTorchrunLauncher(PRMLaunchConfig.from_plan(raw), dry_run=True, echo=lambda _m: None)
+    assert launcher.opd_sampler_prm_args(2) == [
+        "--prm-router-path", "/workspace/prm_attestations/router_hyb13.pt",
+        "--prm-sealed-dense-path", "/workspace/prm_waves/sealed_pre_attn_dense.pt",
+        "--prm-sealed-sha256-path", "/workspace/prm_waves/sealed_pre_attn_sha256.json",
+        "--prm-archive-dir", "/workspace/prm_waves/wave_2_int4_g32",
+    ]
+    assert _arg_value(launcher.opd_sampler_prm_args(4, "/workspace/prm_final/merged"), "--prm-archive-dir") == (
+        "/workspace/prm_final/merged")
+    argv = launcher.render_opd_rollout_runner(
+        _spec(wave_id=2, active_banks=list(range(64, 128)), opd_replay_path="/workspace/prm_opd/w2.jsonl"),
+        endpoints=["http://b200-1:30000", "http://b200-3:30000"], prompts="/workspace/prm_opd/w2_plan.json",
+        output_dir="/workspace/prm_opd/w2")
+    assert argv[:3] == ["python3", "-m", "yeto.sglang_prm_v6.opd_rollout_runner"]
+    # the runner's own parser accepts exactly what the launcher renders
+    ns = runner_mod.build_arg_parser().parse_args(argv[3:])
+    assert ns.prm_router_path == "/workspace/prm_attestations/router_hyb13.pt"
+    assert ns.prm_sealed_dense_path == "/workspace/prm_waves/sealed_pre_attn_dense.pt"
+    assert ns.prm_sealed_sha256_path == "/workspace/prm_waves/sealed_pre_attn_sha256.json"
+    assert ns.prm_archive_dir == "/workspace/prm_waves/wave_2_int4_g32" and ns.wave_id == 2
+    assert ns.output_jsonl == "/workspace/prm_opd/w2.jsonl" and ns.endpoints.count(",") == 1
+    assert runner_mod.parse_bank_set(ns.wave_active_banks) == tuple(range(64, 128))
+
+    # No fitted router: sampler arguments are refused, never rendered without it.
+    bare = MultiNodeTorchrunLauncher(PRMLaunchConfig(hosts=HOSTS_24))
+    with pytest.raises(LaunchConfigError, match="prm_router_path"):
+        bare.opd_sampler_prm_args(1)
+    plan = WavePlan.from_dict(raw)
+    hint = LauncherWaveExecutor(plan, launcher).sampler_args_hint(1)
+    assert "--prm-router-path /workspace/prm_attestations/router_hyb13.pt" in hint and "--prm-sealed-dense-path" in hint
 
 
 def test_accel_env_follows_the_config_booleans():
@@ -701,9 +766,155 @@ def test_stage2_non_numeric_inputs_are_gate_errors_not_tracebacks(tmp_path, caps
         stage2_k31_calibration.load_stage2_metrics(metrics, cli_cluster={"num_nodes": 24})
 
 
+def _signed_stage1(tmp_path: Path) -> Path:
+    metrics = tmp_path / "stage1_eval.json"
+    metrics.write_text(json.dumps(stage1_doc()))
+    att = tmp_path / "stage1.json"
+    assert stage1_moe_gate.main(["--metrics-json", str(metrics), "--output", str(att)]) == 0
+    return att
+
+
+def test_production_verification_never_falls_back_to_unkeyed_sha256(tmp_path, monkeypatch):
+    """7.4: with require_hmac_key an unset $YETO_PRM_ATTESTATION_HMAC_KEY is a gate error."""
+    verify = stage1_moe_gate.verify_stage1_attestation
+    att = _signed_stage1(tmp_path)  # signed without a key: plain SHA-256
+    assert verify(att) is True  # the library default stays offline-friendly ...
+    with pytest.raises(StageGateError, match="requires the HMAC key"):
+        verify(att, require_hmac_key=True)  # ... production verification does not
+    assert verify(att, require_hmac_key=True, allow_unsigned_sha256_for_test=True) is True
+    assert stage1_moe_gate.main(["--verify-only", str(att)]) == 0
+    assert stage1_moe_gate.main(["--verify-only", str(att), "--require-hmac-key"]) == 1
+    monkeypatch.setenv(stage1_moe_gate.ATTESTATION_REQUIRE_HMAC_ENV, "1")
+    with pytest.raises(StageGateError, match="YETO_PRM_ATTESTATION_HMAC_KEY is not set"):
+        verify(att)
+    assert stage1_moe_gate.main(["--verify-only", str(att)]) == 1
+    assert verify(att, allow_unsigned_sha256_for_test=True) is True
+    monkeypatch.delenv(stage1_moe_gate.ATTESTATION_REQUIRE_HMAC_ENV)
+
+    # With the key, an attestation signed without it does not verify; one signed with it does.
+    monkeypatch.setenv(stage1_moe_gate.ATTESTATION_HMAC_KEY_ENV, "ops-secret")
+    with pytest.raises(StageGateError, match="signature mismatch"):
+        verify(att, require_hmac_key=True)
+    (tmp_path / "hmac").mkdir()
+    keyed = _signed_stage1(tmp_path / "hmac")
+    assert verify(keyed, require_hmac_key=True, require_metrics_provenance=True) is True
+    assert stage1_moe_gate.main(["--verify-only", str(keyed), "--require-hmac-key", "--expected-model",
+                                 "Qwen3-30B-A3B", "--expected-hardware", "8xB200"]) == 0
+    assert stage1_moe_gate.main(["--verify-only", str(keyed), "--expected-hardware", "1xH100"]) == 1
+    assert stage1_moe_gate.hmac_key_required(None) is False and stage1_moe_gate.hmac_key_required(True) is True
+    assert stage1_moe_gate.hmac_key_required(True, allow_unsigned_sha256_for_test=True) is False
+
+
+def test_stage1_model_hardware_and_selected_kl_mode_are_verified(tmp_path):
+    verify = stage1_moe_gate.verify_stage1_attestation
+    att = _signed_stage1(tmp_path)
+    original = att.read_text()
+    data = json.loads(original)
+    assert (data["model"], data["hardware"], data["selected_kl_mode"]) == ("Qwen3-30B-A3B", "8xB200", "reverse_kl")
+    assert verify(att, expected_model="Qwen3-30B-A3B", expected_hardware="8xB200") is True
+    assert stage1_moe_gate.load_stage1_selected_kl_mode(att, require_metrics_provenance=True) == "reverse_kl"
+    with pytest.raises(StageGateError, match="is for model 'Qwen3-30B-A3B', expected 'Kimi-K3.1'"):
+        verify(att, expected_model="Kimi-K3.1")
+    with pytest.raises(StageGateError, match="is for hardware '8xB200', expected '1xH100'"):
+        verify(att, expected_hardware="1xH100")
+
+    # Re-signed edits: an empty / missing model or hardware, or a KL mode that is not the candidate's.
+    for mutate, needle in [
+        (lambda d: d.__setitem__("model", ""), "has no 'model'"),
+        (lambda d: d.pop("hardware"), "has no 'hardware'"),
+        (lambda d: d.__setitem__("hardware", 8), "has no 'hardware'"),
+        (lambda d: d.__setitem__("selected_kl_mode", "jsd"), "disagrees with selected_candidate.kl_mode"),
+        (lambda d: d["selected_candidate"].__setitem__("kl_mode", "symmetric_kl") or d.pop("selected_kl_mode"),
+         "not one of"),
+    ]:
+        att.write_text(original)
+        _resign(att, mutate)
+        with pytest.raises(StageGateError, match=needle):
+            verify(att)
+    # An attestation from before selected_kl_mode existed still yields the candidate's mode.
+    att.write_text(original)
+    _resign(att, lambda d: d.pop("selected_kl_mode"))
+    assert stage1_moe_gate.load_stage1_selected_kl_mode(att) == "reverse_kl"
+
+
+def _gated_plan(stage1: Path, stage2: Path, **gates) -> WavePlan:
+    raw = yaml.safe_load(PLAN_24.read_text(encoding="utf-8"))
+    raw["gates"].update(stage1_attestation_path=str(stage1), stage2_attestation_path=str(stage2), **gates)
+    return WavePlan.from_dict(raw)
+
+
+def test_orchestrator_gate_requires_hmac_checks_identity_and_records_the_kl_mode(tmp_path, monkeypatch):
+    plan_defaults = WavePlan.from_yaml(PLAN_24)
+    assert plan_defaults.allow_unsigned_attestation_for_test is False
+    assert (plan_defaults.stage1_expected_model, plan_defaults.stage1_expected_hardware) == ("Qwen3-30B-A3B", "8xB200")
+    stage1, (stage2, _) = _signed_stage1(tmp_path), _signed_stage2(tmp_path)
+
+    # No key in the environment: the production plan refuses instead of checking an unkeyed SHA-256.
+    with pytest.raises(StageGateError, match="requires the HMAC key"):
+        WaveOrchestrator(_gated_plan(stage1, stage2), tmp_path / "a.json", tmp_path / "pre.json").check_stage2_gate()
+    assert not (tmp_path / "a.json").exists()
+    # The explicit test opt-out accepts them (and says so in the plan).
+    unsigned = WaveOrchestrator(_gated_plan(stage1, stage2, allow_unsigned_sha256_for_test=True),
+                                tmp_path / "u.json", tmp_path / "pre.json")
+    unsigned.check_stage2_gate()
+    assert OrchestratorState.load(tmp_path / "u.json").selected_kl_mode == "reverse_kl"
+
+    # With the key, attestations signed without it are forgeries.
+    monkeypatch.setenv(stage1_moe_gate.ATTESTATION_HMAC_KEY_ENV, "ops-secret")
+    with pytest.raises(StageGateError, match="signature mismatch"):
+        WaveOrchestrator(_gated_plan(stage1, stage2), tmp_path / "b.json", tmp_path / "pre.json").check_stage2_gate()
+    (tmp_path / "hmac").mkdir()
+    keyed1, (keyed2, _) = _signed_stage1(tmp_path / "hmac"), _signed_stage2(tmp_path / "hmac")
+    with pytest.raises(StageGateError, match="is for hardware '8xB200', expected '1xH100'"):
+        WaveOrchestrator(_gated_plan(keyed1, keyed2, stage1_expected_hardware="1xH100"),
+                         tmp_path / "c.json", tmp_path / "pre.json").check_stage2_gate()
+    orch = WaveOrchestrator(_gated_plan(keyed1, keyed2), tmp_path / "d.json", tmp_path / "pre.json")
+    orch.check_stage2_gate()
+    state = OrchestratorState.load(tmp_path / "d.json")
+    assert state.is_step_done("GATE_STAGE2_VERIFIED") and state.selected_kl_mode == "reverse_kl"
+    assert orch.selected_opd_kl_mode() == "reverse_kl"
+
+    # A state gated before the KL mode was recorded picks it up from the attestation on the next run.
+    OrchestratorState(completed_steps=["GATE_STAGE2_VERIFIED"]).save(tmp_path / "old.json")
+    old = WaveOrchestrator(_gated_plan(keyed1, keyed2), tmp_path / "old.json", tmp_path / "pre.json")
+    assert old.selected_opd_kl_mode() == ""
+    old.check_stage2_gate()
+    assert OrchestratorState.load(tmp_path / "old.json").selected_kl_mode == "reverse_kl"
+
+
+def test_cli_passes_the_stage1_selected_kl_mode_to_the_opd_trainer(tmp_path, monkeypatch):
+    """7.4: selected_kl_mode = reverse_kl in the verified Stage 1 attestation -> --opd-kl-mode reverse_kl."""
+    monkeypatch.setenv(stage1_moe_gate.ATTESTATION_HMAC_KEY_ENV, "ops-secret")
+    stage1, (stage2, _) = _signed_stage1(tmp_path), _signed_stage2(tmp_path)
+    plan_path = _tmp_plan(tmp_path)
+    raw = yaml.safe_load(plan_path.read_text(encoding="utf-8"))
+    assert raw["launcher"]["opd_kl_mode"] == "forward_kl"  # the plan default the attestation overrides
+    raw["gates"].update(stage1_attestation_path=str(stage1), stage2_attestation_path=str(stage2))
+    plan_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    _write_preflight(tmp_path / "pf.json", HOSTS_24)
+    replay = tmp_path / "workspace" / "prm_opd" / "wave_1_opd_rollouts.jsonl"
+    replay.parent.mkdir(parents=True)
+    replay.write_text('{"token_ids": [1]}\n')
+    FakeClusterLauncher.calls = []
+    state_file = tmp_path / "state.json"
+    rc = wave_orchestrator.main(
+        ["--plan", str(plan_path), "--state-file", str(state_file), "--preflight-report", str(tmp_path / "pf.json"),
+         "--wave", "1"],
+        launcher_factory=lambda cfg, dry: FakeClusterLauncher(cfg, dry_run=dry, echo=lambda _m: None))
+    assert rc == 0
+    assert OrchestratorState.load(state_file).selected_kl_mode == "reverse_kl"
+    launches = [(p, specs) for _, p, specs in FakeClusterLauncher.calls if p in ("cpt", "opd")]
+    assert [p for p, _ in launches] == ["cpt", "opd"]
+    for _, specs in launches:
+        assert len(specs) == 24
+        assert all(_arg_value(s.trainer_argv, "--opd-kl-mode") == "reverse_kl" for s in specs)
+        assert all(float(_arg_value(s.trainer_argv, "--lr-pre-attn")) == 1.5e-5 for s in specs)
+
+
 def test_gate_requires_configured_stage1_and_a_partition_matching_the_plan(tmp_path):
     att, _ = _signed_stage2(tmp_path)
     plan_raw = yaml.safe_load(PLAN_24.read_text(encoding="utf-8"))
+    plan_raw["gates"]["allow_unsigned_sha256_for_test"] = True  # these attestations are signed without a key
     plan_raw["gates"]["stage1_attestation_path"] = str(tmp_path / "missing_stage1.json")
     plan_raw["gates"]["stage2_attestation_path"] = str(att)
     plan = WavePlan.from_dict(plan_raw)

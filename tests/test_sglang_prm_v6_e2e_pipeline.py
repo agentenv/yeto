@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -34,6 +35,16 @@ import pytest
 import torch
 import torch.nn as nn
 
+from tests.test_sglang_prm_v6_int4_and_ddr5_prefetch import (
+    MilesReferenceFusion,
+    miles_reference_reader,
+    miles_reference_route,
+)
+from tests.test_sglang_prm_v6_runtime_hook import (
+    KimiK31ForConditionalGeneration,
+    make_trained_artifacts,
+)
+from yeto.sglang_prm_v6 import site_hook
 from yeto.sglang_prm_v6.archive_loader import (
     PRMArchiveManifest,
     create_prm_archive,
@@ -41,7 +52,9 @@ from yeto.sglang_prm_v6.archive_loader import (
     load_prm_manifest,
     load_prm_shards_for_rank,
     load_pre_attn_override,
+    load_sealed_dense_state,
     merge_wave_archives,
+    verify_manifest_sealed_digest,
 )
 from yeto.sglang_prm_v6.ddr5_prefetch_store import (
     LookaheadPrefetchEngine,
@@ -76,12 +89,21 @@ from yeto.sglang_prm_v6.prm_radix_wrapper import (
     compute_tokens_sha256,
     format_prm_cache_salt,
 )
+from yeto.sglang_prm_v6.opd_rollout_runner import (
+    OPD_REPLAY_JSONL,
+    OPDPromptSpec,
+    OPDRolloutConfig,
+    OPDRolloutRunner,
+    iter_opd_replay_jsonl,
+    sglang_prm_server_args,
+)
 from yeto.sglang_prm_v6.router_hyb13 import (
     ACTIVE_SLOTS_PER_LAYER,
     MOUNTED_LAYERS,
     SLOTS_PER_BANK,
     TOP_M_BANKS,
     TOTAL_BANKS,
+    PRMArtifactError,
     Stage2LookaheadPKM,
 )
 
@@ -533,3 +555,152 @@ def test_radix_key_custom_object_compatibility() -> None:
     val, matched_len = adapter.match_prefix(mock_key)
     assert matched_len == 48
     assert val == "mock_handle"
+
+
+# ==============================================================================
+# k31-prm-v6-arch-audit-fixes 4.1 / 4.2: training artifacts -> SGLang mount -> OPD sampling
+# ==============================================================================
+
+
+def test_trained_artifacts_mount_route_like_training_and_feed_opd_sampling(tmp_path) -> None:
+    """One sealed Wave-1 state end to end.
+
+    Training writes router_hyb13.pt, the sealed dense state and an int4_sym_g32 archive sealed
+    against it. The SGLang side must (1) refuse anything incomplete, (2) load all of it and write
+    the trained pre_attn over the base model, (3) select the same 4 banks and 64-slot IDs as the
+    training math and produce the same bypass output, at prefill and at decode, and (4) hand OPD
+    sampling banks that come from that fitted router, attested per sample.
+    """
+    hidden, layers, banks, model_layers = 64, (5, 7), 8, 10
+    geometry = dict(pkm_heads=4, pkm_grid_size=4, subkey_dim=8)  # 4 x 4 grid = 16 slots per bank
+    art = make_trained_artifacts(tmp_path, hidden=hidden, num_banks=banks, layers=layers, pkm=geometry)
+    wave_dirs = []
+    for wave, start_bank in enumerate((0, 4)):
+        wave_dirs.append(export_miles_prm_archive(
+            tmp_path / f"wave_{wave + 1}", num_banks=4, layers=list(layers), hidden_size=hidden, slots_per_bank=16,
+            start_bank=start_bank, sealed_dense_sha256=art.digests))
+    archive = merge_wave_archives(wave_dirs, tmp_path / "merged")
+    manifest = load_prm_manifest(archive)
+    assert manifest.active_bank_ids == list(range(banks)) and manifest.sealed_dense_sha256 == art.digests
+    sealed = load_sealed_dense_state(art.sealed_dense_path, expected_sha256=art.sealed_sha256_path, expected_layers=layers)
+    assert verify_manifest_sealed_digest(manifest, sealed) == len(art.digests)
+
+    # A wave trained against another dense state cannot be merged into this table.
+    other = make_trained_artifacts(tmp_path, hidden=hidden, num_banks=banks, layers=layers, pkm=geometry, seed=1)
+    foreign = export_miles_prm_archive(
+        tmp_path / "foreign", num_banks=4, layers=list(layers), hidden_size=hidden, slots_per_bank=16,
+        start_bank=4, sealed_dense_sha256=other.digests)
+    with pytest.raises(PRMArtifactError, match="different sealed dense state"):
+        merge_wave_archives([wave_dirs[0], foreign], tmp_path / "bad_merge")
+
+    # ---- mount -----------------------------------------------------------------------------------------------
+    cfg = KimiK31PRMV6Config(
+        enabled=True, archive_dir=str(archive), hidden_size=hidden, num_banks=banks, mounted_layers=layers,
+        slots_per_bank=16, router_path=art.router_path, sealed_dense_path=art.sealed_dense_path,
+        sealed_sha256_path=art.sealed_sha256_path, **geometry)
+    for missing in ("router_path", "sealed_dense_path", "archive_dir"):
+        refused = KimiK31ForConditionalGeneration(num_layers=model_layers)
+        with pytest.raises(PRMArtifactError, match="not set"):
+            site_hook.attach_prm_overlay_to_model(refused, KimiK31PRMV6Config(**{**cfg.__dict__, missing: None}), stage1_layer=1)
+        assert site_hook.OVERLAY_ATTR not in refused.__dict__
+
+    model = KimiK31ForConditionalGeneration(num_layers=model_layers)
+    site_hook.patch_model_class_for_prm_v6(type(model), force_enable=False)
+    try:
+        overlay = site_hook.attach_prm_overlay_to_model(model, cfg, stage1_layer=1)
+        for layer in layers:
+            trained = art.pre_attn[f"decoder.layers.{layer}.self_attention.weight"]
+            assert torch.equal(model.model.layers[layer].self_attn.weight, trained)
+
+        # ---- prefill: capture what the mounted layers saw, replay it through the training math ---------------
+        seen: Dict[str, Dict[int, torch.Tensor]] = {"h": {}, "x": {}, "y": {}, "out": {}}
+        hooks = [model.model.layers[1].register_forward_hook(
+            lambda _m, _i, out: seen["h"].__setitem__(1, (out[0] + out[1]).detach()))]
+        for layer in layers:
+            hooks.append(model.model.layers[layer - 2].register_forward_hook(
+                lambda _m, _i, out, _l=layer: seen["h"].__setitem__(_l, (out[0] + out[1]).detach())))
+            mlp = model.model.layers[layer].mlp
+            # registered after the PRM hooks: the pre-hook sees the MLP input, the hook the PRM-patched output
+            hooks.append(mlp.register_forward_pre_hook(lambda _m, args, _l=layer: seen["x"].__setitem__(_l, args[0].detach())))
+            hooks.append(mlp.register_forward_hook(lambda _m, _i, out, _l=layer: seen["out"].__setitem__(_l, out.detach())))
+
+        T, sys_len = 14, 4
+        input_ids = torch.randint(0, 1024, (T,), generator=torch.Generator().manual_seed(11))
+        turns = [(4, 8, 9), (9, 12, 14)]
+        batch = SimpleNamespace(forward_mode="extend", prm_system_prefix_len=sys_len, prm_turn_boundaries=turns)
+        with torch.no_grad():
+            model(input_ids, torch.arange(T), batch)
+        last = overlay.__dict__["_yeto_last_routing"]
+        assert last["delta_layers"] == list(layers)
+
+        expected_banks = torch.zeros(T, 4, dtype=torch.long)
+        for start, prompt_end, end in turns:
+            expected_banks[start:end] = miles_reference_route(art.router_state, seen["h"][1], None, start, prompt_end)
+        mask = torch.arange(T) >= sys_len
+        assert torch.equal(last["bank_ids"], expected_banks) and torch.equal(last["active_mask"], mask)
+
+        reference = MilesReferenceFusion()
+        prefill_slots = {}
+        for layer in layers:
+            reader = art.readers[layer]
+            ref_ids, ref_w, _, _ = miles_reference_reader(reader, seen["h"][layer], expected_banks, **geometry)
+            slot_ids, weights = overlay.pkm_modules[str(layer)](seen["h"][layer], expected_banks)
+            assert torch.equal(slot_ids, ref_ids) and torch.equal(weights, ref_w)  # 100% identical slot IDs
+            assert int(slot_ids.max()) < banks * 16
+            prefill_slots[layer] = slot_ids
+            raw_bytes, hit = overlay.prefetch_engine.wait_and_fetch_layer_slots(layer, slot_ids)
+            assert bool(hit.all())
+            x = seen["x"][layer]
+            y_base = torch.tanh(x @ model.model.layers[layer].mlp.weight)
+            raw = fused_peer_swiglu_int4(x=x, raw_slot_bytes=raw_bytes, weights=weights, hidden_size=hidden)
+            delta = reference(raw, art.centerers[layer]["ema_mean"], reader["gamma"], y_base, mask, layer)
+            assert torch.count_nonzero(delta[sys_len:]) > 0 and torch.count_nonzero(delta[:sys_len]) == 0
+            assert torch.allclose(seen["out"][layer], y_base + delta, rtol=1e-5, atol=1e-6)
+
+        # ---- decode: one token at a time with the locked banks addresses the same slots ---------------------
+        for layer in layers:
+            pkm = overlay.pkm_modules[str(layer)]
+            for t in range(sys_len, T):
+                step_ids, _ = pkm(seen["h"][layer][t : t + 1], expected_banks[t : t + 1])
+                assert torch.equal(step_ids, prefill_slots[layer][t : t + 1])
+        for hook in hooks:
+            hook.remove()
+
+        # ---- OPD sampling: banks come from the loaded fitted router, and every sample proves it ---------------
+        def transport(_endpoint, payload, _timeout):
+            prm = payload["sampling_params"]["custom_params"]["prm_v6"]
+            ids = payload["input_ids"]
+            (start, end), = prm["turn_spans"]
+            fb = SimpleNamespace(forward_mode="extend", prm_system_prefix_len=prm["system_prefix_len"],
+                                 prm_turn_boundaries=[(start, end, end)])
+            with torch.no_grad():
+                model(torch.tensor(ids), torch.arange(len(ids)), fb)
+            routing = site_hook.attest_prm_routing(site_hook.export_last_prm_routing(model))
+            out = [1, 2, 3]
+            routing["seq_len"] += len(out)
+            routing["turn_spans"][-1][1] += len(out)  # the OPD turn continues into its sampled answer
+            experts = np.zeros((len(ids) + len(out) - 1) * 2 * 2, dtype="<i4")
+            return {"output_ids": out, "meta_info": {KEY_PRM_ROUTING: routing,
+                                                      KEY_ROUTED_EXPERTS: base64.b64encode(experts.tobytes()).decode()}}
+
+        opd_cfg = OPDRolloutConfig(
+            endpoints=["sglang://group0"], output_dir=str(tmp_path / "opd"), wave_active_banks=tuple(range(banks)),
+            n_samples=1, concurrency_per_endpoint=1, num_moe_layers=2, moe_topk=2, resume=False,
+            prm_router_path=art.router_path, prm_sealed_dense_path=art.sealed_dense_path,
+            prm_sealed_sha256_path=art.sealed_sha256_path, prm_archive_dir=str(archive))
+        launch = sglang_prm_server_args(opd_cfg)
+        assert launch[launch.index("--prm-router-path") + 1] == cfg.router_path
+        assert launch[launch.index("--prm-sealed-dense-path") + 1] == cfg.sealed_dense_path
+        prompt = OPDPromptSpec(prompt_id="p0", prompt_token_ids=input_ids.tolist(), system_prefix_len=sys_len)
+        summary = OPDRolloutRunner(opd_cfg, transport=transport).run([prompt])
+        assert summary["records_total"] == 1 and summary["records_rejected"] == 0
+        record = next(iter_opd_replay_jsonl(tmp_path / "opd" / OPD_REPLAY_JSONL))
+        opd_banks = miles_reference_route(art.router_state, seen["h"][1], None, sys_len, T).tolist()
+        assert record["prm_stage1_bank_ids"][sys_len] == record["prm_stage1_bank_ids"][-1] == opd_banks
+
+        # A sampler that loaded another router (or none) cannot feed this OPD run.
+        wrong = dict(opd_cfg.__dict__, prm_router_path=other.router_path, output_dir=str(tmp_path / "opd_wrong"))
+        rejected = OPDRolloutRunner(OPDRolloutConfig(**wrong), transport=transport).run([prompt])
+        assert rejected["records_total"] == 0 and rejected["reject_reasons"] == {"router_attestation": 1}
+    finally:
+        site_hook.uninstall_runtime_hooks()

@@ -68,6 +68,39 @@ class Stage1GateConfig:
 
 
 ATTESTATION_HMAC_KEY_ENV = "YETO_PRM_ATTESTATION_HMAC_KEY"
+# "1"/"true"/"yes"/"on": every verification without an explicit ``require_hmac_key`` requires the HMAC key.
+ATTESTATION_REQUIRE_HMAC_ENV = "YETO_PRM_ATTESTATION_REQUIRE_HMAC"
+_TRUTHY = ("1", "true", "yes", "on")
+
+
+def hmac_key_required(require_hmac_key: Optional[bool] = None, allow_unsigned_sha256_for_test: bool = False) -> bool:
+    """Whether a verification must use the HMAC key (never the unkeyed SHA-256 fallback).
+
+    ``allow_unsigned_sha256_for_test=True`` (offline unit tests only) always wins. Otherwise an explicit
+    ``require_hmac_key`` decides, and ``None`` follows ``$YETO_PRM_ATTESTATION_REQUIRE_HMAC``. The wave
+    orchestrator (the production path) passes ``True`` unless its plan opts out explicitly.
+    """
+    if allow_unsigned_sha256_for_test:
+        return False
+    if require_hmac_key is not None:
+        return bool(require_hmac_key)
+    return os.environ.get(ATTESTATION_REQUIRE_HMAC_ENV, "").strip().lower() in _TRUTHY
+
+
+def require_attestation_hmac_key(secret_key: Optional[str] = None, what: str = "Attestation") -> str:
+    """The HMAC key (explicit, else ``$YETO_PRM_ATTESTATION_HMAC_KEY``); a missing key is a gate error.
+
+    Production verification calls this instead of letting the signature silently fall back to an unkeyed
+    SHA-256, which anyone who can edit the attestation can recompute.
+    """
+    key = resolve_attestation_secret(secret_key)
+    if not key:
+        raise StageGateError(
+            f"{what} verification requires the HMAC key: ${ATTESTATION_HMAC_KEY_ENV} is not set. Refusing to "
+            "fall back to an unkeyed SHA-256 signature (export the key the attestation was signed with; "
+            "allow_unsigned_sha256_for_test is for offline unit tests only)."
+        )
+    return key
 
 
 def resolve_attestation_secret(secret_key: Optional[str] = None) -> Optional[str]:
@@ -190,6 +223,8 @@ class Stage1MoEGate:
             "model": self.config.target_model,
             "hardware": self.config.target_hardware,
             "created_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            # The KL mode the OPD trainers of every wave must run with (--opd-kl-mode).
+            "selected_kl_mode": selected_cand.kl_mode,
             "selected_candidate": {
                 "candidate_id": selected_cand.candidate_id,
                 "kl_mode": selected_cand.kl_mode,
@@ -219,6 +254,11 @@ class Stage1MoEGate:
         if metrics_provenance is not None:
             payload["metrics_provenance"] = dict(metrics_provenance)
 
+        if not resolve_attestation_secret(secret_key):
+            logger.warning(
+                "Stage 1 attestation is signed with an unkeyed SHA-256 ($%s is not set): the production "
+                "wave orchestrator will refuse it.", ATTESTATION_HMAC_KEY_ENV,
+            )
         signature = compute_attestation_signature(payload, secret_key=secret_key)
         attestation = {**payload, "attestation_sha256": signature}
 
@@ -239,12 +279,24 @@ def verify_stage1_attestation(
     attestation: Dict[str, Any] | str | Path,
     secret_key: Optional[str] = None,
     require_metrics_provenance: bool = False,
+    *,
+    expected_model: Optional[str] = None,
+    expected_hardware: Optional[str] = None,
+    require_hmac_key: Optional[bool] = None,
+    allow_unsigned_sha256_for_test: bool = False,
 ) -> bool:
     """Verify cryptographic integrity and invariant requirements of a Stage 1 attestation.
 
     ``require_metrics_provenance`` also requires the signed path + SHA-256 of the
     measured metrics file (an attestation the CLI issued from ``--metrics-json``).
+
+    ``model`` and ``hardware`` must be non-empty; ``expected_model`` / ``expected_hardware`` (when given)
+    must equal them. With ``require_hmac_key`` (see :func:`hmac_key_required`) a missing HMAC key is a
+    gate error instead of a silent fallback to an unkeyed SHA-256; ``allow_unsigned_sha256_for_test=True``
+    keeps that fallback for offline unit tests.
     """
+    if hmac_key_required(require_hmac_key, allow_unsigned_sha256_for_test):
+        secret_key = require_attestation_hmac_key(secret_key, "Stage 1 attestation")
     if isinstance(attestation, (str, Path)):
         att_path = Path(attestation)
         if not att_path.exists():
@@ -266,7 +318,7 @@ def verify_stage1_attestation(
     if not hmac.compare_digest(stored_sig, expected_sig):
         raise StageGateError("Stage 1 attestation signature mismatch: content has been altered.")
 
-    _recheck_stage1_invariants(data)
+    _recheck_stage1_invariants(data, expected_model=expected_model, expected_hardware=expected_hardware)
 
     if require_metrics_provenance:
         prov = data.get("metrics_provenance") or {}
@@ -303,14 +355,62 @@ def _att_number(record: Dict[str, Any], key: str, where: str) -> float:
     return float(value)
 
 
-def _recheck_stage1_invariants(data: Dict[str, Any]) -> None:
+def _check_identity_field(data: Dict[str, Any], key: str, expected: Optional[str]) -> None:
+    value = data.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise StageGateError(f"Stage 1 attestation has no '{key}' (got {value!r}): it cannot be tied to an evaluation")
+    if expected is not None and value.strip() != str(expected).strip():
+        raise StageGateError(f"Stage 1 attestation is for {key} {value!r}, expected {expected!r}")
+
+
+def stage1_selected_kl_mode(data: Dict[str, Any]) -> str:
+    """The KL mode a Stage 1 attestation selected (``selected_candidate.kl_mode``), validated.
+
+    A top-level ``selected_kl_mode`` (written by this gate) must agree with the selected candidate.
+    """
+    sel = data.get("selected_candidate")
+    mode = sel.get("kl_mode") if isinstance(sel, dict) else None
+    if mode not in KNOWN_KL_MODES:
+        raise StageGateError(f"Stage 1 attestation selected kl_mode {mode!r}, not one of {list(KNOWN_KL_MODES)}")
+    top = data.get("selected_kl_mode")
+    if top is not None and top != mode:
+        raise StageGateError(
+            f"Stage 1 attestation selected_kl_mode {top!r} disagrees with selected_candidate.kl_mode {mode!r}"
+        )
+    return str(mode)
+
+
+def load_stage1_selected_kl_mode(
+    attestation: Dict[str, Any] | str | Path,
+    secret_key: Optional[str] = None,
+    **verify_kwargs: Any,
+) -> str:
+    """Verify a Stage 1 attestation (:func:`verify_stage1_attestation`) and return its selected KL mode."""
+    verify_stage1_attestation(attestation, secret_key=secret_key, **verify_kwargs)
+    if isinstance(attestation, (str, Path)):
+        data = json.loads(Path(attestation).read_text(encoding="utf-8"))
+    else:
+        data = dict(attestation)
+    return stage1_selected_kl_mode(data)
+
+
+def _recheck_stage1_invariants(
+    data: Dict[str, Any],
+    expected_model: Optional[str] = None,
+    expected_hardware: Optional[str] = None,
+) -> None:
     """Re-derive every Stage 1 criterion from the signed numbers (a re-signed edit cannot pass).
 
     The effective thresholds are the gate defaults, made only stricter by the recorded ones.
+    ``model`` and ``hardware`` must be non-empty strings and equal the expected ones when given;
+    the selected ``kl_mode`` must be a known mode.
     """
+    _check_identity_field(data, "model", expected_model)
+    _check_identity_field(data, "hardware", expected_hardware)
     sel = data.get("selected_candidate")
     if not isinstance(sel, dict):
         raise StageGateError("Stage 1 attestation has no selected_candidate record")
+    stage1_selected_kl_mode(data)
     where = "Stage 1 attestation selected_candidate"
     defaults = Stage1GateConfig()
     recorded = data.get("gate_thresholds") or {}
@@ -529,6 +629,21 @@ def build_cli_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="Verify signature, invariants and metrics provenance of an existing attestation JSON and exit.",
     )
+    parser.add_argument(
+        "--require-hmac-key",
+        action="store_true",
+        help=f"With --verify-only: fail when ${ATTESTATION_HMAC_KEY_ENV} is not set instead of checking an "
+        f"unkeyed SHA-256 (also on with ${ATTESTATION_REQUIRE_HMAC_ENV}=1; the wave orchestrator always does).",
+    )
+    parser.add_argument(
+        "--expected-model", type=str, default=None, help="With --verify-only: the model the attestation must name."
+    )
+    parser.add_argument(
+        "--expected-hardware",
+        type=str,
+        default=None,
+        help="With --verify-only: the hardware the attestation must name.",
+    )
     return parser
 
 
@@ -539,8 +654,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.verify_only:
         try:
-            verify_stage1_attestation(args.verify_only, require_metrics_provenance=True)
-            print(f"Stage 1 attestation verified: {args.verify_only}")
+            mode = load_stage1_selected_kl_mode(
+                args.verify_only,
+                require_metrics_provenance=True,
+                expected_model=args.expected_model,
+                expected_hardware=args.expected_hardware,
+                require_hmac_key=True if args.require_hmac_key else None,
+            )
+            print(f"Stage 1 attestation verified: {args.verify_only} (selected_kl_mode={mode})")
             return 0
         except StageGateError as err:
             print(f"Error: {err}", file=sys.stderr)
@@ -562,7 +683,8 @@ def main(argv: list[str] | None = None) -> int:
             candidates=candidates,
             metrics_provenance=provenance,
         )
-        print(f"Stage 1 Gate PASSED: selected candidate '{att['selected_candidate']['candidate_id']}'")
+        print(f"Stage 1 Gate PASSED: selected candidate '{att['selected_candidate']['candidate_id']}' "
+              f"(selected_kl_mode={att['selected_kl_mode']})")
         if args.output:
             print(f"Attestation written to: {args.output}")
         return 0

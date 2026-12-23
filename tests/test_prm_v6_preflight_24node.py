@@ -892,3 +892,96 @@ def test_replay_of_a_probe_without_host_stack_sections_fails(tmp_path):
                    "NVLink fabric state unreadable (missing)", "GPUDirect RDMA state unreadable (missing)",
                    "container runtime unreadable (missing)", "/dev/infiniband has 0 uverbs device(s), no rdma_cm"):
         assert any(needle in f for f in failures), needle
+
+
+# ----------------------------------------------------------------------------- 3.1: host memory bill
+
+
+def test_host_optimizer_state_bill_distinguishes_unsharded_from_edp_zero1():
+    """24-node layout (16 banks/node, 194x194 slots, hidden 7168, 16 mount layers): the HostSparseAdamW
+    host state is 1.66 TB per node without EDP ZeRO-1 ownership, 0.83 TB with 2 replicas, 0.28 TB with 6."""
+    def tb(edp: int) -> float:
+        return cp.estimate_host_optimizer_bytes(edp_world_size=edp) / 1e12
+
+    # 3 FP32 tensors + one int32 step counter per slot row, 2 tables x 16 banks x 16 layers
+    assert cp.estimate_host_optimizer_bytes(edp_world_size=1) == 2 * 16 * 16 * 194 * 194 * (3 * 7168 * 4 + 4)
+    assert tb(1) == pytest.approx(1.66, abs=0.005)
+    assert tb(2) == pytest.approx(0.83, abs=0.005) and tb(2) <= 0.83
+    assert tb(6) == pytest.approx(0.28, abs=0.005)
+    assert cp.edp_host_slot_range(10, 0, 6) == (0, 1) and cp.edp_host_slot_range(10, 5, 6) == (8, 10)
+    with pytest.raises(ValueError):
+        cp.estimate_host_optimizer_bytes(edp_world_size=0)
+
+    # floor = max(static floor, (optimizer state + reserve) x safety factor)
+    unsharded, zero1 = cp.host_memory_bill(1), cp.host_memory_bill(6)
+    assert unsharded["required_gib"] == pytest.approx((1543.74 + 256.0) * 1.10, abs=0.05)
+    assert unsharded["effective_floor_gib"] == unsharded["required_gib"] > cp.MIN_HOST_MEMORY_GIB
+    assert zero1["required_gib"] == pytest.approx((257.43 + 256.0) * 1.10, abs=0.05)
+    assert zero1["effective_floor_gib"] == cp.MIN_HOST_MEMORY_GIB  # the static floor still holds
+    assert cp.host_memory_bill(None)["required_gib"] is None
+    assert cp.PreflightThresholds().effective_min_host_memory_gib == cp.MIN_HOST_MEMORY_GIB
+    assert cp.PreflightThresholds(edp_world_size=2, min_host_memory_gib=512.0).effective_min_host_memory_gib == (
+        pytest.approx((771.95 + 256.0) * 1.10, abs=0.05))
+    assert cp.PreflightThresholds(edp_world_size=6, min_host_memory_gib=256.0).effective_min_host_memory_gib == (
+        pytest.approx(564.77, abs=0.05))
+    with pytest.raises(ValueError, match="edp_world_size"):
+        cp.PreflightThresholds(edp_world_size=0)
+    assert [cp.production_edp_world_size(n) for n in (24, 8, 4, 2, 1)] == [6, 2, 1, None, None]
+
+
+def test_host_memory_floor_follows_the_edp_host_state_ownership():
+    # 1600 GiB clears the static 1536 GiB floor, not the 1.66 TB of an unsharded host state.
+    nodes = cluster(4, n2={"cgroup": str(1600 * GIB)})
+    _, records = probe(nodes)
+    assert all(r.passed for r in cp.run_cluster_preflight(records).values())  # static floor only
+
+    unsharded = cp.PreflightThresholds(edp_world_size=1)
+    with pytest.raises(cp.PreflightBreakerError) as exc:
+        cp.run_cluster_preflight(records, thresholds=unsharded)
+    message = str(exc.value)
+    assert "Node b200-03: host memory 1600.0 GiB (cgroup memory.max) < 1979.7 GiB" in message
+    assert "edp_world_size=1: 1.66 TB = 1543.7 GiB, + 256 GiB reserve, x 1.10" in message and "unsharded" in message
+    assert "b200-01" not in message
+
+    # 6-EDP ZeRO-1 ownership: ~0.28 TB per node, the same node passes.
+    assert all(r.passed for r in cp.run_cluster_preflight(
+        records, thresholds=cp.PreflightThresholds(edp_world_size=6)).values())
+
+    # 2 replicas (0.83 TB per node) on a site with a lowered static floor: the billed floor decides.
+    two = cp.PreflightThresholds(edp_world_size=2, min_host_memory_gib=512.0)
+    _, small = probe(cluster(4, n1={"cgroup": str(1000 * GIB)}))
+    with pytest.raises(cp.PreflightBreakerError, match=r"Node b200-02: host memory 1000.0 GiB .* < 1130.7 GiB"):
+        cp.run_cluster_preflight(small, thresholds=two)
+    _, enough = probe(cluster(4, n1={"cgroup": str(1200 * GIB)}))
+    assert all(r.passed for r in cp.run_cluster_preflight(enough, thresholds=two).values())
+
+
+def test_cli_bills_the_production_layout_unsharded_unless_edp_zero1_is_declared(tmp_path, monkeypatch, capsys):
+    nodes = cluster(24, n16={"cgroup": str(1600 * GIB)})
+    monkeypatch.setattr(cp, "ssh_runner", lambda opts=(): FakeSsh(nodes))
+    hosts = ",".join(nodes)
+
+    # Default on the EP=32 layout: the conservative bill (a trainer without EDP ZeRO-1 ownership).
+    assert cp.main(["--ssh-hosts", hosts]) == 1
+    captured = capsys.readouterr()
+    assert "host memory floor 1979.7 GiB/node: HostSparseAdamW host state 1.66 TB at edp_world_size=1" in captured.out
+    assert "Node b200-17: host memory 1600.0 GiB (cgroup memory.max) < 1979.7 GiB" in captured.err
+
+    # Declared 6-EDP ZeRO-1 ownership: 0.28 TB per node, the static floor decides and the node passes.
+    env_out = tmp_path / "env.json"
+    assert cp.main(["--ssh-hosts", hosts, "--edp-world-size", "6", "--env-out", str(env_out)]) == 0
+    assert "host memory floor 1536.0 GiB/node: HostSparseAdamW host state 0.28 TB at edp_world_size=6" in (
+        capsys.readouterr().out)
+    env = json.loads(env_out.read_text())
+    assert env["thresholds"]["edp_world_size"] == 6 and env["host_memory_bill"]["edp_world_size"] == 6
+    assert env["host_memory_bill"]["optimizer_state_tb"] == pytest.approx(0.276, abs=0.001)
+
+    # More replicas than the layout has is a usage error, not a smaller bill.
+    assert cp.main(["--ssh-hosts", hosts, "--edp-world-size", "12"]) == 2
+    assert "exceeds the layout's EDP=6" in capsys.readouterr().err
+
+    # Not an EP=32 layout (2 nodes): no optimizer-state bill, the static floor only.
+    pair = cluster(2)
+    monkeypatch.setattr(cp, "ssh_runner", lambda opts=(): FakeSsh(pair))
+    assert cp.main(["--ssh-hosts", ",".join(pair)]) == 0
+    assert "host memory floor" not in capsys.readouterr().out

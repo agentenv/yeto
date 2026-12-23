@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -26,15 +27,21 @@ from yeto.prm_v6.launcher import (
 )
 from yeto.prm_v6.opd_bank_stratifier import OPDBankStratifier, PromptCandidate, build_sampler_groups
 from yeto.prm_v6.wave_orchestrator import (
+    SEAL_SCHEME_PER_PARAM,
+    KLAcceptanceError,
+    LongContextRegressionError,
     MissingExecutorError,
     OrchestratorState,
+    PreAttnTamperError,
     Stage5MergeError,
     WaveOrchestrator,
     WaveOrchestratorError,
     WavePlan,
+    check_long_context_regression_gate,
     compute_file_sha256,
     cpt_awaiting_opd_step,
     load_verified_wave_manifest,
+    normalize_sealed_dense_sha256,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -49,6 +56,7 @@ TRAINER_FLAGS = [
     "--require-native-blackwell-accel", "--no-moe-recompute", "--sealed-dense-state-path", "--hf-checkpoint",
     "--prm-router-path", "--sequence-parallel", "--block-fp8-backbone", "--sparse-grad", "--checkpoint-interval",
     "--prm-active-banks", "--opd-kl-report-path", "--metrics-jsonl", "--resume",
+    "--lr-pre-attn", "--opd-kl-mode",
 ]
 
 
@@ -72,10 +80,16 @@ def _arg_value(argv: List[str], flag: str) -> str:
 STRIDE = 64
 SLOTS = 2
 MOUNT_LAYERS = [27, 30]
+# The sealed dense state every wave is trained against: the per-parameter digest map Wave 1 seals and
+# its canonical digest (what the orchestrator records and the merged manifest carries).
+SEAL_MAP = {"pre_attn.L27": "ab" * 32, "reader.L27.q_proj": "cd" * 32, "centerer.ema_mean": "ef" * 32}
+SEAL_DIGEST = normalize_sealed_dense_sha256(SEAL_MAP)
+_UNSET = object()
 
 
 def write_wave_archive(export_dir: Path, wave_id: int, banks: List[int], salt: str = "",
-                       phase: Optional[str] = None, opd_steps: Optional[int] = None) -> Dict:
+                       phase: Optional[str] = None, opd_steps: Optional[int] = None,
+                       sealed=_UNSET, seal_key: str = "sealed_dense_sha256") -> Dict:
     export_dir.mkdir(parents=True, exist_ok=True)
     shards = []
     for layer in MOUNT_LAYERS:
@@ -97,8 +111,47 @@ def write_wave_archive(export_dir: Path, wave_id: int, banks: List[int], salt: s
         manifest["phase"] = phase
     if opd_steps is not None:
         manifest["opd_steps"] = opd_steps
+    seal = SEAL_MAP if sealed is _UNSET else sealed
+    if seal is not None:
+        manifest[seal_key] = seal
     (export_dir / "prm_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     return manifest
+
+
+def merged_eval_report(manifest: Dict, kl: float = 0.02, over: Optional[Dict[int, float]] = None, **overrides) -> Dict:
+    """A forward D_KL audit of the merged 256 banks, bound to ``manifest`` (the merged archive's)."""
+    report = {
+        "schema": "yeto.prm_v6.merged_256_bank_kl_report/v1", "merged_256_bank_eval": True,
+        "quant_format": "int4_sym_g32", "shard_set_sha256": manifest["shard_set_sha256"],
+        "sealed_dense_sha256": manifest["sealed_dense_sha256"], "global": {"all_tokens": 2_000_000},
+        "banks_without_tokens": [], "per_mode_p95_kl": {"think": kl, "answer": kl},
+        "per_bank_p95_kl": {str(b): kl for b in manifest["active_bank_ids"]},
+    }
+    for bank, value in (over or {}).items():
+        report["per_bank_p95_kl"][str(bank)] = value
+    report.update(overrides)
+    return report
+
+
+def merged_eval(failing: Optional[List[int]] = None, heal: bool = True, kl: float = 0.02):
+    """``merged_eval_fn``: ``failing`` banks read 0.038 until tempered (``heal``), every other bank ``kl``."""
+    def fn(merge_dir, manifest):
+        fn.calls.append(manifest["shard_set_sha256"])
+        over = {b: 0.038 for b in (failing or []) if not (heal and b in manifest["tempered_subset"])}
+        return merged_eval_report(manifest, kl, over)
+    fn.calls = []
+    return fn
+
+
+def long_context_report(drop_64k: float = 0.004, drop_256k: float = 0.006, **overrides) -> Dict:
+    report = {"wave_id": 1, "baseline_model": "Kimi-K3.1 (frozen base)", "evaluations": [
+        {"context_len": 65536, "task": "niah", "num_samples": 200, "baseline_accuracy": 0.97,
+         "candidate_accuracy": 0.97 - drop_64k},
+        {"context_len": 262144, "task": "niah", "num_samples": 200, "baseline_accuracy": 0.93,
+         "candidate_accuracy": 0.93 - drop_256k},
+    ]}
+    report.update(overrides)
+    return report
 
 
 def opd_kl_report(wave_id: int, banks: List[int], kl: float = 0.021, **overrides) -> Dict:
@@ -138,7 +191,10 @@ def _tmp_plan(tmp_path: Path, hosts: Optional[List[str]] = None) -> Path:
         plan["waves"][f"wave_{w}"]["jsonl_data_path"] = str(ws / "data" / f"wave_{w}" / "*.jsonl")
         plan["waves"][f"wave_{w}"]["opd_replay_jsonl"] = str(ws / "prm_opd" / f"wave_{w}_opd_rollouts.jsonl")
     plan["gates"]["stage2_attestation_path"] = str(ws / "stage2.json")
+    plan["long_context_gate"]["report_path"] = str(ws / "prm_waves" / "wave_1_int4_g32" / "long_context.json")
     plan["stage5"]["merge_target_dir"] = str(ws / "prm_final" / "merged")
+    plan["stage5"]["merged_kl_report_path"] = str(ws / "prm_final" / "merged_kl.json")
+    plan["stage5"]["tempering_replay_jsonl"] = str(ws / "prm_opd" / "stage5_temper_r{round}_rollouts.jsonl")
     out = tmp_path / "plan.yaml"
     out.write_text(yaml.safe_dump(plan), encoding="utf-8")
     return out
@@ -168,11 +224,25 @@ class FakeClusterLauncher(MultiNodeTorchrunLauncher):
                 json.dumps(opd_kl_report(wave.wave_id, _wave_banks(wave.wave_id))))
             if wave.wave_id == 1:
                 sealed = Path(self.config.sealed_sha256_path)
-                sealed.write_text(json.dumps({"wave_id": 1, "sha256": {"pre_attn.L27": "ab" * 32}}))
+                sealed.write_text(json.dumps({"wave_id": 1, "sha256": SEAL_MAP,
+                                              "per_rank_sha256": {"0": SEAL_MAP, "1": SEAL_MAP}}))
+                # the 64k / 256k long-context evaluation of the post-OPD model
+                (export_dir / "long_context.json").write_text(json.dumps(long_context_report()))
         return None
 
     def wipe_wave_checkpoints(self, wave_id):
         FakeClusterLauncher.calls.append((wave_id, "wipe", []))
+
+    def launch_tempering(self, banks, *, round_idx, **kw):
+        """Stage 5 subset tempering: the trainer re-exports exactly ``banks`` and writes their KL report."""
+        argv = self.temper_trainer_args(banks, round_idx=round_idx, **kw)
+        FakeClusterLauncher.calls.append((self.config.total_waves, "temper", argv))
+        export_dir = Path(self.temper_export_dir(round_idx))
+        write_wave_archive(export_dir, self.config.total_waves, sorted(banks), salt=f"temper{round_idx}",
+                           phase="opd_done", opd_steps=kw["opd_steps"])
+        (export_dir / self.config.opd_kl_report_name).write_text(
+            json.dumps(opd_kl_report(self.config.total_waves, sorted(banks))))
+        return None
 
 
 def _fake_factory(config, dry_run):
@@ -257,6 +327,10 @@ def test_wave_plan_24nodes_renders_all_nodes_with_full_accel_env(tmp_path: Path)
         assert _arg_value(args, "--global-batch-size") == "2040"
         assert _arg_value(args, "--jsonl-data") == "/workspace/prm_data/wave_1/*.jsonl"
         assert _arg_value(args, "--export-dir") == "/workspace/prm_waves/wave_1_int4_g32"
+        # 5.2: the production pre_attn LR and the KL mode are always explicit (never the trainer's 1e-4).
+        assert float(_arg_value(args, "--lr-pre-attn")) == 1.5e-5
+        assert _arg_value(args, "--opd-kl-mode") == "forward_kl"
+        assert "--polish-long-seq-len" not in args  # off in the shipped plan
         for key, value in B200_ACCEL_ENV.items():
             assert node.env[key] == value
         assert node.env["NCCL_IB_HCA"] == hcas[node.host]
@@ -447,11 +521,15 @@ def test_cli_cpt_only_records_awaiting_opd_then_resumes_opd(tmp_path: Path) -> N
     state = OrchestratorState.load(state_file)
     assert state.awaiting_opd_waves == [] and state.current_wave == 2
     assert state.wave_metrics["wave_1_kl"] == pytest.approx(0.021)
-    assert state.sealed_pre_attn_sha256 == compute_file_sha256(tmp_path / "workspace" / "prm_waves" / "sealed_pre_attn_sha256.json")
+    # 7.1: the seal is the canonical per-parameter digest, not the SHA-256 of the seal JSON file.
+    seal_file = tmp_path / "workspace" / "prm_waves" / "sealed_pre_attn_sha256.json"
+    assert state.sealed_pre_attn_sha256 == SEAL_DIGEST != compute_file_sha256(seal_file)
+    assert state.sealed_digest_scheme == SEAL_SCHEME_PER_PARAM and set(state.sealed_per_rank_sha256) == {"0", "1"}
+    assert state.is_step_done("WAVE_1_LONG_CONTEXT_GATE") and state.wave_metrics["wave_1_long_context"]["passed"]
     assert [(w, p) for w, p, _ in FakeClusterLauncher.calls] == [(1, "cpt"), (1, "opd"), (1, "wipe")]
 
 
-def test_cli_wave_all_merges_real_binary_shards_without_attribute_error(tmp_path: Path) -> None:
+def _all_waves_ready(tmp_path: Path):
     plan_path = _tmp_plan(tmp_path)
     _write_preflight(tmp_path / "pf.json", HOSTS_24)
     state_file = tmp_path / "state.json"
@@ -460,47 +538,124 @@ def test_cli_wave_all_merges_real_binary_shards_without_attribute_error(tmp_path
         replay = tmp_path / "workspace" / "prm_opd" / f"wave_{w}_opd_rollouts.jsonl"
         replay.parent.mkdir(parents=True, exist_ok=True)
         replay.write_text('{"token_ids": [1]}\n')
-    kl_report = tmp_path / "kl.json"
-    kl_report.write_text(json.dumps({"per_bank_p95_kl": {str(b): 0.02 for b in range(256)}}))
     FakeClusterLauncher.calls = []
     base = ["--plan", str(plan_path), "--state-file", str(state_file), "--preflight-report", str(tmp_path / "pf.json")]
+    return base, state_file, tmp_path / "workspace" / "prm_final"
 
-    # Without --per-bank-kl-report Stage 5 merges the four waves' own 64-bank OPD reports.
+
+def test_cli_wave_all_merges_real_binary_shards_and_waits_for_the_merged_state_audit(tmp_path: Path, capsys) -> None:
+    base, state_file, final = _all_waves_ready(tmp_path)
+    merged, report_path = final / "merged", final / "merged_kl.json"
+
+    # 7.2: the four waves' own OPD reports all pass, yet they are a baseline only: Stage 5 merges the
+    # archives and stops for the forward D_KL evaluation of the merged 256 banks.
+    assert wave_orchestrator.main(base + ["--wave", "all"], launcher_factory=_fake_factory) == 1
+    err = capsys.readouterr().err
+    assert "audit pending" in err and "merged_256_bank_eval=true" in err and "--prm-router-path" in err
+    state = OrchestratorState.load(state_file)
+    assert state.current_wave == 5 and not state.is_completed
+    assert state.is_step_done("STAGE_5_MERGED") and not state.is_step_done("STAGE_5_MERGE_AUDIT_TEMPER_DONE")
+    pending = json.loads((merged / "prm_manifest.json").read_text())
+    assert pending["stage5_audit_status"] == "pending" and pending["sealed_dense_sha256"] == SEAL_DIGEST
+
+    # A stitched wave report in the audit's place is refused.
+    stitched = {"per_bank_p95_kl": {str(b): 0.02 for b in range(256)}, "global": {"all_tokens": 9},
+                "banks_without_tokens": [], "failing_banks": []}
+    report_path.write_text(json.dumps(stitched))
+    assert wave_orchestrator.main(base + ["--wave", "all"], launcher_factory=_fake_factory) == 1
+    assert "not a merged-state audit" in capsys.readouterr().err
+    assert not OrchestratorState.load(state_file).is_completed
+
+    # The real merged-state report, bound to the merged shard set, completes Stage 5.
+    report_path.write_text(json.dumps(merged_eval_report(pending, kl=0.019)))
     assert wave_orchestrator.main(base + ["--wave", "all"], launcher_factory=_fake_factory) == 0
     state = OrchestratorState.load(state_file)
     assert state.is_completed and state.is_step_done("STAGE_5_MERGE_AUDIT_TEMPER_DONE")
-    merged_manifest = json.loads((tmp_path / "workspace" / "prm_final" / "merged" / "prm_manifest.json").read_text())
-    assert {b["p95_kl"] for b in merged_manifest["banks"].values()} == {0.021}
-    # An explicit 256-bank report still wins.
-    rc = wave_orchestrator.main(base + ["--wave", "all", "--per-bank-kl-report", str(kl_report)],
-                                launcher_factory=_fake_factory)
-    assert rc == 0
-    state = OrchestratorState.load(state_file)
-    assert state.is_completed and state.is_step_done("STAGE_5_MERGE_AUDIT_TEMPER_DONE")
-    # Each wave trained exactly once despite the rerun.
+    # Each wave trained exactly once despite the reruns; nothing was tempered.
     assert sorted((w, p) for w, p, _ in FakeClusterLauncher.calls if p != "wipe") == sorted(
         (w, p) for w in range(1, 5) for p in ("cpt", "opd"))
 
-    merged = tmp_path / "workspace" / "prm_final" / "merged"
     manifest = json.loads((merged / "prm_manifest.json").read_text())
+    assert manifest["stage5_audit_status"] == "passed" and manifest["stage5_audit"]["merged_256_bank_eval"] is True
+    assert manifest["stage5_audit"]["quant_format"] == "int4_sym_g32"
+    assert {b["p95_kl"] for b in manifest["banks"].values()} == {0.019}
+    assert {b["wave_opd_p95_kl"] for b in manifest["banks"].values()} == {0.021}  # baseline, kept apart
     assert manifest["total_banks"] == 256 and manifest["active_bank_ids"] == list(range(256))
+    assert manifest["covers_all_banks"] is True and manifest["wave_ids"] == [1, 2, 3, 4]
     assert len(manifest["shards"]) == 256 * len(MOUNT_LAYERS)
     for shard in manifest["shards"]:
         data = (merged / shard["file"]).read_bytes()
         assert len(data) == shard["byte_size"] and hashlib.sha256(data).hexdigest() == shard["sha256"]
         assert b"PRM_V6_BANK" not in data
-    assert manifest["pre_attn_sha256"] == state.sealed_pre_attn_sha256
+    assert manifest["pre_attn_sha256"] == manifest["sealed_dense_sha256"] == state.sealed_pre_attn_sha256
+    assert manifest["sealed_dense_sha256_per_param"] == SEAL_MAP
+
+
+def test_cli_stage5_default_tempering_executor_tempers_the_failing_subset(tmp_path: Path, capsys) -> None:
+    """7.2: the CLI binds the default tempering executor: targeted replay check -> short OPD on the
+    failing banks -> subset re-export replaces only their merged shards -> the merged state is audited again."""
+    base, state_file, final = _all_waves_ready(tmp_path)
+    merged, report_path = final / "merged", final / "merged_kl.json"
+    argv = base + ["--wave", "all"]
+    assert wave_orchestrator.main(argv, launcher_factory=_fake_factory) == 1
+    capsys.readouterr()
+    pending = json.loads((merged / "prm_manifest.json").read_text())
+    before = {s["file"]: (merged / s["file"]).read_bytes() for s in pending["shards"]}
+    failing = [12, 85, 201]
+    report_path.write_text(json.dumps(merged_eval_report(pending, over={b: 0.038 for b in failing})))
+
+    # The subset's targeted rollouts come first.
+    assert wave_orchestrator.main(argv, launcher_factory=_fake_factory) == 1
+    err = capsys.readouterr().err
+    assert "targeted rollout replay for banks [12, 85, 201] not found" in err and "--wave-active-banks 12,85,201" in err
+    assert not [c for c in FakeClusterLauncher.calls if c[1] == "temper"]
+    replay = tmp_path / "workspace" / "prm_opd" / "stage5_temper_r1_rollouts.jsonl"
+    replay.write_text('{"token_ids": [1, 2]}\n')
+
+    # Tempering runs; the report of the archive before tempering no longer matches it.
+    assert wave_orchestrator.main(argv, launcher_factory=_fake_factory) == 1
+    assert "was not computed on this merged archive" in capsys.readouterr().err
+    temper_calls = [c for c in FakeClusterLauncher.calls if c[1] == "temper"]
+    assert len(temper_calls) == 1
+    targv = temper_calls[0][2]
+    assert _arg_value(targv, "--prm-active-banks") == "12,85,201" and _arg_value(targv, "--banks-per-wave") == "3"
+    assert (_arg_value(targv, "--fill-steps"), _arg_value(targv, "--polish-steps")) == ("0", "0")
+    assert _arg_value(targv, "--opd-steps") == "26"  # ceil(0.1B / (480 x 8192))
+    assert _arg_value(targv, "--prm-init-archive-dir") == str(merged)
+    assert _arg_value(targv, "--opd-replay-jsonl") == str(replay)
+    assert float(_arg_value(targv, "--lr-pre-attn")) == 1.5e-5 and "--cpt-only" not in targv
+    state = OrchestratorState.load(state_file)
+    assert [r["banks"] for r in state.stage5_temper_rounds] == [failing] and not state.is_completed
+
+    # The fresh evaluation of the tempered archive passes: Stage 5 completes without tempering again.
+    tempered = json.loads((merged / "prm_manifest.json").read_text())
+    assert tempered["tempered_subset"] == failing and tempered["shard_set_sha256"] != pending["shard_set_sha256"]
+    report_path.write_text(json.dumps(merged_eval_report(tempered)))
+    assert wave_orchestrator.main(argv + ["--stage5-only"], launcher_factory=_fake_factory) == 0
+    assert len([c for c in FakeClusterLauncher.calls if c[1] == "temper"]) == 1
+    final_manifest = json.loads((merged / "prm_manifest.json").read_text())
+    assert final_manifest["stage5_audit_status"] == "passed" and final_manifest["tempered_subset"] == failing
+    assert OrchestratorState.load(state_file).is_completed
+    for shard in final_manifest["shards"]:
+        data = (merged / shard["file"]).read_bytes()
+        assert hashlib.sha256(data).hexdigest() == shard["sha256"]
+        if shard["bank_id"] in failing:
+            assert shard["file"].startswith("tempered_r1_") and shard["file"] not in before
+        else:
+            assert data == before[shard["file"]], shard["file"]  # the 253 compliant banks: identical bytes
+    assert len(final_manifest["shards"]) == 256 * len(MOUNT_LAYERS)
 
 
 # =================================================================================
-# Stage 5 directly: missing / corrupt archives, KL report, tempering
+# Stage 5 directly: missing / corrupt archives, seals, merged-state audit, tempering
 # =================================================================================
 
 
-def _stage5_setup(tmp_path: Path):
-    plan = WavePlan(workspace_dir=str(tmp_path / "ws"), stage5_merge_dir=str(tmp_path / "merged"))
+def _stage5_setup(tmp_path: Path, **plan_kw):
+    plan = WavePlan(workspace_dir=str(tmp_path / "ws"), stage5_merge_dir=str(tmp_path / "merged"), **plan_kw)
     orch = WaveOrchestrator(plan, tmp_path / "state.json", tmp_path / "pre_attn.json")
-    orch.state.sealed_pre_attn_sha256 = "cd" * 32
+    orch.state.sealed_pre_attn_sha256 = SEAL_DIGEST
+    orch.state.sealed_digest_scheme = SEAL_SCHEME_PER_PARAM
     dirs = {w: tmp_path / "ws" / "prm_waves" / f"wave_{w}_int4_g32" for w in range(1, 5)}
     for w, d in dirs.items():
         write_wave_archive(d, w, _wave_banks(w))
@@ -509,59 +664,454 @@ def _stage5_setup(tmp_path: Path):
 
 def test_stage5_blocks_on_missing_or_corrupt_wave_archive(tmp_path: Path) -> None:
     orch, dirs = _stage5_setup(tmp_path)
-    kl = {b: 0.02 for b in range(256)}
+    audit = merged_eval()
     victim = dirs[3] / "prm_wave3_layer30_bank150.bin"
     victim.unlink()
     with pytest.raises(Stage5MergeError, match="Shard file missing"):
-        orch.run_stage_5(kl)
+        orch.run_stage_5(merged_eval_fn=audit)
     assert not (tmp_path / "merged" / "prm_manifest.json").exists()
 
     write_wave_archive(dirs[3], 3, _wave_banks(3))
     victim.write_bytes(b"\x00" * (SLOTS * STRIDE))  # same size, different bytes
     with pytest.raises(Stage5MergeError, match="SHA-256 mismatch"):
-        orch.run_stage_5(kl)
+        orch.run_stage_5(merged_eval_fn=audit)
 
     (dirs[4] / "prm_manifest.json").unlink()
     write_wave_archive(dirs[3], 3, _wave_banks(3))
     with pytest.raises(Stage5MergeError, match="manifest not found"):
-        orch.run_stage_5(kl)
-    assert not orch.state.is_completed
+        orch.run_stage_5(merged_eval_fn=audit)
+    assert not orch.state.is_completed and audit.calls == []
 
 
-def test_stage5_requires_real_kl_report_covering_every_bank(tmp_path: Path) -> None:
+@pytest.mark.parametrize("break_wave, kw, needle", [
+    (3, {"sealed": None}, "Wave 3 manifest records no sealed_dense_sha256"),
+    (2, {"sealed": "0f" * 32}, r"Wave\(s\) \[2\] carry a different sealed_dense_sha256 than wave 1"),
+    (4, {"sealed": {"pre_attn.L27": "ab" * 32}}, r"Wave\(s\) \[4\] carry a different"),  # one parameter less
+    (1, {"sealed": "not-a-digest"}, "Wave 1 manifest has a malformed sealed dense digest"),
+])
+def test_stage5_refuses_a_missing_or_different_sealed_dense_digest_before_copying(tmp_path, break_wave, kw, needle):
+    """7.1: the four manifests must carry one sealed dense digest; nothing is copied otherwise."""
+    orch, dirs = _stage5_setup(tmp_path)
+    write_wave_archive(dirs[break_wave], break_wave, _wave_banks(break_wave), **kw)
+    audit = merged_eval()
+    with pytest.raises(Stage5MergeError, match=needle):
+        orch.run_stage_5(merged_eval_fn=audit)
+    assert not (tmp_path / "merged").exists() and audit.calls == [] and not orch.state.is_completed
+
+
+def test_stage5_seal_forms_compare_canonically_and_must_equal_the_wave1_seal(tmp_path: Path) -> None:
+    orch, dirs = _stage5_setup(tmp_path)
+    # Map form, digest form (upper case) and a pre-sealed_dense manifest (pre_attn_sha256 only) agree.
+    write_wave_archive(dirs[2], 2, _wave_banks(2), sealed=SEAL_DIGEST.upper())
+    write_wave_archive(dirs[3], 3, _wave_banks(3), sealed=SEAL_DIGEST, seal_key="pre_attn_sha256")
+    manifest = orch.run_stage_5(merged_eval_fn=merged_eval())
+    assert manifest["sealed_dense_sha256"] == SEAL_DIGEST and manifest["stage5_audit_status"] == "passed"
+
+    # All four agree with each other but not with the seal Wave 1 recorded.
+    other, other_dirs = _stage5_setup(tmp_path / "other")
+    for w, d in other_dirs.items():
+        write_wave_archive(d, w, _wave_banks(w), sealed="12" * 32)
+    with pytest.raises(Stage5MergeError, match="the seal recorded after Wave 1 is"):
+        other.run_stage_5(merged_eval_fn=merged_eval())
+    assert not (tmp_path / "other" / "merged").exists()
+
+
+def test_stage5_refuses_stitched_wave_reports_as_the_global_audit(tmp_path: Path) -> None:
+    """7.2: only a forward D_KL audit of the merged int4_sym_g32 state, bound to the merged bytes, passes."""
     orch, _ = _stage5_setup(tmp_path)
-    with pytest.raises(WaveOrchestratorError, match="per-bank p95 D_KL report"):
-        orch.run_stage_5({})
+    stitched = {b: 0.02 for b in range(256)}  # what merge_wave_kl_reports returns: every bank "passes"
+    with pytest.raises(WaveOrchestratorError, match="baseline only and never replace it"):
+        orch.run_stage_5(stitched)
+    with pytest.raises(WaveOrchestratorError, match="has no merged-state"):
+        orch.run_stage_5()
     with pytest.raises(WaveOrchestratorError, match="misses 1 of 256"):
-        orch.run_stage_5({b: 0.02 for b in range(255)})
+        orch.run_stage_5({b: 0.02 for b in range(255)}, merged_eval_fn=merged_eval())
+    pending = json.loads((tmp_path / "merged" / "prm_manifest.json").read_text())
+    assert pending["stage5_audit_status"] == "pending" and not orch.state.is_completed
+
+    good = merged_eval_report(pending)
+    wave_report = dict(opd_kl_report(1, list(range(256))), shard_set_sha256=pending["shard_set_sha256"])
+    cases = [
+        (wave_report, "not a merged-state audit"),
+        (dict(good, merged_256_bank_eval="true"), "not a merged-state audit"),
+        (dict(good, quant_format="bf16"), "quant_format is 'bf16'"),
+        (dict(good, wave_id=4), "wave-internal report"),
+        (dict(good, shard_set_sha256="00" * 32), "was not computed on this merged archive"),
+        (dict(good, sealed_dense_sha256="12" * 32), "another sealed dense state"),
+        (dict(good, **{"global": {"all_tokens": 0}}), "counts 0 evaluated tokens"),
+        (dict(good, banks_without_tokens=[7]), "never routed to"),
+        (dict(good, per_bank_p95_kl={k: v for k, v in good["per_bank_p95_kl"].items() if k != "255"}),
+         "misses 1 of 256 merged banks"),
+        (dict(good, per_bank_p95_kl=dict(good["per_bank_p95_kl"], **{"3": float("nan")})), "finite number"),
+    ]
+    for report, needle in cases:
+        with pytest.raises(WaveOrchestratorError, match=needle):
+            orch.run_stage_5(stitched, merged_eval_report=report)
+        assert not orch.state.is_completed, needle
+
+    # Every bank passes but a mode regressed: bank tempering cannot fix it.
+    with pytest.raises(KLAcceptanceError, match="mode"):
+        orch.run_stage_5(merged_eval_report=dict(good, per_mode_p95_kl={"think": 0.05, "answer": 0.01}))
+
+    manifest = orch.run_stage_5(stitched, merged_eval_report=good)
+    assert orch.state.is_completed and manifest["stage5_audit_status"] == "passed"
+    assert manifest["stage5_audit"]["wave_opd_baseline_recorded"] is True
+    assert manifest["stage5_audit"]["evaluated_shard_set_sha256"] == manifest["shard_set_sha256"]
+
+
+def _temper_into(tmp_path: Path):
+    def temper(banks: List[int]) -> Path:
+        temper.rounds.append(list(banks))
+        out = tmp_path / f"tempered_{len(temper.rounds)}"
+        write_wave_archive(out, 9, banks, salt=f"tempered{len(temper.rounds)}")
+        return out
+    temper.rounds = []
+    return temper
 
 
 def test_stage5_tempers_only_exceeding_banks_from_real_archive(tmp_path: Path) -> None:
     orch, _ = _stage5_setup(tmp_path)
-    kl = {b: 0.021 for b in range(256)}
     exceeding = [12, 85, 201]
-    for b in exceeding:
-        kl[b] = 0.038
     with pytest.raises(WaveOrchestratorError, match="no tempering executor"):
-        orch.run_stage_5(kl)
+        orch.run_stage_5(merged_eval_fn=merged_eval(failing=exceeding))
 
-    first = orch.run_stage_5({b: 0.02 for b in range(256)})
+    first = orch.run_stage_5(merged_eval_fn=merged_eval())
     before = {s["file"]: s["sha256"] for s in first["shards"]}
-
-    def temper(banks: List[int]) -> Path:
-        out = tmp_path / "tempered"
-        write_wave_archive(out, 9, banks, salt="tempered")
-        return out
-
-    manifest = orch.run_stage_5(kl, tempering_fn=temper)
-    assert manifest["tempered_subset"] == exceeding
     merged = tmp_path / "merged"
+    before_bytes = {name: (merged / name).read_bytes() for name in before}
+
+    audit, temper = merged_eval(failing=exceeding), _temper_into(tmp_path)
+    manifest = orch.run_stage_5(merged_eval_fn=audit, tempering_fn=temper)
+    assert manifest["tempered_subset"] == exceeding and temper.rounds == [exceeding]
+    # audited before tempering and again on the tempered archive (another shard set)
+    assert len(audit.calls) == 2 and audit.calls[0] != audit.calls[1] == manifest["shard_set_sha256"]
+    assert [r["banks"] for r in manifest["stage5_audit"]["tempering_rounds"]] == [exceeding]
     for shard in manifest["shards"]:
         if shard["bank_id"] in exceeding:
-            assert shard["file"].startswith("tempered_") and shard["sha256"] not in before.values()
+            assert shard["file"].startswith("tempered_r1_") and shard["sha256"] not in before.values()
         else:
             assert before[shard["file"]] == shard["sha256"] == compute_file_sha256(merged / shard["file"])
+            assert (merged / shard["file"]).read_bytes() == before_bytes[shard["file"]]
     assert not any((merged / f"prm_wave{(b // 64) + 1}_layer27_bank{b:03d}.bin").exists() for b in exceeding)
+    assert all(manifest["banks"][str(b)]["tempered"] == (b in exceeding) for b in range(256))
+
+    # A rerun replays the recorded round (no executor needed) and lands on the same archive.
+    again = orch.run_stage_5(merged_eval_fn=merged_eval(failing=exceeding))
+    assert again["shard_set_sha256"] == manifest["shard_set_sha256"] and again["tempered_subset"] == exceeding
+    assert temper.rounds == [exceeding]
+
+
+def test_stage5_tempering_limits_come_from_the_plan(tmp_path: Path) -> None:
+    raw = yaml.safe_load(PLAN_24.read_text(encoding="utf-8"))
+    raw["stage5"].update(global_kl_threshold=0.025, tempering_max_banks=2, tempering_max_rounds=3)
+    plan = WavePlan.from_dict(raw)
+    assert (plan.stage5_kl_threshold, plan.stage5_tempering_max_banks, plan.stage5_tempering_max_rounds) == (0.025, 2, 3)
+    assert WavePlan.from_yaml(PLAN_24).stage5_tempering_max_banks == 64
+    for bad in (0, 65):
+        raw["stage5"]["tempering_max_banks"] = bad
+        with pytest.raises(WaveOrchestratorError, match="tempering_max_banks"):
+            WavePlan.from_dict(raw)
+
+    # tempering_max_banks: three failing banks are one too many.
+    orch, _ = _stage5_setup(tmp_path / "cap", stage5_tempering_max_banks=2)
+    temper = _temper_into(tmp_path / "cap")
+    with pytest.raises(WaveOrchestratorError, match=r"Too many banks \(3 > 2\)"):
+        orch.run_stage_5(merged_eval_fn=merged_eval(failing=[12, 85, 201]), tempering_fn=temper)
+    assert temper.rounds == []
+
+    # global_kl_threshold: 0.02 passes the 0.030 wave threshold but not a 0.015 Stage 5 one.
+    strict, _ = _stage5_setup(tmp_path / "strict", stage5_global_kl_threshold=0.015, stage5_tempering_max_banks=64)
+    with pytest.raises(WaveOrchestratorError, match=r"Too many banks \(256 > 64\)"):
+        strict.run_stage_5(merged_eval_fn=merged_eval(kl=0.02), tempering_fn=_temper_into(tmp_path / "strict"))
+
+    # tempering_max_rounds: banks that never heal stop Stage 5 instead of looping.
+    stuck, _ = _stage5_setup(tmp_path / "stuck", stage5_tempering_max_rounds=2)
+    temper = _temper_into(tmp_path / "stuck")
+    with pytest.raises(KLAcceptanceError, match=r"still exceed D_KL 0.03 in the merged state after 2 tempering"):
+        stuck.run_stage_5(merged_eval_fn=merged_eval(failing=[7], heal=False), tempering_fn=temper)
+    assert temper.rounds == [[7], [7]] and not stuck.state.is_completed
+
+
+def test_stage5_static_report_cannot_vouch_for_the_tempered_archive(tmp_path: Path) -> None:
+    orch, _ = _stage5_setup(tmp_path)
+    merged = tmp_path / "merged"
+    with pytest.raises(WaveOrchestratorError, match="has no merged-state"):
+        orch.run_stage_5()
+    pending = json.loads((merged / "prm_manifest.json").read_text())
+    temper = _temper_into(tmp_path)
+    with pytest.raises(WaveOrchestratorError, match="Evaluate the merged state again"):
+        orch.run_stage_5(merged_eval_report=merged_eval_report(pending, over={40: 0.05}), tempering_fn=temper)
+    assert temper.rounds == [[40]] and not orch.state.is_completed
+    tempered = json.loads((merged / "prm_manifest.json").read_text())
+    assert tempered["stage5_audit_status"] == "pending" and tempered["tempered_subset"] == [40]
+    # the old report is refused; a report of the tempered archive is accepted
+    with pytest.raises(WaveOrchestratorError, match="was not computed on this merged archive"):
+        orch.run_stage_5(merged_eval_report=merged_eval_report(pending))
+    final = orch.run_stage_5(merged_eval_report=merged_eval_report(tempered))
+    assert final["stage5_audit_status"] == "passed" and temper.rounds == [[40]]
+
+    # A tempered archive of another sealed dense state or another geometry is refused.
+    other, _ = _stage5_setup(tmp_path / "other")
+
+    def wrong_seal(banks):
+        out = tmp_path / "other" / "bad_seal"
+        write_wave_archive(out, 9, banks, salt="x", sealed="12" * 32)
+        return out
+
+    with pytest.raises(Stage5MergeError, match="trained against sealed dense state"):
+        other.run_stage_5(merged_eval_fn=merged_eval(failing=[3]), tempering_fn=wrong_seal)
+
+
+def test_stage5_uses_the_miles_merge_cli_then_verifies_every_shard(tmp_path: Path) -> None:
+    """7.1: merge_fn (the Miles merge_waves CLI) merges once; its result is verified against the wave
+    manifests and its manifest keys are kept."""
+    orch, dirs = _stage5_setup(tmp_path)
+    merged = tmp_path / "merged"
+    calls = []
+
+    def miles_cli(wave_dirs, output_dir, sealed_digest):
+        calls.append(([str(d) for d in wave_dirs], str(output_dir), sealed_digest))
+        shards = []
+        for d in wave_dirs:
+            m = json.loads((d / "prm_manifest.json").read_text())
+            for sh in m["shards"]:
+                (output_dir / sh["file"]).write_bytes((d / sh["file"]).read_bytes())
+                shards.append(sh)
+        (output_dir / "prm_manifest.json").write_text(json.dumps({
+            "format": "prm_v6_int4_sym_g32", "shards": shards, "sealed_dense_sha256": SEAL_MAP,
+            "sqnr_summary": {"min_db": 21.3}, "merged_from": [{"wave_id": w} for w in (1, 2, 3, 4)]}))
+        return {"status": "merged", "sealed_dense_sha256": sealed_digest}
+
+    manifest = orch.run_stage_5(merged_eval_fn=merged_eval(), merge_fn=miles_cli)
+    assert calls == [([str(dirs[w]) for w in (1, 2, 3, 4)], str(merged), SEAL_DIGEST)]
+    assert manifest["sqnr_summary"] == {"min_db": 21.3} and len(manifest["merged_from"]) == 4
+    assert manifest["sealed_dense_sha256"] == SEAL_DIGEST and manifest["stage5_audit"]["merged_by"].startswith("miles")
+    orch.run_stage_5(merged_eval_fn=merged_eval(), merge_fn=miles_cli)
+    assert len(calls) == 1  # a rerun does not copy 1.2 TB again
+
+    # A CLI that recorded another seal, or left a wrong shard behind, is caught.
+    bad, _ = _stage5_setup(tmp_path / "bad")
+    with pytest.raises(Stage5MergeError, match="merge CLI recorded sealed_dense_sha256"):
+        bad.run_stage_5(merged_eval_fn=merged_eval(),
+                        merge_fn=lambda w, o, s: {"status": "merged", "sealed_dense_sha256": "12" * 32})
+
+    launcher = MultiNodeTorchrunLauncher(PRMLaunchConfig(hosts=HOSTS_24, miles_root=str(tmp_path / "no_miles")))
+    assert launcher.miles_merge_cli_available() is False
+    argv = launcher.merge_waves_argv(["/w1", "/w2"], "/out", sealed_dense_sha256=SEAL_DIGEST, json_report="/r.json")
+    assert argv[:3] == ["python3", "-m", "miles_plugins.models.kimi_k3.prm_v6.merge_waves"]
+    assert argv[3:] == ["--wave-dirs", "/w1", "/w2", "--output-dir", "/out", "--sealed-dense-sha256", SEAL_DIGEST,
+                        "--json-report", "/r.json"]
+    rejected = MultiNodeTorchrunLauncher(
+        PRMLaunchConfig(hosts=HOSTS_24),
+        run_fn=lambda *a, **k: subprocess.CompletedProcess(a, 1, "", "merge_waves: merge rejected: seal"))
+    with pytest.raises(LaunchError, match="rejected the Stage 5 merge"):
+        rejected.run_merge_waves(["/w1"], "/out")
+
+
+# =================================================================================
+# 7.1: the sealed dense state is compared by its per-parameter digests
+# =================================================================================
+
+
+def test_seal_is_verified_by_per_parameter_digests_not_by_the_json_file_bytes(tmp_path: Path) -> None:
+    seal_file = tmp_path / "sealed_pre_attn_sha256.json"
+    seal = {"wave_id": 1, "sha256": SEAL_MAP, "per_rank_sha256": {"0": SEAL_MAP, "1": dict(SEAL_MAP, x="11" * 32)}}
+    seal_file.write_text(json.dumps(seal))
+    plan = WavePlan(workspace_dir=str(tmp_path / "ws"))
+    orch = WaveOrchestrator(plan, tmp_path / "state.json", seal_file)
+    # a state an older orchestrator wrote: the SHA-256 of the seal file's bytes
+    orch.state.sealed_pre_attn_sha256 = compute_file_sha256(seal_file)
+    orch.verify_pre_attn_hash(2, "pre-CPT")
+    state = OrchestratorState.load(tmp_path / "state.json")
+    assert state.sealed_pre_attn_sha256 == SEAL_DIGEST and state.sealed_digest_scheme == SEAL_SCHEME_PER_PARAM
+
+    # Rewriting the same seal (key order, whitespace, upper-case digests) is not tampering.
+    reordered = {"per_rank_sha256": {"1": dict(reversed(list(seal["per_rank_sha256"]["1"].items()))), "0": SEAL_MAP},
+                 "sha256": {k: v.upper() for k, v in reversed(list(SEAL_MAP.items()))}, "wave_id": 1}
+    seal_file.write_text(json.dumps(reordered, indent=4))
+    assert compute_file_sha256(seal_file) != orch.state.sealed_pre_attn_sha256
+    orch.verify_pre_attn_hash(2, "post-CPT")
+
+    # One changed parameter digest is: on rank 0 ...
+    seal_file.write_text(json.dumps(dict(seal, sha256=dict(SEAL_MAP, **{"pre_attn.L27": "00" * 32}))))
+    with pytest.raises(PreAttnTamperError, match="Pre-attn tampering detected in Wave 3"):
+        orch.verify_pre_attn_hash(3, "post-OPD")
+    # ... or on another rank only (TP shards differ per rank).
+    drifted = dict(seal, per_rank_sha256={"0": SEAL_MAP, "1": dict(SEAL_MAP, x="22" * 32)})
+    seal_file.write_text(json.dumps(drifted))
+    with pytest.raises(PreAttnTamperError, match=r"rank digests changed: \['1'\]"):
+        orch.verify_pre_attn_hash(3, "post-OPD")
+    seal_file.write_text(json.dumps({"wave_id": 1, "sha256": {}}))
+    with pytest.raises(WaveOrchestratorError, match="empty seal"):
+        orch.verify_pre_attn_hash(3, "post-OPD")
+
+    assert normalize_sealed_dense_sha256(SEAL_DIGEST.upper()) == SEAL_DIGEST == normalize_sealed_dense_sha256(
+        dict(reversed(list(SEAL_MAP.items()))))
+    assert normalize_sealed_dense_sha256(None) is None and normalize_sealed_dense_sha256({}) is None
+    with pytest.raises(ValueError):
+        normalize_sealed_dense_sha256("abc")
+
+
+# =================================================================================
+# 7.3: Wave 1 long-context regression gate and the Polish long-sequence mix
+# =================================================================================
+
+
+def _wave1_ready_for_gate(tmp_path: Path, **plan_kw):
+    plan = WavePlan(workspace_dir=str(tmp_path / "ws"), waves={"wave_1": wave_orchestrator.WaveConfig(
+        wave_id=1, banks=_wave_banks(1))}, **plan_kw)
+    state_file = tmp_path / "state.json"
+    _gate_passed_state(state_file)
+    seal_file = tmp_path / "seal.json"
+    seal_file.write_text(json.dumps({"wave_id": 1, "sha256": SEAL_MAP}))
+    return WaveOrchestrator(plan, state_file, seal_file), state_file
+
+
+def _run_wave1(orch: WaveOrchestrator, gate_fn, wipe=None, **kw) -> None:
+    orch.run_wave_1(cpt_fn=lambda: None, export_fn=lambda d: None, opd_rollout_fn=lambda: None,
+                    opd_train_fn=lambda: 0.02, wipe_fn=wipe, long_context_gate_fn=gate_fn, **kw)
+
+
+@pytest.mark.parametrize("report, needle", [
+    (long_context_report(drop_256k=0.05), r"niah@262144: accuracy 0.8800 vs base 0.9300 \(drop 0.0500 > 0.0200\)"),
+    (long_context_report(drop_64k=0.021), "niah@65536"),
+    ({"wave_id": 1, "evaluations": long_context_report()["evaluations"][:1]}, "no evaluation at context length 262144"),
+    ({"wave_id": 1, "evaluations": long_context_report()["evaluations"][1:]}, "no evaluation at context length 65536"),
+    ({"wave_id": 1, "evaluations": [dict(e, num_samples=10) for e in long_context_report()["evaluations"]]},
+     "10 samples < 50"),
+    ({"wave_id": 1, "evaluations": []}, "lists no evaluations"),
+    (long_context_report(wave_id=2), "is for wave 2"),
+])
+def test_wave1_long_context_regression_blocks_the_seal_and_wave2(tmp_path: Path, report, needle) -> None:
+    orch, state_file = _wave1_ready_for_gate(tmp_path)
+    wiped = []
+    with pytest.raises(LongContextRegressionError, match=needle):
+        _run_wave1(orch, lambda: report, wipe=lambda: wiped.append(1))
+    state = OrchestratorState.load(state_file)
+    # OPD passed its D_KL, yet nothing is sealed or wiped and the orchestrator stays in Wave 1
+    assert state.is_step_done("WAVE_1_WHITE_BOX_OPD") and state.is_step_done("WAVE_1_POST_OPD_REEXPORT")
+    for step in ("WAVE_1_LONG_CONTEXT_GATE", "WAVE_1_SEAL_PRE_ATTN", "WAVE_1_WIPE_TMP_SLOTS"):
+        assert not state.is_step_done(step), step
+    assert state.sealed_pre_attn_sha256 is None and state.current_wave == 1 and wiped == []
+    orch.plan.waves["wave_2"] = wave_orchestrator.WaveConfig(wave_id=2, banks=_wave_banks(2))
+    with pytest.raises(WaveOrchestratorError, match="SEALED_PRE_ATTN_SHA256 is not set"):
+        orch.run_wave_n(2, cpt_train_fn=lambda: None, export_fn=lambda d: None)
+
+    # After a retrain the gate passes and the wave seals (OPD is not run again).
+    _run_wave1(orch, lambda: long_context_report(), wipe=lambda: wiped.append(1))
+    state = OrchestratorState.load(state_file)
+    assert state.is_step_done("WAVE_1_LONG_CONTEXT_GATE") and state.sealed_pre_attn_sha256 == SEAL_DIGEST
+    assert state.current_wave == 2 and wiped == [1]
+    assert state.wave_metrics["wave_1_long_context"]["per_context_len"]["262144"]["max_accuracy_drop"] == pytest.approx(0.006)
+
+
+def test_wave1_long_context_gate_is_a_required_executor_and_reads_report_files(tmp_path: Path) -> None:
+    orch, state_file = _wave1_ready_for_gate(tmp_path)
+    with pytest.raises(MissingExecutorError, match="WAVE_1_LONG_CONTEXT_GATE"):
+        _run_wave1(orch, None)
+    assert OrchestratorState.load(state_file).completed_steps == ["GATE_STAGE2_VERIFIED"]
+    _run_wave1(orch, None, cpt_only=True)  # CPT only: no OPD, no gate, no seal
+
+    # 64000 / 256000-token evaluations count for 64k / 256k; a 256k run alone does not cover 64k.
+    report = tmp_path / "lc.json"
+    evals = [{"context_len": 64000, "task": "retrieval", "num_samples": 80, "baseline_accuracy": 0.9,
+              "candidate_accuracy": 0.89},
+             {"context_len": 256000, "task": "retrieval", "num_samples": 80, "baseline_accuracy": 0.8,
+              "candidate_accuracy": 0.81}]
+    report.write_text(json.dumps({"wave_id": 1, "evaluations": evals}))
+    summary = check_long_context_regression_gate(report)
+    assert summary["passed"] and set(summary["per_context_len"]) == {"65536", "262144"}
+    with pytest.raises(LongContextRegressionError, match="stale"):
+        check_long_context_regression_gate(report, min_mtime=report.stat().st_mtime + 3600)
+    with pytest.raises(WaveOrchestratorError, match="not found"):
+        check_long_context_regression_gate(tmp_path / "missing.json")
+
+    # The gate's limits come from the plan; it cannot be configured below 64k + 256k.
+    raw = yaml.safe_load(PLAN_24.read_text(encoding="utf-8"))
+    gate = WavePlan.from_dict(raw).long_context_gate
+    assert gate.enabled and gate.required_context_lens == [65536, 262144] and gate.max_accuracy_drop == 0.02
+    raw["long_context_gate"]["required_context_lens"] = [65536]
+    with pytest.raises(WaveOrchestratorError, match="must cover at least 64k"):
+        WavePlan.from_dict(raw)
+
+    # Disabled in the plan: sealing proceeds, and the state says the check was skipped.
+    off, off_state = _wave1_ready_for_gate(tmp_path / "off", long_context_gate=wave_orchestrator.LongContextGateConfig(
+        enabled=False))
+    _run_wave1(off, None)
+    state = OrchestratorState.load(off_state)
+    assert state.sealed_pre_attn_sha256 == SEAL_DIGEST and not state.is_step_done("WAVE_1_LONG_CONTEXT_GATE")
+    assert state.wave_metrics["wave_1_long_context"]["passed"] is None
+
+
+def test_cli_blocks_the_wave1_seal_on_a_missing_stale_or_regressed_long_context_report(tmp_path: Path, capsys) -> None:
+    class Regressed(FakeClusterLauncher):
+        drop = 0.06
+
+        def launch_phase(self, wave, phase, *, resume=False):
+            super().launch_phase(wave, phase, resume=resume)
+            report = Path(self.config.wave_export_dir(1)) / "long_context.json"
+            if phase == "opd" and type(self).drop is None:
+                report.unlink()
+            elif phase == "opd":
+                report.write_text(json.dumps(long_context_report(drop_256k=type(self).drop)))
+
+    plan_path = _tmp_plan(tmp_path)
+    _write_preflight(tmp_path / "pf.json", HOSTS_24)
+    state_file = tmp_path / "state.json"
+    _gate_passed_state(state_file)
+    replay = tmp_path / "workspace" / "prm_opd" / "wave_1_opd_rollouts.jsonl"
+    replay.parent.mkdir(parents=True)
+    replay.write_text('{"token_ids": [1]}\n')
+    FakeClusterLauncher.calls = []
+    argv = ["--plan", str(plan_path), "--state-file", str(state_file), "--preflight-report", str(tmp_path / "pf.json"),
+            "--wave", "1"]
+    factory = lambda cfg, dry: Regressed(cfg, dry_run=dry, echo=lambda _m: None)  # noqa: E731
+
+    assert wave_orchestrator.main(argv, launcher_factory=factory) == 1
+    assert "long-context regression gate FAILED" in capsys.readouterr().err
+    state = OrchestratorState.load(state_file)
+    assert state.is_step_done("WAVE_1_WHITE_BOX_OPD") and not state.is_step_done("WAVE_1_SEAL_PRE_ATTN")
+    assert state.current_wave == 1 and "wipe" not in [p for _, p, _ in FakeClusterLauncher.calls]
+
+    report = tmp_path / "workspace" / "prm_waves" / "wave_1_int4_g32" / "long_context.json"
+    report.unlink()
+    assert wave_orchestrator.main(argv, launcher_factory=factory) == 1
+    assert "long-context regression report not found" in capsys.readouterr().err
+    report.write_text(json.dumps(long_context_report()))
+    old = report.stat().st_mtime - 7200
+    os.utime(report, (old, old))
+    assert wave_orchestrator.main(argv, launcher_factory=factory) == 1
+    assert "is stale" in capsys.readouterr().err
+
+    report.write_text(json.dumps(long_context_report()))
+    assert wave_orchestrator.main(argv, launcher_factory=factory) == 0
+    state = OrchestratorState.load(state_file)
+    assert state.is_step_done("WAVE_1_SEAL_PRE_ATTN") and state.current_wave == 2
+    assert [p for _, p, _ in FakeClusterLauncher.calls].count("opd") == 1  # OPD itself ran once
+
+
+def test_polish_long_sequence_mix_reaches_the_wave1_trainer_only() -> None:
+    raw = yaml.safe_load(PLAN_24.read_text(encoding="utf-8"))
+    raw["launcher"].update(polish_long_seq_len=32768, polish_long_seq_ratio=0.1)
+    plan, cfg = WavePlan.from_dict(raw), PRMLaunchConfig.from_plan(raw)
+    launcher = MultiNodeTorchrunLauncher(cfg, dry_run=True, echo=lambda _m: None)
+    for phase in ("cpt", "opd"):
+        args = launcher.trainer_args(wave_orchestrator.wave_launch_spec(plan, plan.waves["wave_1"], cfg), phase)
+        assert (_arg_value(args, "--polish-long-seq-len"), _arg_value(args, "--polish-long-seq-ratio")) == ("32768", "0.1")
+    wave2 = launcher.trainer_args(wave_orchestrator.wave_launch_spec(plan, plan.waves["wave_2"], cfg), "cpt")
+    assert "--polish-long-seq-len" not in wave2 and "--polish-long-seq-ratio" not in wave2
+
+    # The wave's own values win over the launcher's.
+    raw["waves"]["wave_1"].update(polish_long_seq_len=65536, polish_long_seq_ratio=0.05)
+    plan = WavePlan.from_dict(raw)
+    args = launcher.trainer_args(wave_orchestrator.wave_launch_spec(plan, plan.waves["wave_1"], cfg), "cpt")
+    assert (_arg_value(args, "--polish-long-seq-len"), _arg_value(args, "--polish-long-seq-ratio")) == ("65536", "0.05")
+
+    for bad in ({"polish_long_seq_len": 32768}, {"polish_long_seq_ratio": 0.1},
+                {"polish_long_seq_len": 4096, "polish_long_seq_ratio": 0.1},
+                {"polish_long_seq_len": 32768, "polish_long_seq_ratio": 1.5}):
+        with pytest.raises(LaunchConfigError, match="polish_long_seq"):
+            MultiNodeTorchrunLauncher(PRMLaunchConfig(hosts=HOSTS_24, **bad))
 
 
 def test_load_verified_wave_manifest_rejects_wrong_bank_set(tmp_path: Path) -> None:
@@ -686,7 +1236,8 @@ def test_wave1_gate_rejects_attestation_without_metrics_provenance(tmp_path: Pat
         stage2_k31_calibration.Stage2CalibrationInput(l27_dx_cosine_sim=0.9995), output_path=legacy)
 
     def gate(att: Path, state_name: str) -> WaveOrchestrator:
-        plan = WavePlan(stage1_attestation_path=str(tmp_path / "no_stage1.json"), stage2_attestation_path=str(att))
+        plan = WavePlan(stage1_attestation_path=str(tmp_path / "no_stage1.json"), stage2_attestation_path=str(att),
+                        allow_unsigned_attestation_for_test=True)
         return WaveOrchestrator(plan, tmp_path / state_name, tmp_path / "pre_attn.json")
 
     legacy_orch = gate(legacy, "legacy_state.json")

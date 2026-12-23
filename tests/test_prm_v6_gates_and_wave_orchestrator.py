@@ -12,8 +12,10 @@ Covers:
    - Wave 2 pre_attn tamper detection and immediate hard abort.
    - State machine crash-resume idempotency.
    - Dual-slot snapshot backup and single-node loss recovery.
-   - Stage 5 256-bank merge, global D_KL audit, and 3-bank subset tempering leaving
-     the other 253 banks with identical SHA-256 hashes.
+   - Stage 5 256-bank merge (one sealed dense digest over the four waves), merged-state
+     D_KL audit, and 3-bank subset tempering leaving the other 253 banks with identical
+     SHA-256 hashes.
+   - Wave 1 long-context (64k / 256k) regression gate before the seal.
 """
 
 from __future__ import annotations
@@ -56,12 +58,16 @@ from yeto.prm_v6.stage2_k31_calibration import (
 )
 from yeto.prm_v6.wave_orchestrator import (
     KLAcceptanceError,
+    LongContextRegressionError,
     OrchestratorState,
     PreAttnTamperError,
+    Stage5MergeError,
     WaveConfig,
     WaveOrchestrator,
+    WaveOrchestratorError,
     WavePlan,
     compute_file_sha256,
+    normalize_sealed_dense_sha256,
 )
 
 
@@ -127,10 +133,16 @@ def test_stage1_moe_gate_pass_and_attestation(tmp_path: Path) -> None:
 
     assert attestation["status"] == "PASS"
     assert attestation["selected_candidate"]["kl_mode"] == "reverse_kl"
+    # The winning KL mode is signed at the top level: the OPD trainers run with it.
+    assert attestation["selected_kl_mode"] == "reverse_kl"
+    assert (attestation["model"], attestation["hardware"]) == ("Qwen3-30B-A3B", "8xB200")
     assert att_file.exists()
 
     # Verification passes
     assert verify_stage1_attestation(att_file) is True
+    assert verify_stage1_attestation(att_file, expected_model="Qwen3-30B-A3B", expected_hardware="8xB200") is True
+    with pytest.raises(StageGateError, match="expected 'Kimi-K3.1'"):
+        verify_stage1_attestation(att_file, expected_model="Kimi-K3.1")
 
     # Tampering with attestation triggers error
     raw_data = json.loads(att_file.read_text(encoding="utf-8"))
@@ -508,6 +520,7 @@ def test_wave_orchestrator_wave1_lifecycle_and_seal(tmp_path: Path) -> None:
         workspace_dir=str(tmp_path / "workspace"),
         stage2_attestation_path=str(att_file),
         waves={"wave_1": WaveConfig(wave_id=1, banks=list(range(64)))},
+        allow_unsigned_attestation_for_test=True,  # the attestation above is signed without the HMAC key
     )
 
     orch = WaveOrchestrator(
@@ -516,13 +529,30 @@ def test_wave_orchestrator_wave1_lifecycle_and_seal(tmp_path: Path) -> None:
         pre_attn_file=pre_attn_file,
     )
 
-    orch.run_wave_1(
+    def long_context(drop_256k: float) -> dict:
+        return {"wave_id": 1, "evaluations": [
+            {"context_len": 65536, "task": "niah", "num_samples": 120, "baseline_accuracy": 0.96,
+             "candidate_accuracy": 0.955},
+            {"context_len": 262144, "task": "niah", "num_samples": 120, "baseline_accuracy": 0.90,
+             "candidate_accuracy": 0.90 - drop_256k},
+        ]}
+
+    steps = dict(
         cpt_fill_fn=MagicMock(),
         cpt_polish_fn=MagicMock(),
         export_fn=MagicMock(),
         opd_rollout_fn=MagicMock(),
         opd_train_fn=MagicMock(return_value=0.021),
     )
+    # OPD passes its D_KL, but 256k retrieval dropped 8 points against the base: no seal, no Wave 2.
+    with pytest.raises(LongContextRegressionError, match="long-context regression gate FAILED"):
+        orch.run_wave_1(long_context_gate_fn=lambda: long_context(0.08), **steps)
+    blocked = OrchestratorState.load(tmp_path / "state.json")
+    assert blocked.is_step_done("WAVE_1_WHITE_BOX_OPD") and not blocked.is_step_done("WAVE_1_SEAL_PRE_ATTN")
+    assert blocked.sealed_pre_attn_sha256 is None and blocked.current_wave == 1
+
+    orch.run_wave_1(long_context_gate_fn=lambda: long_context(0.01), **steps)
+    assert steps["opd_train_fn"].call_count == 1  # the gate rerun does not redo OPD
 
     state = OrchestratorState.load(tmp_path / "state.json")
     assert state.is_step_done("WAVE_1_CPT_FILL_50PCT")
@@ -531,6 +561,7 @@ def test_wave_orchestrator_wave1_lifecycle_and_seal(tmp_path: Path) -> None:
     assert state.is_step_done("WAVE_1_MORPH_SAMPLER_OPD")
     assert state.is_step_done("WAVE_1_WHITE_BOX_OPD")
     assert state.is_step_done("WAVE_1_POST_OPD_REEXPORT")
+    assert state.is_step_done("WAVE_1_LONG_CONTEXT_GATE")
     assert state.is_step_done("WAVE_1_SEAL_PRE_ATTN")
     assert state.is_step_done("WAVE_1_WIPE_TMP_SLOTS")
 
@@ -658,7 +689,11 @@ def test_snapshot_backup_and_single_node_loss_recovery(tmp_path: Path) -> None:
     assert lost_shard.read_bytes() == b"STEP_1000_SHARD_DATA_7"
 
 
-def _write_real_wave_archive(export_dir: Path, wave_id: int, banks: List[int], salt: str = "") -> None:
+STAGE5_SEAL = {"pre_attn.L27.q_a_proj": "a1" * 32, "reader.L27.k1": "b2" * 32, "centerer.ema_mean": "c3" * 32}
+
+
+def _write_real_wave_archive(export_dir: Path, wave_id: int, banks: List[int], salt: str = "",
+                             sealed=STAGE5_SEAL) -> None:
     """Write a wave archive in the miles export_prm_manifest_and_archive layout."""
     import hashlib
 
@@ -673,7 +708,25 @@ def _write_real_wave_archive(export_dir: Path, wave_id: int, banks: List[int], s
     manifest = {"format": "prm_v6_int4_sym_g32", "version": 1, "wave_id": wave_id, "hidden_size": 64,
                 "group_size": 32, "num_slots_per_bank": 2, "total_banks": 256, "active_bank_ids": sorted(banks),
                 "mount_layers": [27], "slot_stride_bytes": 64, "shards": shards}
+    if sealed is not None:
+        manifest["sealed_dense_sha256"] = sealed
     (export_dir / "prm_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+
+def _merged_state_audit(failing: List[int]):
+    """A forward D_KL audit of the merged 256 banks: ``failing`` read 0.038 until they are tempered."""
+    def audit(merge_dir: Path, manifest: dict) -> dict:
+        audit.calls += 1
+        per_bank = {str(b): 0.021 for b in manifest["active_bank_ids"]}
+        for bank in failing:
+            if bank not in manifest["tempered_subset"]:
+                per_bank[str(bank)] = 0.038  # > 0.030 threshold
+        return {"merged_256_bank_eval": True, "quant_format": "int4_sym_g32",
+                "shard_set_sha256": manifest["shard_set_sha256"],
+                "sealed_dense_sha256": manifest["sealed_dense_sha256"], "global": {"all_tokens": 500_000},
+                "banks_without_tokens": [], "per_bank_p95_kl": per_bank}
+    audit.calls = 0
+    return audit
 
 
 def test_stage_5_merge_audit_and_subset_tempering(tmp_path: Path) -> None:
@@ -688,24 +741,35 @@ def test_stage_5_merge_audit_and_subset_tempering(tmp_path: Path) -> None:
         state_file=tmp_path / "state.json",
         pre_attn_file=tmp_path / "pre_attn.pt",
     )
-    orch.state.sealed_pre_attn_sha256 = "sealed_pre_attn_hash_stage5"
+    orch.state.sealed_pre_attn_sha256 = normalize_sealed_dense_sha256(STAGE5_SEAL)
+    orch.state.sealed_digest_scheme = "per_param_canonical"
     for w in range(1, 5):
         _write_real_wave_archive(plan.wave_export_dir(w), w, list(range((w - 1) * 64, w * 64)))
 
     target_dir = tmp_path / "stage5_final"
-    baseline = orch.run_stage_5(per_bank_kl_metrics={b: 0.021 for b in range(256)}, merge_output_dir=target_dir)
+    wave_reports_stitched = {b: 0.021 for b in range(256)}  # every wave's own OPD report passes
+
+    # The stitched wave-internal table is not a global audit of the merged state.
+    with pytest.raises(WaveOrchestratorError, match="baseline only"):
+        orch.run_stage_5(per_bank_kl_metrics=wave_reports_stitched, merge_output_dir=target_dir)
+    assert not orch.state.is_completed
+
+    baseline = orch.run_stage_5(per_bank_kl_metrics=wave_reports_stitched, merge_output_dir=target_dir,
+                                merged_eval_fn=_merged_state_audit([]))
     initial_hashes: Dict[str, str] = {s["file"]: s["sha256"] for s in baseline["shards"]}
     assert len(initial_hashes) == 256
+    assert baseline["sealed_dense_sha256"] == normalize_sealed_dense_sha256(STAGE5_SEAL)
+    assert baseline["stage5_audit"]["merged_256_bank_eval"] is True and baseline["tempered_subset"] == []
 
-    # Simulate 3 banks exceeding threshold (e.g., Bank 12, 85, 201)
-    per_bank_kl: Dict[int, float] = {b: 0.021 for b in range(256)}
+    # The merged state shows 3 banks exceeding the threshold (e.g., Bank 12, 85, 201) that every
+    # wave-internal report passed.
     exceeding_subset = [12, 85, 201]
-    for eb in exceeding_subset:
-        per_bank_kl[eb] = 0.038  # > 0.030 threshold
+    audit = _merged_state_audit(exceeding_subset)
 
     # Without a tempering executor Stage 5 refuses to fake tempered weights.
     with pytest.raises(Exception, match="no tempering executor"):
-        orch.run_stage_5(per_bank_kl_metrics=per_bank_kl, merge_output_dir=target_dir)
+        orch.run_stage_5(per_bank_kl_metrics=wave_reports_stitched, merge_output_dir=target_dir,
+                         merged_eval_fn=audit)
 
     def tempering_fn(banks: List[int]) -> Path:
         out = tmp_path / "tempered_archive"
@@ -713,13 +777,16 @@ def test_stage_5_merge_audit_and_subset_tempering(tmp_path: Path) -> None:
         return out
 
     final_manifest = orch.run_stage_5(
-        per_bank_kl_metrics=per_bank_kl,
+        per_bank_kl_metrics=wave_reports_stitched,
         merge_output_dir=target_dir,
         tempering_fn=tempering_fn,
+        merged_eval_fn=audit,
     )
 
     assert final_manifest["total_banks"] == 256
     assert final_manifest["tempered_subset"] == [12, 85, 201]
+    assert final_manifest["stage5_audit_status"] == "passed"
+    assert audit.calls == 3  # refused run, then before and after tempering
 
     for shard in final_manifest["shards"]:
         current_h = compute_file_sha256(target_dir / shard["file"])
@@ -730,6 +797,30 @@ def test_stage_5_merge_audit_and_subset_tempering(tmp_path: Path) -> None:
         else:
             # ALL other 253 banks are 100% byte-for-byte and hash identical!
             assert current_h == initial_hashes[shard["file"]], f"Compliant Bank {shard['bank_id']} was altered!"
+
+
+def test_stage_5_refuses_waves_with_different_sealed_dense_digests(tmp_path: Path) -> None:
+    """One wave trained against another pre_attn + Reader + EMA: nothing is copied."""
+    plan = WavePlan(workspace_dir=str(tmp_path / "workspace"), stage5_merge_dir=str(tmp_path / "final"))
+    orch = WaveOrchestrator(plan=plan, state_file=tmp_path / "state.json", pre_attn_file=tmp_path / "pre_attn.pt")
+    orch.state.sealed_pre_attn_sha256 = normalize_sealed_dense_sha256(STAGE5_SEAL)
+    orch.state.sealed_digest_scheme = "per_param_canonical"
+    for w in range(1, 5):
+        banks = list(range((w - 1) * 64, w * 64))
+        sealed = dict(STAGE5_SEAL, **{"reader.L27.k1": "ff" * 32}) if w == 3 else STAGE5_SEAL
+        _write_real_wave_archive(plan.wave_export_dir(w), w, banks, sealed=sealed)
+    audit = _merged_state_audit([])
+    with pytest.raises(Stage5MergeError, match=r"Wave\(s\) \[3\] carry a different sealed_dense_sha256"):
+        orch.run_stage_5(merged_eval_fn=audit)
+    assert not (tmp_path / "final").exists() and audit.calls == 0
+
+    _write_real_wave_archive(plan.wave_export_dir(3), 3, list(range(128, 192)), sealed=None)
+    with pytest.raises(Stage5MergeError, match="Wave 3 manifest records no sealed_dense_sha256"):
+        orch.run_stage_5(merged_eval_fn=audit)
+    assert not (tmp_path / "final").exists()
+
+    _write_real_wave_archive(plan.wave_export_dir(3), 3, list(range(128, 192)))
+    assert orch.run_stage_5(merged_eval_fn=audit)["covers_all_banks"] is True
 
 
 def test_stage1_moe_gate_cli(tmp_path: Path):

@@ -168,7 +168,14 @@ def test_end_to_end_online_routing_locks_banks_for_decode(tmp_path, monkeypatch)
     archive = make_archive(tmp_path, num_banks=8, zero=False, layers=[5, 7])
     model = KimiK31ForConditionalGeneration(num_layers=10)
     site_hook.patch_model_class_for_prm_v6(type(model), force_enable=False)
-    cfg = KimiK31PRMV6Config(enabled=True, archive_dir=str(archive), hidden_size=H, num_banks=8, mounted_layers=(5, 7))
+    cfg = KimiK31PRMV6Config(
+        enabled=True,
+        archive_dir=str(archive),
+        hidden_size=H,
+        num_banks=8,
+        mounted_layers=(5, 7),
+        allow_uninitialized_for_test=True,
+    )
     site_hook.attach_prm_overlay_to_model(model, cfg, stage1_layer=1)
     mod = make_fake_forward_batch_module()
     site_hook.patch_forward_batch_for_prm_v6(mod)
@@ -202,7 +209,14 @@ def test_forward_without_inputs_raises_only_when_prm_is_active(tmp_path, monkeyp
     archive = make_archive(tmp_path, num_banks=4, zero=True, layers=[5, 7])
     model = KimiK31ForConditionalGeneration(num_layers=10)
     site_hook.patch_model_class_for_prm_v6(type(model), force_enable=False)
-    cfg = KimiK31PRMV6Config(enabled=True, archive_dir=str(archive), hidden_size=H, num_banks=4, mounted_layers=(5, 7))
+    cfg = KimiK31PRMV6Config(
+        enabled=True,
+        archive_dir=str(archive),
+        hidden_size=H,
+        num_banks=4,
+        mounted_layers=(5, 7),
+        allow_uninitialized_for_test=True,
+    )
     site_hook.attach_prm_overlay_to_model(model, cfg, stage1_layer=1)
     ids = torch.arange(6)
     plain_batch = SimpleNamespace(forward_mode="extend")
@@ -239,7 +253,7 @@ def test_missing_sglang_internals_warn_at_install_and_fail_only_when_enabled(mon
         def match_prefix(self, key):
             return key
 
-    class SchedulerOutputProcessorMixin:  # no stream_output_generation
+    class SchedulerOutputStreamer:  # no stream_output
         pass
 
     class TokenizerManager:  # no _handle_batch_output
@@ -248,7 +262,7 @@ def test_missing_sglang_internals_warn_at_install_and_fail_only_when_enabled(mon
     class ForwardBatch:  # no init_new
         pass
 
-    radix_mod.RadixCache, sched_mod.SchedulerOutputProcessorMixin = RadixCache, SchedulerOutputProcessorMixin
+    radix_mod.RadixCache, sched_mod.SchedulerOutputStreamer = RadixCache, SchedulerOutputStreamer
     tok_mod.TokenizerManager, fb_mod.ForwardBatch = TokenizerManager, ForwardBatch
     with caplog.at_level(logging.WARNING, logger=site_hook.__name__):
         status = site_hook.install_runtime_hooks({
@@ -257,9 +271,9 @@ def test_missing_sglang_internals_warn_at_install_and_fail_only_when_enabled(mon
             site_hook.TARGET_TOKENIZER_MANAGER: tok_mod,
             site_hook.TARGET_FORWARD_BATCH: fb_mod,
         })
-    assert set(status.values()) == {"already-patched"}  # nothing patched, nothing raised
+    assert set(status.values()) == {"missing"}  # nothing patched, nothing raised
     assert set(site_hook.missing_runtime_hooks()) == {
-        "RadixCache.insert", "SchedulerOutputProcessorMixin.stream_output_generation",
+        "RadixCache.insert", "SchedulerOutputStreamer.stream_output",
         "TokenizerManager._handle_batch_output", "ForwardBatch.init_new"}
     assert "SGLang API drift" in caplog.text
     assert RadixCache().match_prefix([1]) == [1]  # untouched class keeps working
@@ -276,7 +290,8 @@ def test_missing_sglang_internals_warn_at_install_and_fail_only_when_enabled(mon
     with pytest.raises(RuntimeError, match="--disable-cuda-graph"):
         Model(num_layers=2)  # CUDA graphs on: refused before the weight load
     monkeypatch.setenv(site_hook.ENV_DISABLE_CUDA_GRAPH, "1")
-    with pytest.raises(RuntimeError, match="internals were missing"):
+    monkeypatch.setenv(site_hook.ENV_DISABLE_RADIX_CACHE, "1")
+    with pytest.raises(RuntimeError, match="missing or unpatched internals"):
         Model(num_layers=2)  # building the PRM model is where the drift becomes fatal
 
     site_hook.uninstall_runtime_hooks()

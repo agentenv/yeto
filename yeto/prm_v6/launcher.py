@@ -62,6 +62,15 @@ logger = logging.getLogger(__name__)
 
 TRAINER_MODULE = "miles.backends.megatron_utils.prm_cpt_trainer"
 LAUNCH_PHASES = ("cpt", "opd")
+OPD_ROLLOUT_RUNNER_MODULE = "yeto.sglang_prm_v6.opd_rollout_runner"
+MERGE_WAVES_MODULE = "miles_plugins.models.kimi_k3.prm_v6.merge_waves"
+KNOWN_OPD_KL_MODES = ("reverse_kl", "forward_kl", "jsd")
+# Production pre_attn learning rate. The trainer's own default falls back to --lr-reader (1e-4), which
+# disturbs q_lora -> DSA Indexer, so the launcher always passes --lr-pre-attn explicitly.
+DEFAULT_LR_PRE_ATTN = 1.5e-5
+DEFAULT_OPD_KL_MODE = "forward_kl"
+# Stage 5 subset tempering: the trainer warm-starts the failing banks from the merged archive.
+TEMPER_INIT_ARCHIVE_FLAG = "--prm-init-archive-dir"
 
 # Fixed B200 acceleration environment. NCCL_IB_HCA is per node (preflight allowlist).
 # MILES_PRM_BLOCK_FP8_BACKBONE / MILES_REQUIRE_NATIVE_BLACKWELL_ACCEL follow the config
@@ -353,6 +362,11 @@ class WaveLaunchSpec:
     opd_replay_path: str = ""
     # The wave's bank ids (passed as --prm-active-banks); empty: the trainer's contiguous default.
     active_banks: List[int] = dataclasses.field(default_factory=list)
+    # KL mode of this wave's OPD (the Stage 1 attestation's selected_kl_mode); "": the config default.
+    opd_kl_mode: str = ""
+    # Wave 1 Polish / OPD long-sequence mix of this wave; 0 / 0.0: the config's (launcher.polish_long_seq_*).
+    polish_long_seq_len: int = 0
+    polish_long_seq_ratio: float = 0.0
 
 
 @dataclasses.dataclass
@@ -392,6 +406,14 @@ class PRMLaunchConfig:
     sparse_grad: bool = True  # sparse PRM-table grads; dense ones are ~69 GB per mounted layer
     # Trainer default is every 5 steps (~100 s) of 0.83 TB NVMe snapshots; 250 is ~1.5 h.
     checkpoint_interval: int = 250
+    # Always rendered as --lr-pre-attn (never left to the trainer's 1e-4 fallback).
+    lr_pre_attn: float = DEFAULT_LR_PRE_ATTN
+    # --opd-kl-mode when no Stage 1 attestation selected one (WaveLaunchSpec.opd_kl_mode wins).
+    opd_kl_mode: str = DEFAULT_OPD_KL_MODE
+    # Wave 1 Polish / OPD long-sequence mixing (--polish-long-seq-len / --polish-long-seq-ratio);
+    # 0 / 0.0 leaves both flags out (a trainer without them would reject the launch).
+    polish_long_seq_len: int = 0
+    polish_long_seq_ratio: float = 0.0
     parallelism: Optional[ParallelTopology] = None
     extra_env: Dict[str, str] = dataclasses.field(default_factory=dict)
     extra_trainer_args: List[str] = dataclasses.field(default_factory=list)
@@ -583,6 +605,27 @@ class MultiNodeTorchrunLauncher:
         self.topology = config.topology
         if config.checkpoint_interval < 1:
             raise LaunchConfigError(f"checkpoint_interval must be >= 1, got {config.checkpoint_interval}")
+        lr = config.lr_pre_attn
+        if isinstance(lr, bool) or not isinstance(lr, (int, float)) or not math.isfinite(lr) or lr <= 0:
+            raise LaunchConfigError(f"lr_pre_attn must be a positive finite number, got {lr!r}")
+        if config.opd_kl_mode not in KNOWN_OPD_KL_MODES:
+            raise LaunchConfigError(
+                f"opd_kl_mode {config.opd_kl_mode!r} is not one of {list(KNOWN_OPD_KL_MODES)}"
+            )
+        long_len, long_ratio = config.polish_long_seq_len, config.polish_long_seq_ratio
+        if long_len < 0 or not 0.0 <= float(long_ratio) <= 1.0:
+            raise LaunchConfigError(
+                f"polish_long_seq_len must be >= 0 and polish_long_seq_ratio in [0, 1], got {long_len}, {long_ratio}"
+            )
+        if (long_len > 0) != (float(long_ratio) > 0.0):
+            raise LaunchConfigError(
+                "polish_long_seq_len and polish_long_seq_ratio must be set together "
+                f"(got {long_len}, {long_ratio})"
+            )
+        if 0 < long_len <= config.seq_len:
+            raise LaunchConfigError(
+                f"polish_long_seq_len={long_len} must exceed seq_len={config.seq_len} (it is the long-sequence mix)"
+            )
         for name in ("global_batch_size", "opd_global_batch_size"):
             gbs = getattr(config, name)
             for label, degree in (("dense DP", self.topology.dp), ("EDP", self.topology.edp)):
@@ -631,10 +674,42 @@ class MultiNodeTorchrunLauncher:
     def opd_kl_report_path(self, wave_id: int) -> str:
         return f"{self.config.wave_export_dir(wave_id).rstrip('/')}/{self.config.opd_kl_report_name}"
 
+    def opd_kl_mode(self, wave: Optional[WaveLaunchSpec] = None) -> str:
+        """``--opd-kl-mode`` of a wave: the Stage 1 selected mode on the spec, else the config default."""
+        mode = (wave.opd_kl_mode if wave is not None else "") or self.config.opd_kl_mode
+        if mode not in KNOWN_OPD_KL_MODES:
+            raise LaunchConfigError(f"OPD KL mode {mode!r} is not one of {list(KNOWN_OPD_KL_MODES)}")
+        return mode
+
+    def polish_long_seq(self, wave: WaveLaunchSpec) -> tuple[int, float]:
+        """``(long_seq_len, ratio)`` of the Wave 1 Polish / OPD long-sequence mix; ``(0, 0.0)`` when off.
+
+        Only Wave 1 unfreezes pre_attn, so only Wave 1 mixes long sequences. The wave's own values win
+        over the config's; both must be set together and the length must exceed ``seq_len``.
+        """
+        if wave.wave_id != 1:
+            return 0, 0.0
+        cfg = self.config
+        if wave.polish_long_seq_len > 0 or wave.polish_long_seq_ratio > 0:
+            long_len, ratio = int(wave.polish_long_seq_len), float(wave.polish_long_seq_ratio)
+        else:
+            long_len, ratio = int(cfg.polish_long_seq_len), float(cfg.polish_long_seq_ratio)
+        if long_len == 0 and ratio == 0.0:
+            return 0, 0.0
+        if long_len <= cfg.seq_len or not 0.0 < ratio <= 1.0:
+            raise LaunchConfigError(
+                f"Wave 1 long-sequence mix needs polish_long_seq_len > seq_len={cfg.seq_len} and a ratio in "
+                f"(0, 1], got {long_len}, {ratio}"
+            )
+        return long_len, ratio
+
     def trainer_args(self, wave: WaveLaunchSpec, phase: str, *, resume: bool = True) -> List[str]:
         """Trainer argv of one phase. Both phases always pass ``--resume``: the trainer starts
         clean when no rank holds a checkpoint (CPT: ``allow_fresh=fill_steps > 0``) and
-        otherwise continues from the newest common step after a node failure."""
+        otherwise continues from the newest common step after a node failure.
+
+        ``--lr-pre-attn`` and ``--opd-kl-mode`` are always explicit (the trainer's defaults are the old
+        ``1e-4`` and ``forward_kl``). Wave 1 also gets the Polish long-sequence mix when configured."""
         if phase not in LAUNCH_PHASES:
             raise LaunchConfigError(f"Unknown launch phase {phase!r}; expected one of {LAUNCH_PHASES}")
         if not wave.jsonl_data_path:
@@ -679,7 +754,15 @@ class MultiNodeTorchrunLauncher:
             "--tp-size", str(topo.tp),
             "--opd-kl-report-path", self.opd_kl_report_path(wave.wave_id),
             "--metrics-jsonl", self.metrics_jsonl_path(wave.wave_id, phase),
+            "--lr-pre-attn", format(float(cfg.lr_pre_attn), "g"),
+            "--opd-kl-mode", self.opd_kl_mode(wave),
         ]
+        long_len, long_ratio = self.polish_long_seq(wave)
+        if long_len > 0:
+            args += [
+                "--polish-long-seq-len", str(long_len),
+                "--polish-long-seq-ratio", format(long_ratio, "g"),
+            ]
         if wave.active_banks:
             args += ["--prm-active-banks", ",".join(str(b) for b in sorted({int(b) for b in wave.active_banks}))]
         if cfg.hf_checkpoint:
@@ -711,10 +794,14 @@ class MultiNodeTorchrunLauncher:
     def render_node(
         self, node_rank: int, wave: WaveLaunchSpec, phase: str, *, resume: bool = True
     ) -> NodeLaunchSpec:
+        return self._render_node_argv(
+            node_rank, self.trainer_args(wave, phase, resume=resume), f"wave{wave.wave_id}_{phase}"
+        )
+
+    def _render_node_argv(self, node_rank: int, trainer_argv: List[str], tag: str) -> NodeLaunchSpec:
         cfg = self.config
         host = cfg.hosts[node_rank]
         env = self.node_env(host, node_rank)
-        trainer_argv = self.trainer_args(wave, phase, resume=resume)
         torchrun_argv = [
             cfg.torchrun_bin,
             f"--nnodes={cfg.num_nodes}",
@@ -727,7 +814,6 @@ class MultiNodeTorchrunLauncher:
             cfg.trainer_module,
             *trainer_argv,
         ]
-        tag = f"wave{wave.wave_id}_{phase}"
         log_dir = cfg.remote_log_dir.rstrip("/")
         pidfile = f"{log_dir}/torchrun_{tag}_node{node_rank}.pid"
         logfile = f"{log_dir}/torchrun_{tag}_node{node_rank}.log"
@@ -754,6 +840,196 @@ class MultiNodeTorchrunLauncher:
 
     def render_all(self, wave: WaveLaunchSpec, phase: str, *, resume: bool = True) -> List[NodeLaunchSpec]:
         return [self.render_node(r, wave, phase, resume=resume) for r in range(self.config.num_nodes)]
+
+    # ---- SGLang OPD samplers ------------------------------------------------------
+
+    def opd_sampler_prm_args(self, wave_id: int, archive_dir: Optional[str] = None) -> List[str]:
+        """PRM-V6 artifact flags every SGLang OPD sampler / rollout runner of a wave must be started with.
+
+        The fitted Stage-1 router, the sealed dense state (pre_attn + Reader + EMA + gamma) with its seal
+        JSON, and the int4_sym_g32 archive (the wave's export, or ``archive_dir``, e.g. the Stage 5 merge).
+        A plan without ``prm_router_path`` is refused: a sampler must never route with an unfitted router.
+        """
+        cfg = self.config
+        if not cfg.prm_router_path:
+            raise LaunchConfigError(
+                "OPD samplers need launcher.prm_router_path (the fitted router_hyb13.pt); refusing to render "
+                "sampler arguments without it"
+            )
+        if not cfg.sealed_dense_state_path:
+            raise LaunchConfigError("OPD samplers need launcher.sealed_dense_state_path")
+        args = [
+            "--prm-router-path", cfg.prm_router_path,
+            "--prm-sealed-dense-path", cfg.sealed_dense_state_path,
+        ]
+        if cfg.sealed_sha256_path:
+            args += ["--prm-sealed-sha256-path", cfg.sealed_sha256_path]
+        args += ["--prm-archive-dir", archive_dir or cfg.wave_export_dir(wave_id)]
+        return args
+
+    def render_opd_rollout_runner(
+        self,
+        wave: WaveLaunchSpec,
+        *,
+        endpoints: Sequence[str],
+        prompts: str,
+        output_dir: str,
+        archive_dir: Optional[str] = None,
+        extra_args: Sequence[str] = (),
+    ) -> List[str]:
+        """Local argv of the OPD rollout runner for one wave (or a Stage 5 tempering subset)."""
+        if not endpoints:
+            raise LaunchConfigError("The OPD rollout runner needs at least one SGLang endpoint")
+        if not wave.opd_replay_path:
+            raise LaunchConfigError(f"Wave {wave.wave_id} OPD rollout needs an opd_replay_jsonl path")
+        argv = [
+            self.config.python_bin, "-m", OPD_ROLLOUT_RUNNER_MODULE,
+            "--endpoints", ",".join(endpoints),
+            "--prompts", prompts,
+            "--output-dir", output_dir,
+            "--output-jsonl", wave.opd_replay_path,
+            "--wave-id", str(wave.wave_id),
+        ]
+        if wave.active_banks:
+            argv += ["--wave-active-banks", ",".join(str(b) for b in sorted({int(b) for b in wave.active_banks}))]
+        argv += self.opd_sampler_prm_args(wave.wave_id, archive_dir)
+        argv.extend(extra_args)
+        return argv
+
+    # ---- Stage 5 ------------------------------------------------------------------
+
+    def merge_waves_argv(
+        self,
+        wave_dirs: Sequence[str],
+        output_dir: str,
+        *,
+        sealed_dense_sha256: Optional[str] = None,
+        json_report: Optional[str] = None,
+    ) -> List[str]:
+        """Argv of the Miles Stage 5 merge CLI (``python -m ...prm_v6.merge_waves``), run in ``miles_root``."""
+        argv = [self.config.python_bin, "-m", MERGE_WAVES_MODULE, "--wave-dirs", *[str(d) for d in wave_dirs],
+                "--output-dir", str(output_dir)]
+        if sealed_dense_sha256:
+            argv += ["--sealed-dense-sha256", str(sealed_dense_sha256)]
+        if json_report:
+            argv += ["--json-report", str(json_report)]
+        return argv
+
+    def miles_merge_cli_available(self) -> bool:
+        """Whether this host holds the Miles checkout with the merge CLI (``miles_root`` is a local dir)."""
+        module_file = Path(self.config.miles_root) / Path(*MERGE_WAVES_MODULE.split(".")).with_suffix(".py")
+        return module_file.is_file()
+
+    def run_merge_waves(
+        self,
+        wave_dirs: Sequence[str],
+        output_dir: str,
+        *,
+        sealed_dense_sha256: Optional[str] = None,
+        json_report: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Run the Miles merge CLI on this host and return its JSON summary; a rejected merge raises."""
+        argv = self.merge_waves_argv(wave_dirs, output_dir, sealed_dense_sha256=sealed_dense_sha256,
+                                     json_report=json_report)
+        if self.dry_run:
+            self._echo(f"[dry-run] (cd {self.config.miles_root}) {shlex.join(argv)}")
+            return {"status": "dry_run"}
+        proc = self._run(argv, capture_output=True, text=True, check=False, cwd=self.config.miles_root)
+        if proc.returncode != 0:
+            raise LaunchError(
+                f"Miles merge_waves rejected the Stage 5 merge (exit {proc.returncode}): "
+                f"{str(proc.stderr or '').strip()[-800:]}"
+            )
+        try:
+            report = json.loads(proc.stdout)
+        except (TypeError, ValueError) as err:
+            raise LaunchError(f"Miles merge_waves printed no JSON summary: {err}") from err
+        if not isinstance(report, dict) or report.get("status") != "merged":
+            raise LaunchError(f"Miles merge_waves summary does not say status=merged: {report!r}")
+        return report
+
+    def temper_checkpoint_dir(self, round_idx: int) -> str:
+        return f"{self.config.checkpoint_root.rstrip('/')}/stage5_temper_r{round_idx}"
+
+    def temper_export_dir(self, round_idx: int) -> str:
+        return f"{self.config.export_root.rstrip('/')}/stage5_temper_r{round_idx}_int4_g32"
+
+    def temper_trainer_args(
+        self,
+        banks: Sequence[int],
+        *,
+        round_idx: int,
+        merged_archive_dir: str,
+        opd_steps: int,
+        opd_replay_path: str,
+        jsonl_data_path: str,
+        opd_kl_mode: str = "",
+    ) -> List[str]:
+        """Trainer argv of one Stage 5 subset tempering run: short white-box OPD on the failing banks only.
+
+        The subset is trained as the last wave id (so the sealed dense state is loaded and stays frozen,
+        and nothing is re-sealed), warm-started from the merged archive (``--prm-init-archive-dir``), and
+        exported to its own directory; the merged archive itself is never written by the trainer.
+        """
+        cfg, topo = self.config, self.topology
+        subset = sorted({int(b) for b in banks})
+        if not subset:
+            raise LaunchConfigError("Stage 5 tempering needs at least one bank")
+        if opd_steps < 1:
+            raise LaunchConfigError(f"Stage 5 tempering needs opd_steps >= 1, got {opd_steps}")
+        if not opd_replay_path or not jsonl_data_path:
+            raise LaunchConfigError("Stage 5 tempering needs the subset replay JSONL and a CPT data path")
+        export_dir = self.temper_export_dir(round_idx)
+        mode = opd_kl_mode or cfg.opd_kl_mode
+        if mode not in KNOWN_OPD_KL_MODES:
+            raise LaunchConfigError(f"OPD KL mode {mode!r} is not one of {list(KNOWN_OPD_KL_MODES)}")
+        args = [
+            "--enable-prm-v6",
+            "--wave-id", str(cfg.total_waves),
+            "--total-waves", str(cfg.total_waves),
+            "--banks-per-wave", str(len(subset)),
+            "--prm-active-banks", ",".join(str(b) for b in subset),
+            "--hidden-size", str(cfg.hidden_size),
+            "--jsonl-data", jsonl_data_path,
+            "--seq-len", str(cfg.seq_len),
+            "--global-batch-size", str(cfg.opd_global_batch_size),
+            "--fill-steps", "0",
+            "--polish-steps", "0",
+            "--opd-steps", str(opd_steps),
+            "--opd-replay-jsonl", opd_replay_path,
+            TEMPER_INIT_ARCHIVE_FLAG, merged_archive_dir,
+            "--checkpoint-dir", self.temper_checkpoint_dir(round_idx),
+            "--export-dir", export_dir,
+            "--sealed-sha256-path", cfg.sealed_sha256_path,
+            "--sealed-dense-state-path", cfg.sealed_dense_state_path,
+            "--distributed-backend", "nccl",
+            "--ep-size", str(topo.ep),
+            "--dp-size", str(topo.dp),
+            "--edp-size", str(topo.edp),
+            "--tp-size", str(topo.tp),
+            "--opd-kl-report-path", f"{export_dir}/{cfg.opd_kl_report_name}",
+            "--metrics-jsonl", f"{cfg.remote_log_dir.rstrip('/')}/stage5_temper_r{round_idx}_metrics.jsonl",
+            "--lr-pre-attn", format(float(cfg.lr_pre_attn), "g"),
+            "--opd-kl-mode", mode,
+        ]
+        if cfg.hf_checkpoint:
+            args += ["--hf-checkpoint", cfg.hf_checkpoint]
+        if cfg.prm_router_path:
+            args += ["--prm-router-path", cfg.prm_router_path]
+        if cfg.require_native_blackwell_accel:
+            args.append("--require-native-blackwell-accel")
+        if cfg.no_moe_recompute:
+            args.append("--no-moe-recompute")
+        if cfg.sequence_parallel and topo.tp > 1:
+            args.append("--sequence-parallel")
+        if cfg.block_fp8_backbone:
+            args.append("--block-fp8-backbone")
+        if cfg.sparse_grad:
+            args.append("--sparse-grad")
+        args += ["--checkpoint-interval", str(cfg.checkpoint_interval)]
+        args.extend(cfg.extra_trainer_args)
+        args.append("--resume")
+        return args
 
     def ssh_argv(self, host: str, remote_script: str) -> List[str]:
         cfg = self.config
@@ -784,6 +1060,9 @@ class MultiNodeTorchrunLauncher:
             f"native accel  : require_native_blackwell_accel={cfg.require_native_blackwell_accel}",
             f"moe recompute : {'off' if cfg.no_moe_recompute else 'on'}",
             f"hf checkpoint : {cfg.hf_checkpoint or 'UNSET'}; prm router: {cfg.prm_router_path or 'trainer default'}",
+            f"optimization  : lr_pre_attn={format(float(cfg.lr_pre_attn), 'g')}, default opd_kl_mode={cfg.opd_kl_mode}"
+            + (f", wave-1 long-seq mix {cfg.polish_long_seq_len} x {format(float(cfg.polish_long_seq_ratio), 'g')}"
+               if cfg.polish_long_seq_len > 0 else ""),
             f"sealed state  : {cfg.sealed_sha256_path} + {cfg.sealed_dense_state_path}",
         ]
         derived = self.derived_env()
@@ -862,12 +1141,35 @@ class MultiNodeTorchrunLauncher:
     def launch_phase(self, wave: WaveLaunchSpec, phase: str, *, resume: bool = True) -> LaunchResult:
         """Run one trainer phase on all hosts; block until every node exits 0."""
         specs = self.render_all(wave, phase, resume=resume)
+        return self._launch_specs(specs, wave_id=wave.wave_id, phase=phase)
+
+    def launch_tempering(
+        self,
+        banks: Sequence[int],
+        *,
+        round_idx: int,
+        merged_archive_dir: str,
+        opd_steps: int,
+        opd_replay_path: str,
+        jsonl_data_path: str,
+        opd_kl_mode: str = "",
+    ) -> LaunchResult:
+        """Run one Stage 5 subset tempering (short white-box OPD on ``banks``) on all hosts."""
+        argv = self.temper_trainer_args(
+            banks, round_idx=round_idx, merged_archive_dir=merged_archive_dir, opd_steps=opd_steps,
+            opd_replay_path=opd_replay_path, jsonl_data_path=jsonl_data_path, opd_kl_mode=opd_kl_mode,
+        )
+        tag = f"stage5_temper_r{round_idx}"
+        specs = [self._render_node_argv(r, argv, tag) for r in range(self.config.num_nodes)]
+        return self._launch_specs(specs, wave_id=self.config.total_waves, phase=tag)
+
+    def _launch_specs(self, specs: List[NodeLaunchSpec], *, wave_id: int, phase: str) -> LaunchResult:
         for row in self.accel_selfcheck_table():
             self._echo(f"[prm-v6 selfcheck] {row}")
         if self.dry_run:
             for spec in specs:
                 self._echo(f"[dry-run] node_rank={spec.node_rank} host={spec.host}: {shlex.join(spec.ssh_argv)}")
-            return LaunchResult(wave_id=wave.wave_id, phase=phase, dry_run=True, specs=specs)
+            return LaunchResult(wave_id=wave_id, phase=phase, dry_run=True, specs=specs)
 
         self._check_ready(specs)
         if self.config.precompile_sparse_adamw:
@@ -883,7 +1185,7 @@ class MultiNodeTorchrunLauncher:
                 procs[spec.host] = proc
                 record = ActiveSessionRecord(
                     node_id=spec.host,
-                    role=f"prm_v6_wave{wave.wave_id}_{phase}",
+                    role=f"prm_v6_wave{wave_id}_{phase}",
                     boot_id=boot_id,
                     pid=int(proc.pid),
                     child_pids=[],
@@ -910,7 +1212,7 @@ class MultiNodeTorchrunLauncher:
                     self._pid_manager(host).clear_active_session()
                     if rc != 0:
                         raise LaunchError(
-                            f"Wave {wave.wave_id} {phase}: node {host} exited with code {rc}; "
+                            f"Wave {wave_id} {phase}: node {host} exited with code {rc}; "
                             f"see {records[host].extra_metadata['remote_logfile']} on that host."
                         )
                 if len(returncodes) < len(procs):
@@ -919,7 +1221,7 @@ class MultiNodeTorchrunLauncher:
             self.terminate_all(specs)
             raise
         return LaunchResult(
-            wave_id=wave.wave_id,
+            wave_id=wave_id,
             phase=phase,
             dry_run=False,
             specs=specs,
