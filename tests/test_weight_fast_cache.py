@@ -370,14 +370,14 @@ def test_corrupt_shm_entry_is_invalidated_deleted_and_falls_back_to_nvme(tmp_pat
         release_memory=lambda: None,
     )
 
-    # 1. Corrupt bytes (same size -> caught by sha256).
+    # 1. Corrupt bytes (same size -> caught by parallel digest or sha256).
     staged = cache.stage(rel, nvme_dir)
     assert staged.tier == wfc.TIER_SHM
     (staged.directory / "model.safetensors").write_bytes(b"CORRUPT-weights-12")
     assert len(b"CORRUPT-weights-12") == len(b"clean-weights-1234")
     found = cache.lookup(rel, nvme_dir=nvme_dir)
     assert found.tier == wfc.TIER_NVME and found.directory == nvme_dir
-    assert found.invalid_reason == "sha256_mismatch"
+    assert found.invalid_reason in ("sha256_mismatch", "digest_mismatch")
     assert not staged.directory.exists() and not cache.manifest_path("r4-v4").exists()
 
     # 2. Missing shard file.

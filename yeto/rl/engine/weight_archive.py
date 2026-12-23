@@ -59,8 +59,10 @@ from .policy_release import LATEST, RECORD, DeltaChain, PolicyRelease, PolicyRel
 from .resume import CheckpointStore
 
 EVENT_ARCHIVED = "rl_policy_archived"
+EVENT_TELEMETRY = "rl_direct_stream_telemetry"
 ARCHIVE_DIR_PREFIX = ".archive-"
 DEFAULT_MAX_PENDING = 2
+DEFAULT_MAX_DISK_BYTES: int | None = None
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_BACKOFF_BASE_S = 0.5
 DEFAULT_BACKOFF_MAX_S = 30.0
@@ -181,6 +183,7 @@ class ArchiveJob:
     state: ArchiveState = ArchiveState.PENDING
     skip_reason: str | None = None
     error: str | None = None
+    telemetry: dict[str, Any] = field(default_factory=dict)
 
     @property
     def seq(self) -> int:
@@ -211,11 +214,18 @@ class ArchiveMetrics:
     retries: int = 0
     backpressure_events: int = 0
     space_guard_events: int = 0
+    disk_quota_events: int = 0
     bytes_archived: int = 0
     pending_count: int = 0
+    pending_bytes: int = 0
     active_count: int = 0
     last_archive_s: float = 0.0
     last_error: str | None = None
+    wan_bytes: int = 0
+    fanout_bytes: int = 0
+    direct_hit_rate: float | None = None
+    last_fallback_reason: str | None = None
+    fallback_counts: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -411,6 +421,7 @@ class AsyncArchiveQueue:
         backpressure: str | BackpressurePolicy = BackpressurePolicy.SKIP_BUSY,
         max_mbps: float | None = None,
         min_free_bytes: int = 0,
+        max_disk_bytes: int | None = DEFAULT_MAX_DISK_BYTES,
         max_retries: int = DEFAULT_MAX_RETRIES,
         backoff_base_s: float = DEFAULT_BACKOFF_BASE_S,
         backoff_max_s: float = DEFAULT_BACKOFF_MAX_S,
@@ -419,6 +430,7 @@ class AsyncArchiveQueue:
         is_base_fn: Callable[[PolicyRelease], bool] | None = None,
         upload_fn: Callable[[ArchiveJob], int | None] | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
+        on_telemetry: Callable[[dict[str, Any]], None] | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep_fn: Callable[[float], None] | None = None,
         worker_name: str = "yeto-weight-archive",
@@ -431,6 +443,8 @@ class AsyncArchiveQueue:
             raise ValueError("max_mbps must be > 0 when set")
         if int(min_free_bytes) < 0:
             raise ValueError("min_free_bytes must be >= 0")
+        if max_disk_bytes is not None and int(max_disk_bytes) <= 0:
+            raise ValueError("max_disk_bytes must be > 0 when set")
         if int(max_retries) < 0:
             raise ValueError("max_retries must be >= 0")
         if float(backoff_base_s) < 0 or float(backoff_max_s) < 0 or float(backoff_factor) < 1.0:
@@ -446,6 +460,7 @@ class AsyncArchiveQueue:
         self.max_pending = int(max_pending)
         self.max_mbps = None if max_mbps is None else float(max_mbps)
         self.min_free_bytes = int(min_free_bytes)
+        self.max_disk_bytes = None if max_disk_bytes is None else int(max_disk_bytes)
         self.max_retries = int(max_retries)
         self.backoff_base_s = float(backoff_base_s)
         self.backoff_max_s = float(backoff_max_s)
@@ -453,6 +468,9 @@ class AsyncArchiveQueue:
         self._delta_chain = delta_chain
         self._is_base_fn = is_base_fn
         self._on_event = on_event
+        self._telemetry_hooks: list[Callable[[dict[str, Any]], None]] = []
+        if on_telemetry is not None:
+            self._telemetry_hooks.append(on_telemetry)
         self._clock = clock
         self._sleep_fn = sleep_fn
         self._worker_name = str(worker_name)
@@ -467,6 +485,8 @@ class AsyncArchiveQueue:
         self._unavailable_paths: set[str] = set()
         self._highest_committed_seq: int = -1
         self._metrics = ArchiveMetrics()
+        self._telemetry_samples: int = 0
+        self._telemetry_hit_rate_sum: float = 0.0
         self._closed = False
         self._drain_on_close = True
         self._worker: threading.Thread | None = None
@@ -495,8 +515,102 @@ class AsyncArchiveQueue:
         with self._cond:
             return self._pending_count_locked()
 
+    @property
+    def pending_bytes(self) -> int:
+        """Total bytes held by active and queued archive snapshots."""
+        with self._cond:
+            return self._pending_bytes_locked()
+
     def _pending_count_locked(self) -> int:
         return len(self._queued) + (1 if self._active is not None else 0)
+
+    def _pending_bytes_locked(self) -> int:
+        total = sum(int(j.store_bytes) for j in self._queued)
+        if self._active is not None:
+            total += int(self._active.store_bytes)
+        return total
+
+    def register_telemetry_hook(self, hook: Callable[[dict[str, Any]], None]) -> None:
+        """Register an observer receiving structured direct-stream & archive telemetry."""
+        with self._cond:
+            self._telemetry_hooks.append(hook)
+
+    def record_transfer_telemetry(
+        self,
+        *,
+        seq: int | None = None,
+        version: int | None = None,
+        direct_hit_rate: float | None = None,
+        wan_bytes: int = 0,
+        fanout_bytes: int = 0,
+        fallback_reason: str | None = None,
+        extra: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Record structured direct-stream/fanout transfer telemetry and notify hooks."""
+        with self._cond:
+            self._metrics.wan_bytes += max(0, int(wan_bytes))
+            self._metrics.fanout_bytes += max(0, int(fanout_bytes))
+            if direct_hit_rate is not None:
+                self._telemetry_samples += 1
+                self._telemetry_hit_rate_sum += float(direct_hit_rate)
+                self._metrics.direct_hit_rate = round(
+                    self._telemetry_hit_rate_sum / self._telemetry_samples, 4
+                )
+            if fallback_reason:
+                reason_str = str(fallback_reason)
+                self._metrics.last_fallback_reason = reason_str
+                self._metrics.fallback_counts[reason_str] = (
+                    self._metrics.fallback_counts.get(reason_str, 0) + 1
+                )
+            payload: dict[str, Any] = {
+                "event": EVENT_TELEMETRY,
+                "seq": seq,
+                "version": version,
+                "direct_hit_rate": (
+                    None if direct_hit_rate is None else round(float(direct_hit_rate), 4)
+                ),
+                "wan_bytes": max(0, int(wan_bytes)),
+                "fanout_bytes": max(0, int(fanout_bytes)),
+                "fallback_reason": fallback_reason,
+                "pending_count": self._pending_count_locked(),
+                "pending_bytes": self._pending_bytes_locked(),
+                "archive_mode": self.mode.value,
+                **(dict(extra) if extra else {}),
+            }
+            hooks = list(self._telemetry_hooks)
+        self._dispatch_telemetry(payload, hooks)
+        return payload
+
+    def telemetry_snapshot(self) -> dict[str, Any]:
+        """Return aggregated direct-stream & archive telemetry counters."""
+        m = self.metrics()
+        return {
+            "direct_hit_rate": m.direct_hit_rate,
+            "wan_bytes": m.wan_bytes,
+            "fanout_bytes": m.fanout_bytes,
+            "fallback_reason": m.last_fallback_reason,
+            "fallback_counts": dict(m.fallback_counts),
+            "pending_count": m.pending_count,
+            "pending_bytes": m.pending_bytes,
+            "backpressure_events": m.backpressure_events,
+            "space_guard_events": m.space_guard_events,
+            "disk_quota_events": m.disk_quota_events,
+            "bytes_archived": m.bytes_archived,
+            "archived": m.archived,
+            "skipped": m.skipped,
+            "failed": m.failed,
+        }
+
+    def _dispatch_telemetry(
+        self,
+        payload: dict[str, Any],
+        hooks: list[Callable[[dict[str, Any]], None]],
+    ) -> None:
+        for hook in hooks:
+            try:
+                hook(dict(payload))
+            except Exception as exc:  # noqa: BLE001 - observer failure never breaks archiving
+                _log.warning("archive telemetry hook failed: %s: %s", type(exc).__name__, exc)
 
     def metrics(self) -> ArchiveMetrics:
         """Return a thread-safe snapshot of queue metrics."""
@@ -510,11 +624,18 @@ class AsyncArchiveQueue:
                 retries=self._metrics.retries,
                 backpressure_events=self._metrics.backpressure_events,
                 space_guard_events=self._metrics.space_guard_events,
+                disk_quota_events=self._metrics.disk_quota_events,
                 bytes_archived=self._metrics.bytes_archived,
                 pending_count=self._pending_count_locked(),
+                pending_bytes=self._pending_bytes_locked(),
                 active_count=1 if self._active is not None else 0,
                 last_archive_s=self._metrics.last_archive_s,
                 last_error=self._metrics.last_error,
+                wan_bytes=self._metrics.wan_bytes,
+                fanout_bytes=self._metrics.fanout_bytes,
+                direct_hit_rate=self._metrics.direct_hit_rate,
+                last_fallback_reason=self._metrics.last_fallback_reason,
+                fallback_counts=dict(self._metrics.fallback_counts),
             )
 
     def get_job(self, seq: int) -> ArchiveJob | None:
@@ -538,6 +659,7 @@ class AsyncArchiveQueue:
         source_dir: str | os.PathLike[str] | None,
         *,
         is_delta_base: bool = False,
+        telemetry: Mapping[str, Any] | None = None,
     ) -> ArchiveJob:
         """Submit ``release`` for archiving according to :attr:`mode`.
 
@@ -565,6 +687,7 @@ class AsyncArchiveQueue:
                     finished_at=now,
                     duration_s=0.0,
                     state=ArchiveState.OFF,
+                    telemetry=dict(telemetry or {}),
                 )
                 with self._cond:
                     self._jobs[job.seq] = job
@@ -616,6 +739,8 @@ class AsyncArchiveQueue:
                 job = self._enqueue_async(
                     release, src_path, snap_root, need_bytes, incoming_protected, now, events_to_emit
                 )
+            if telemetry:
+                job.telemetry.update(dict(telemetry))
 
         for ev_job, ev_pending in events_to_emit:
             self._emit_event(ev_job, ev_pending)
@@ -805,6 +930,78 @@ class AsyncArchiveQueue:
         waits for in-flight uploads to free their snapshots for protected bases.
         """
         while True:
+            quota_exceeded = False
+            with self._cond:
+                if (
+                    self.max_disk_bytes is not None
+                    and self._pending_bytes_locked() + int(need_bytes) > self.max_disk_bytes
+                ):
+                    quota_exceeded = True
+            if quota_exceeded:
+                with self._cond:
+                    self._metrics.space_guard_events += 1
+                    self._metrics.disk_quota_events += 1
+                    evicted = self._evict_oldest_skippable_locked(
+                        reason="disk_quota_exceeded", incoming_release=release
+                    )
+                    if evicted is not None:
+                        pending = self._pending_count_locked()
+                        events_to_emit.append((evicted, pending))
+                        continue
+
+                    if (
+                        (incoming_protected or self.backpressure == BackpressurePolicy.WAIT)
+                        and self._active is not None
+                        and not self._closed
+                    ):
+                        self._metrics.backpressure_events += 1
+                        self._cond.wait()
+                        if self._closed:
+                            raise ArchiveClosedError("AsyncArchiveQueue closed while waiting for disk quota")
+                        continue
+
+                    if not incoming_protected and self.backpressure == BackpressurePolicy.SKIP_BUSY:
+                        job = ArchiveJob(
+                            release=release,
+                            source_dir=src_path,
+                            store_bytes=0,
+                            protected_base=False,
+                            enqueued_at=now,
+                            finished_at=self._clock(),
+                            state=ArchiveState.SKIPPED,
+                            skip_reason="disk_quota_exceeded",
+                            error=(
+                                f"pending archive bytes {self._pending_bytes_locked()} + {need_bytes} "
+                                f"exceeds max_disk_bytes {self.max_disk_bytes}"
+                            ),
+                        )
+                        self._jobs[job.seq] = job
+                        self._unavailable_paths.add(job.path)
+                        self._metrics.skipped += 1
+                        pending = self._pending_count_locked()
+                        events_to_emit.append((job, pending))
+                        return job
+
+                    job = ArchiveJob(
+                        release=release,
+                        source_dir=src_path,
+                        store_bytes=0,
+                        protected_base=incoming_protected,
+                        enqueued_at=now,
+                        finished_at=self._clock(),
+                        state=ArchiveState.FAILED,
+                        error=(
+                            f"pending archive bytes {self._pending_bytes_locked()} + {need_bytes} "
+                            f"exceeds max_disk_bytes {self.max_disk_bytes}"
+                        ),
+                    )
+                    self._jobs[job.seq] = job
+                    self._unavailable_paths.add(job.path)
+                    self._metrics.failed += 1
+                    self._metrics.last_error = job.error
+                    pending = self._pending_count_locked()
+                    events_to_emit.append((job, pending))
+                    return job
             try:
                 self._check_scratch_free(snap_root, need_bytes, release)
                 return None
@@ -1157,7 +1354,10 @@ class AsyncArchiveQueue:
 
     # -------------------------------------------------------- events & sync
     def _emit_event(self, job: ArchiveJob, pending_count: int) -> None:
-        if self._on_event is None:
+        with self._cond:
+            hooks = list(self._telemetry_hooks)
+            pending_bytes = self._pending_bytes_locked()
+        if self._on_event is None and not hooks:
             return
         archive_ok = job.state in (ArchiveState.ARCHIVED, ArchiveState.OFF)
         store_bytes = int(job.store_bytes) if job.state == ArchiveState.ARCHIVED else 0
@@ -1175,14 +1375,22 @@ class AsyncArchiveQueue:
             "archive_s": round(float(job.duration_s), 3),
             "retries": int(job.retries),
             "pending_count": int(pending_count),
+            "pending_bytes": int(pending_bytes),
             "skip_reason": job.skip_reason,
             "error": job.error,
         }
-        try:
-            self._on_event(payload)
-        except Exception as exc:  # noqa: BLE001 - observer failure never breaks archiving
-            _log.warning("rl_policy_archived event callback failed for %s: %s: %s",
-                         job.path, type(exc).__name__, exc)
+        if job.telemetry:
+            for key in ("direct_hit_rate", "wan_bytes", "fanout_bytes", "fallback_reason"):
+                if key in job.telemetry:
+                    payload[key] = job.telemetry[key]
+        if self._on_event is not None:
+            try:
+                self._on_event(payload)
+            except Exception as exc:  # noqa: BLE001 - observer failure never breaks archiving
+                _log.warning("rl_policy_archived event callback failed for %s: %s: %s",
+                             job.path, type(exc).__name__, exc)
+        if hooks:
+            self._dispatch_telemetry(payload, hooks)
 
     def wait_idle(self, timeout_s: float | None = None) -> bool:
         """Block until all active and queued archive jobs finish.

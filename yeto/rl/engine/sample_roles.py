@@ -149,6 +149,10 @@ DEFAULT_RELEASE_STREAM_HASH = "sha256"
 DEFAULT_RELEASE_STREAM_FANOUT = 2
 MIN_RELEASE_STREAM_FANOUT = 1
 MAX_RELEASE_STREAM_FANOUT = 8
+DEFAULT_DIRECT_STREAM_PARALLEL_STREAMS = 4
+MIN_DIRECT_STREAM_PARALLEL_STREAMS = 1
+MAX_DIRECT_STREAM_PARALLEL_STREAMS = 16
+DEFAULT_DIRECT_STREAM_LATE_JOINER_GRACE_S = 15.0
 RELEASE_STREAM_LAN_MBPS = 2500.0
 
 
@@ -1095,6 +1099,8 @@ def island_args(args: Any, island: int, num_islands: int) -> Any:
         out.rl_release_stream_chunk_mib = DEFAULT_RELEASE_STREAM_CHUNK_MIB
         out.rl_release_stream_hash = DEFAULT_RELEASE_STREAM_HASH
         out.rl_release_stream_fanout = DEFAULT_RELEASE_STREAM_FANOUT
+        out.rl_direct_stream_parallel_streams = DEFAULT_DIRECT_STREAM_PARALLEL_STREAMS
+        out.rl_direct_stream_late_joiner_grace_s = DEFAULT_DIRECT_STREAM_LATE_JOINER_GRACE_S
         out.rl_release_stream_wan_mbps = None
         out.rl_release_stream_lan_mbps = None
     return out
@@ -1149,6 +1155,8 @@ def _synced_group_island_args(args: Any, island: int, num_islands: int, roles: d
     out.rl_release_stream_chunk_mib = DEFAULT_RELEASE_STREAM_CHUNK_MIB
     out.rl_release_stream_hash = DEFAULT_RELEASE_STREAM_HASH
     out.rl_release_stream_fanout = DEFAULT_RELEASE_STREAM_FANOUT
+    out.rl_direct_stream_parallel_streams = DEFAULT_DIRECT_STREAM_PARALLEL_STREAMS
+    out.rl_direct_stream_late_joiner_grace_s = DEFAULT_DIRECT_STREAM_LATE_JOINER_GRACE_S
     out.rl_release_stream_wan_mbps = None
     out.rl_release_stream_lan_mbps = None
     out.rl_sampler_until_trainers_end = sampler_stop_trainers(args, num_islands).get(island, 0)
@@ -1988,6 +1996,19 @@ def _non_default_direct_stream_flags(args: Any) -> list[str]:
     fanout = getattr(args, "rl_release_stream_fanout", None)
     if fanout is not None and fanout != DEFAULT_RELEASE_STREAM_FANOUT:
         non_default.append("--rl-release-stream-fanout")
+    parallel_streams = getattr(args, "rl_direct_stream_parallel_streams", None)
+    if parallel_streams is not None and (
+        isinstance(parallel_streams, bool) or parallel_streams != DEFAULT_DIRECT_STREAM_PARALLEL_STREAMS
+    ):
+        non_default.append("--rl-direct-stream-parallel-streams")
+    late_grace = getattr(args, "rl_direct_stream_late_joiner_grace_s", None)
+    if late_grace is not None and (
+        isinstance(late_grace, bool)
+        or not isinstance(late_grace, (int, float))
+        or not math.isfinite(late_grace)
+        or float(late_grace) != DEFAULT_DIRECT_STREAM_LATE_JOINER_GRACE_S
+    ):
+        non_default.append("--rl-direct-stream-late-joiner-grace-s")
     if getattr(args, "rl_release_stream_wan_mbps", None) is not None:
         non_default.append("--rl-release-stream-wan-mbps")
     if getattr(args, "rl_release_stream_lan_mbps", None) is not None:
@@ -2044,6 +2065,21 @@ def _check_release_direct_stream(args: Any, role: str) -> None:
         problems.append(
             f"--rl-release-stream-fanout in {MIN_RELEASE_STREAM_FANOUT}..{MAX_RELEASE_STREAM_FANOUT} "
             f"(got {fanout!r})")
+    parallel_streams = getattr(args, "rl_direct_stream_parallel_streams", DEFAULT_DIRECT_STREAM_PARALLEL_STREAMS)
+    if parallel_streams is None:
+        parallel_streams = DEFAULT_DIRECT_STREAM_PARALLEL_STREAMS
+    if (isinstance(parallel_streams, bool) or not isinstance(parallel_streams, int)
+            or not MIN_DIRECT_STREAM_PARALLEL_STREAMS <= parallel_streams <= MAX_DIRECT_STREAM_PARALLEL_STREAMS):
+        problems.append(
+            f"--rl-direct-stream-parallel-streams in "
+            f"{MIN_DIRECT_STREAM_PARALLEL_STREAMS}..{MAX_DIRECT_STREAM_PARALLEL_STREAMS} "
+            f"(got {parallel_streams!r})")
+    late_grace = getattr(args, "rl_direct_stream_late_joiner_grace_s", DEFAULT_DIRECT_STREAM_LATE_JOINER_GRACE_S)
+    if late_grace is None:
+        late_grace = DEFAULT_DIRECT_STREAM_LATE_JOINER_GRACE_S
+    if (isinstance(late_grace, bool) or not isinstance(late_grace, (int, float))
+            or not math.isfinite(late_grace) or late_grace < 0):
+        problems.append(f"--rl-direct-stream-late-joiner-grace-s >= 0 and finite (got {late_grace!r})")
     for flag, dest in (("--rl-release-stream-wan-mbps", "rl_release_stream_wan_mbps"),
                        ("--rl-release-stream-lan-mbps", "rl_release_stream_lan_mbps")):
         value = getattr(args, dest, None)
@@ -2321,6 +2357,12 @@ def island_flags(args: Any) -> str:
         fanout = getattr(args, "rl_release_stream_fanout", DEFAULT_RELEASE_STREAM_FANOUT)
         if fanout is not None and int(fanout) != DEFAULT_RELEASE_STREAM_FANOUT:
             flags += f" --rl-release-stream-fanout {int(fanout)}"
+        parallel_streams = getattr(args, "rl_direct_stream_parallel_streams", DEFAULT_DIRECT_STREAM_PARALLEL_STREAMS)
+        if parallel_streams is not None and int(parallel_streams) != DEFAULT_DIRECT_STREAM_PARALLEL_STREAMS:
+            flags += f" --rl-direct-stream-parallel-streams {int(parallel_streams)}"
+        late_grace = getattr(args, "rl_direct_stream_late_joiner_grace_s", DEFAULT_DIRECT_STREAM_LATE_JOINER_GRACE_S)
+        if late_grace is not None and float(late_grace) != DEFAULT_DIRECT_STREAM_LATE_JOINER_GRACE_S:
+            flags += f" --rl-direct-stream-late-joiner-grace-s {float(late_grace)!r}"
     if getattr(args, "rl_sampler_node", None):
         flags += f" --rl-sampler-node {args.rl_sampler_node}"
     if getattr(args, "rl_buffer_shards", None):

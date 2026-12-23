@@ -1191,3 +1191,176 @@ def test_repeated_seed_kills_exhaust_reelections_and_broadcast_store_fallback(tm
         finally:
             for node in nodes.values():
                 node.close()
+
+
+# ------------------------------------------------------------------ WAN late_joiner_grace_s & helpers
+
+
+def test_wan_late_joiner_grace_default_override_and_hint_helpers(tmp_path: Path) -> None:
+    from yeto.rl.engine import weight_fanout as wf
+
+    assert wf.DEFAULT_WAN_LATE_JOINER_GRACE_S == 15.0
+    assert wf.DEFAULT_LATE_JOINER_GRACE_S == 15.0
+    assert wf.resolve_late_joiner_grace_s() == 15.0
+    assert wf.resolve_late_joiner_grace_s(wan=False) == 0.0
+    assert wf.resolve_late_joiner_grace_s(0.0, wan=True) == 0.0
+    assert wf.resolve_late_joiner_grace_s(25.5, wan=True) == 25.5
+    for bad in (-1.0, float("inf"), True, "15"):
+        with pytest.raises(ValueError, match="late_joiner_grace_s"):
+            wf.resolve_late_joiner_grace_s(bad)  # type: ignore[arg-type]
+
+    members = [
+        FanoutMember(engine_id=f"mi-{i}", pool_zone="zone-w", fanout_endpoint=f"mtls://127.0.0.1:{9700 + i}")
+        for i in range(4)
+    ]
+    ptopo = build_pool_topology(members, fanout=2, seeds_per_zone=1)
+    hint = wf.build_direct_stream_hint(ptopo, engine_id="mi-1", max_parallel_streams=4)
+    assert hint["late_joiner_grace_s"] == 15.0
+    assert hint["pool_zone"] == "zone-w"
+    assert hint["primary_seed"] == "mi-0"
+    assert hint["seeds"] == ["mi-0"]
+    assert hint["role"] == ROLE_RELAY
+    assert hint["parent"] == "mi-0"
+    assert hint["children"] == ["mi-3"]
+    assert hint["max_parallel_streams"] == 4
+    assert hint["seed_endpoints"] == {"mi-0": "mtls://127.0.0.1:9700"}
+
+    lan_hint = wf.build_direct_stream_hint(ptopo, engine_id="mi-2", late_joiner_grace_s=0.0)
+    assert lan_hint["late_joiner_grace_s"] == 0.0
+
+    # build_agent_fanout_node binds loopback cleanly with WAN grace default and closes cleanly.
+    agent_node = wf.build_agent_fanout_node(
+        engine_id="agent-0",
+        pool_zone="zone-w",
+        run_id="run-helper",
+        cache_dir=tmp_path / "agent-cache",
+    )
+    try:
+        assert agent_node.late_joiner_grace_s == 15.0
+        assert agent_node.address.startswith("127.0.0.1:")
+        assert agent_node.fanout_endpoint.startswith("mtls://127.0.0.1:")
+        assert agent_node.direct_stream_hint(ptopo)["late_joiner_grace_s"] == 15.0
+    finally:
+        agent_node.close()
+
+
+def test_late_joiner_attaches_within_wan_grace_window_and_rejects_after_expiry(tmp_path: Path) -> None:
+    """Spec scenario: newly scaled-up sampler joining within default 15s WAN
+    late_joiner_grace_s attaches to live in-pool fanout and completes READY
+    without extra WAN bytes; joining past grace returns 'late_joiner'."""
+    now = [1000.0]
+    run_id = "run-late-joiner"
+    chunk_bytes = 4096
+    src_dir = tmp_path / "src"
+    file_sizes = {"model-00001.safetensors": chunk_bytes * 8}
+    rk, specs, manifest = _make_release_files(src_dir, file_sizes)
+    total_bytes = sum(file_sizes.values())
+
+    with MtlsCertAuthority() as ca:
+        endpoints, nodes, members = _spin_up_pool(
+            tmp_path,
+            ca=ca,
+            run_id=run_id,
+            zone_nodes={"zone-a": ["n0", "n1"]},
+        )
+        # Prepare two additional nodes that join AFTER streaming starts.
+        late_in_window_t = LoopbackMtlsTransport(
+            ca=ca,
+            identity=PeerIdentity("zone-a", "n-late-ok", run_id, ROLE_RELAY),
+            peer_endpoints=endpoints,
+        )
+        late_ok = FanoutNode(
+            engine_id="n-late-ok",
+            pool_zone="zone-a",
+            transport=late_in_window_t,
+            cache_dir=tmp_path / "cache" / "n-late-ok",
+            run_id=run_id,
+            clock=lambda: now[0],
+        )
+        late_ok.start()
+        late_ok_member = FanoutMember(
+            engine_id="n-late-ok",
+            pool_zone="zone-a",
+            fanout_endpoint=late_ok.fanout_endpoint,
+            direct_stream_capable=True,
+        )
+
+        late_expired_t = LoopbackMtlsTransport(
+            ca=ca,
+            identity=PeerIdentity("zone-a", "n-late-expired", run_id, ROLE_RELAY),
+            peer_endpoints=endpoints,
+        )
+        late_expired = FanoutNode(
+            engine_id="n-late-expired",
+            pool_zone="zone-a",
+            transport=late_expired_t,
+            cache_dir=tmp_path / "cache" / "n-late-expired",
+            run_id=run_id,
+            clock=lambda: now[0],
+        )
+        late_expired.start()
+        late_expired_member = FanoutMember(
+            engine_id="n-late-expired",
+            pool_zone="zone-a",
+            fanout_endpoint=late_expired.fanout_endpoint,
+            direct_stream_capable=True,
+        )
+
+        try:
+            ztopo = build_zone_topology("zone-a", members, fanout=2, seeds_per_zone=1)
+            coord = ZoneFanoutCoordinator(
+                pool_zone="zone-a",
+                release_key=rk,
+                topology=ztopo,
+                nodes=nodes,
+                clock=lambda: now[0],
+            )
+            assert coord.late_joiner_grace_s == 15.0
+
+            trainer_transport = LoopbackMtlsTransport(
+                ca=ca,
+                identity=PeerIdentity("trainer", "b300-0", run_id, "trainer"),
+                peer_endpoints=endpoints,
+            )
+            sender = DirectStreamSender(
+                trainer_transport,
+                sender_node_id="b300-0",
+                sender_role="trainer",
+                chunk_bytes=chunk_bytes,
+                ack_window=2,
+            )
+            dist = PoolFanoutDistributor(sender=sender, run_id=run_id, clock=lambda: now[0])
+            res = dist.distribute_zone(
+                zone_topology=ztopo,
+                nodes=nodes,
+                release_key=rk,
+                files=specs,
+                manifest_record=manifest,
+                coordinator=coord,
+            )
+            assert res.wan_bytes_sent == total_bytes
+            assert set(res.ready_nodes) == {"n0", "n1"}
+
+            # 1. Node arrives 5.0s after start (within default 15.0s WAN grace): attaches to live fanout!
+            now[0] = 1005.0
+            attached, new_topo, reason = coord.attach_late_joiner(late_ok_member, late_ok)
+            assert attached is True and new_topo is not None and reason is None
+            assert "n-late-ok" in coord.late_joiners_attached
+
+            deadline = time.monotonic() + 10.0
+            while late_ok.stream_status(rk).state != SessionState.READY and time.monotonic() < deadline:
+                time.sleep(0.02)
+            _assert_node_files_match(late_ok, rk, src_dir, list(file_sizes))
+            # Zero extra WAN bytes — received 100% via in-pool P2P fanout!
+            assert late_ok.stats.wan_bytes_received == 0
+            assert late_ok.stats.p2p_bytes_received == total_bytes
+
+            # 2. Node arrives 20.0s after start (past 15.0s grace): cleanly rejected as 'late_joiner'.
+            now[0] = 1020.0
+            attached2, topo2, reason2 = coord.attach_late_joiner(late_expired_member, late_expired)
+            assert attached2 is False and topo2 is None and reason2 == "late_joiner"
+        finally:
+            late_ok.close()
+            late_expired.close()
+            for node in nodes.values():
+                node.close()

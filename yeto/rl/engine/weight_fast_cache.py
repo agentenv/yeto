@@ -56,6 +56,21 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .host_memory import node_memory, release_host_memory
+from .parallel_hash import (
+    ALGO_AUTO,
+    ALGO_BLAKE3,
+    ALGO_SHA256,
+    ALGO_SHA256_PARALLEL,
+    DEFAULT_CHUNK_BYTES as DEFAULT_HASH_CHUNK_BYTES,
+    MIN_CHUNK_BYTES as MIN_HASH_CHUNK_BYTES,
+    ParallelHasher,
+    SUPPORTED_HASH_ALGOS,
+    VALID_CONFIG_ALGOS,
+    blake3_available,
+    default_hash_algo,
+    default_hash_workers,
+    resolve_hash_algo,
+)
 from .policy_release import LORA, PolicyRelease, check_complete, check_release_files
 from .release_overlay import is_partial_release
 
@@ -85,6 +100,7 @@ MERGED_SUFFIX = ".merged"
 STAGING_PREFIX = ".staging."
 
 STAGED_EVENT = "rl_engine_agent_fast_cache_staged"
+VERIFIED_EVENT = "rl_engine_agent_fast_cache_verified"
 FALLBACK_EVENT = "rl_engine_agent_fast_cache_fallback"
 INVALID_EVENT = "rl_engine_agent_fast_cache_invalid"
 EVICTED_EVENT = "rl_engine_agent_fast_cache_evicted"
@@ -98,6 +114,9 @@ FAST_CACHE_KEYS = frozenset({
     "min_host_available_gib",
     "mode",
     "verify_sha256",
+    "hash_algo",
+    "hash_chunk_bytes",
+    "hash_workers",
 })
 
 _SAFE_SEGMENT = re.compile(r"[^A-Za-z0-9_.-]+")
@@ -124,6 +143,9 @@ class FastCacheConfig:
     min_host_available_gib: float = DEFAULT_MIN_HOST_AVAILABLE_GIB
     mode: str = MODE_AUTO
     verify_sha256: bool = True
+    hash_algo: str = ALGO_AUTO
+    hash_chunk_bytes: int = DEFAULT_HASH_CHUNK_BYTES
+    hash_workers: int | None = None
 
     @property
     def max_shm_bytes(self) -> int:
@@ -146,6 +168,9 @@ class FastCacheConfig:
             "min_host_available_gib": self.min_host_available_gib,
             "mode": self.mode,
             "verify_sha256": self.verify_sha256,
+            "hash_algo": self.hash_algo,
+            "hash_chunk_bytes": self.hash_chunk_bytes,
+            "hash_workers": self.hash_workers,
         }
 
 
@@ -186,6 +211,31 @@ def parse_fast_cache_config(raw: Any, *, where: str = "engine_agent.fast_cache")
     if not isinstance(verify_sha256, bool):
         raise ValueError(f"{where}.verify_sha256 must be a boolean, got {verify_sha256!r}")
 
+    hash_algo = raw.get("hash_algo", ALGO_AUTO)
+    if not isinstance(hash_algo, str) or hash_algo.strip().lower() not in VALID_CONFIG_ALGOS:
+        raise ValueError(
+            f"{where}.hash_algo must be one of {list(VALID_CONFIG_ALGOS)}, got {hash_algo!r}"
+        )
+    hash_algo = hash_algo.strip().lower()
+
+    hash_chunk_bytes = raw.get("hash_chunk_bytes", DEFAULT_HASH_CHUNK_BYTES)
+    if (
+        isinstance(hash_chunk_bytes, bool)
+        or not isinstance(hash_chunk_bytes, int)
+        or hash_chunk_bytes < MIN_HASH_CHUNK_BYTES
+    ):
+        raise ValueError(
+            f"{where}.hash_chunk_bytes must be an integer >= {MIN_HASH_CHUNK_BYTES}, got {hash_chunk_bytes!r}"
+        )
+
+    hash_workers_raw = raw.get("hash_workers", None)
+    if hash_workers_raw is None:
+        hash_workers: int | None = None
+    elif isinstance(hash_workers_raw, bool) or not isinstance(hash_workers_raw, int) or hash_workers_raw < 1:
+        raise ValueError(f"{where}.hash_workers must be a positive integer or null, got {hash_workers_raw!r}")
+    else:
+        hash_workers = int(hash_workers_raw)
+
     return FastCacheConfig(
         enabled=enabled,
         shm_dir=shm_dir,
@@ -194,6 +244,9 @@ def parse_fast_cache_config(raw: Any, *, where: str = "engine_agent.fast_cache")
         min_host_available_gib=min_host_available_gib,
         mode=mode,
         verify_sha256=verify_sha256,
+        hash_algo=hash_algo,
+        hash_chunk_bytes=int(hash_chunk_bytes),
+        hash_workers=hash_workers,
     )
 
 
@@ -206,6 +259,8 @@ class StageResult:
     bytes_staged: int = 0
     reason: str | None = None
     stage_s: float = 0.0
+    digest_algo: str | None = None
+    stage_gib_s: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -216,6 +271,11 @@ class CacheLookup:
     directory: Path | None
     invalid_reason: str | None = None
     verify_s: float = 0.0
+    digest_algo: str | None = None
+    verified_bytes: int = 0
+    verify_gib_s: float = 0.0
+    recovery_s: float = 0.0
+    legacy_manifest: bool = False
 
 
 def _existing_parent(path: Path) -> Path:
@@ -266,6 +326,9 @@ def _copy_file_with_sha256(source: Path, dest: Path) -> tuple[int, str]:
     return size, digest.hexdigest()
 
 
+_ORIG_COPY_FILE_WITH_SHA256 = _copy_file_with_sha256
+
+
 class WeightFastCache:
     """Guardrailed ``/dev/shm`` + local NVMe fast-recovery weight cache.
 
@@ -287,6 +350,7 @@ class WeightFastCache:
         clock: Callable[[], float] = time.monotonic,
         timer: Callable[[], float] = time.perf_counter,
         wall: Callable[[], float] = time.time,
+        blake3_hasher: Callable[[bytes | bytearray | memoryview], str] | None = None,
     ) -> None:
         self.config = config
         self.engine_id = _safe_segment(engine_id, "engine_id")
@@ -298,6 +362,20 @@ class WeightFastCache:
         self.clock = clock
         self.timer = timer
         self.wall = wall
+        self._blake3_hasher = blake3_hasher
+
+        self._digest_algo = resolve_hash_algo(
+            config.hash_algo,
+            allow_fallback=True,
+            blake3_hasher=blake3_hasher,
+        )
+        self._hasher = ParallelHasher(
+            algo=self._digest_algo,
+            chunk_bytes=config.hash_chunk_bytes,
+            workers=config.hash_workers,
+            allow_fallback=True,
+            blake3_hasher=blake3_hasher,
+        )
 
         self.engine_root = self.config.shm_dir / self.engine_id
         self.namespace_dir = self.engine_root / self.store_key
@@ -313,6 +391,15 @@ class WeightFastCache:
         self._fallbacks = 0
         self._invalidations = 0
         self._evictions = 0
+        self._last_verify_algo: str | None = None
+        self._last_verify_s: float = 0.0
+        self._last_verify_gib_s: float = 0.0
+        self._last_recovery_s: float = 0.0
+
+    @property
+    def digest_algo(self) -> str:
+        """Resolved digest algorithm used when staging new ``/dev/shm`` entries."""
+        return self._digest_algo
 
     @property
     def enabled(self) -> bool:
@@ -610,14 +697,15 @@ class WeightFastCache:
             if serving is not None:
                 self.serving = serving
             # Already staged and valid?
-            existing = self._verify_shm_locked(release)
-            if existing is not None:
+            existing_info = self._check_shm_entry_locked(release)
+            if existing_info[0] is not None:
                 self._last_used[release.path] = self.clock()
                 return StageResult(
                     tier=TIER_SHM,
-                    directory=existing,
+                    directory=existing_info[0],
                     bytes_staged=0,
                     stage_s=round(self.timer() - began, 3),
+                    digest_algo=existing_info[2],
                 )
 
             needed_bytes = self._estimate_target_bytes(release, source, base_dir=base_dir)
@@ -657,7 +745,7 @@ class WeightFastCache:
 
             # All three guardrails passed: atomically stage into /dev/shm.
             try:
-                staged_dir, staged_bytes = self._atomic_stage_locked(release, source)
+                staged_dir, staged_bytes, used_algo = self._atomic_stage_locked(release, source)
             except OSError as error:
                 self._fallbacks += 1
                 self._emit(
@@ -676,7 +764,9 @@ class WeightFastCache:
                     stage_s=round(self.timer() - began, 3),
                 )
 
-            elapsed = round(self.timer() - began, 3)
+            raw_elapsed = max(self.timer() - began, 1e-9)
+            elapsed = round(raw_elapsed, 3)
+            stage_gib_s = round((staged_bytes / GIB) / raw_elapsed, 3) if staged_bytes > 0 else 0.0
             self._last_used[release.path] = self.clock()
             self._emit(
                 STAGED_EVENT,
@@ -687,6 +777,10 @@ class WeightFastCache:
                 bytes=staged_bytes,
                 gib=round(staged_bytes / GIB, 3),
                 stage_s=elapsed,
+                stage_gib_s=stage_gib_s,
+                digest_algo=used_algo,
+                chunk_bytes=self.config.hash_chunk_bytes,
+                hash_workers=self._hasher.workers,
                 partial=is_partial_release(release.manifest),
             )
             return StageResult(
@@ -694,9 +788,11 @@ class WeightFastCache:
                 directory=staged_dir,
                 bytes_staged=staged_bytes,
                 stage_s=elapsed,
+                digest_algo=used_algo,
+                stage_gib_s=stage_gib_s,
             )
 
-    def _atomic_stage_locked(self, release: PolicyRelease, source: Path) -> tuple[Path, int]:
+    def _atomic_stage_locked(self, release: PolicyRelease, source: Path) -> tuple[Path, int, str]:
         """Copy regular files and preserve symlinks into a temporary staging dir,
         atomically publish into place, and write the sibling integrity manifest."""
         self.namespace_dir.mkdir(parents=True, exist_ok=True)
@@ -711,6 +807,9 @@ class WeightFastCache:
         symlinks_meta: dict[str, str] = {}
         total_bytes = 0
         old_backup: Path | None = None
+        use_legacy_copy_hook = _copy_file_with_sha256 is not _ORIG_COPY_FILE_WITH_SHA256
+        used_algo = ALGO_SHA256 if use_legacy_copy_hook else self._digest_algo
+        recorded_digests = release.file_sha256 or {}
         try:
             staging_dir.mkdir(parents=True, exist_ok=False)
             entries = sorted(source.rglob("*"), key=lambda p: p.relative_to(source).as_posix())
@@ -725,12 +824,25 @@ class WeightFastCache:
                 elif item.is_dir():
                     dest.mkdir(parents=True, exist_ok=True)
                 elif item.is_file():
-                    size, digest = _copy_file_with_sha256(item, dest)
-                    files_meta[rel] = {"size": size, "sha256": digest}
+                    if use_legacy_copy_hook:
+                        size, digest = _copy_file_with_sha256(item, dest)
+                        entry: dict[str, Any] = {"size": size, "sha256": digest, "digest": digest}
+                    else:
+                        size, res = self._hasher.copy_and_hash_file(item, dest)
+                        used_algo = res.algo
+                        if res.algo == ALGO_SHA256:
+                            entry = {"size": size, "sha256": res.digest, "digest": res.digest}
+                        else:
+                            entry = {"size": size, "digest": res.digest}
+                            if rel in recorded_digests:
+                                entry["release_sha256"] = recorded_digests[rel]
+                    files_meta[rel] = entry
                     total_bytes += size
 
             manifest_doc = {
                 "schema": MANIFEST_SCHEMA,
+                "digest_algo": used_algo,
+                "chunk_bytes": self.config.hash_chunk_bytes,
                 "engine_id": self.engine_id,
                 "store_key": self.store_key,
                 "seq": int(release.seq),
@@ -754,7 +866,7 @@ class WeightFastCache:
             if old_backup is not None:
                 shutil.rmtree(old_backup, ignore_errors=True)
                 old_backup = None
-            return final_dir, total_bytes
+            return final_dir, total_bytes, used_algo
         except BaseException:
             shutil.rmtree(staging_dir, ignore_errors=True)
             manifest_tmp.unlink(missing_ok=True)
@@ -781,49 +893,120 @@ class WeightFastCache:
                 self._nvme_dirs[str(release.path)] = Path(nvme_dir)
 
             if self.enabled and self.config.mode != MODE_NVME_PINNED:
-                verified, reason = self._check_shm_entry_locked(release)
+                verified, reason, algo, verified_bytes, legacy_manifest = self._check_shm_entry_locked(release)
                 if verified is not None:
+                    raw_elapsed = max(self.timer() - began, 1e-9)
+                    verify_s = round(raw_elapsed, 6)
+                    verify_gib_s = round((verified_bytes / GIB) / raw_elapsed, 3) if verified_bytes > 0 else 0.0
                     self._last_used[release.path] = self.clock()
                     self._hits_shm += 1
+                    self._last_verify_algo = algo
+                    self._last_verify_s = verify_s
+                    self._last_verify_gib_s = verify_gib_s
+                    self._last_recovery_s = verify_s
+                    self._emit(
+                        VERIFIED_EVENT,
+                        seq=int(release.seq),
+                        version=int(release.version),
+                        path=release.path,
+                        tier=TIER_SHM,
+                        fast_cache_hit=TIER_SHM,
+                        digest_algo=algo,
+                        bytes=verified_bytes,
+                        verify_s=verify_s,
+                        verify_gib_s=verify_gib_s,
+                        recovery_s=verify_s,
+                        legacy_manifest=legacy_manifest,
+                    )
                     return CacheLookup(
                         tier=TIER_SHM,
                         directory=verified,
-                        verify_s=round(self.timer() - began, 3),
+                        verify_s=verify_s,
+                        digest_algo=algo,
+                        verified_bytes=verified_bytes,
+                        verify_gib_s=verify_gib_s,
+                        recovery_s=verify_s,
+                        legacy_manifest=legacy_manifest,
                     )
                 if reason is not None:
                     invalid_reason = reason
 
         if candidate_nvme is not None and candidate_nvme.is_dir():
+            nvme_began = self.timer()
             if self._verify_nvme(release, candidate_nvme):
+                nvme_bytes = _dir_real_bytes(candidate_nvme)
+                nvme_elapsed = max(self.timer() - nvme_began, 1e-9)
+                total_elapsed = max(self.timer() - began, 1e-9)
+                verify_s = round(total_elapsed, 6)
+                verify_gib_s = round((nvme_bytes / GIB) / nvme_elapsed, 3) if nvme_bytes > 0 else 0.0
                 with self._lock:
                     self._hits_nvme += 1
+                    self._last_verify_algo = ALGO_SHA256
+                    self._last_verify_s = verify_s
+                    self._last_verify_gib_s = verify_gib_s
+                    self._last_recovery_s = verify_s
+                self._emit(
+                    VERIFIED_EVENT,
+                    seq=int(release.seq),
+                    version=int(release.version),
+                    path=release.path,
+                    tier=TIER_NVME,
+                    fast_cache_hit=TIER_NVME,
+                    digest_algo=ALGO_SHA256,
+                    bytes=nvme_bytes,
+                    verify_s=verify_s,
+                    verify_gib_s=verify_gib_s,
+                    recovery_s=verify_s,
+                    invalid_reason=invalid_reason,
+                )
                 return CacheLookup(
                     tier=TIER_NVME,
                     directory=candidate_nvme,
                     invalid_reason=invalid_reason,
-                    verify_s=round(self.timer() - began, 3),
+                    verify_s=verify_s,
+                    digest_algo=ALGO_SHA256,
+                    verified_bytes=nvme_bytes,
+                    verify_gib_s=verify_gib_s,
+                    recovery_s=verify_s,
                 )
+        total_elapsed = round(max(self.timer() - began, 0.0), 6)
         return CacheLookup(
             tier=TIER_MISS,
             directory=None,
             invalid_reason=invalid_reason,
-            verify_s=round(self.timer() - began, 3),
+            verify_s=total_elapsed,
+            recovery_s=total_elapsed,
         )
 
     def _verify_shm_locked(self, release: PolicyRelease) -> Path | None:
-        verified, _reason = self._check_shm_entry_locked(release)
+        verified, _reason, _algo, _nbytes, _legacy = self._check_shm_entry_locked(release)
         return verified
 
-    def _check_shm_entry_locked(self, release: PolicyRelease) -> tuple[Path | None, str | None]:
-        """Validate a ``/dev/shm`` entry. Returns ``(dir, None)`` on hit,
-        ``(None, None)`` on clean miss, or ``(None, reason)`` after removing a
-        corrupted entry."""
+    def _check_shm_entry_locked(
+        self,
+        release: PolicyRelease,
+    ) -> tuple[Path | None, str | None, str | None, int, bool]:
+        """Validate a ``/dev/shm`` entry.
+
+        Returns ``(dir, reason, digest_algo, verified_bytes, legacy_manifest)``:
+        ``(dir, None, algo, bytes, legacy)`` on hit, ``(None, None, None, 0, False)``
+        on clean miss, or ``(None, reason, algo, bytes, legacy)`` after removing a
+        corrupted entry.
+        """
         target = self.entry_dir(release.path)
         manifest_file = self.manifest_path(release.path)
         if not target.exists() and not manifest_file.exists():
-            return None, None
+            return None, None, None, 0, False
 
-        def _invalidate(reason: str, *, file_name: str | None = None) -> tuple[None, str]:
+        check_began = self.timer()
+        manifest_algo: str | None = None
+        verified_bytes = 0
+        legacy_manifest = False
+
+        def _invalidate(reason: str, *, file_name: str | None = None) -> tuple[None, str, str | None, int, bool]:
+            raw_elapsed = max(self.timer() - check_began, 1e-9)
+            verify_s = round(raw_elapsed, 6)
+            verify_gib_s = round((verified_bytes / GIB) / raw_elapsed, 3) if verified_bytes > 0 else 0.0
             self._remove_entry(release.path)
             self._invalidations += 1
             self._emit(
@@ -833,8 +1016,11 @@ class WeightFastCache:
                 path=release.path,
                 reason=reason,
                 file=file_name,
+                digest_algo=manifest_algo,
+                verify_s=verify_s,
+                verify_gib_s=verify_gib_s,
             )
-            return None, reason
+            return None, reason, manifest_algo, verified_bytes, legacy_manifest
 
         if not target.is_dir():
             return _invalidate("missing_directory")
@@ -855,6 +1041,24 @@ class WeightFastCache:
             or doc.get("policy_hash") != release.policy_hash
         ):
             return _invalidate("manifest_identity_mismatch")
+
+        raw_algo = doc.get("digest_algo")
+        if raw_algo is None:
+            # Backward compatibility: legacy yeto.rl.weight-fast-cache/v1 manifests omit
+            # digest_algo and store single-file SHA-256 digests under files[rel]["sha256"].
+            legacy_manifest = True
+            manifest_algo = ALGO_SHA256
+            manifest_chunk_bytes = DEFAULT_HASH_CHUNK_BYTES
+        else:
+            if not isinstance(raw_algo, str) or raw_algo not in SUPPORTED_HASH_ALGOS:
+                return _invalidate("unsupported_digest_algo")
+            manifest_algo = raw_algo
+            raw_chunk = doc.get("chunk_bytes", DEFAULT_HASH_CHUNK_BYTES)
+            if isinstance(raw_chunk, bool) or not isinstance(raw_chunk, int) or raw_chunk < MIN_HASH_CHUNK_BYTES:
+                return _invalidate("manifest_structure_invalid")
+            manifest_chunk_bytes = int(raw_chunk)
+            if manifest_algo == ALGO_BLAKE3 and self._blake3_hasher is None and not blake3_available():
+                return _invalidate("unsupported_digest_algo")
 
         files = doc.get("files")
         symlinks = doc.get("symlinks")
@@ -880,15 +1084,48 @@ class WeightFastCache:
             if rel in recorded_sizes and actual_size != int(recorded_sizes[rel]):
                 return _invalidate("release_size_mismatch", file_name=str(rel))
             if self.config.verify_sha256:
-                expected_sha = meta.get("sha256")
-                try:
-                    actual_sha = _sha256_file(fpath)
-                except OSError:
-                    return _invalidate("read_failed", file_name=str(rel))
-                if not isinstance(expected_sha, str) or actual_sha != expected_sha:
-                    return _invalidate("sha256_mismatch", file_name=str(rel))
-                if rel in recorded_digests and actual_sha != recorded_digests[rel]:
-                    return _invalidate("release_sha256_mismatch", file_name=str(rel))
+                if manifest_algo == ALGO_SHA256:
+                    expected_digest = meta.get("sha256") if meta.get("sha256") is not None else meta.get("digest")
+                    if not isinstance(expected_digest, str):
+                        return _invalidate("sha256_mismatch", file_name=str(rel))
+                    try:
+                        ok, res = self._hasher.verify_file(
+                            fpath,
+                            expected_digest,
+                            algo=ALGO_SHA256,
+                            chunk_bytes=manifest_chunk_bytes,
+                        )
+                    except OSError:
+                        return _invalidate("read_failed", file_name=str(rel))
+                    verified_bytes += res.size_bytes
+                    if not ok:
+                        return _invalidate("sha256_mismatch", file_name=str(rel))
+                    if rel in recorded_digests and res.digest != recorded_digests[rel]:
+                        return _invalidate("release_sha256_mismatch", file_name=str(rel))
+                else:
+                    expected_digest = meta.get("digest")
+                    if not isinstance(expected_digest, str) or not expected_digest:
+                        return _invalidate("digest_mismatch", file_name=str(rel))
+                    try:
+                        ok, res = self._hasher.verify_file(
+                            fpath,
+                            expected_digest,
+                            algo=manifest_algo,
+                            chunk_bytes=manifest_chunk_bytes,
+                        )
+                    except OSError:
+                        return _invalidate("read_failed", file_name=str(rel))
+                    except ValueError:
+                        return _invalidate("unsupported_digest_algo", file_name=str(rel))
+                    verified_bytes += res.size_bytes
+                    if not ok:
+                        return _invalidate("digest_mismatch", file_name=str(rel))
+                    if rel in recorded_digests:
+                        recorded_meta_sha = meta.get("release_sha256")
+                        if recorded_meta_sha is not None and recorded_meta_sha != recorded_digests[rel]:
+                            return _invalidate("release_sha256_mismatch", file_name=str(rel))
+            else:
+                verified_bytes += actual_size
 
         # Verify every symlink recorded in the manifest still points at a live target.
         for rel, expected_link in symlinks.items():
@@ -912,7 +1149,7 @@ class WeightFastCache:
             except OSError:
                 return _invalidate("release_file_stat_failed", file_name=str(rel))
 
-        return target, None
+        return target, None, manifest_algo, verified_bytes, legacy_manifest
 
     @staticmethod
     def _verify_nvme(release: PolicyRelease, directory: Path) -> bool:
@@ -966,6 +1203,7 @@ class WeightFastCache:
     def cleanup(self) -> int:
         """Delete this engine instance's ``/dev/shm`` namespace directory on exit
         and return freed memory pages to the OS. Safe to call multiple times."""
+        self._hasher.shutdown_pool()
         if not self.enabled:
             return 0
         freed = 0
@@ -993,6 +1231,9 @@ class WeightFastCache:
                 "max_shm_gib": self.config.max_shm_gib,
                 "min_shm_free_gib": self.config.min_shm_free_gib,
                 "min_host_available_gib": self.config.min_host_available_gib,
+                "digest_algo": self._digest_algo,
+                "hash_chunk_bytes": self.config.hash_chunk_bytes,
+                "hash_workers": self._hasher.workers,
                 "cached_releases": self._cached_names() if self.enabled else [],
                 "pinned": sorted(self._pins),
                 "hits_shm": self._hits_shm,
@@ -1000,4 +1241,8 @@ class WeightFastCache:
                 "fallbacks": self._fallbacks,
                 "invalidations": self._invalidations,
                 "evictions": self._evictions,
+                "last_verify_algo": self._last_verify_algo,
+                "last_verify_s": self._last_verify_s,
+                "last_verify_gib_s": self._last_verify_gib_s,
+                "last_recovery_s": self._last_recovery_s,
             }

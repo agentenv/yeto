@@ -514,6 +514,53 @@ def host_agent_secret(host: Any, environ: Mapping[str, str] | None = None) -> st
     return value
 
 
+def build_host_releases(releases: Any, pool: Any, host: Any, *, spec: Mapping[str, Any] | None = None,
+                        emit: Callable[..., None] | None = None,
+                        environ: Mapping[str, str] | None = None) -> Any:
+    """Build :class:`~.host_loader.AgentResolvingReleases` for a session host, propagating
+    ``direct_stream_enabled`` and ``pool_zone`` when ``session_host.engines.direct_stream``
+    is enabled (zero change when omitted or disabled)."""
+    from .host_loader import AgentResolvingReleases  # noqa: PLC0415
+    from .session_host import DEFAULT_WAN_LATE_JOINER_GRACE_S  # noqa: PLC0415
+
+    ds = getattr(host, "direct_stream", None)
+    if ds is None or not getattr(ds, "enabled", False):
+        return AgentResolvingReleases(releases, pool, quorum_s=host.prefetch_quorum_s, emit=emit)
+
+    pool_zone = getattr(ds, "pool_zone", None)
+    static_entries = tuple(getattr(host, "static", ()) or ())
+    if pool_zone is None and static_entries:
+        zones = sorted({e.pool_zone for e in static_entries if getattr(e, "pool_zone", None)})
+        if len(zones) == 1:
+            pool_zone = zones[0]
+
+    raw_ds: Any = None
+    if isinstance(spec, Mapping):
+        sh_sec = spec.get("session_host")
+        engines_sec = sh_sec.get("engines") if isinstance(sh_sec, Mapping) else None
+        raw_ds = engines_sec.get("direct_stream") if isinstance(engines_sec, Mapping) else None
+    env = os.environ if environ is None else environ
+    if isinstance(raw_ds, Mapping) and "late_joiner_grace_s" in raw_ds:
+        late_joiner_grace_s = float(getattr(ds, "late_joiner_grace_s", 0.0))
+    elif env.get("YETO_DIRECT_STREAM_LATE_JOINER_GRACE_S"):
+        late_joiner_grace_s = float(env["YETO_DIRECT_STREAM_LATE_JOINER_GRACE_S"])
+    else:
+        grace_cfg = getattr(ds, "late_joiner_grace_s", 0.0)
+        late_joiner_grace_s = float(grace_cfg) if grace_cfg else DEFAULT_WAN_LATE_JOINER_GRACE_S
+
+    return AgentResolvingReleases(
+        releases,
+        pool,
+        quorum_s=host.prefetch_quorum_s,
+        emit=emit,
+        direct_stream_enabled=True,
+        pool_zone=pool_zone,
+        direct_stream_config=ds,
+        static_entries=static_entries,
+        late_joiner_grace_s=late_joiner_grace_s,
+    )
+
+
 def host_start_on_latest(releases: Any, config: Any, emit: Callable[..., None]) -> Any:
     """``start_on_latest`` on a session host: ``config`` with the newest release's
     version as its base version (the follower then serves that release,
@@ -2014,14 +2061,14 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
                                or (stop is not None and stop()))
         island_releases, loader = releases, None
         if host is not None:  # the engines' agents fetch and load the releases (host_loader)
-            from .host_loader import AgentResolvingReleases, PoolReleaseLoader  # noqa: PLC0415
+            from .host_loader import PoolReleaseLoader  # noqa: PLC0415
 
             turn_rolling = None
             if isinstance(spec.get("agentic"), Mapping):
                 from .agentic_round import turn_rolling_settings  # noqa: PLC0415
 
                 turn_rolling = turn_rolling_settings(spec)
-            island_releases = AgentResolvingReleases(releases, engine, quorum_s=host.prefetch_quorum_s, emit=emit)
+            island_releases = build_host_releases(releases, engine, host, spec=spec, emit=emit, environ=env)
             loader = PoolReleaseLoader(engine, emit, max_consecutive_failures=config.max_consecutive_load_failures,
                                        should_stop=island_stop, rolling=turn_rolling)
         island_reclaimed = lambda: reclaimed() or fenced()  # noqa: E731

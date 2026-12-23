@@ -93,12 +93,19 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import importlib
+import inspect
+import json
+import math
 import os
 import shutil
+import socket
+import sys
 import tempfile
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, MutableMapping, Sequence
 from contextlib import contextmanager
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -1188,6 +1195,775 @@ def trainer_probe_s(environ: Any = None) -> float | None:
     return value or None
 
 
+DIRECT_STREAM_WIRED_EVENT = "rl_policy_direct_stream_wired"
+DIRECT_STREAM_PLUGIN_UNAVAILABLE_EVENT = "rl_policy_direct_stream_plugin_unavailable"
+DIRECT_STREAM_RANK_ENV_UNEXPORTED_EVENT = "rl_policy_direct_stream_rank_env_unexported"
+EXPORT_RANK_DIRECT_STREAM_ENV = "yeto.rl.adapters.miles.sampler_island.export_rank_direct_stream_env"
+DEFAULT_DIRECT_STREAM_PARALLEL_STREAMS = 4
+MAX_DIRECT_STREAM_PARALLEL_STREAMS = 16
+DEFAULT_DIRECT_STREAM_LATE_JOINER_GRACE_S = 15.0
+
+
+def export_rank_direct_stream_env(_actor: Any, *, env: Mapping[str, str]) -> dict[str, str]:
+    """Trainer-rank plugin applying direct-stream fabric env vars inside each rank actor."""
+    applied: dict[str, str] = {}
+    for key, value in env.items():
+        if value is not None:
+            k, v = str(key), str(value)
+            os.environ[k] = v
+            applied[k] = v
+    return applied
+
+
+def _import_fabric_delta_hooks() -> Any:
+    """Import ``yeto_miles_plugins.fabric_delta_hooks``, checking the in-repo plugin tree if uninstalled."""
+    try:
+        return importlib.import_module("yeto_miles_plugins.fabric_delta_hooks")
+    except ModuleNotFoundError:
+        plugin_pkg_root = Path(__file__).resolve().parents[4] / "packages" / "yeto-miles-plugins"
+        if (plugin_pkg_root / "yeto_miles_plugins" / "fabric_delta_hooks.py").is_file():
+            root_str = str(plugin_pkg_root)
+            if root_str not in sys.path:
+                sys.path.insert(0, root_str)
+            return importlib.import_module("yeto_miles_plugins.fabric_delta_hooks")
+        raise
+
+
+def _is_yeto_fabric_hook_path(hook_path: str) -> bool:
+    clean = hook_path.strip()
+    if not clean:
+        return False
+    return "fabric_delta_hooks" in clean or clean.startswith("yeto_miles_plugins.")
+
+
+def _parse_zone_seeds_env(raw: str) -> dict[str, tuple[str, ...]]:
+    text = raw.strip()
+    if not text:
+        return {}
+    if text.startswith("{"):
+        parsed = json.loads(text)
+        if not isinstance(parsed, Mapping):
+            raise ValueError(f"zone seeds JSON must be an object, got {type(parsed).__name__}")
+        out: dict[str, tuple[str, ...]] = {}
+        for zone, peers in parsed.items():
+            if isinstance(peers, str):
+                items = tuple(p.strip() for p in peers.split(",") if p.strip())
+            elif isinstance(peers, Sequence):
+                items = tuple(str(p).strip() for p in peers if str(p).strip())
+            else:
+                items = ()
+            if items:
+                out[str(zone)] = items
+        return out
+    peers = tuple(p.strip() for p in text.split(",") if p.strip())
+    return {"default": peers} if peers else {}
+
+
+def _optional_trainer_fabric_client(environ: Mapping[str, str]) -> Any:
+    bridge_unix = str(environ.get("YETO_FABRIC_BRIDGE_UNIX") or "").strip() or None
+    bridge_tcp_raw = str(environ.get("YETO_FABRIC_BRIDGE_TCP") or "").strip() or None
+    admin_url = str(environ.get("YETO_FABRIC_ADMIN_URL") or "").strip() or None
+    if not bridge_unix and not bridge_tcp_raw:
+        return None
+    from yeto.fabric_client import FabricClient  # noqa: PLC0415
+
+    tcp_addr: tuple[str, int] | None = None
+    if bridge_tcp_raw:
+        host, _, port_s = bridge_tcp_raw.rpartition(":")
+        if not host or not port_s.isdigit():
+            raise SampleBufferRolloutError(
+                f"invalid YETO_FABRIC_BRIDGE_TCP {bridge_tcp_raw!r}: expected host:port"
+            )
+        tcp_addr = (host.strip("[]"), int(port_s))
+    return FabricClient(
+        bridge_unix_path=bridge_unix,
+        bridge_tcp_addr=tcp_addr,
+        admin_url=admin_url,
+    )
+
+
+class FabricDirectStreamPublisher:
+    """Trainer-side direct weight streaming publisher over ``yeto-fabric``.
+
+    Wires :class:`~yeto.rl.engine.weight_stream_fabric.FabricWeightStreamTransport`,
+    :class:`~yeto.rl.engine.weight_stream.DirectStreamSender`, and
+    :class:`~yeto.rl.engine.weight_archive.AsyncArchiveQueue` for both upstream
+    Miles ``--custom-update-weight-post-write-path`` hook mode and legacy
+    staged / ``by-node`` release modes.
+    """
+
+    def __init__(
+        self,
+        *,
+        transport: Any,
+        sender: Any,
+        archive_queue: Any,
+        releases: PolicyReleaseStore,
+        run_id: str,
+        sender_node_id: str,
+        archive_mode: str = "async",
+        chunk_bytes: int = 8 * 1024 * 1024,
+        hash_alg: str = "sha256",
+        fanout: int = 2,
+        parallel_streams: int = DEFAULT_DIRECT_STREAM_PARALLEL_STREAMS,
+        late_joiner_grace_s: float = DEFAULT_DIRECT_STREAM_LATE_JOINER_GRACE_S,
+        upstream_hook_mode: bool = False,
+        by_node: bool = False,
+        seed_targets: Mapping[str, Sequence[str]] | Callable[[], Mapping[str, Sequence[str]]] | None = None,
+        shares_provider: Callable[[], Any] | None = None,
+        environ: Mapping[str, str] | None = None,
+        stream_timeout_s: float = 30.0,
+    ) -> None:
+        self.transport = transport
+        self.sender = sender
+        self.archive_queue = archive_queue
+        self.releases = releases
+        self.run_id = str(run_id)
+        self.sender_node_id = str(sender_node_id)
+        self.archive_mode = str(archive_mode)
+        self.chunk_bytes = int(chunk_bytes)
+        self.hash_alg = str(hash_alg)
+        self.fanout = int(fanout)
+        self.parallel_streams = int(parallel_streams)
+        self.late_joiner_grace_s = float(late_joiner_grace_s)
+        self.upstream_hook_mode = bool(upstream_hook_mode)
+        self.by_node = bool(by_node)
+        self.mode = "upstream_hook" if self.upstream_hook_mode else ("by_node" if self.by_node else "staged")
+        self._seed_targets = seed_targets
+        self._shares_provider = shares_provider
+        self._environ = dict(environ or {})
+        self.stream_timeout_s = float(stream_timeout_s)
+        self.upstream_hook_env: dict[str, str] = {}
+        self._upstream_pushed: dict[tuple[int, str], dict[str, Any]] = {}
+        self._post_write_runtime: Any = None
+        self._fabric_delta_hooks_mod: Any = None
+
+    def record_upstream_push(
+        self,
+        seq: int,
+        path: str,
+        files: Mapping[str, int],
+        *,
+        wan_bytes: int = 0,
+        fanout_bytes: int = 0,
+        ready_nodes: int = 0,
+        fallback_reason: str | None = None,
+    ) -> None:
+        """Record files already streamed by upstream Miles post-write hooks."""
+        self._upstream_pushed[(int(seq), str(path))] = {
+            "files": {str(k): int(v) for k, v in files.items()},
+            "wan_bytes": int(wan_bytes),
+            "fanout_bytes": int(fanout_bytes),
+            "ready_nodes": int(ready_nodes),
+            "fallback_reason": fallback_reason,
+        }
+
+    def resolve_zone_seeds(self) -> dict[str, tuple[str, ...]]:
+        """Discover target Seed engine IDs per ``pool_zone``."""
+        if callable(self._seed_targets):
+            raw = self._seed_targets()
+            return {str(z): tuple(str(s) for s in seeds if s) for z, seeds in raw.items() if seeds}
+        if isinstance(self._seed_targets, Mapping):
+            return {
+                str(z): tuple(str(s) for s in seeds if s)
+                for z, seeds in self._seed_targets.items()
+                if seeds
+            }
+        env_raw = (
+            self._environ.get("YETO_FABRIC_ZONE_SEEDS_JSON")
+            or self._environ.get("YETO_DIRECT_STREAM_SEEDS")
+            or ""
+        )
+        if env_raw.strip():
+            return _parse_zone_seeds_env(env_raw)
+        try:
+            from yeto.rl.engine.engine_registry import EngineRecord, UP, read_records  # noqa: PLC0415
+            from yeto.rl.engine.weight_fanout import build_pool_topology_from_records  # noqa: PLC0415
+
+            records: list[EngineRecord] = []
+            for _key, doc in read_records(self.releases.store):
+                if not isinstance(doc, Mapping):
+                    continue
+                try:
+                    rec = EngineRecord.parse(doc)
+                except Exception:  # noqa: BLE001
+                    continue
+                if rec.state == UP:
+                    records.append(rec)
+            if records:
+                topo = build_pool_topology_from_records(records, fanout=self.fanout)
+                return {z: zt.seeds for z, zt in topo.zones.items() if zt.seeds}
+        except Exception:  # noqa: BLE001 - discovery failure degrades cleanly to fallback
+            pass
+        return {}
+
+    def prepare(
+        self,
+        *,
+        seq: int,
+        version: int,
+        path: str,
+        policy_hash: str,
+        staged: Path,
+        encode: Mapping[str, Any] | None = None,
+        baseline: Mapping[str, Any] | None = None,
+    ) -> "_FabricDirectReleaseSession":
+        from yeto.rl.engine.weight_stream import ReleaseKey  # noqa: PLC0415
+
+        _ = (staged, encode, baseline)
+        rk = ReleaseKey(seq=int(seq), version=int(version), path=str(path), policy_hash=str(policy_hash))
+        return _FabricDirectReleaseSession(self, rk)
+
+    def close(self) -> None:
+        if self._fabric_delta_hooks_mod is not None and self._post_write_runtime is not None:
+            try:
+                if self._fabric_delta_hooks_mod.get_post_write_runtime() is self._post_write_runtime:
+                    self._fabric_delta_hooks_mod.configure_post_write_runtime(None)
+            except Exception:  # noqa: BLE001
+                pass
+            self._post_write_runtime = None
+        close_t = getattr(self.transport, "close", None)
+        if callable(close_t):
+            close_t()
+
+
+class _FabricDirectReleaseSession:
+    """Per-release session driving direct push, manifest commit, and archive telemetry."""
+
+    def __init__(self, parent: FabricDirectStreamPublisher, release_key: Any) -> None:
+        self._parent = parent
+        self.release_key = release_key
+        self.archive_mode = parent.archive_mode
+        self.archive_queue = parent.archive_queue
+        self._pushers: list[Any] = []
+        self._active_zone_seeds: dict[str, str] = {}
+        self._wan_bytes: int = 0
+        self._fanout_bytes: int = 0
+        self._direct_ready_nodes: int = 0
+        self._zones_total: int = 0
+        self._zones_succeeded: int = 0
+        self._fallback_reason: str | None = None
+
+    def push(
+        self,
+        seq: int,
+        path: str,
+        staged: Path,
+        *,
+        encode: Mapping[str, Any] | None,
+        delta_base: Any,
+        digest_full: bool,
+    ) -> Any:
+        from yeto.rl.engine.policy_release import RECORD, NodeUpload  # noqa: PLC0415
+        from yeto.rl.engine.weight_stream import (  # noqa: PLC0415
+            AuthenticationError,
+            NodeStreamPusher,
+            SendFileSpec,
+            WeightStreamError,
+            service_route,
+        )
+
+        _ = (delta_base, digest_full)
+        upstream_key = (int(seq), str(path))
+        if self._parent.upstream_hook_mode:
+            # In upstream hook mode, Miles's per-rank --custom-update-weight-post-write-path
+            # hook already streamed rank shards over WAN; never double-push staged weight files.
+            # Only collect file sizes and bind active zone Seeds for metadata-only RELEASE_MANIFEST.
+            if upstream_key in self._parent._upstream_pushed:
+                rec = self._parent._upstream_pushed.pop(upstream_key)
+                self._wan_bytes = int(rec["wan_bytes"])
+                self._fanout_bytes = int(rec["fanout_bytes"])
+                self._direct_ready_nodes = int(rec["ready_nodes"])
+                self._fallback_reason = rec.get("fallback_reason")
+                file_sizes = dict(rec["files"])
+            else:
+                file_sizes = {}
+                for p in sorted(Path(staged).rglob("*")):
+                    if p.is_file() and p.relative_to(staged) != Path(RECORD):
+                        rel = p.relative_to(staged).as_posix()
+                        if not rel.startswith("."):
+                            file_sizes[rel] = p.stat().st_size
+                if self._parent.by_node and self._parent._shares_provider is not None:
+                    for share in self._parent._shares_provider() or ():
+                        for rel, size in (getattr(share, "files", None) or {}).items():
+                            file_sizes.setdefault(str(rel), int(size))
+            zone_seeds = self._parent.resolve_zone_seeds()
+            self._zones_total = len(zone_seeds)
+            for zone, seeds in sorted(zone_seeds.items()):
+                if seeds:
+                    self._active_zone_seeds[zone] = seeds[0]
+                    self._zones_succeeded += 1
+            if not self._active_zone_seeds and self._direct_ready_nodes == 0:
+                self._fallback_reason = self._fallback_reason or "channel_down"
+            return NodeUpload(files=file_sizes)
+
+        staged_files: list[tuple[str, Path]] = []
+        file_sizes: dict[str, int] = {}
+        for p in sorted(Path(staged).rglob("*")):
+            if p.is_file() and p.relative_to(staged) != Path(RECORD):
+                rel = p.relative_to(staged).as_posix()
+                if not rel.startswith("."):
+                    staged_files.append((rel, p))
+                    file_sizes[rel] = p.stat().st_size
+
+        if self._parent.by_node and self._parent._shares_provider is not None:
+            shares = self._parent._shares_provider() or ()
+            for share in shares:
+                for rel, size in (getattr(share, "files", None) or {}).items():
+                    file_sizes.setdefault(str(rel), int(size))
+
+        zone_seeds = self._parent.resolve_zone_seeds()
+        self._zones_total = len(zone_seeds)
+        if not zone_seeds:
+            self._fallback_reason = "channel_down"
+            return NodeUpload(files=file_sizes)
+
+        entries: dict[str, Any] | None = None
+        sizes_out: dict[str, int] = dict(file_sizes)
+        nodes_meta: dict[str, Any] = {}
+
+        for zone, seeds in sorted(zone_seeds.items()):
+            zone_ok = False
+            for seed_id in seeds:
+                route = service_route(self._parent.run_id, seed_id)
+                try:
+                    if encode is not None:
+                        pusher_kw: dict[str, Any] = {
+                            "peer_id": seed_id,
+                            "service": route,
+                            "run_id": self._parent.run_id,
+                            "release_key": self.release_key,
+                            "staged_dir": staged,
+                            "sender_node_id": self._parent.sender_node_id,
+                            "sender_role": "trainer",
+                            "total_senders": 1,
+                            "chunk_bytes": self._parent.chunk_bytes,
+                            "hash_alg": self._parent.hash_alg,
+                            "encode": encode,
+                            "timeout_s": self._parent.stream_timeout_s,
+                        }
+                        if "max_parallel_streams" in inspect.signature(NodeStreamPusher.__init__).parameters:
+                            pusher_kw["max_parallel_streams"] = self._parent.parallel_streams
+                        pusher = NodeStreamPusher(self._parent.transport, **pusher_kw)
+                        self._pushers.append(pusher)
+                        for rel, fpath in staged_files:
+                            pusher.submit_file(rel, fpath)
+                        report = pusher.finish(raise_on_error=True)
+                        self._wan_bytes += int(report.stats.bytes_sent)
+                        sizes_out = dict(report.sizes)
+                        if report.entries is not None:
+                            entries = dict(report.entries)
+                        nodes_meta[f"{self._parent.sender_node_id}->{seed_id}"] = {
+                            "files": len(report.sizes),
+                            "upload_s": round(report.push_s, 3),
+                            "bytes": sum(report.sizes.values()),
+                            **({"encode_s": round(report.encode_s, 3), "reasons": dict(report.reasons)}
+                               if report.entries is not None else {}),
+                        }
+                    else:
+                        specs = [SendFileSpec(file_name=rel, local_path=fpath) for rel, fpath in staged_files]
+                        push_kw: dict[str, Any] = {
+                            "peer_id": seed_id,
+                            "service": route,
+                            "run_id": self._parent.run_id,
+                            "release_key": self.release_key,
+                            "files": specs,
+                            "manifest_record": None,
+                            "total_senders": 1,
+                            "timeout_s": self._parent.stream_timeout_s,
+                        }
+                        if "max_parallel_streams" in inspect.signature(self._parent.sender.push_release).parameters:
+                            push_kw["max_parallel_streams"] = self._parent.parallel_streams
+                        stats = self._parent.sender.push_release(**push_kw)
+                        self._wan_bytes += int(stats.bytes_sent)
+                        nodes_meta[f"{self._parent.sender_node_id}->{seed_id}"] = {
+                            "files": len(specs),
+                            "bytes": int(stats.bytes_sent),
+                            "chunks_sent": int(stats.chunks_sent),
+                        }
+                    self._active_zone_seeds[zone] = seed_id
+                    self._zones_succeeded += 1
+                    zone_ok = True
+                    break
+                except AuthenticationError:
+                    raise
+                except (OSError, EOFError, WeightStreamError):
+                    continue
+            if not zone_ok:
+                self._fallback_reason = "channel_down"
+
+        return NodeUpload(files=sizes_out, entries=entries, nodes=nodes_meta or None)
+
+    def commit_manifest(self, record: PolicyRelease) -> dict[str, Any]:
+        from yeto.rl.engine.weight_stream import (  # noqa: PLC0415
+            AuthenticationError,
+            WeightStreamError,
+            service_route,
+        )
+
+        record_dict = asdict(record)
+        for _zone, seed_id in sorted(self._active_zone_seeds.items()):
+            route = service_route(self._parent.run_id, seed_id)
+            try:
+                self._parent.sender.push_release(
+                    peer_id=seed_id,
+                    service=route,
+                    run_id=self._parent.run_id,
+                    release_key=self.release_key,
+                    files=(),
+                    manifest_record=record_dict,
+                    total_senders=1,
+                    timeout_s=self._parent.stream_timeout_s,
+                )
+                self._direct_ready_nodes += 1
+            except AuthenticationError:
+                raise
+            except (OSError, EOFError, WeightStreamError):
+                self._fallback_reason = self._fallback_reason or "channel_down"
+
+        hit_rate = (
+            round(self._direct_ready_nodes / self._zones_total, 4)
+            if self._zones_total > 0
+            else 0.0
+        )
+        if self.archive_queue is not None:
+            rec_fn = getattr(self.archive_queue, "record_transfer_telemetry", None)
+            if callable(rec_fn):
+                rec_fn(
+                    seq=int(record.seq),
+                    version=int(record.version),
+                    direct_hit_rate=hit_rate,
+                    wan_bytes=self._wan_bytes,
+                    fanout_bytes=self._fanout_bytes,
+                    fallback_reason=self._fallback_reason,
+                )
+        return {
+            "delivery_mode": "direct_stream",
+            "direct_stream_mode": self._parent.mode,
+            "direct_stream_bytes": self._wan_bytes,
+            "wan_bytes": self._wan_bytes,
+            "p2p_bytes": self._fanout_bytes,
+            "fanout_bytes": self._fanout_bytes,
+            "direct_ready_nodes": self._direct_ready_nodes,
+            "direct_hit_rate": hit_rate,
+            "fallback_reason": self._fallback_reason,
+            "parallel_streams": self._parent.parallel_streams,
+            "late_joiner_grace_s": self._parent.late_joiner_grace_s,
+            "archive_mode": self.archive_mode,
+        }
+
+    def abort(self, *, reason: str = "aborted") -> None:
+        for pusher in self._pushers:
+            try:
+                pusher.abort(reason=reason)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def build_direct_stream_wiring(
+    config: Any,
+    *,
+    miles_args: Any,
+    releases: PolicyReleaseStore,
+    emit: Callable[..., None],
+    staging: Path | None,
+    chain: DeltaChain | None,
+    by_node: bool,
+    environ: Mapping[str, str],
+    direct_stream: Any = None,
+    archive_queue: Any = None,
+    transport: Any = None,
+    fabric_client: Any = None,
+    seed_targets: Mapping[str, Sequence[str]] | Callable[[], Mapping[str, Sequence[str]]] | None = None,
+    shares_provider: Callable[[], Any] | None = None,
+    actor_model: Any = None,
+    runner: Any = None,
+) -> tuple[Any, Any]:
+    """Instantiate production ``FabricWeightStreamTransport`` + ``DirectStreamSender`` +
+    ``AsyncArchiveQueue`` when ``--rl-release-direct-stream`` is opted in.
+
+    Default-off path returns ``(direct_stream, archive_queue)`` untouched with zero
+    extra imports or side effects.
+    """
+    enabled = bool(getattr(config, "release_direct_stream", False))
+    if not enabled:
+        return direct_stream, archive_queue
+
+    from yeto.rl.engine.weight_archive import AsyncArchiveQueue  # noqa: PLC0415
+    from yeto.rl.engine.weight_stream import DirectStreamSender, PeerIdentity  # noqa: PLC0415
+    from yeto.rl.engine.weight_stream_fabric import FabricWeightStreamTransport  # noqa: PLC0415
+
+    archive_mode = str(getattr(config, "release_store_archive", "async") or "async")
+    archive_max_pending = max(1, int(getattr(config, "release_archive_max_pending", 2) or 2))
+    chunk_mib = int(getattr(config, "release_stream_chunk_mib", 8) or 8)
+    chunk_bytes = chunk_mib * (1 << 20)
+    hash_alg = str(getattr(config, "release_stream_hash", "sha256") or "sha256")
+    fanout = int(getattr(config, "release_stream_fanout", 2) or 2)
+
+    raw_parallel = getattr(miles_args, "rl_direct_stream_parallel_streams", None)
+    if raw_parallel is None:
+        raw_parallel = (
+            environ.get("YETO_FABRIC_MAX_PARALLEL_STREAMS")
+            or environ.get("YETO_DIRECT_STREAM_PARALLEL_STREAMS")
+            or DEFAULT_DIRECT_STREAM_PARALLEL_STREAMS
+        )
+    if isinstance(raw_parallel, bool):
+        raise ValueError(
+            f"--rl-direct-stream-parallel-streams must be an integer in "
+            f"1..{MAX_DIRECT_STREAM_PARALLEL_STREAMS}, got {raw_parallel!r}"
+        )
+    if isinstance(raw_parallel, str):
+        try:
+            parallel_streams = int(raw_parallel.strip())
+        except ValueError as exc:
+            raise ValueError(
+                f"--rl-direct-stream-parallel-streams must be an integer in "
+                f"1..{MAX_DIRECT_STREAM_PARALLEL_STREAMS}, got {raw_parallel!r}"
+            ) from exc
+    elif isinstance(raw_parallel, int):
+        parallel_streams = raw_parallel
+    else:
+        raise ValueError(
+            f"--rl-direct-stream-parallel-streams must be an integer in "
+            f"1..{MAX_DIRECT_STREAM_PARALLEL_STREAMS}, got {raw_parallel!r}"
+        )
+    if not 1 <= parallel_streams <= MAX_DIRECT_STREAM_PARALLEL_STREAMS:
+        raise ValueError(
+            f"--rl-direct-stream-parallel-streams must be in "
+            f"1..{MAX_DIRECT_STREAM_PARALLEL_STREAMS}, got {parallel_streams!r}"
+        )
+
+    raw_grace = getattr(miles_args, "rl_direct_stream_late_joiner_grace_s", None)
+    if raw_grace is None:
+        env_grace = (
+            environ.get("YETO_FABRIC_LATE_JOINER_GRACE_S")
+            or environ.get("YETO_DIRECT_STREAM_LATE_JOINER_GRACE_S")
+        )
+        raw_grace = DEFAULT_DIRECT_STREAM_LATE_JOINER_GRACE_S if env_grace is None else env_grace
+    if isinstance(raw_grace, bool):
+        raise ValueError(
+            f"--rl-direct-stream-late-joiner-grace-s must be a finite number >= 0, got {raw_grace!r}"
+        )
+    try:
+        late_joiner_grace_s = float(raw_grace)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"--rl-direct-stream-late-joiner-grace-s must be a finite number >= 0, got {raw_grace!r}"
+        ) from exc
+    if not math.isfinite(late_joiner_grace_s) or late_joiner_grace_s < 0.0:
+        raise ValueError(
+            f"--rl-direct-stream-late-joiner-grace-s must be >= 0 and finite, got {raw_grace!r}"
+        )
+
+    upstream_hook_mode = bool(
+        getattr(miles_args, "custom_update_weight_post_write_path", None)
+        or str(environ.get("YETO_DIRECT_STREAM_MODE") or "").strip().lower() == "upstream_hook"
+    )
+    run_id = (
+        str(environ.get("YETO_FABRIC_RUN_ID") or environ.get("YETO_RUN_ID") or "").strip()
+        or str(getattr(miles_args, "yeto_run_id", "") or "").strip()
+        or f"run-{os.getpid()}"
+    )
+    sender_node_id = (
+        str(environ.get("YETO_NODE_ID") or environ.get("YETO_FABRIC_NODE_ID") or "").strip()
+        or socket.gethostname()
+        or "trainer-0"
+    )
+    cluster_id = str(environ.get("YETO_CLUSTER_ID") or "trainer").strip() or "trainer"
+
+    if archive_queue is None:
+        snap_root = None if staging is None else (Path(staging) / ".archive-snapshots")
+        raw_mbps = environ.get("YETO_ARCHIVE_MAX_MBPS")
+        max_mbps = float(raw_mbps) if raw_mbps else None
+        raw_min_free = environ.get("YETO_ARCHIVE_MIN_FREE_BYTES")
+        min_free_bytes = int(raw_min_free) if raw_min_free else 0
+        raw_max_disk = environ.get("YETO_ARCHIVE_MAX_DISK_BYTES")
+        max_disk_bytes = int(raw_max_disk) if raw_max_disk else None
+
+        def _on_archive_event(ev: dict[str, Any]) -> None:
+            emit(ev["event"], **{k: v for k, v in ev.items() if k != "event"})
+
+        archive_queue = AsyncArchiveQueue(
+            releases,
+            mode=archive_mode,
+            snapshot_root=snap_root,
+            max_pending=archive_max_pending,
+            max_mbps=max_mbps,
+            min_free_bytes=min_free_bytes,
+            max_disk_bytes=max_disk_bytes,
+            delta_chain=chain,
+            on_event=_on_archive_event,
+        )
+
+    if direct_stream is None:
+        if transport is None:
+            client = fabric_client if fabric_client is not None else _optional_trainer_fabric_client(environ)
+            local_ident = PeerIdentity(
+                cluster_id=cluster_id,
+                node_id=sender_node_id,
+                run_id=run_id,
+                role="trainer",
+            )
+            transport_kw: dict[str, Any] = {
+                "run_id": run_id,
+                "local_identity": local_ident,
+                "client": client,
+                "cluster_id": cluster_id,
+            }
+            if "max_parallel_streams" in inspect.signature(FabricWeightStreamTransport.__init__).parameters:
+                transport_kw["max_parallel_streams"] = parallel_streams
+            transport = FabricWeightStreamTransport(**transport_kw)
+
+        sender_kw: dict[str, Any] = {
+            "sender_node_id": sender_node_id,
+            "sender_role": "trainer",
+            "chunk_bytes": chunk_bytes,
+            "hash_alg": hash_alg,
+        }
+        if "max_parallel_streams" in inspect.signature(DirectStreamSender.__init__).parameters:
+            sender_kw["max_parallel_streams"] = parallel_streams
+        sender = DirectStreamSender(transport, **sender_kw)
+
+        direct_stream = FabricDirectStreamPublisher(
+            transport=transport,
+            sender=sender,
+            archive_queue=archive_queue,
+            releases=releases,
+            run_id=run_id,
+            sender_node_id=sender_node_id,
+            archive_mode=archive_mode,
+            chunk_bytes=chunk_bytes,
+            hash_alg=hash_alg,
+            fanout=fanout,
+            parallel_streams=parallel_streams,
+            late_joiner_grace_s=late_joiner_grace_s,
+            upstream_hook_mode=upstream_hook_mode,
+            by_node=by_node,
+            seed_targets=seed_targets,
+            shares_provider=shares_provider,
+            environ=environ,
+        )
+
+        if upstream_hook_mode:
+            hook_env: dict[str, str] = {
+                "YETO_FABRIC_RUN_ID": run_id,
+                "YETO_FABRIC_MAX_PARALLEL_STREAMS": str(parallel_streams),
+                "YETO_FABRIC_LATE_JOINER_GRACE_S": str(late_joiner_grace_s),
+                "YETO_FABRIC_HASH_ALG": hash_alg,
+                "YETO_FABRIC_CHUNK_BYTES": str(chunk_bytes),
+                "YETO_CLUSTER_ID": cluster_id,
+            }
+            resolved_seeds = direct_stream.resolve_zone_seeds()
+            if resolved_seeds:
+                hook_env["YETO_FABRIC_ZONE_SEEDS_JSON"] = json.dumps(
+                    {z: list(s) for z, s in sorted(resolved_seeds.items())},
+                    sort_keys=True,
+                )
+            for passthrough_key in (
+                "YETO_FABRIC_BRIDGE_UNIX",
+                "YETO_FABRIC_BRIDGE_TCP",
+                "YETO_FABRIC_ADMIN_URL",
+                "YETO_FABRIC_NODE_ID",
+            ):
+                val = str(environ.get(passthrough_key) or "").strip()
+                if val:
+                    hook_env[passthrough_key] = val
+
+            direct_stream.upstream_hook_env = dict(hook_env)
+            if isinstance(environ, MutableMapping):
+                for k, v in hook_env.items():
+                    environ.setdefault(k, v)
+                if "YETO_FABRIC_ZONE_SEEDS_JSON" in hook_env:
+                    environ["YETO_FABRIC_ZONE_SEEDS_JSON"] = hook_env["YETO_FABRIC_ZONE_SEEDS_JSON"]
+
+            hook_cfg = {
+                "run_id": run_id,
+                "zone_seeds": {z: list(s) for z, s in sorted(resolved_seeds.items())},
+                "max_parallel_streams": parallel_streams,
+                "late_joiner_grace_s": late_joiner_grace_s,
+                "hash_alg": hash_alg,
+                "chunk_bytes": chunk_bytes,
+                "bridge_unix_path": hook_env.get("YETO_FABRIC_BRIDGE_UNIX"),
+                "bridge_tcp_addr": hook_env.get("YETO_FABRIC_BRIDGE_TCP"),
+                "admin_url": hook_env.get("YETO_FABRIC_ADMIN_URL"),
+            }
+            try:
+                existing_cfg = getattr(miles_args, "custom_update_weight_post_write_config", None)
+                merged_cfg = {**(dict(existing_cfg) if isinstance(existing_cfg, Mapping) else {}), **hook_cfg}
+                setattr(miles_args, "custom_update_weight_post_write_config", merged_cfg)
+                setattr(miles_args, "yeto_rl_direct_stream_hook_env", dict(hook_env))
+            except (AttributeError, TypeError):
+                pass
+
+            run_plugin = getattr(actor_model, "run_plugin", None)
+            runner_run = getattr(runner, "run", None) if runner is not None else None
+            if callable(run_plugin) and callable(runner_run):
+                runner_run(run_plugin(EXPORT_RANK_DIRECT_STREAM_ENV, {"env": dict(hook_env)}))
+            else:
+                reason = (
+                    "actor_model_missing"
+                    if actor_model is None
+                    else ("run_plugin_missing" if not callable(run_plugin) else "runner_missing")
+                )
+                emit(
+                    DIRECT_STREAM_RANK_ENV_UNEXPORTED_EVENT,
+                    reason=reason,
+                    env_keys=sorted(hook_env),
+                    hint=(
+                        "set YETO_FABRIC_* env vars directly on trainer rank nodes "
+                        "when actor_model.run_plugin is unavailable"
+                    ),
+                )
+
+            hook_path = str(getattr(miles_args, "custom_update_weight_post_write_path", "") or "").strip()
+            try:
+                fabric_delta_hooks = _import_fabric_delta_hooks()
+                runtime_obj = fabric_delta_hooks.FabricPostWriteRuntime(
+                    run_id=run_id,
+                    zone_seeds=direct_stream.resolve_zone_seeds,
+                    sender=sender,
+                    transport=transport,
+                    archive_queue=archive_queue,
+                    sender_node_id=sender_node_id,
+                    chunk_bytes=chunk_bytes,
+                    hash_alg=hash_alg,
+                    max_parallel_streams=parallel_streams,
+                    on_event=lambda ev: emit(ev["event"], **{k: v for k, v in ev.items() if k != "event"}),
+                )
+                fabric_delta_hooks.configure_post_write_runtime(runtime_obj)
+                direct_stream._post_write_runtime = runtime_obj
+                direct_stream._fabric_delta_hooks_mod = fabric_delta_hooks
+            except Exception as exc:  # noqa: BLE001 - fail loud for yeto hook, warn for custom hook
+                if _is_yeto_fabric_hook_path(hook_path):
+                    direct_stream.close()
+                    if archive_queue is not None and hasattr(archive_queue, "close"):
+                        archive_queue.close(drain=False, timeout_s=2.0)
+                    raise SampleBufferRolloutError(
+                        f"failed to configure upstream direct-stream hook {hook_path!r}: "
+                        f"{type(exc).__name__}: {exc}"
+                    ) from exc
+                emit(
+                    DIRECT_STREAM_PLUGIN_UNAVAILABLE_EVENT,
+                    hook_path=hook_path or None,
+                    error=f"{type(exc).__name__}: {exc}"[:600],
+                )
+
+    emit(
+        DIRECT_STREAM_WIRED_EVENT,
+        mode=getattr(direct_stream, "mode", "custom"),
+        archive_mode=archive_mode,
+        archive_max_pending=archive_max_pending,
+        chunk_mib=chunk_mib,
+        hash_alg=hash_alg,
+        fanout=fanout,
+        parallel_streams=parallel_streams,
+        late_joiner_grace_s=late_joiner_grace_s,
+        upstream_hook_mode=upstream_hook_mode,
+        by_node=by_node,
+    )
+    return direct_stream, archive_queue
+
+
 def wire_policy_releases(driver: Any, *, miles_args: Any, actor_model: Any, runner: Any,
                          environ: Any = None, direct_stream: Any = None,
                          archive_queue: Any = None) -> ReleasingPublisher | None:
@@ -1377,6 +2153,25 @@ def wire_policy_releases(driver: Any, *, miles_args: Any, actor_model: Any, runn
     # module doc (staged full releases): the reader's position as of its last finished
     # round, kept by the driver; no release reads it from the rollout executor
     cached_positions = getattr(driver.rollout, "buffer_read_positions", None)
+    direct_stream, archive_queue = build_direct_stream_wiring(
+        config,
+        miles_args=miles_args,
+        releases=publisher_releases,
+        emit=driver.emit,
+        staging=staging,
+        chain=chain,
+        by_node=by_node,
+        environ=env,
+        direct_stream=direct_stream,
+        archive_queue=archive_queue,
+        shares_provider=(lambda: exported.get("shares")) if by_node else None,
+        actor_model=actor_model,
+        runner=runner,
+    )
+    if direct_stream is not None:
+        driver.direct_stream_publisher = direct_stream
+    if archive_queue is not None:
+        driver.archive_queue = archive_queue
     publisher = ReleasingPublisher(driver.publisher, publisher_releases, export,
                                    read_position=lambda: in_executor(executor_read_cursor),
                                    read_shards=lambda: in_executor(executor_read_shards),

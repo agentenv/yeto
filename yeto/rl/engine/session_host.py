@@ -79,7 +79,7 @@ import ipaddress
 import math
 import os
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -103,6 +103,7 @@ DEFAULT_GROUP_OVERFLOW_SLACK = 8
 DEFAULT_REATTACH_TIMEOUT_S = 30.0
 DEFAULT_MAX_RECOVERY_AGE_S = 900.0
 DEFAULT_CHECKPOINT_INTERVAL_S = 60.0
+DEFAULT_WAN_LATE_JOINER_GRACE_S = 15.0
 RECLAIM_MARKER_ENV = "YETO_SPOT_RECLAIM_MARKER"  # yeto.rl.engine.sampler_resume.RECLAIM_MARKER_ENV
 PROXY_PUBLIC_BASE_ENV = "YETO_RECORDS_PROXY_PUBLIC_BASE"
 PROXY_SECRET_FILE_ENV = "YETO_RECORDS_PROXY_SECRET_FILE"
@@ -841,3 +842,262 @@ def _same_host(a: str, b: str) -> bool:
     except ValueError:
         pass
     return str(a).strip().rstrip("/") == str(b).strip().rstrip("/")
+
+
+# -- direct-stream pool_zone topology, Seed election & re-election -------------------------
+
+
+def collect_pool_fanout_members(
+    pool: Any,
+    *,
+    static_entries: Sequence[EngineEntry] = (),
+    up_ids: Iterable[str] | None = None,
+    default_pool_zone: str | None = None,
+    excluded_ids: Iterable[str] = (),
+) -> list[Any]:
+    """Collect eligible :class:`~yeto.rl.engine.weight_fanout.FanoutMember` descriptors
+    for direct-stream Seed election and in-pool fanout topology building.
+
+    Sources each engine's ``pool_zone`` and ``fanout_endpoint`` (in priority order) from:
+      1. ``pool.registry.admitted_records()`` (dynamic ``engines.pool``),
+      2. ``static_entries`` (``session_host.engines.static``), and
+      3. ``member.agent_state()["direct_stream"]`` (live node agent metadata).
+    """
+    from .engine_registry import UP, mtls_fanout_endpoint, validate_pool_zone  # noqa: PLC0415
+    from .weight_fanout import FanoutMember  # noqa: PLC0415
+
+    excluded = set(excluded_ids)
+    members_map = pool.members() if hasattr(pool, "members") else {}
+    target_ids = list(pool.up_ids() if up_ids is None else up_ids)
+
+    reg_records: dict[str, Any] = {}
+    registry = getattr(pool, "registry", None)
+    if registry is not None:
+        admitted_fn = getattr(registry, "admitted_records", None)
+        if callable(admitted_fn):
+            try:
+                raw = admitted_fn()
+                if isinstance(raw, Mapping):
+                    reg_records = dict(raw)
+            except Exception:  # noqa: BLE001
+                reg_records = {}
+
+    static_by_id = {e.id: e for e in static_entries}
+    out: list[Any] = []
+    for eid in target_ids:
+        if eid in excluded:
+            continue
+        rec = reg_records.get(eid)
+        static = static_by_id.get(eid)
+        member = members_map.get(eid)
+
+        zone = (
+            (getattr(rec, "pool_zone", None) if rec is not None else None)
+            or (static.pool_zone if static is not None else None)
+        )
+        endpoint = (
+            (getattr(rec, "fanout_endpoint", None) if rec is not None else None)
+            or (static.fanout_endpoint if static is not None else None)
+        )
+        capable = bool(getattr(rec, "direct_stream_capable", False)) if rec is not None else False
+        state = getattr(rec, "state", UP) if rec is not None else UP
+
+        if (not zone or not endpoint or not capable) and member is not None:
+            agent_state_fn = getattr(member, "agent_state", None)
+            st = None
+            if callable(agent_state_fn):
+                try:
+                    st = agent_state_fn()
+                except Exception:  # noqa: BLE001
+                    st = None
+            ds_info = st.get("direct_stream") if isinstance(st, Mapping) else None
+            if isinstance(ds_info, Mapping) and ds_info.get("enabled"):
+                capable = True
+                zone = zone or ds_info.get("pool_zone")
+                endpoint = endpoint or ds_info.get("fanout_endpoint")
+
+        if not zone and default_pool_zone:
+            zone = default_pool_zone
+        if not zone or not endpoint:
+            continue
+        try:
+            clean_zone = validate_pool_zone(zone, "pool_zone")
+            clean_ep = mtls_fanout_endpoint(endpoint, "fanout_endpoint")
+        except ValueError:
+            continue
+        if not clean_zone or not clean_ep:
+            continue
+        out.append(
+            FanoutMember(
+                engine_id=str(eid),
+                pool_zone=clean_zone,
+                fanout_endpoint=clean_ep,
+                direct_stream_capable=True,
+                state=state,
+                healthy=True,
+            )
+        )
+    return out
+
+
+def build_direct_stream_hint(
+    topology: Any,
+    engine_id: str,
+    *,
+    late_joiner_grace_s: float | None = None,
+    chunk_timeout_s: float | None = None,
+    stream_timeout_s: float | None = None,
+    reelection_attempt: int = 0,
+    failed_seeds: Sequence[str] = (),
+    fallback_reason: str | None = None,
+) -> dict[str, Any]:
+    """Serialize ``pool_zone`` Seed election & fanout tree metadata into a
+    ``direct_stream_hint`` payload for ``POST /agent/prefetch``."""
+    ztopo = topology.zone_for(engine_id) if hasattr(topology, "zone_for") else topology
+    if ztopo is None:
+        return {}
+    hint: dict[str, Any] = {
+        "pool_zone": ztopo.pool_zone,
+        "role": ztopo.roles.get(engine_id, "leaf"),
+        "primary_seed": ztopo.primary_seed if ztopo.seeds else None,
+        "seeds": list(ztopo.seeds),
+        "seed_endpoints": {
+            sid: ztopo.members[sid].fanout_endpoint
+            for sid in ztopo.seeds
+            if sid in ztopo.members
+        },
+        "parent": ztopo.parent_for(engine_id),
+        "children": list(ztopo.children_for(engine_id)),
+        "fanout": int(ztopo.fanout),
+        "seeds_per_zone": int(ztopo.seeds_per_zone),
+        "member_count": len(ztopo.members),
+        "tree_depth": int(ztopo.depth),
+        "members": {
+            mid: {
+                "pool_zone": m.pool_zone,
+                "fanout_endpoint": m.fanout_endpoint,
+                "role": ztopo.roles.get(mid, "leaf"),
+            }
+            for mid, m in sorted(ztopo.members.items())
+        },
+        "reelection_attempt": int(reelection_attempt),
+        "failed_seeds": list(failed_seeds),
+    }
+    if late_joiner_grace_s is not None:
+        hint["late_joiner_grace_s"] = float(late_joiner_grace_s)
+    if chunk_timeout_s is not None:
+        hint["chunk_timeout_s"] = float(chunk_timeout_s)
+    if stream_timeout_s is not None:
+        hint["stream_timeout_s"] = float(stream_timeout_s)
+    if fallback_reason is not None:
+        hint["fallback_reason"] = str(fallback_reason)
+    return hint
+
+
+def topology_from_hint(hint: Mapping[str, Any]) -> Any:
+    """Reconstruct a :class:`~yeto.rl.engine.weight_fanout.ZoneTopology` from a
+    ``direct_stream_hint`` mapping (returns ``None`` when hint lacks topology members)."""
+    from .weight_fanout import FanoutMember, build_zone_topology  # noqa: PLC0415
+
+    pool_zone = hint.get("pool_zone")
+    raw_members = hint.get("members")
+    if not isinstance(pool_zone, str) or not pool_zone or not isinstance(raw_members, Mapping) or not raw_members:
+        return None
+    members: list[FanoutMember] = []
+    for eid, info in raw_members.items():
+        if not isinstance(info, Mapping):
+            continue
+        ep = info.get("fanout_endpoint")
+        if not isinstance(ep, str) or not ep:
+            continue
+        members.append(
+            FanoutMember(
+                engine_id=str(eid),
+                pool_zone=str(info.get("pool_zone") or pool_zone),
+                fanout_endpoint=ep,
+                direct_stream_capable=True,
+            )
+        )
+    if not members:
+        return None
+    seeds = hint.get("seeds")
+    primary_seed = hint.get("primary_seed")
+    if not primary_seed and isinstance(seeds, Sequence) and not isinstance(seeds, (str, bytes)) and seeds:
+        primary_seed = str(seeds[0])
+    fanout = int(hint.get("fanout") or 2)
+    seeds_per_zone = int(hint.get("seeds_per_zone") or (len(seeds) if isinstance(seeds, Sequence) and seeds else 1))
+    seeds_per_zone = max(1, min(2, seeds_per_zone))
+    return build_zone_topology(
+        pool_zone,
+        members,
+        fanout=fanout,
+        seeds_per_zone=seeds_per_zone,
+        preferred_seed=None if primary_seed is None else str(primary_seed),
+    )
+
+
+def reelect_zone_seed(
+    pool_zone: str,
+    members: Iterable[Any],
+    statuses: Mapping[str, Mapping[str, Any]],
+    *,
+    failed_seed_id: str,
+    excluded_ids: Iterable[str] = (),
+    fanout: int = 2,
+    required_disk_bytes: int = 0,
+) -> tuple[Any, dict[str, Any]]:
+    """Bitmap-ranked Seed re-election within ``pool_zone`` on Seed loss or stall.
+
+    Ranks eligible surviving members by ``(-completion_ratio, -verified_chunks,
+    -health_score, engine_id)`` so the node with the most verified chunks takes
+    over as the new Seed and triggers Trainer ``RESUME`` with minimal re-transfer.
+    Returns ``(new_zone_topology | None, reelection_detail)``.
+    """
+    from .weight_fanout import build_zone_topology, check_member_eligibility  # noqa: PLC0415
+
+    excluded = set(excluded_ids) | {str(failed_seed_id)}
+    zone_members = [m for m in members if getattr(m, "pool_zone", None) == pool_zone]
+    candidates: list[tuple[float, int, int, str, Any]] = []
+    ratios: dict[str, float] = {}
+
+    for m in zone_members:
+        eid = str(m.engine_id)
+        if eid in excluded:
+            continue
+        ok, _why = check_member_eligibility(m, required_disk_bytes=required_disk_bytes)
+        if not ok:
+            continue
+        st = statuses.get(eid) or {}
+        state = str(st.get("state") or "idle")
+        if state in ("failed", "fallback_store", "aborted"):
+            continue
+        ratio = float(st.get("completion_ratio") or 0.0)
+        verified_chunks = int(st.get("verified_chunks") or 0)
+        ratios[eid] = round(ratio, 6)
+        candidates.append((-ratio, -verified_chunks, -int(getattr(m, "health_score", 100)), eid, m))
+
+    detail: dict[str, Any] = {
+        "pool_zone": pool_zone,
+        "old_seed_id": str(failed_seed_id),
+        "new_seed_id": None,
+        "candidate_ratios": ratios,
+        "excluded_ids": sorted(excluded),
+    }
+    if not candidates:
+        return None, detail
+
+    candidates.sort()
+    new_seed_id = candidates[0][3]
+    new_topo = build_zone_topology(
+        pool_zone,
+        zone_members,
+        fanout=int(fanout),
+        seeds_per_zone=1,
+        required_disk_bytes=required_disk_bytes,
+        excluded_ids=excluded,
+        preferred_seed=new_seed_id,
+    )
+    if not new_topo.seeds:
+        return None, detail
+    detail["new_seed_id"] = new_topo.primary_seed
+    return new_topo, detail

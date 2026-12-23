@@ -27,16 +27,20 @@ Key responsibilities:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections import deque
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import ipaddress
 import logging
 import os
 from pathlib import Path
 import re
+import select
 import socket
 import ssl
 import threading
+import time
 from typing import Any
 
 from yeto.fabric_client import (
@@ -80,6 +84,10 @@ CHANNEL_CLASS_BULK = "bulk"
 
 CONTROL_TCP_NOTSENT_LOWAT = DEFAULT_CONTROL_NOTSENT_LOWAT  # 64 KiB
 BULK_TCP_NOTSENT_LOWAT = DEFAULT_BULK_NOTSENT_LOWAT        # 128 KiB
+
+DEFAULT_MAX_PARALLEL_STREAMS = 4
+MIN_MAX_PARALLEL_STREAMS = 1
+MAX_PARALLEL_STREAMS_CAP = 16
 
 DEFAULT_BULK_SERVICE_NAME = SERVICE_PREFIX
 DEFAULT_CONTROL_SERVICE_NAME = f"{SERVICE_PREFIX}.control"
@@ -180,6 +188,20 @@ def normalize_channel_class(value: str) -> str:
     )
 
 
+def validate_max_parallel_streams(value: int) -> int:
+    """Validate bounded bulk stream concurrency in ``[1, 16]``."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not MIN_MAX_PARALLEL_STREAMS <= value <= MAX_PARALLEL_STREAMS_CAP
+    ):
+        raise ValueError(
+            f"max_parallel_streams must be an integer in "
+            f"[{MIN_MAX_PARALLEL_STREAMS}, {MAX_PARALLEL_STREAMS_CAP}], got {value!r}"
+        )
+    return int(value)
+
+
 @dataclass(frozen=True)
 class FabricStreamTuning:
     """Dual-tier channel classification and ``TCP_NOTSENT_LOWAT`` tuning.
@@ -194,6 +216,7 @@ class FabricStreamTuning:
     bulk_notsent_lowat: int = BULK_TCP_NOTSENT_LOWAT
     default_channel_class: str = CHANNEL_CLASS_BULK
     service_channel_classes: Mapping[str, str] = field(default_factory=dict)
+    max_parallel_streams: int = DEFAULT_MAX_PARALLEL_STREAMS
 
     def __post_init__(self) -> None:
         if int(self.control_notsent_lowat) < 0:
@@ -204,6 +227,7 @@ class FabricStreamTuning:
             raise ValueError(
                 f"bulk_notsent_lowat must be >= 0, got {self.bulk_notsent_lowat!r}"
             )
+        validate_max_parallel_streams(self.max_parallel_streams)
         norm_default = normalize_channel_class(self.default_channel_class)
         object.__setattr__(self, "default_channel_class", norm_default)
         normalized_map = {
@@ -530,6 +554,33 @@ class FabricByteStream(ByteStream):
         self.notsent_lowat = int(notsent_lowat)
         self._tls_sock = tls_sock
         self._closed = False
+        self._write_closed = False
+        self._pool_key: tuple[str, str] | None = None
+        self.reused_from_pool: bool = False
+
+    @property
+    def is_closed(self) -> bool:
+        return self._closed or bool(getattr(self._stream, "_closed", False))
+
+    @property
+    def is_write_closed(self) -> bool:
+        return self._write_closed
+
+    def is_idle_healthy(self) -> bool:
+        """Return True if this stream is open, not half-closed, and has no pending EOF/error."""
+        if self.is_closed or self._write_closed:
+            return False
+        raw = self._tls_sock if self._tls_sock is not None else getattr(self._stream, "_sock", None)
+        if isinstance(raw, socket.socket):
+            if raw.fileno() < 0:
+                return False
+            try:
+                readable, _, errored = select.select([raw], [], [raw], 0.0)
+                if readable or errored:
+                    return False
+            except (OSError, ValueError):
+                return False
+        return True
 
     @property
     def fabric_stream(self) -> FabricStream:
@@ -660,8 +711,9 @@ class FabricByteStream(ByteStream):
             raise mapped from exc
 
     def close_write(self) -> None:
-        if self._closed:
+        if self._closed or self._write_closed:
             return
+        self._write_closed = True
         if self._tls_sock is not None:
             try:
                 self._tls_sock.shutdown(socket.SHUT_WR)
@@ -960,6 +1012,264 @@ class FabricStreamListener(StreamListener):
                 pass
 
 
+# ------------------------------------------------------------------ bounded concurrent bulk stream pool
+
+
+@dataclass(frozen=True)
+class BulkStreamPoolStats:
+    """Telemetry snapshot of :class:`FabricBulkStreamPool`."""
+
+    max_parallel_streams: int
+    active_streams: int
+    idle_streams: int
+    peak_active_streams: int
+    streams_opened: int
+    streams_reused: int
+    streams_discarded: int
+
+
+class FabricBulkStreamPool:
+    """Bounded concurrent ``bulk`` stream pool with warm connection reuse.
+
+    Caps concurrent outbound ``bulk`` streams per ``(peer_id, fabric_service)``
+    at ``max_parallel_streams`` (default 4, max 16), keeps ``control`` streams
+    strictly isolated from the pool, and re-enforces ``run_id`` / role identity
+    checks on every checkout (including warm pool hits).
+    """
+
+    def __init__(
+        self,
+        transport: "FabricWeightStreamTransport",
+        *,
+        max_parallel_streams: int = DEFAULT_MAX_PARALLEL_STREAMS,
+    ) -> None:
+        self._transport = transport
+        self.max_parallel_streams = validate_max_parallel_streams(max_parallel_streams)
+        self._lock = threading.Lock()
+        self._semaphores: dict[tuple[str, str], threading.BoundedSemaphore] = {}
+        self._idle: dict[tuple[str, str], deque[FabricByteStream]] = {}
+        self._checked_out: dict[int, tuple[str, str]] = {}
+        self._active = 0
+        self._peak_active = 0
+        self._opened = 0
+        self._reused = 0
+        self._discarded = 0
+        self._closed = False
+
+    def _slot_semaphore(self, key: tuple[str, str]) -> threading.BoundedSemaphore:
+        with self._lock:
+            sem = self._semaphores.get(key)
+            if sem is None:
+                sem = threading.BoundedSemaphore(self.max_parallel_streams)
+                self._semaphores[key] = sem
+            return sem
+
+    def acquire(
+        self,
+        peer_id: str,
+        service: str,
+        *,
+        run_id: str,
+        timeout_s: float = 30.0,
+        metadata: Mapping[str, str] | None = None,
+    ) -> FabricByteStream:
+        """Check out a warm or freshly dialed ``bulk`` stream with strict identity checks."""
+        # Always enforce run_id, sender role, route binding, and target peer role
+        # before consulting the warm idle pool.
+        fabric_service = self._transport._validate_outbound_access(
+            peer_id,
+            service,
+            run_id=run_id,
+        )
+        key = (str(peer_id), fabric_service)
+        sem = self._slot_semaphore(key)
+        acquired = sem.acquire(timeout=max(0.0, float(timeout_s)))
+        if not acquired:
+            raise FabricStreamTimeoutError(
+                f"bulk stream pool exhausted for peer={peer_id!r}, service={fabric_service!r} "
+                f"(max_parallel_streams={self.max_parallel_streams})",
+                peer_id=peer_id,
+                service=fabric_service,
+            )
+
+        reusable_stream: FabricByteStream | None = None
+        try:
+            with self._lock:
+                if self._closed:
+                    raise FabricStreamTransportError(
+                        "bulk stream pool is closed",
+                        peer_id=peer_id,
+                        service=fabric_service,
+                    )
+                q = self._idle.get(key)
+                while q:
+                    candidate = q.popleft()
+                    if candidate.is_idle_healthy():
+                        reusable_stream = candidate
+                        break
+                    self._discarded += 1
+                    try:
+                        candidate.close()
+                    except OSError:
+                        pass
+
+            if reusable_stream is not None:
+                try:
+                    reusable_stream.set_timeout(timeout_s)
+                    reusable_stream.reused_from_pool = True
+                except BaseException:
+                    with self._lock:
+                        self._discarded += 1
+                    reusable_stream.close()
+                    reusable_stream = None
+
+            if reusable_stream is not None:
+                with self._lock:
+                    self._active += 1
+                    if self._active > self._peak_active:
+                        self._peak_active = self._active
+                    self._reused += 1
+                    self._checked_out[id(reusable_stream)] = key
+                return reusable_stream
+
+            fresh = self._transport.open_bulk_stream(
+                peer_id,
+                service,
+                run_id=run_id,
+                timeout_s=timeout_s,
+                metadata=metadata,
+            )
+            if isinstance(fresh, FabricByteStream):
+                fresh._pool_key = key
+                fresh.reused_from_pool = False
+            with self._lock:
+                self._active += 1
+                if self._active > self._peak_active:
+                    self._peak_active = self._active
+                self._opened += 1
+                self._checked_out[id(fresh)] = key
+            return fresh
+        except BaseException:
+            sem.release()
+            raise
+
+    def release(self, stream: FabricByteStream, *, reusable: bool = True) -> None:
+        """Return a checked-out ``bulk`` stream to the warm pool or discard/close it."""
+        sem: threading.BoundedSemaphore | None = None
+        should_close = False
+        with self._lock:
+            key = self._checked_out.pop(id(stream), None)
+            if key is None:
+                if not reusable:
+                    should_close = True
+            else:
+                self._active = max(0, self._active - 1)
+                sem = self._semaphores.get(key)
+                if (
+                    reusable
+                    and not self._closed
+                    and isinstance(stream, FabricByteStream)
+                    and stream.channel_class == CHANNEL_CLASS_BULK
+                    and stream.is_idle_healthy()
+                ):
+                    q = self._idle.setdefault(key, deque())
+                    if len(q) < self.max_parallel_streams:
+                        q.append(stream)
+                    else:
+                        self._discarded += 1
+                        should_close = True
+                else:
+                    self._discarded += 1
+                    should_close = True
+        if should_close:
+            stream.close()
+        if sem is not None:
+            sem.release()
+
+    @contextmanager
+    def lease(
+        self,
+        peer_id: str,
+        service: str,
+        *,
+        run_id: str,
+        timeout_s: float = 30.0,
+        metadata: Mapping[str, str] | None = None,
+        reusable_on_ok: bool = True,
+    ) -> Iterator[FabricByteStream]:
+        """Context manager checking out a ``bulk`` stream and returning/discarding on exit."""
+        stream = self.acquire(
+            peer_id,
+            service,
+            run_id=run_id,
+            timeout_s=timeout_s,
+            metadata=metadata,
+        )
+        ok = False
+        try:
+            yield stream
+            ok = True
+        finally:
+            self.release(stream, reusable=ok and reusable_on_ok)
+
+    def warm(
+        self,
+        peer_id: str,
+        service: str,
+        *,
+        run_id: str,
+        count: int | None = None,
+        timeout_s: float = 30.0,
+        metadata: Mapping[str, str] | None = None,
+    ) -> int:
+        """Pre-open up to ``count`` (default ``max_parallel_streams``) warm ``bulk`` streams."""
+        target = self.max_parallel_streams if count is None else min(
+            self.max_parallel_streams, max(0, int(count))
+        )
+        if target == 0:
+            return 0
+        opened: list[FabricByteStream] = []
+        try:
+            for _ in range(target):
+                opened.append(
+                    self.acquire(
+                        peer_id,
+                        service,
+                        run_id=run_id,
+                        timeout_s=timeout_s,
+                        metadata=metadata,
+                    )
+                )
+        finally:
+            for s in opened:
+                self.release(s, reusable=True)
+        return len(opened)
+
+    def stats(self) -> BulkStreamPoolStats:
+        with self._lock:
+            idle_count = sum(len(q) for q in self._idle.values())
+            return BulkStreamPoolStats(
+                max_parallel_streams=self.max_parallel_streams,
+                active_streams=self._active,
+                idle_streams=idle_count,
+                peak_active_streams=self._peak_active,
+                streams_opened=self._opened,
+                streams_reused=self._reused,
+                streams_discarded=self._discarded,
+            )
+
+    def close(self) -> None:
+        to_close: list[FabricByteStream] = []
+        with self._lock:
+            self._closed = True
+            for q in self._idle.values():
+                while q:
+                    to_close.append(q.popleft())
+            self._idle.clear()
+        for stream in to_close:
+            stream.close()
+
+
 # ------------------------------------------------------------------ main transport adapter
 
 
@@ -968,7 +1278,9 @@ class FabricWeightStreamTransport(WeightStreamTransport):
 
     Outbound streams are dialed through :meth:`FabricClient.open_stream` with
     explicit ``channel_class`` isolation (``control`` = 64 KiB, ``bulk`` =
-    128 KiB ``TCP_NOTSENT_LOWAT``) and strict ``run_id`` / role checks.
+    128 KiB ``TCP_NOTSENT_LOWAT``), a bounded concurrent ``bulk`` stream pool
+    (``max_parallel_streams``, default 4, max 16, with warm connection reuse),
+    and strict ``run_id`` / role checks.
     Inbound receiver endpoints bind locally on ``127.0.0.1`` (or a ``0600``
     Unix Domain Socket) behind a node's outbound-only ``yeto-fabric agent``.
     """
@@ -981,6 +1293,8 @@ class FabricWeightStreamTransport(WeightStreamTransport):
         client: FabricClient | None = None,
         cluster_id: str = "fabric",
         tuning: FabricStreamTuning | None = None,
+        max_parallel_streams: int | None = None,
+        control_service: str | None = None,
         service_map: Mapping[str, str] | None = None,
         peer_identities: Mapping[str, PeerIdentity | TlsPeerIdentity | str] | None = None,
         default_target_role: str = "seed",
@@ -1017,6 +1331,13 @@ class FabricWeightStreamTransport(WeightStreamTransport):
 
         self.client = client
         self.tuning = tuning or FabricStreamTuning()
+        eff_parallel = (
+            self.tuning.max_parallel_streams
+            if max_parallel_streams is None
+            else validate_max_parallel_streams(max_parallel_streams)
+        )
+        self.max_parallel_streams: int = eff_parallel
+        self.control_service: str | None = control_service
         self.service_map: dict[str, str] = dict(service_map or {})
         self.default_target_role = default_target_role
         self.allowed_sender_roles = frozenset(allowed_sender_roles)
@@ -1057,6 +1378,10 @@ class FabricWeightStreamTransport(WeightStreamTransport):
 
         self._lock = threading.Lock()
         self._listeners: list[FabricStreamListener] = []
+        self.bulk_stream_pool = FabricBulkStreamPool(
+            self,
+            max_parallel_streams=self.max_parallel_streams,
+        )
 
     def register_peer_identity(
         self,
@@ -1133,17 +1458,14 @@ class FabricWeightStreamTransport(WeightStreamTransport):
                 peer_id=peer_id,
             )
 
-    def open_stream(
+    def _validate_outbound_access(
         self,
         peer_id: str,
         service: str,
         *,
         run_id: str,
-        timeout_s: float = 30.0,
-        channel_class: str | None = None,
-        metadata: Mapping[str, str] | None = None,
-    ) -> FabricByteStream:
-        """Open an authenticated multiplexed stream to ``peer_id`` over ``yeto-fabric``."""
+    ) -> str:
+        """Enforce run_id, local sender role, service route binding, and target peer identity."""
         if self.client is None:
             raise FabricStreamNonDeliveryError(
                 "FabricClient is not configured on this transport (receiver-only instance)",
@@ -1165,6 +1487,22 @@ class FabricWeightStreamTransport(WeightStreamTransport):
             expected_peer_id=peer_id,
             service_map=self.service_map,
         )
+        self._resolve_target_peer_identity(peer_id)
+        return fabric_service
+
+    def open_stream(
+        self,
+        peer_id: str,
+        service: str,
+        *,
+        run_id: str,
+        timeout_s: float = 30.0,
+        channel_class: str | None = None,
+        metadata: Mapping[str, str] | None = None,
+    ) -> FabricByteStream:
+        """Open an authenticated multiplexed stream to ``peer_id`` over ``yeto-fabric``."""
+        fabric_service = self._validate_outbound_access(peer_id, service, run_id=run_id)
+        assert self.client is not None
         selected_class = self.tuning.select_channel_class(
             service,
             explicit_class=channel_class,
@@ -1289,6 +1627,72 @@ class FabricWeightStreamTransport(WeightStreamTransport):
             metadata=metadata,
         )
 
+    def acquire_bulk_stream(
+        self,
+        peer_id: str,
+        service: str,
+        *,
+        run_id: str,
+        timeout_s: float = 30.0,
+        metadata: Mapping[str, str] | None = None,
+    ) -> FabricByteStream:
+        """Check out a bounded warm/fresh ``bulk`` stream (128 KiB ``TCP_NOTSENT_LOWAT``)."""
+        return self.bulk_stream_pool.acquire(
+            peer_id,
+            service,
+            run_id=run_id,
+            timeout_s=timeout_s,
+            metadata=metadata,
+        )
+
+    def release_bulk_stream(self, stream: FabricByteStream, *, reusable: bool = True) -> None:
+        """Return a ``bulk`` stream to the warm pool or discard/close it."""
+        self.bulk_stream_pool.release(stream, reusable=reusable)
+
+    def bulk_stream_lease(
+        self,
+        peer_id: str,
+        service: str,
+        *,
+        run_id: str,
+        timeout_s: float = 30.0,
+        metadata: Mapping[str, str] | None = None,
+        reusable_on_ok: bool = True,
+    ):
+        """Context manager leasing a pooled ``bulk`` stream with warm reuse on clean exit."""
+        return self.bulk_stream_pool.lease(
+            peer_id,
+            service,
+            run_id=run_id,
+            timeout_s=timeout_s,
+            metadata=metadata,
+            reusable_on_ok=reusable_on_ok,
+        )
+
+    def warm_bulk_streams(
+        self,
+        peer_id: str,
+        service: str,
+        *,
+        run_id: str,
+        count: int | None = None,
+        timeout_s: float = 30.0,
+        metadata: Mapping[str, str] | None = None,
+    ) -> int:
+        """Pre-warm up to ``count`` (default ``max_parallel_streams``) ``bulk`` streams."""
+        return self.bulk_stream_pool.warm(
+            peer_id,
+            service,
+            run_id=run_id,
+            count=count,
+            timeout_s=timeout_s,
+            metadata=metadata,
+        )
+
+    def bulk_pool_stats(self) -> BulkStreamPoolStats:
+        """Return telemetry counters for the bounded concurrent ``bulk`` stream pool."""
+        return self.bulk_stream_pool.stats()
+
     def listen(
         self,
         service: str,
@@ -1380,6 +1784,7 @@ class FabricWeightStreamTransport(WeightStreamTransport):
         return self.client.metrics(timeout_s=timeout_s)
 
     def close(self) -> None:
+        self.bulk_stream_pool.close()
         with self._lock:
             listeners = list(self._listeners)
             self._listeners.clear()
@@ -1389,13 +1794,16 @@ class FabricWeightStreamTransport(WeightStreamTransport):
 
 __all__ = [
     "BULK_TCP_NOTSENT_LOWAT",
+    "BulkStreamPoolStats",
     "CHANNEL_CLASS_BULK",
     "CHANNEL_CLASS_CONTROL",
     "CONTROL_TCP_NOTSENT_LOWAT",
     "DEFAULT_ALLOWED_TARGET_ROLES",
     "DEFAULT_BULK_SERVICE_NAME",
     "DEFAULT_CONTROL_SERVICE_NAME",
+    "DEFAULT_MAX_PARALLEL_STREAMS",
     "DEFAULT_TLS_TO_STREAM_ROLE_MAP",
+    "FabricBulkStreamPool",
     "FabricByteStream",
     "FabricStreamListener",
     "FabricStreamNonDeliveryError",
@@ -1403,9 +1811,12 @@ __all__ = [
     "FabricStreamTransportError",
     "FabricStreamTuning",
     "FabricWeightStreamTransport",
+    "MAX_PARALLEL_STREAMS_CAP",
+    "MIN_MAX_PARALLEL_STREAMS",
     "extract_fabric_peer_identity",
     "map_tls_peer_identity",
     "normalize_channel_class",
     "resolve_fabric_service",
+    "validate_max_parallel_streams",
     "validate_peer_identity",
 ]

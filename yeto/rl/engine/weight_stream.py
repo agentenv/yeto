@@ -58,7 +58,7 @@ from typing import Any
 
 from yeto.protocol import set_tcp_notsent_lowat
 
-from . import disk_space, release_baseline, release_delta
+from . import disk_space, parallel_hash, release_baseline, release_delta
 from .policy_release import MAX_DELTA_RATIO, NodeUpload, PolicyRelease, PolicyReleaseError, RECORD
 
 _log = logging.getLogger(__name__)
@@ -86,9 +86,12 @@ MAX_NODE_PUSHER_ENCODE_WORKERS = 8
 DEFAULT_MAX_RECONNECTS = 3
 NO_BASELINE_REASON = "no_baseline"
 
-HASH_SHA256 = "sha256"
-HASH_BLAKE3 = "blake3"
-SUPPORTED_HASH_ALGS = (HASH_SHA256, HASH_BLAKE3)
+HASH_SHA256 = parallel_hash.ALGO_SHA256
+HASH_BLAKE3 = parallel_hash.ALGO_BLAKE3
+HASH_SHA256_PARALLEL = parallel_hash.ALGO_SHA256_PARALLEL
+SUPPORTED_HASH_ALGS = (HASH_SHA256, HASH_BLAKE3, HASH_SHA256_PARALLEL)
+DEFAULT_STREAM_PARALLEL_STREAMS = 1
+MAX_STREAM_PARALLEL_STREAMS = 16
 
 MODE_FULL = "full"
 MODE_DELTA = "delta"
@@ -337,23 +340,29 @@ def _validate_sha256_hex(value: Any, *, field_name: str = "sha256") -> str:
 
 
 def _load_blake3_module() -> Any | None:
-    try:
-        import blake3  # type: ignore[import-not-found]
-    except ImportError:
-        return None
-    return blake3
+    return parallel_hash._load_blake3_module()
 
 
 def blake3_available() -> bool:
     """Return True when the optional ``blake3`` package is installed."""
-    return _load_blake3_module() is not None
+    return parallel_hash.blake3_available()
+
+
+def default_stream_hash_alg(
+    *,
+    blake3_hasher: Callable[[bytes | bytearray | memoryview], str] | None = None,
+) -> str:
+    """Default parallel chunk hash algorithm: ``blake3`` when available, else ``sha256_parallel``."""
+    if blake3_hasher is not None or blake3_available():
+        return HASH_BLAKE3
+    return HASH_SHA256_PARALLEL
 
 
 def supported_hash_algs(*, blake3_hasher: Callable[[bytes | bytearray | memoryview], str] | None = None) -> tuple[str, ...]:
     """Hash algorithms supported by this node for per-chunk verification."""
     if blake3_hasher is not None or blake3_available():
-        return (HASH_SHA256, HASH_BLAKE3)
-    return (HASH_SHA256,)
+        return (HASH_SHA256, HASH_SHA256_PARALLEL, HASH_BLAKE3)
+    return (HASH_SHA256, HASH_SHA256_PARALLEL)
 
 
 def negotiate_hash_alg(
@@ -363,15 +372,17 @@ def negotiate_hash_alg(
 ) -> str:
     """Negotiate per-chunk hash algorithm during ``HELLO`` -> ``RESUME``.
 
-    ``sha256`` is always accepted; ``blake3`` is accepted when both sides support
-    it, otherwise cleanly falls back to ``sha256``. Unknown algorithms fail with
-    :class:`ProtocolError`.
+    Prefers ``requested`` when supported by both sides; falls back from
+    ``blake3`` to ``sha256_parallel`` when available, or to legacy ``sha256``.
+    Unknown algorithms fail with :class:`ProtocolError`.
     """
     if requested not in SUPPORTED_HASH_ALGS:
         raise ProtocolError(f"unsupported hash algorithm: {requested!r}")
     avail = tuple(supported_hash_algs() if supported is None else supported)
     if requested in avail:
         return requested
+    if requested == HASH_BLAKE3 and HASH_SHA256_PARALLEL in avail:
+        return HASH_SHA256_PARALLEL
     if HASH_SHA256 in avail:
         return HASH_SHA256
     raise ProtocolError(f"no common hash algorithm (requested={requested!r}, supported={avail!r})")
@@ -383,29 +394,33 @@ def compute_chunk_digest(
     *,
     blake3_hasher: Callable[[bytes | bytearray | memoryview], str] | None = None,
 ) -> str:
-    """Compute hex digest for a single chunk using ``sha256`` or ``blake3``."""
+    """Compute hex digest for a single chunk using ``blake3``, ``sha256_parallel``, or ``sha256``."""
     if alg == HASH_SHA256:
         return hashlib.sha256(data).hexdigest()
+    if alg == HASH_SHA256_PARALLEL:
+        return parallel_hash.hash_buffer(
+            data,
+            algo=parallel_hash.ALGO_SHA256_PARALLEL,
+            chunk_bytes=parallel_hash.STREAM_SUBCHUNK_BYTES,
+            allow_fallback=False,
+        ).digest
     if alg == HASH_BLAKE3:
         if blake3_hasher is not None:
             return blake3_hasher(data)
-        mod = _load_blake3_module()
-        if mod is None:
+        if not blake3_available():
             raise ProtocolError("blake3 hash algorithm requested but blake3 is not installed")
-        return str(mod.blake3(data).hexdigest())
+        return parallel_hash.hash_buffer(
+            data,
+            algo=parallel_hash.ALGO_BLAKE3,
+            chunk_bytes=parallel_hash.STREAM_SUBCHUNK_BYTES,
+            allow_fallback=False,
+        ).digest
     raise ProtocolError(f"unsupported hash algorithm: {alg!r}")
 
 
 def compute_file_sha256(path: Path) -> str:
-    """Stream-compute whole-file SHA-256 hex digest."""
-    hasher = hashlib.sha256()
-    with open(path, "rb") as fh:
-        while True:
-            buf = fh.read(_DIGEST_READ_CHUNK)
-            if not buf:
-                break
-            hasher.update(buf)
-    return hasher.hexdigest()
+    """Stream-compute whole-file SHA-256 hex digest via :mod:`.parallel_hash`."""
+    return parallel_hash.hash_file(path, algo=parallel_hash.ALGO_SHA256).digest
 
 
 def canonical_manifest_sha256(record: Mapping[str, Any]) -> str:
@@ -1016,6 +1031,10 @@ class ReceiverStats:
     p2p_bytes: int = 0
     files_verified: int = 0
     resumes: int = 0
+    digest_algo: str = HASH_SHA256
+    verify_s: float = 0.0
+    verify_bytes: int = 0
+    verify_gib_s: float = 0.0
     started_at: float | None = None
     ready_at: float | None = None
     last_progress_at: float | None = None
@@ -1241,7 +1260,9 @@ class DirectReleaseSession:
                 self._close_all_fds()
                 shutil.rmtree(self.partial_dir, ignore_errors=True)
                 self.files.clear()
-            elif self.state == SessionState.PAUSED or any(st.bitmap.count_set() > 0 for st in self.files.values()):
+            elif self._active_streams == 0 and (
+                self.state == SessionState.PAUSED or any(st.bitmap.count_set() > 0 for st in self.files.values())
+            ):
                 self.stats.resumes += 1
                 resumed_now = sum(st.bitmap.count_set() for st in self.files.values())
                 if resumed_now > self.stats.chunks_resumed:
@@ -1254,6 +1275,7 @@ class DirectReleaseSession:
             self._sender_roles.add(peer.role)
             self._last_peer_role = peer.role
             self.hash_alg = accepted_alg
+            self.stats.digest_algo = accepted_alg
             self.chunk_bytes = chunk_bytes
             self.expected_files.update(validated_expected)
             self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -1343,6 +1365,25 @@ class DirectReleaseSession:
                 self._verify_completed_file(st)
             self._persist_bitmap()
 
+    def _record_verify_timing(self, nbytes: int, elapsed_s: float) -> None:
+        self.stats.verify_s += max(0.0, elapsed_s)
+        self.stats.verify_bytes += max(0, int(nbytes))
+        if self.stats.verify_s > 0.0 and self.stats.verify_bytes > 0:
+            self.stats.verify_gib_s = round(
+                (self.stats.verify_bytes / (1024 ** 3)) / self.stats.verify_s,
+                3,
+            )
+
+    def verify_metrics(self) -> dict[str, Any]:
+        """Return structured verification algorithm, latency, and throughput metrics."""
+        with self._lock:
+            return {
+                "digest_algo": self.stats.digest_algo,
+                "verify_s": round(self.stats.verify_s, 6),
+                "verify_bytes": int(self.stats.verify_bytes),
+                "verify_gib_s": float(self.stats.verify_gib_s),
+            }
+
     def handle_chunk_data(
         self,
         header: Mapping[str, Any],
@@ -1372,9 +1413,23 @@ class DirectReleaseSession:
                 )
             if offset + length > st.wire_size:
                 raise IntegrityError(f"chunk writes past declared wire_size for {file_name!r}")
+            hash_alg = self.hash_alg
+            blake3_hasher = self._blake3_hasher
+
+        # Hash outside the session lock so multi-stream chunk striping verifies in parallel.
+        verify_t0 = time.perf_counter()
+        actual_digest = compute_chunk_digest(payload, hash_alg, blake3_hasher=blake3_hasher)
+        verify_dt = max(time.perf_counter() - verify_t0, 1e-9)
+
+        with self._lock:
+            if self.state != SessionState.RECEIVING:
+                raise ProtocolError(f"CHUNK_DATA not allowed in state {self.state.value}")
+            st = self.files.get(file_name)
+            if st is None:
+                raise ProtocolError(f"CHUNK_DATA received before FILE_META for {file_name!r}")
+            self._record_verify_timing(length, verify_dt)
 
             declared_digest = str(header.get("chunk_digest") or "")
-            actual_digest = compute_chunk_digest(payload, self.hash_alg, blake3_hasher=self._blake3_hasher)
             if actual_digest != declared_digest:
                 self.stats.chunks_rejected_nack += 1
                 return False, chunk_nack_header(
@@ -1421,7 +1476,9 @@ class DirectReleaseSession:
             raise IntegrityError(
                 f"file {st.file_name!r} size {actual_size} != declared wire_size {st.wire_size}"
             )
+        verify_t0 = time.perf_counter()
         actual_sha = compute_file_sha256(staged_path)
+        self._record_verify_timing(actual_size, max(time.perf_counter() - verify_t0, 1e-9))
         if actual_sha != st.wire_sha256:
             staged_path.unlink(missing_ok=True)
             st.bitmap = ChunkBitmap(st.num_chunks)
@@ -1659,6 +1716,8 @@ class SenderStats:
     chunks_retransmitted: int = 0
     bytes_sent: int = 0
     accepted_hash_alg: str = HASH_SHA256
+    parallel_streams_used: int = 1
+    streams_reused: int = 0
 
 
 class DirectStreamSender:
@@ -1671,19 +1730,127 @@ class DirectStreamSender:
         sender_node_id: str,
         sender_role: str = "trainer",
         chunk_bytes: int = DEFAULT_CHUNK_BYTES,
-        hash_alg: str = HASH_SHA256,
+        hash_alg: str | None = None,
         ack_window: int = DEFAULT_ACK_WINDOW,
         max_chunk_retries: int = MAX_CHUNK_RETRIES,
+        max_parallel_streams: int | None = None,
+        control_service: str | None = None,
         blake3_hasher: Callable[[bytes | bytearray | memoryview], str] | None = None,
     ) -> None:
         self.transport = transport
         self.sender_node_id = sender_node_id
         self.sender_role = sender_role
         self.chunk_bytes = int(chunk_bytes)
-        self.hash_alg = hash_alg
+        self.hash_alg = (
+            default_stream_hash_alg(blake3_hasher=blake3_hasher)
+            if hash_alg is None
+            else str(hash_alg)
+        )
         self.ack_window = max(1, min(int(ack_window), MAX_ACK_WINDOW))
         self.max_chunk_retries = max(0, int(max_chunk_retries))
+        if max_parallel_streams is None:
+            inferred = int(getattr(transport, "max_parallel_streams", DEFAULT_STREAM_PARALLEL_STREAMS))
+            self.max_parallel_streams = max(1, min(inferred, MAX_STREAM_PARALLEL_STREAMS))
+        else:
+            if (
+                isinstance(max_parallel_streams, bool)
+                or not isinstance(max_parallel_streams, int)
+                or not 1 <= max_parallel_streams <= MAX_STREAM_PARALLEL_STREAMS
+            ):
+                raise ValueError(
+                    f"max_parallel_streams must be an integer in [1, {MAX_STREAM_PARALLEL_STREAMS}], "
+                    f"got {max_parallel_streams!r}"
+                )
+            self.max_parallel_streams = int(max_parallel_streams)
+        self.control_service = (
+            control_service
+            if control_service is not None
+            else getattr(transport, "control_service", None)
+        )
         self._blake3_hasher = blake3_hasher
+
+    def _acquire_bulk(
+        self,
+        peer_id: str,
+        service: str,
+        *,
+        run_id: str,
+        timeout_s: float,
+    ) -> tuple[ByteStream, bool]:
+        acquire_fn = getattr(self.transport, "acquire_bulk_stream", None)
+        if callable(acquire_fn):
+            stream = acquire_fn(peer_id, service, run_id=run_id, timeout_s=timeout_s)
+            return stream, True
+        return self.transport.open_stream(peer_id, service, run_id=run_id, timeout_s=timeout_s), False
+
+    def _release_bulk(self, stream: ByteStream, *, pooled: bool, reusable: bool) -> None:
+        if pooled:
+            release_fn = getattr(self.transport, "release_bulk_stream", None)
+            if callable(release_fn):
+                release_fn(stream, reusable=reusable)
+                return
+        if reusable:
+            try:
+                stream.close_write()
+            except OSError:
+                pass
+        stream.close()
+
+    def _handshake_bulk_stream(
+        self,
+        *,
+        peer_id: str,
+        service: str,
+        run_id: str,
+        release_key: ReleaseKey,
+        total_senders: int,
+        expected_files: Mapping[str, int],
+        timeout_s: float,
+    ) -> tuple[ByteStream, bool, bool, str, dict[str, str]]:
+        """Acquire a bulk stream and complete ``HELLO`` -> ``RESUME``, retrying once if a warm stream went stale."""
+        hdr = hello_header(
+            run_id=run_id,
+            release_key=release_key,
+            sender_node_id=self.sender_node_id,
+            sender_role=self.sender_role,
+            hash_alg=self.hash_alg,
+            chunk_bytes=self.chunk_bytes,
+            total_senders=total_senders,
+            expected_files=expected_files,
+        )
+        for attempt in range(2):
+            stream, pooled = self._acquire_bulk(peer_id, service, run_id=run_id, timeout_s=timeout_s)
+            was_reused = bool(getattr(stream, "reused_from_pool", False))
+            try:
+                write_frame(stream, FrameType.HELLO, hdr)
+                resp = read_frame(stream)
+            except (EOFError, OSError, WeightStreamError) as exc:
+                self._release_bulk(stream, pooled=pooled, reusable=False)
+                if was_reused and attempt == 0 and not isinstance(
+                    exc, (AuthenticationError, ProtocolError, StreamAbortedError)
+                ):
+                    continue
+                raise
+            try:
+                if resp.frame_type == FrameType.ABORT:
+                    raise StreamAbortedError(
+                        f"peer aborted during HELLO: {resp.header.get('reason')}",
+                        reason=str(resp.header.get("reason") or "aborted"),
+                    )
+                if resp.frame_type != FrameType.RESUME:
+                    raise ProtocolError(f"expected RESUME after HELLO, got {resp.frame_type.name}")
+                if resp.header.get("reject_reason"):
+                    raise StreamAbortedError(
+                        f"peer rejected HELLO: {resp.header['reject_reason']}",
+                        reason=str(resp.header["reject_reason"]),
+                    )
+                accepted_alg = str(resp.header.get("accepted_hash_alg", HASH_SHA256))
+                raw_bitmaps = {str(k): str(v) for k, v in (resp.header.get("file_bitmaps") or {}).items()}
+                return stream, pooled, was_reused, accepted_alg, raw_bitmaps
+            except BaseException:
+                self._release_bulk(stream, pooled=pooled, reusable=False)
+                raise
+        raise ConnectionError("failed to acquire healthy bulk stream")
 
     def push_release(
         self,
@@ -1697,8 +1864,14 @@ class DirectStreamSender:
         total_senders: int = 1,
         chunk_order_fn: Callable[[list[int]], list[int]] | None = None,
         timeout_s: float = 30.0,
+        max_parallel_streams: int | None = None,
     ) -> SenderStats:
         """Push ``files`` (and optional ``manifest_record``) to ``peer_id``."""
+        eff_parallel = self.max_parallel_streams if max_parallel_streams is None else int(max_parallel_streams)
+        if eff_parallel < 1 or eff_parallel > MAX_STREAM_PARALLEL_STREAMS:
+            raise ValueError(
+                f"max_parallel_streams must be in [1, {MAX_STREAM_PARALLEL_STREAMS}], got {eff_parallel!r}"
+            )
         stats = SenderStats()
         prepared: list[tuple[SendFileSpec, int, str, str, int]] = []
         expected_files: dict[str, int] = {}
@@ -1711,6 +1884,22 @@ class DirectStreamSender:
             prepared.append((spec, wire_size, wire_sha, target_sha, num_chunks))
             expected_files[clean_name] = wire_size
             stats.chunks_total += num_chunks
+
+        if eff_parallel > 1:
+            return self._push_release_parallel(
+                peer_id=peer_id,
+                service=service,
+                run_id=run_id,
+                release_key=release_key,
+                prepared=prepared,
+                expected_files=expected_files,
+                manifest_record=manifest_record,
+                total_senders=total_senders,
+                chunk_order_fn=chunk_order_fn,
+                timeout_s=timeout_s,
+                max_parallel_streams=eff_parallel,
+                stats=stats,
+            )
 
         with self.transport.open_stream(peer_id, service, run_id=run_id, timeout_s=timeout_s) as stream:
             write_frame(
@@ -1802,6 +1991,203 @@ class DirectStreamSender:
                     raise ProtocolError(f"unexpected response to RELEASE_MANIFEST: {ack.frame_type.name} {ack.header}")
 
             stream.close_write()
+        return stats
+
+    def _push_release_parallel(
+        self,
+        *,
+        peer_id: str,
+        service: str,
+        run_id: str,
+        release_key: ReleaseKey,
+        prepared: list[tuple[SendFileSpec, int, str, str, int]],
+        expected_files: Mapping[str, int],
+        manifest_record: Mapping[str, Any] | None,
+        total_senders: int,
+        chunk_order_fn: Callable[[list[int]], list[int]] | None,
+        timeout_s: float,
+        max_parallel_streams: int,
+        stats: SenderStats,
+    ) -> SenderStats:
+        """Stripe independent chunks across up to ``max_parallel_streams`` warm ``bulk`` streams.
+
+        Control/manifest commits are sent over the isolated ``control`` channel
+        (via :func:`push_release_manifest`) once all chunk stripes complete.
+        """
+        stats_lock = threading.Lock()
+        stream0, pooled0, reused0, accepted_alg, raw_bitmaps = self._handshake_bulk_stream(
+            peer_id=peer_id,
+            service=service,
+            run_id=run_id,
+            release_key=release_key,
+            total_senders=total_senders,
+            expected_files=expected_files,
+            timeout_s=timeout_s,
+        )
+        stats.accepted_hash_alg = accepted_alg
+        if reused0:
+            stats.streams_reused += 1
+
+        # Announce zero-byte files immediately and collect pending (file_idx, chunk_idx) tasks.
+        pending_tasks: list[tuple[int, int]] = []
+        stream0_ok = True
+        try:
+            for file_idx, (spec, wire_size, wire_sha, target_sha, num_chunks) in enumerate(prepared):
+                if num_chunks == 0:
+                    wire_name = spec.wire_name or spec.file_name
+                    target_size = wire_size if spec.target_size is None else int(spec.target_size)
+                    write_frame(
+                        stream0,
+                        FrameType.FILE_META,
+                        file_meta_header(
+                            file_name=spec.file_name,
+                            wire_name=wire_name,
+                            mode=spec.mode,
+                            wire_size=wire_size,
+                            target_size=target_size,
+                            target_sha256=target_sha,
+                            wire_sha256=wire_sha,
+                            num_chunks=0,
+                            delta_base=spec.delta_base,
+                        ),
+                    )
+                    continue
+                if spec.file_name in raw_bitmaps:
+                    bm = ChunkBitmap.from_b64(str(raw_bitmaps[spec.file_name]), expected_num_chunks=num_chunks)
+                else:
+                    bm = ChunkBitmap(num_chunks)
+                pending = bm.missing_indices()
+                stats.chunks_skipped_resume += num_chunks - len(pending)
+                if chunk_order_fn is not None:
+                    pending = list(chunk_order_fn(pending))
+                for cidx in pending:
+                    pending_tasks.append((file_idx, cidx))
+        except BaseException:
+            stream0_ok = False
+            self._release_bulk(stream0, pooled=pooled0, reusable=False)
+            raise
+
+        if not pending_tasks:
+            self._release_bulk(stream0, pooled=pooled0, reusable=stream0_ok)
+            if manifest_record is not None:
+                manifest_svc = self.control_service or service
+                push_release_manifest(
+                    self.transport,
+                    peer_id=peer_id,
+                    service=manifest_svc,
+                    run_id=run_id,
+                    release_key=release_key,
+                    record=manifest_record,
+                    sender_node_id=self.sender_node_id,
+                    sender_role=self.sender_role,
+                    chunk_bytes=self.chunk_bytes,
+                    hash_alg=accepted_alg,
+                    total_senders=total_senders,
+                    timeout_s=timeout_s,
+                )
+            return stats
+
+        k = min(max_parallel_streams, len(pending_tasks))
+        stats.parallel_streams_used = k
+        stripes: list[list[tuple[int, int]]] = [pending_tasks[i::k] for i in range(k)]
+
+        def _run_stripe(worker_idx: int, tasks: list[tuple[int, int]]) -> None:
+            if worker_idx == 0:
+                stream = stream0
+                pooled = pooled0
+            else:
+                stream, pooled, was_reused, _alg, _bms = self._handshake_bulk_stream(
+                    peer_id=peer_id,
+                    service=service,
+                    run_id=run_id,
+                    release_key=release_key,
+                    total_senders=total_senders,
+                    expected_files=expected_files,
+                    timeout_s=timeout_s,
+                )
+                if was_reused:
+                    with stats_lock:
+                        stats.streams_reused += 1
+
+            ok = False
+            try:
+                by_file: dict[int, list[int]] = {}
+                file_order: list[int] = []
+                for fidx, cidx in tasks:
+                    if fidx not in by_file:
+                        by_file[fidx] = []
+                        file_order.append(fidx)
+                    by_file[fidx].append(cidx)
+
+                local_stats = SenderStats(accepted_hash_alg=accepted_alg)
+                for fidx in file_order:
+                    spec, wire_size, wire_sha, target_sha, num_chunks = prepared[fidx]
+                    wire_name = spec.wire_name or spec.file_name
+                    target_size = wire_size if spec.target_size is None else int(spec.target_size)
+                    write_frame(
+                        stream,
+                        FrameType.FILE_META,
+                        file_meta_header(
+                            file_name=spec.file_name,
+                            wire_name=wire_name,
+                            mode=spec.mode,
+                            wire_size=wire_size,
+                            target_size=target_size,
+                            target_sha256=target_sha,
+                            wire_sha256=wire_sha,
+                            num_chunks=num_chunks,
+                            delta_base=spec.delta_base,
+                        ),
+                    )
+                    self._send_file_chunks(
+                        stream=stream,
+                        release_key=release_key,
+                        spec=spec,
+                        wire_size=wire_size,
+                        num_chunks=num_chunks,
+                        indices=by_file[fidx],
+                        hash_alg=accepted_alg,
+                        stats=local_stats,
+                    )
+                with stats_lock:
+                    stats.chunks_sent += local_stats.chunks_sent
+                    stats.bytes_sent += local_stats.bytes_sent
+                    stats.chunks_retransmitted += local_stats.chunks_retransmitted
+                ok = True
+            finally:
+                self._release_bulk(stream, pooled=pooled, reusable=ok)
+
+        first_exc: BaseException | None = None
+        if k == 1:
+            _run_stripe(0, stripes[0])
+        else:
+            with ThreadPoolExecutor(max_workers=k, thread_name_prefix="yeto-bulk-stripe") as pool:
+                futs = [pool.submit(_run_stripe, idx, stripes[idx]) for idx in range(k)]
+                for fut in futs:
+                    try:
+                        fut.result()
+                    except BaseException as exc:
+                        if first_exc is None:
+                            first_exc = exc
+            if first_exc is not None:
+                raise first_exc
+
+        if manifest_record is not None:
+            manifest_svc = self.control_service or service
+            push_release_manifest(
+                self.transport,
+                peer_id=peer_id,
+                service=manifest_svc,
+                run_id=run_id,
+                release_key=release_key,
+                record=manifest_record,
+                sender_node_id=self.sender_node_id,
+                sender_role=self.sender_role,
+                chunk_bytes=self.chunk_bytes,
+                hash_alg=accepted_alg,
+                total_senders=total_senders,
+                timeout_s=timeout_s,
+            )
         return stats
 
     def _send_file_chunks(
@@ -1980,60 +2366,87 @@ class DirectStreamReceiverServer:
         completed = False
         try:
             peer = self.transport.peer_identity(stream)
-            hello = read_frame(stream)
-            if hello.frame_type != FrameType.HELLO:
-                raise ProtocolError(f"first frame must be HELLO, got {hello.frame_type.name}")
-            rk = ReleaseKey.from_dict(hello.header.get("release_key", {}))
-            # Verify peer identity BEFORE creating a session or any directory on disk.
-            if peer.run_id != self.run_id or peer.role not in self.allowed_sender_roles:
-                raise AuthenticationError(
-                    f"rejected unauthorized peer node={peer.node_id!r} run_id={peer.run_id!r} role={peer.role!r}"
-                )
-            hdr_run = str(hello.header.get("run_id") or "")
-            if hdr_run != peer.run_id:
-                raise AuthenticationError(
-                    f"HELLO run_id {hdr_run!r} does not match peer cert run_id {peer.run_id!r}"
-                )
-            session = self._get_or_create_session(rk)
-            resume_hdr = session.handle_hello(hello.header, peer, track_stream=True)
-            tracked = True
-            write_frame(stream, FrameType.RESUME, resume_hdr)
-
-            # Preallocate reusable zero-copy receive buffer sized to negotiated chunk_bytes.
-            recv_buf = bytearray(session.chunk_bytes)
-
+            pending_hello: Frame | None = None
             while True:
-                try:
-                    ftype, _flags, hdr, payload_view = read_frame_into(stream, recv_buf)
-                except EOFError:
-                    if not completed and any(not st.verified for st in session.files.values()):
-                        session.last_disconnect_error = "EOFError: stream closed before file completion"
-                    break
-                if ftype == FrameType.FILE_META:
-                    session.handle_file_meta(hdr)
-                elif ftype == FrameType.CHUNK_DATA:
-                    ok, reply_hdr = session.handle_chunk_data(hdr, payload_view, sender_role=peer.role)
-                    write_frame(stream, FrameType.CHUNK_ACK if ok else FrameType.CHUNK_NACK, reply_hdr)
-                elif ftype == FrameType.RELEASE_MANIFEST:
-                    ack_hdr = session.handle_release_manifest(hdr)
-                    write_frame(stream, FrameType.READY_ACK, ack_hdr)
-                    completed = True
-                    cb = self._on_release_ready
-                    if cb is not None:
-                        try:
-                            cb(session)
-                        except Exception as cb_exc:  # noqa: BLE001 - observer failure never breaks wire ACK
-                            _log.warning("on_release_ready callback failed for %s: %s", rk.path, cb_exc)
-                    break
-                elif ftype == FrameType.ABORT:
-                    reason = str(hdr.get("reason") or "peer_abort")
-                    session.abort(reason=reason)
-                    completed = True
-                    if self._on_session_failed is not None:
-                        self._on_session_failed(rk, reason)
-                    break
+                if pending_hello is not None:
+                    hello = pending_hello
+                    pending_hello = None
                 else:
-                    raise ProtocolError(f"unexpected frame {ftype.name} during session")
+                    try:
+                        hello = read_frame(stream)
+                    except EOFError:
+                        break
+                if hello.frame_type != FrameType.HELLO:
+                    raise ProtocolError(f"first frame must be HELLO, got {hello.frame_type.name}")
+                rk = ReleaseKey.from_dict(hello.header.get("release_key", {}))
+                # Verify peer identity BEFORE creating a session or any directory on disk.
+                if peer.run_id != self.run_id or peer.role not in self.allowed_sender_roles:
+                    raise AuthenticationError(
+                        f"rejected unauthorized peer node={peer.node_id!r} run_id={peer.run_id!r} role={peer.role!r}"
+                    )
+                hdr_run = str(hello.header.get("run_id") or "")
+                if hdr_run != peer.run_id:
+                    raise AuthenticationError(
+                        f"HELLO run_id {hdr_run!r} does not match peer cert run_id {peer.run_id!r}"
+                    )
+                session = self._get_or_create_session(rk)
+                resume_hdr = session.handle_hello(hello.header, peer, track_stream=True)
+                tracked = True
+                completed = False
+                write_frame(stream, FrameType.RESUME, resume_hdr)
+
+                # Preallocate reusable zero-copy receive buffer sized to negotiated chunk_bytes.
+                recv_buf = bytearray(session.chunk_bytes)
+                reused_for_next_hello = False
+
+                while True:
+                    try:
+                        ftype, flags, hdr, payload_view = read_frame_into(stream, recv_buf)
+                    except EOFError:
+                        if not completed and any(not st.verified for st in session.files.values()):
+                            session.last_disconnect_error = "EOFError: stream closed before file completion"
+                        break
+                    if ftype == FrameType.HELLO:
+                        # Warm pooled bulk connection starting a subsequent release/stripe.
+                        pending_hello = Frame(
+                            frame_type=ftype,
+                            header=hdr,
+                            payload=bytes(payload_view),
+                            flags=flags,
+                        )
+                        reused_for_next_hello = True
+                        break
+                    if ftype == FrameType.FILE_META:
+                        session.handle_file_meta(hdr)
+                    elif ftype == FrameType.CHUNK_DATA:
+                        ok, reply_hdr = session.handle_chunk_data(hdr, payload_view, sender_role=peer.role)
+                        write_frame(stream, FrameType.CHUNK_ACK if ok else FrameType.CHUNK_NACK, reply_hdr)
+                    elif ftype == FrameType.RELEASE_MANIFEST:
+                        ack_hdr = session.handle_release_manifest(hdr)
+                        write_frame(stream, FrameType.READY_ACK, ack_hdr)
+                        completed = True
+                        cb = self._on_release_ready
+                        if cb is not None:
+                            try:
+                                cb(session)
+                            except Exception as cb_exc:  # noqa: BLE001 - observer failure never breaks wire ACK
+                                _log.warning("on_release_ready callback failed for %s: %s", rk.path, cb_exc)
+                        break
+                    elif ftype == FrameType.ABORT:
+                        reason = str(hdr.get("reason") or "peer_abort")
+                        session.abort(reason=reason)
+                        completed = True
+                        if self._on_session_failed is not None:
+                            self._on_session_failed(rk, reason)
+                        break
+                    else:
+                        raise ProtocolError(f"unexpected frame {ftype.name} during session")
+
+                if session is not None and tracked:
+                    session.detach_stream(completed=completed or session.state == SessionState.READY)
+                    tracked = False
+                if not reused_for_next_hello:
+                    break
         except AuthenticationError as exc:
             with self._lock:
                 self.security_rejections.append(str(exc))
@@ -2826,12 +3239,15 @@ def push_release_manifest(
     sender_node_id: str,
     sender_role: str = "trainer",
     chunk_bytes: int = DEFAULT_CHUNK_BYTES,
-    hash_alg: str = HASH_SHA256,
+    hash_alg: str | None = None,
     total_senders: int = 1,
     timeout_s: float = 30.0,
 ) -> dict[str, Any]:
-    """Open a control stream to ``peer_id``, send ``RELEASE_MANIFEST``, and await ``READY_ACK``."""
-    with transport.open_stream(peer_id, service, run_id=run_id, timeout_s=timeout_s) as stream:
+    """Open an isolated control stream to ``peer_id``, send ``RELEASE_MANIFEST``, and await ``READY_ACK``."""
+    eff_hash = default_stream_hash_alg() if hash_alg is None else str(hash_alg)
+    open_ctrl = getattr(transport, "open_control_stream", None)
+    opener = open_ctrl if callable(open_ctrl) else transport.open_stream
+    with opener(peer_id, service, run_id=run_id, timeout_s=timeout_s) as stream:
         write_frame(
             stream,
             FrameType.HELLO,
@@ -2840,7 +3256,7 @@ def push_release_manifest(
                 release_key=release_key,
                 sender_node_id=sender_node_id,
                 sender_role=sender_role,
-                hash_alg=hash_alg,
+                hash_alg=eff_hash,
                 chunk_bytes=chunk_bytes,
                 total_senders=total_senders,
                 expected_files={},
@@ -2904,11 +3320,12 @@ class NodeStreamPusher:
         sender_role: str = "trainer",
         total_senders: int = 1,
         chunk_bytes: int = DEFAULT_CHUNK_BYTES,
-        hash_alg: str = HASH_SHA256,
+        hash_alg: str | None = None,
         ack_window: int = DEFAULT_ACK_WINDOW,
         max_chunk_retries: int = MAX_CHUNK_RETRIES,
         max_reconnects: int = DEFAULT_MAX_RECONNECTS,
         max_buffer_bytes: int = DEFAULT_NODE_PUSHER_MAX_BUFFER_BYTES,
+        max_parallel_streams: int | None = None,
         encode: Mapping[str, Any] | None = None,
         encode_workers: int = DEFAULT_NODE_PUSHER_ENCODE_WORKERS,
         timeout_s: float = 30.0,
@@ -2937,11 +3354,20 @@ class NodeStreamPusher:
         self.sender_role = sender_role
         self.total_senders = max(1, int(total_senders))
         self.chunk_bytes = chunk_bytes_i
-        self.hash_alg = hash_alg
+        self.hash_alg = (
+            default_stream_hash_alg(blake3_hasher=blake3_hasher)
+            if hash_alg is None
+            else str(hash_alg)
+        )
         self.ack_window = max(1, min(int(ack_window), MAX_ACK_WINDOW))
         self.max_chunk_retries = max(0, int(max_chunk_retries))
         self.max_reconnects = max(0, int(max_reconnects))
         self.max_buffer_bytes = max_buf_i
+        self.max_parallel_streams = (
+            int(getattr(transport, "max_parallel_streams", DEFAULT_STREAM_PARALLEL_STREAMS))
+            if max_parallel_streams is None
+            else max(1, min(int(max_parallel_streams), MAX_STREAM_PARALLEL_STREAMS))
+        )
         self.encode: dict[str, Any] | None = None if encode is None else dict(encode)
         self.encode_workers = workers_bounded
         self.timeout_s = float(timeout_s)
@@ -3496,9 +3922,10 @@ class SingleWriterDirectStream:
         sender_node_id: str = "trainer-0",
         sender_role: str = "trainer",
         chunk_bytes: int = DEFAULT_CHUNK_BYTES,
-        hash_alg: str = HASH_SHA256,
+        hash_alg: str | None = None,
         ack_window: int = DEFAULT_ACK_WINDOW,
         max_buffer_bytes: int = DEFAULT_NODE_PUSHER_MAX_BUFFER_BYTES,
+        max_parallel_streams: int | None = None,
         archive_mode: str = "off",
         timeout_s: float = 30.0,
         blake3_hasher: Callable[[bytes | bytearray | memoryview], str] | None = None,
@@ -3510,9 +3937,18 @@ class SingleWriterDirectStream:
         self.sender_node_id = sender_node_id
         self.sender_role = sender_role
         self.chunk_bytes = int(chunk_bytes)
-        self.hash_alg = hash_alg
+        self.hash_alg = (
+            default_stream_hash_alg(blake3_hasher=blake3_hasher)
+            if hash_alg is None
+            else str(hash_alg)
+        )
         self.ack_window = int(ack_window)
         self.max_buffer_bytes = int(max_buffer_bytes)
+        self.max_parallel_streams = (
+            int(getattr(transport, "max_parallel_streams", DEFAULT_STREAM_PARALLEL_STREAMS))
+            if max_parallel_streams is None
+            else max(1, min(int(max_parallel_streams), MAX_STREAM_PARALLEL_STREAMS))
+        )
         self.archive_mode = str(archive_mode)
         self.timeout_s = float(timeout_s)
         self._blake3_hasher = blake3_hasher
