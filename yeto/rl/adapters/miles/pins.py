@@ -924,3 +924,47 @@ def default_rl_image(
             return current_registry(MILES_K31_SR_IMAGE, PINS_REGISTRY)
         return current_registry(MILES_K31_NEXT9_IMAGE, PINS_REGISTRY)
     return current_registry(MILES_NEXT_IMAGE, PINS_REGISTRY)
+
+
+# ---------------------------------------------------------------------------
+# Upstream overlay & dual-mode runtime verification constants (opt-in; zero
+# impact on frozen pin_locked k31 / ports-v1 lineages above).
+# ---------------------------------------------------------------------------
+
+MILES_VERIFY_MODE_PIN_LOCKED = "pin_locked"
+MILES_VERIFY_MODE_UPSTREAM_PROBED = "upstream_probed"
+MILES_VERIFY_MODES: tuple[str, ...] = (
+    MILES_VERIFY_MODE_PIN_LOCKED,
+    MILES_VERIFY_MODE_UPSTREAM_PROBED,
+)
+
+MILES_UPSTREAM_REPOSITORY = "https://github.com/radixark/miles"
+MILES_OVERLAY_MANIFEST_PATH = "/opt/yeto/overlay-manifest.json"
+MILES_OVERLAY_MANIFEST_SCHEMA = "yeto.miles.overlay-manifest/v1"
+LINEAGE_KIND_UPSTREAM_OVERLAY = "upstream_overlay"
+LINEAGE_KIND_CUSTOMER_FROZEN = "customer_frozen"
+MILES_OVERLAY_LINEAGE_KINDS: tuple[str, ...] = (
+    LINEAGE_KIND_UPSTREAM_OVERLAY,
+    LINEAGE_KIND_CUSTOMER_FROZEN,
+)
+
+MILES_UPSTREAM_ACCEPTED_REPOSITORIES: tuple[str, ...] = (
+    MILES_UPSTREAM_REPOSITORY,
+    MILES_NEXT_REPOSITORY,
+    *MILES_NEXT_FORMER_REPOSITORIES,
+)
+
+
+def normalize_miles_origin(origin: str) -> str:
+    """Normalize a git remote URL for repository comparison."""
+    cleaned = origin.strip()
+    if cleaned.startswith("git@github.com:"):
+        cleaned = "https://github.com/" + cleaned.removeprefix("git@github.com:")
+    return cleaned.rstrip("/").removesuffix(".git").rstrip("/")
+
+
+def accepts_upstream_miles_origin(origin: str) -> bool:
+    """True when ``origin`` names upstream ``radixark/miles`` or a known Yeto fork home."""
+    normalized = normalize_miles_origin(origin)
+    return normalized in MILES_UPSTREAM_ACCEPTED_REPOSITORIES
+

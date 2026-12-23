@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "yeto-miles-plugins"
+version = "0.1.0"
+description = "Standalone stdlib-only Yeto extension plugins and hook registry for upstream radixark/miles load_function hooks"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = []
+
+[project.entry-points."yeto.miles_plugins"]
+registry = "yeto_miles_plugins.registry:get_registry"
+
+[project.entry-points."miles.plugins"]
+yeto_registry = "yeto_miles_plugins.registry:get_registry"
+
+[tool.setuptools.packages.find]
+include = ["yeto_miles_plugins*"]

@@ -1,0 +1,39 @@
+# Five of your own 8 x B200 nodes (40 GPUs total) as one SSH node inventory
+# (yeto/launch/node_inventory.py) for run.b200-qwen4-35b-262k-upstream.json:
+# supports homogeneous thin-path 2T3R (2 trainer + 3 rollout nodes) and 1T4R
+# (1 trainer + 4 rollout nodes) with native weight sync (gpu-delta, p2p,
+# broadcast_packed, disk-delta) and zero cross-cloud release store.
+#
+# Replace the documentation addresses (192.0.2.x management, 198.51.100.x
+# cluster network), the SSH user, the interface, the HCA list, and paths with
+# your site's values. Own nodes bill nothing.
+#
+# Check the file without touching a node:
+#   python -c "from yeto.launch.node_inventory import load_inventory; \
+#     print(len(load_inventory('inventory.own-b200-5x8.yaml')))"
+
+nodes:
+  - &b200_trainer
+    name: own-b200-0
+    host: ops@192.0.2.40              # SSH target from the control host
+    address: 198.51.100.40            # this node's IP on the cluster network
+    interface: bond0                  # NIC of the cluster IP (Ray, NCCL bootstrap)
+    device_family: cuda
+    cpu_arch: x86_64
+    card: B200
+    cards_per_node: 8
+    hbm_gib: 180
+    host_memory_gib: 2048
+    fabric: ib                        # ib or roce
+    runtime: docker
+    docker_args: [--gpus, all, --device, /dev/infiniband, --ulimit, "memlock=-1:-1",
+                  --ulimit, stack=67108864, --cap-add, IPC_LOCK]
+    scratch: /mnt/nvme/yeto           # run data under <scratch>/<run>
+    scratch_min_free_gib: 500
+    roles: [trainer]
+    env:
+      NCCL_IB_HCA: "=mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7"
+  - {<<: *b200_trainer, name: own-b200-1, host: ops@192.0.2.41, address: 198.51.100.41}
+  - {<<: *b200_trainer, name: own-b200-2, host: ops@192.0.2.42, address: 198.51.100.42}
+  - {<<: *b200_trainer, name: own-b200-3, host: ops@192.0.2.43, address: 198.51.100.43}
+  - {<<: *b200_trainer, name: own-b200-4, host: ops@192.0.2.44, address: 198.51.100.44}

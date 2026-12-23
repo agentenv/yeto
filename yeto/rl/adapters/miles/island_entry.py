@@ -34,7 +34,8 @@ from yeto.rl.engine.run_flags import (
 from yeto.rl.adapters.miles.models.deepseek_v4.expert_full import expert_full_specs
 from yeto.rl.export import adapter_targets
 from yeto.rl.lora_layout import check_canonical_size, offline_canonical_specs
-from yeto.rl.adapters.miles.revision import verify_miles_revision
+from yeto.rl.adapters.miles.capability_probe import required_capabilities_for_argv
+from yeto.rl.adapters.miles.revision import verify_miles_revision, verify_miles_runtime
 from yeto.rl.adapters.miles.island_args import as_island, miles_config, override_fork_field, override_native
 
 
@@ -2959,11 +2960,27 @@ def main(argv=None) -> None:
     miles_root = str(Path(args.miles_root).expanduser().resolve())
     if miles_root not in sys.path:
         sys.path.insert(0, miles_root)
-    pins = miles_revision_pins(args)
-    if pins is None:
-        verify_miles_revision(miles_root)  # the pinned MILES_NEXT_PINS
+    verify_mode = getattr(args, "rl_miles_verify_mode", None) or "pin_locked"
+    if verify_mode == "pin_locked":
+        pins = miles_revision_pins(args)
+        if pins is None:
+            verify_miles_revision(miles_root)  # the pinned MILES_NEXT_PINS
+        else:
+            verify_miles_revision(miles_root, expected=pins)
     else:
-        verify_miles_revision(miles_root, expected=pins)
+        verify_miles_runtime(
+            miles_root,
+            mode=verify_mode,
+            required_capabilities=required_capabilities_for_argv(
+                getattr(args, "rl_miles_passthrough_argv", None),
+                tito_model=getattr(args, "tito_model", None),
+            ),
+            image_id=(
+                getattr(args, "rl_image", None)
+                or os.environ.get("YETO_RL_IMAGE")
+                or None
+            ),
+        )
     probe_syncers(args)
     probe_wan_link(args)
 

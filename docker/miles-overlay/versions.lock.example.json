@@ -1,0 +1,31 @@
+{
+  "image": "yeto-miles-upstream",
+  "lineage_kind": "upstream_overlay",
+  "cpu_arch": "x86_64",
+  "device_family": "cuda",
+  "base_image": {
+    "name": "docker.io/radixark/miles:v0.2.1",
+    "repository": "docker.io/radixark/miles",
+    "manifest_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "platform": "linux/amd64",
+    "note": "Example lock: replace manifest_digest with the real linux/amd64 digest from `crane digest --platform linux/amd64 docker.io/radixark/miles:v0.2.1`."
+  },
+  "upstream": {
+    "miles_ref": "v0.2.1",
+    "miles_commit": null,
+    "miles_origin": "https://github.com/radixark/miles",
+    "sglang_ref": "v1.0.1",
+    "sglang_commit": null
+  },
+  "site_packages": "opt/sglang/lib/python3.12/site-packages",
+  "plugins": {
+    "package": "yeto-miles-plugins",
+    "src": "packages/yeto-miles-plugins"
+  },
+  "patches": {
+    "target": "miles",
+    "dir": "patches/miles",
+    "dest": "root/miles",
+    "max_loc": 300
+  }
+}
