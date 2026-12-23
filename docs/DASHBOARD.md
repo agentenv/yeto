@@ -10,15 +10,79 @@ controller journal and the head-side `fleet.jsonl` into views with one reducer
   JSON is inlined; no fonts or CDN are loaded and opening it makes no network
   requests).
 
-Layout: alert cards (critical / warning / info; clicking one jumps to the
-island, round or metric) -> per-island overlaid training curves (12 metric tabs)
--> syncer round table (derived, with an "only anomalies" filter) -> island
-health cards (clicking one expands the island detail on the same page: progress
-and policy, cell table, reconfiguration transactions, recent events, Ray embed)
--> cost-efficiency table. The page has no action that changes run state; the
-only action is "copy CLI command".
+Layout: a persistent zero-build, single-file offline 6-workspace shell
+(`Overview`, `Islands`, `Sync`, `Training`, `Cost`, `Ops` via hash routes
+`#/overview`, `#/island/<id>`, `#/sync`, `#/training`, `#/cost`, `#/ops`, with
+data-less tabs hidden automatically), a sticky 48 px Health Strip (5 headline
+stats plus a slide-over Alert Drawer), and a persistent global Scope Bar
+(`#islSw`: `Island 0..K` + `Fleet`). All styling (`static/ui.css` via
+`<!--YETO-CSS-->`) and shell code (`static/shell.js` inside the single
+`<!--YETO-APP-->` `<script>` block) are inlined with zero external requests.
+The `⚙` menu offers theme selection, layout toggle, and "Show all sections" /
+print stacking. The page has no action that changes run state; the only action
+is "copy CLI command".
 
 W&B remains the curve archive; it is not a data source of the dashboard.
+
+## Workspace architecture, de-bloat rules & Direction 2 hooks
+
+### 6-workspace shell & 1-fact-1-home redundancy rules
+- **Workspaces & scope**: `Overview` surfaces at most 3 grouped issue rows, the
+  compact Fleet Map, and role-split `Trainers` / `Pools` status tables;
+  `Islands` is a flat scoped view (with sticky in-view anchors) combining
+  `Trainer rounds | Releases` (`7fr : 5fr`), `Samplers & pools`,
+  `Backlog | Release timeline`, `Per round`, utilization, and single-island
+  `Distribution` (`p10/p50/p90/p99` header chips + expandable quantile table);
+  `Sync` hosts the Fragment Matrix hero and Syncer merges (humanized durations);
+  `Training` groups fleet curves into a 3-column no-orphan grid (`n % cols == 1`
+  spans full width); `Cost` unifies cost KPIs (`<= 5` cols, no placeholder `—`
+  cards), charts, and the itemized cost table; `Ops` holds Breakers, Event
+  stream, Task dispense, NC pool events, Commands, and `Not collected`.
+- **Zero-signal & noise pruning**: backend `overview.alerts` stays unchanged
+  while the frontend groups alerts by rule/root cause (full verbatim list in the
+  Alert Drawer; Breakers links jump to `#/ops?focus=breakers` expanded).
+  Constant config series (`>= 3` identical points, e.g. flat `Learning rate`)
+  collapse into header stat chips; `< 3`-point bucket charts and `(no data)`
+  legend entries are omitted; columns with `>= 50%` `unknown` cells are hidden
+  (folding empty `Cutoff` tables to `Ops → Not collected`). Internal tape field
+  names (`train_metrics.*`, `rl_round_trained.*`) and layout diagnostics live in
+  `ⓘ` popovers / tooltips; empty cells display `—`. All status badges share a
+  single vocabulary (`healthy`, `starting`, `waiting`, `degraded`, `stale`,
+  `lost`, `stopped`, `finished`), and ordinal policy versions use a continuous
+  sequential color ramp.
+
+### Compact non-crossing Fleet Map & lag-heatcell Fragment Matrix
+- **Fleet Map** (`yeto/dashboard/static/topology_diloco.js`, non-syncer V1 runs
+  remain on `topology.js`): 3-column proportional layout (`58%` left islands
+  stack of `96 px` cards with `16 px` gap, `<= 3` lines + docked island-hue pool
+  pills + P-cell mini freshness strips | `17%` lane gutter | `25%` vertically
+  centered Syncer hub matching stack height with `< 24 px` top/bottom void;
+  target `~1200×344` for 3 islands). Ordered ports (`island i → Syncer port i`)
+  with monotone Bézier curves and zero text on lanes eliminate crossings and
+  label collisions (PUSH/BCAST aggregates, hashes, fragment vectors, and GPU/HBM
+  details stay in hover tooltips). The legend collapses behind a toggle with
+  `<= 4` items, the full layout diagnostic sits in an `ⓘ` popover, and clicking
+  an island node navigates to `#/island/<id>`.
+- **Fragment Matrix** (`#syncHero` in `Sync`, falling back to `#topo` when
+  absent or on SFT): cells default to lag heatcells (`·` neutral lag 0, `1` warn
+  tint, `2+` bad tint, corner `↑` for in-flight PUSH) with compact column
+  merge-age bars, a 1-line legend, and a `"Show versions"` toggle revealing
+  exact `vN` anchor versions.
+
+### Direction 2 low-noise hooks (additive, no-op when absent)
+Optional additive fields inside `topology.diloco` and `async.islands` (leaving
+V1 `topology` and `*.v1-golden.json` untouched) render without adding new
+top-level workspaces:
+- **`yeto-fabric` vs `R2 fallback`**: healthy `yeto-fabric` direct lanes stay
+  silent; degraded lanes switch to dashed amber with an `R2 fallback` island
+  badge and render a `Sync transport` bytes-by-path bar + fallback timeline
+  under the Fragment Matrix.
+- **`shape-free` heterogeneous shapes**: per-island shape chips (`TP2·PP2·EP4`)
+  appear on island cards and matrix row headers; differing shapes add a
+  `hetero shapes` indicator chip.
+- **SSH elastic role switches**: active transitions (`sampler → trainer`) render
+  as transient pills on the island card and populate a compact node × time
+  elastic pool membership swimlane.
 
 ## Live: serve on the head, view through a tunnel
 

@@ -318,7 +318,22 @@ def _page(tmp_path, r: Reducer, width: int) -> dict:
     marker = "legend: mk(\"topoLg\").innerHTML"
     assert marker in SMOKE
     # the island switch on island 1 (its pick is kept in localStorage): its samplers, pools and releases
-    js = SMOKE.replace(marker, marker + ", fleet: mk(\"aSamplers\").innerHTML, rel: mk(\"aRelTable\").innerHTML, sw: mk(\"islSw\").innerHTML")
+    extra = (
+        ', fleet: mk("aSamplers").innerHTML, rel: mk("aRelTable").innerHTML, sw: mk("islSw").innerHTML'
+        ', tipTrn1: (function(){ const h = els.topo; if (!h || !h.listeners.mousemove) return ""; '
+        'h.listeners.mousemove[0]({ target: { closest: () => ({ getAttribute: () => "trn:1" }) }, clientX: 0, clientY: 0 }); '
+        'return mk("topoTip").innerHTML; })()'
+        ', tipMiles: (function(){ const h = els.topo; if (!h || !h.listeners.mousemove) return ""; '
+        'h.listeners.mousemove[0]({ target: { closest: () => ({ getAttribute: () => "smp:i1-miles-l40s" }) }, clientX: 0, clientY: 0 }); '
+        'return mk("topoTip").innerHTML; })()'
+        ', tipSgl: (function(){ const h = els.topo; if (!h || !h.listeners.mousemove) return ""; '
+        'h.listeners.mousemove[0]({ target: { closest: () => ({ getAttribute: () => "smp:i1-sgl-l40s" }) }, clientX: 0, clientY: 0 }); '
+        'return mk("topoTip").innerHTML; })()'
+        ', tipMore1: (function(){ const h = els.topo; if (!h || !h.listeners.mousemove) return ""; '
+        'h.listeners.mousemove[0]({ target: { closest: () => ({ getAttribute: () => "smpmore:1:1" }) }, clientX: 0, clientY: 0 }); '
+        'return mk("topoTip").innerHTML; })()'
+    )
+    js = SMOKE.replace(marker, marker + extra)
     js = js.replace("getItem() { return null; }", "getItem(k) { return /^yeto-pick/.test(k) ? \"i1\" : null; }")
     script.write_text(js)
     res = subprocess.run([node, str(script), str(page), str(width)], capture_output=True, text=True, timeout=60,
@@ -331,12 +346,19 @@ def _page(tmp_path, r: Reducer, width: int) -> dict:
 def test_page_tags_each_sampler_with_its_source(tmp_path, width):
     out = _page(tmp_path, reducer(), width)
     joined = " | ".join(out["texts"])
-    assert out["viewBox"].startswith("0 0 1480 " if width > 640 else "0 0 400 ")
-    for want in ("Island 0", "Island 1", "trainer1/", "MILES NATIVE", "EXTERNAL POOL", "i1-miles-l40s",
-                 "i1-sgl-l40s · modal", "L40S · SGLang", "L40S · BF16 · SGLang",
-                 "1 Miles" if width < 640 else "1 Miles sampler(s) + 1 external pool(s)"):
+    assert out["viewBox"].startswith("0 0 1200 " if width > 640 else "0 0 400 ")
+    for want in ("Island 0", "Island 1", "trainer1/", "MILES NATIVE", "EXTERNAL POOL"):
         assert want in joined, want
     assert joined.count("MILES NATIVE") == 1 and joined.count("EXTERNAL POOL") == 2
+    if width > 640:
+        assert "i1-miles-l40s" in joined and "i1-sgl-l40s" in joined and "L40S·BF16·SGLang" in joined
+    # Both pool tooltips and island hover tooltip expose full name, source, provider, and hardware at any width
+    assert "Miles native sampler i1-miles-l40s" in out["tipMiles"] and "modal" in out["tipMiles"] and "L40S" in out["tipMiles"]
+    assert "External pool i1-sgl-l40s" in out["tipSgl"] and "modal" in out["tipSgl"]
+    assert "SGLang" in out["tipSgl"] and "BF16" in out["tipSgl"] and "L40S" in out["tipSgl"]
+    assert "External pool i1-sgl-l40s" in out["tipMore1"] and "modal" in out["tipMore1"]
+    assert "i1-miles-l40s · modal · Miles native" in out["tipTrn1"]
+    assert "i1-sgl-l40s · modal · external pool" in out["tipTrn1"]
     # a fleet box has no machine labels: its pool and trainer cards carry the machine
     assert "m0 · miles-l40s" not in joined and "p1 · sgl-l40s" not in joined
     assert "n/a" not in joined, [t for t in out["texts"] if "n/a" in t]

@@ -11,7 +11,7 @@ import re
 
 import test_dashboard_fleet_na as fleet_na
 from test_dashboard_diloco import _smoke
-from test_dashboard_failed_island_na import never_trained  # noqa: F401 (fixture)
+from test_dashboard_failed_island_na import _smoke_tips, never_trained  # noqa: F401 (fixture)
 from test_dashboard_fleet_islands import fleet_records, fleet_reducer, plan_doc
 from test_dashboard_trainer_islands import _store
 
@@ -56,22 +56,30 @@ def _page(tmp_path, r: Reducer, pick: str | None = None) -> dict:
 
 
 def test_trainers_that_never_trained_are_drawn_not_trained_yet(tmp_path):
-    out = _smoke(tmp_path, _never_trained())
+    out = _smoke_tips(tmp_path, _never_trained(), ("0", "1"))
     texts = out["texts"]
     assert texts.count("not trained yet") == 2  # one big line per trainer card
-    assert "no snapshot yet" in texts and not any(re.search(r"\bn/a\b", t) for t in texts)
+    # Snapshot hash moved off compact topology cards into island tooltips
+    assert "no snapshot yet" not in texts and not any(re.search(r"\bn/a\b", t) for t in texts)
+    for tid in ("0", "1"):
+        assert "<span>policy hash</span><span>no snapshot yet</span>" in out["tips"][tid], tid
     matrix = _text(out["matrix"])
     assert len(re.findall(r"Trainer [01]\s+H100 · not trained yet", matrix)) == 2 and "step —" not in matrix
-    assert "trainer 0 not trained yet · trainer 1 not trained yet" in out["kpis"] and "local —" not in out["kpis"]
+    # Verbose Syncer/local KPI card cut; "not trained" survives in the health strip and Trainers table
+    assert "Syncer global step / local steps" not in out["kpis"] and "local —" not in out["kpis"]
+    assert '<span class="hs-lbl">Reward</span><span class="hs-val">not trained</span>' in out["hs"]
+    assert 'title="not trained yet"' in out["hs"] and out["nodes"].count("not trained yet") >= 2
 
 
 def test_a_syncer_run_without_a_fleet_keeps_its_dashes(tmp_path, never_trained):
     """Trainer islands without a fleet (a synced group launched as one run): a trainer that never
-    stepped keeps "step —" on its card, its Fragments row and the local-steps KPI."""
+    stepped keeps "step —" on its card and Fragments row, and reads ended-before-first-round in Trainers."""
     out = _smoke(tmp_path, never_trained)
     assert "step —" in out["texts"] and "not trained yet" not in out["texts"]
-    assert "trainer 1 local —" in out["kpis"] and "not trained yet" not in out["kpis"]
-    assert "not trained yet" not in out["matrix"]
+    assert "Syncer global step / local steps" not in out["kpis"] and "not trained yet" not in out["kpis"]
+    assert "not trained yet" not in out["matrix"] and "not trained yet" not in out["nodes"]
+    assert "29 / sweep 6" in out["nodes"] and "done · ended before its first round" in out["nodes"]
+    assert not re.search(r"\bn/a\b", _text(out["nodes"]))
 
 
 def test_an_island_that_never_trained_names_why_its_counts_and_read_position_are_missing(tmp_path):
@@ -83,10 +91,14 @@ def test_an_island_that_never_trained_names_why_its_counts_and_read_position_are
         assert "policy ages n/a" not in chips and "not reported:" not in chips
         legend = out["legBacklog"]
         assert re.search(r"backlog \(written \d+ · not read yet\)", legend) and "read position n/a" not in legend
-        for key in ("aTrainer", "legBacklog", "rKpis"):
+        for key in ("aTrainer", "legBacklog", "rKpis", "hsStats", "rNodes"):
             assert not re.search(r"\bn/a\b", _text(out[key])), (pick, key)
-    kp = _page(tmp_path, _never_trained())["rKpis"]
-    assert re.search(r'<div class="kt">[^<]*step p50</div><div class="kv[^"]*"[^>]*>not trained yet</div>', kp)
+    out = _page(tmp_path, _never_trained())
+    kp, hs, nodes = out["rKpis"], out["hsStats"], out["rNodes"]
+    assert "step p50" not in kp
+    assert '<div class="kt">Reward</div><div class="kv" title="not trained">not trained</div><div class="ks">not trained yet</div>' in kp
+    assert '<span class="hs-lbl">Reward</span><span class="hs-val">not trained</span>' in hs and 'title="not trained yet"' in hs
+    assert nodes.count("not trained yet") >= 2
 
 
 def test_an_island_that_trained_keeps_its_policy_ages_and_read_position(tmp_path):

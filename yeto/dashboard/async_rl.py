@@ -1008,7 +1008,12 @@ class AsyncState:
                               "groups": sum(groups) if groups else None,
                               "ended": bool(rows) and all(x.get("ended") for x in rows)})
             t = trainers.get(tid) or {}
-            last = next((r for r in reversed(t.get("rounds") or []) if r.get("policy_age_mean") is not None), {})
+            mean_last, max_last = None, None
+            for r in reversed(t.get("rounds") or []):
+                m_age, mx_age = _round_policy_age(r)
+                if m_age is not None:
+                    mean_last, max_last = m_age, mx_age
+                    break
             cap = next((r.get("max_policy_age") for r in reversed(t.get("rounds") or [])
                         if r.get("max_policy_age") is not None), None)
             mine = [r for r in releases if r.get("island") == k]
@@ -1022,8 +1027,8 @@ class AsyncState:
                         "max_policy_age": isl.get("max_policy_age") if isl.get("max_policy_age") is not None else cap,
                         "pools": pools,
                         "backlog": self.backlog_series(samplers=set(sids), trainers={tid} if tid else set()),
-                        "policy_age": {"hist": t.get("age_hist") or {}, "mean_last": last.get("policy_age_mean"),
-                                       "max_last": last.get("policy_age_max"), "stale_groups": t.get("stale_groups")},
+                        "policy_age": {"hist": t.get("age_hist") or {}, "mean_last": mean_last,
+                                       "max_last": max_last, "stale_groups": t.get("stale_groups")},
                         "trained_groups": t.get("trained_groups"),
                         "latest": max((_int(r["policy_version"]) for r in mine
                                        if r.get("trainer") is not None and _int(r["policy_version"]) is not None),
@@ -1242,6 +1247,37 @@ def _row_order(r: dict) -> tuple:
 
 def _empty_round(r: dict) -> bool:
     return r.get("reward_mean") is None and not _f(r.get("groups")) and not _f(r.get("samples"))
+
+
+def _round_policy_age(r: dict) -> tuple[float | None, float | None]:
+    """Return ``(mean, max)`` policy age for one trainer round.
+
+    Uses explicit ``policy_age_mean`` / ``policy_age_max`` when present and
+    falls back to the weighted mean / max from ``ages`` (``policy_age_groups``)
+    so runs that record only the per-age histogram never show ``None``."""
+    mean = _f(r.get("policy_age_mean"))
+    mx = _f(r.get("policy_age_max"))
+    ages = r.get("ages")
+    if isinstance(ages, dict) and ages:
+        total_w = 0.0
+        weighted = 0.0
+        max_age: float | None = None
+        for k, v in ages.items():
+            try:
+                a = float(k)
+            except (TypeError, ValueError):
+                continue
+            w = _f(v)
+            if math.isfinite(a) and w is not None and w > 0:
+                total_w += w
+                weighted += a * w
+                max_age = a if max_age is None else max(max_age, a)
+        if total_w > 0:
+            if mean is None:
+                mean = weighted / total_w
+            if mx is None:
+                mx = max_age
+    return mean, mx
 
 
 def _age_key(k: Any) -> int:

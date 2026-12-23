@@ -301,11 +301,35 @@ def test_apply_sample_role_exports_the_learner_id(monkeypatch):
 # -- the page --------------------------------------------------------------------------------------
 def test_breakers_panel_is_last_and_the_topology_is_followed_by_the_metrics():
     html = render_page(None)
-    order = [html.index(f'id="{i}"') for i in ("alertBox", "topoBox", "rFleet", "rCost", "detailsH", "islSw", "fleetBox",
-                                                "async", "rounds", "util", "nodes", "runWide", "cost", "events", "cmds",
-                                                "unused", "brkBox")]
-    assert order == sorted(order)
-    assert html.index('id="navBrk"') > html.index('href="#unused"')
+    # 6-workspace IA order: top chrome -> overview -> islands -> sync -> training -> cost -> ops
+    views = ("overview", "islands", "sync", "training", "cost", "ops")
+    vpos = [html.index(f'data-view="{v}"') for v in views]
+    # Note: viewTabs buttons also carry data-view="...", so locate the static <div class="view" ...> wrappers
+    wpos = [html.index(f'class="view view-active" data-view="{v}"') if v == "overview"
+            else html.index(f'class="view" data-view="{v}"') for v in views]
+    assert vpos == sorted(vpos) and wpos == sorted(wpos)
+    bounds = {v: (wpos[i], wpos[i + 1] if i + 1 < len(wpos) else len(html)) for i, v in enumerate(views)}
+
+    # Top chrome holds navBrk, healthStrip, viewTabs, and the global islSw scope bar before overview
+    chrome_end = wpos[0]
+    for cid in ("navBrk", "healthStrip", "viewTabs", "islSw"):
+        assert html.index(f'id="{cid}"') < chrome_end, cid
+    assert 'href="#/ops?focus=breakers"' in html
+
+    # Each panel sits inside its designated static data-view wrapper in expected order
+    by_view = {
+        "overview": ("alertBox", "topoBox", "rNodes"),
+        "islands": ("detailsH", "fleetBox", "async", "rounds", "util", "rlDist", "nodes"),
+        "sync": ("syncHero", "syncerBox"),
+        "training": ("rFleet",),
+        "cost": ("rCost", "cost"),
+        "ops": ("brkBox", "events", "runWide", "cmds", "unused"),
+    }
+    for v, ids in by_view.items():
+        lo, hi = bounds[v]
+        pos = [html.index(f'id="{i}"') for i in ids]
+        assert all(lo < p < hi for p in pos), (v, ids, pos, (lo, hi))
+        assert pos == sorted(pos), (v, ids, pos)
 
 
 SMOKE = r"""

@@ -35,7 +35,7 @@ global.navigator={};global.localStorage={getItem(k){return /^yeto-pick/.test(k)?
 global.setInterval=()=>0;global.setTimeout=()=>0;global.location={hash:"",search:""};
 eval(appM[1]);
 const ids=["islSw","async","aHead","aTrainer","aRelTable","aSamplers","legBacklog","fleetBox","fleetTbl","rounds","roundsIsl","legMetric",
-  "rDurBox","util","nodes","runWide","syncerBox","aDispBox","aDisp","foldBox","detailsCs"];
+  "rDurBox","util","nodes","runWide","syncerBox","syncer","aDispBox","aDisp","foldBox","detailsCs"];
 const out={};ids.forEach(i=>{const e=mk(i);out[i]={html:e.innerHTML,text:e.textContent,hidden:e.hidden,cls:e.className}});
 // release timeline: every version label (text "vN") with its position
 const rel=mk("aRelChart");const inRel=(n)=>{for(let p=n;p;p=p.parent)if(p===rel)return true;return false};
@@ -93,8 +93,9 @@ def test_island_1_shows_its_own_trainer_samplers_and_releases(tmp_path):
     # per-round drill-down follows the island: the trainer alone in the legend, no sampler
     assert out["roundsIsl"]["text"] == "· trainer 1"
     assert "sampler" not in out["legMetric"]["html"] and "trainer 1" in out["legMetric"]["html"]
-    # run-wide ledgers are under "Fleet"
-    assert out["runWide"]["hidden"] is True and out["aDispBox"]["hidden"] is True
+    # run-wide ledgers live in their own Sync / Ops workspaces and stay populated
+    assert out["syncerBox"]["hidden"] is False and "900 ms" in out["syncer"]["html"] and "quorum ms" not in out["syncer"]["html"]
+    assert out["aDispBox"]["hidden"] is False
 
 
 def test_release_tags_mark_unloaded_samplers(tmp_path):
@@ -112,7 +113,8 @@ def test_release_tags_mark_unloaded_samplers(tmp_path):
 
 def test_fleet_view_holds_the_island_summary_and_the_ledgers(tmp_path):
     out = _page(tmp_path, _fleet(), "fleet")
-    assert out["async"]["hidden"] is True and out["fleetBox"]["hidden"] is False
+    # duplicate #fleetBox is hidden under the 6-workspace shell (Overview -> Trainers owns entity rows)
+    assert out["async"]["hidden"] is True and out["fleetBox"]["hidden"] is True
     ft = out["fleetTbl"]["html"]
     assert "Island 0" in ft and "Island 1" in ft and "i0-vllm-h100" in ft and "i1-sgl-b" in ft
     # trainer metrics of every island side by side, nothing else of the drill-down
@@ -123,7 +125,7 @@ def test_fleet_view_holds_the_island_summary_and_the_ledgers(tmp_path):
     d = out["aDisp"]["html"]
     assert out["aDispBox"]["hidden"] is False and out["runWide"]["hidden"] is False
     assert ">recover<" in d and ">release<" not in d and "2 unwritten slots were handed back on a reload" in d
-    assert out["syncerBox"]["hidden"] is False and out["runWide"]["cls"] == "dg2"  # two ledgers: two to the row
+    assert out["syncerBox"]["hidden"] is False and "quorum wait" in out["syncer"]["html"] and "900 ms" in out["syncer"]["html"]
 
 
 def test_release_timeline_labels_never_overlap(tmp_path):

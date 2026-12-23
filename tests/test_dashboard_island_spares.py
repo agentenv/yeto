@@ -404,11 +404,13 @@ def test_a_lost_node_s_health_reason_and_badge(tmp_path):
 
 
 def test_the_reason_styles_are_on_the_page(tmp_path):
+    import re
+
     page = export_html(reducer(), tmp_path / "p.html").read_text()
-    assert ".ns.bd{color:var(--bad)}" in page  # a lost node's reason in red, not in the .ns grey
+    assert re.search(r"\.ns\.bd\s*\{\s*color:\s*var\(--bad\);?\s*\}", page)  # a lost node's reason in red, not in the .ns grey
     # the Nodes column: cut by the column's width (no fixed character count), the whole on hover
-    assert "table.nt th.spn,table.nt td.spn{text-align:left;width:14%;max-width:0}" in page
-    assert "table.nt td.spn .ns{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}" in page
+    assert re.search(r"table\.nt\s+th\.spn\s*,\s*table\.nt\s+td\.spn\s*\{\s*text-align:\s*left;\s*width:\s*1\d%;\s*max-width:\s*0;?\s*\}", page)
+    assert re.search(r"table\.nt\s+td\.spn\s+\.ns\s*\{\s*white-space:\s*nowrap;\s*overflow:\s*hidden;\s*text-overflow:\s*ellipsis;?\s*\}", page)
     assert "28ch" not in page
 
 

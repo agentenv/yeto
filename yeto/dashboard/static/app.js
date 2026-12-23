@@ -6,7 +6,7 @@
 var node=document.getElementById("yeto-data"),INLINE=null;
 if(node){try{INLINE=JSON.parse(node.textContent)}catch(e){INLINE=null}}
 var OFFLINE=!!INLINE,POLL_MS=5000,NS="http:"+"//www.w3.org/2000/svg"; // SVG namespace id, not a request
-var V=null,O=null,RS=[],SEL=null,cur=null,layout="auto",metric="reward",themeI=2,pinned=false,alertBound=false;
+var V=null,O=null,RS=[],SEL=null,cur=null,layout="auto",metric="reward",themeI=2,pinned=false,alertBound=false,rendering=false,LAST_ISSUES=[];
 var PH=[["R","rollout"],["T","training"],["S","post-train sync"],["P","publish"]];
 var METRICS=[["reward","reward"],["trunc","truncation"],["logprob_diff","logprob diff"],["kl","PPO KL"],["kl_tr","train-rollout KL"],["tis_clip","TIS clipfrac"],["grad_norm","grad_norm"],
   ["clip","clip"],["entropy","entropy"],["resp_len","response length"],["tok_s","tok/s"]];
@@ -19,20 +19,31 @@ function pvTxt(v,rel){if(!fin(v))return fin(rel)?"released v"+rel:"n/a";return f
 function f(v,d){if(!fin(v))return "n/a";if(d==null)d=3;return Math.abs(v)>=100?v.toFixed(0):v.toFixed(d)}
 function pct(v){return fin(v)?(v*100).toFixed(1)+"%":"n/a"}
 function hm(s){return !fin(s)?"n/a":(s>=3600?(s/3600).toFixed(1)+" h":(s/60).toFixed(0)+" min")}
+function dur(s){if(!fin(s))return "—";var a=Math.abs(s);if(a<1)return (s*1000).toFixed(0)+" ms";if(a<100)return s.toFixed(a<10?2:1)+" s";if(a<3600)return a<600?s.toFixed(0)+" s":(s/60).toFixed(1)+" min";if(a<86400*2)return (s/3600).toFixed(1)+" h";return (s/86400).toFixed(1)+" d"}
+function infoBtn(tip,label){if(!tip)return "";if(typeof YetoUI!=="undefined"&&YetoUI&&YetoUI.infoBtn)return YetoUI.infoBtn(tip,label);if(typeof YetoTbl!=="undefined"&&YetoTbl&&YetoTbl.info)return YetoTbl.info(tip);return '<button type="button" class="info-btn" data-info="'+esc(tip)+'" title="'+esc(tip)+'" aria-label="'+esc(label||"Details")+'">&#9432;</button>'}
+function dashCell(why){if(typeof YetoTbl!=="undefined"&&YetoTbl&&YetoTbl.dash)return YetoTbl.dash(why);return '<span class="note"'+(why?' title="'+esc(why)+'"':"")+'>—</span>'}
+function uiStatus(raw){
+  if(typeof YetoUI!=="undefined"&&YetoUI&&typeof YetoUI.status==="function"){var u=YetoUI.status(raw);if(u&&typeof u==="object")return [u.cls||"mu",u.label||String(raw||"no data")];if(typeof u==="string")raw=u}
+  var m={ok:["ok","healthy"],healthy:["ok","healthy"],running:["ok","healthy"],starting:["wn","starting"],stopped:["mu","stopped"],stale:["bd","stale"],waiting:["wn","waiting"],degraded:["wn","degraded"],lost:["bd","lost"],
+    left:["mu","stopped"],recovery:["bd","lost"],done:["mu","finished"],finished:["mu","finished"],unknown:["mu","no data"]}[String(raw==null?"":raw).toLowerCase()];
+  return m||["mu",String(raw==null?"no data":raw)]}
 function clock(t){if(!fin(t))return "n/a";var d=new Date(t*1000);function p(n){return (n<10?"0":"")+n}return p(d.getHours())+":"+p(d.getMinutes())+":"+p(d.getSeconds())}
 function el(tag,a,parent){var e=document.createElementNS(NS,tag);for(var k in a)e.setAttribute(k,a[k]);
-  /* a fixed viewBox stretched to a full-width panel scales its text 3-4x: cap the drawn width at 1.4x the viewBox */
-  if(tag==="svg"&&a&&a.viewBox){var vw=+String(a.viewBox).split(" ")[2];if(vw>0)e.style.maxWidth=Math.round(vw*1.4)+"px"}
   if(parent)parent.appendChild(e);return e}
 /* draw at the chart's pixel width (1 viewBox unit = 1 px, so 11px text stays 11px); def when not laid out.
-   Measured on the parent: an emptied chart box is display:none (#cTl:empty ...) while it is redrawn */
-function boxW(box,def){var p=box&&box.parentNode,w=p&&p.clientWidth;return w>=240?Math.floor(w):def}
+   Check the box itself first, falling back to its parent when emptied (#cTl:empty is display:none). */
+function boxW(box,def){var w=box&&box.clientWidth;if(!(w>=240)){var p=box&&box.parentNode;w=p&&p.clientWidth}return w>=240?Math.floor(w):def}
 // launch-preflight-guards 3.5: negative-test island badge (rl_island_override)
 function negBadge(c){return c&&c.negative_test?' <span class="st wn" title="'+esc(c.negative_test.label)+'"><i></i>'+esc(c.negative_test.label)+'</span> ':""}
-/* an island's colour mark and name as Islands now draws them (sft.js rlCards: PAL by tape order, "sampler 2" / "trainer 0") */
-var PAL=["#3b82f6","#f97316","#14b8a6","#8b5cf6","#ec4899","#eab308","#22c55e","#06b6d4","#ef4444","#a3e635"];
+/* 8 muted island hue families (decoupled from semantic status colors); pools inherit parent island hue */
+var PAL=["#5b8def","#e08245","#2db5a3","#9b7bf0","#d96b9a","#c9a23b","#4bb574","#4da6c9"];
+function palColor(idx){return typeof YetoUI!=="undefined"&&YetoUI&&YetoUI.islandColor?YetoUI.islandColor(idx,true):PAL[Math.abs(idx|0)%PAL.length]}
 function cardOf(id){var s=String(id);return (O.islands||[]).filter(function(c){return String(c.id)===s})[0]||null}
-function islColor(id){var i=(O.islands||[]).map(function(c){return String(c.id)}).indexOf(String(id));return i<0?"var(--ink2)":PAL[i%PAL.length]}
+function islColor(id){var s=String(id),A=V&&V.async;
+  if(A&&A.islands&&A.islands.length){for(var j=0;j<A.islands.length;j++){var x=A.islands[j];
+    if(x.trainer!=null&&String(x.trainer)===s)return palColor(x.island!=null?x.island:j);
+    if((x.pools||[]).some(function(p){return (p.samplers||[]).some(function(sid){return String(sid)===s})}))return palColor(x.island!=null?x.island:j)}}
+  var i=(O.islands||[]).map(function(c){return String(c.id)}).indexOf(s);return i<0?"var(--ink2)":palColor(i)}
 function lbl(id){var c=cardOf(id),r=c&&c.role;return (r==="sampler"?"sampler ":r==="trainer"?"trainer ":"island ")+id}
 function nameCell(id){var c=cardOf(id)||{};return '<span class="nn nc"><i class="sq" style="background:'+islColor(id)+'"></i><span title="'+esc(String(id)+(c.name?" ("+c.name+")":"")+(c.role?" · "+c.role:""))+'">'+esc(lbl(id))+'</span></span>'}
 /* the island switch above the details: a fleet's islands + "Fleet", an async run's trainers, a synchronous run's
@@ -62,19 +73,18 @@ function resolvePick(){var it=pickItems(),keys=it.map(function(x){return x.key})
   else{var tr=(O.islands||[]).filter(function(c){return c.role==="trainer"})[0];SEL=ids.indexOf(String(SEL))>=0?String(SEL):(V.async&&tr?String(tr.id):(ids[0]||null))}
   return it}
 function picker(){
-  var it=resolvePick(),sw=$("islSw"),fl=fleetOn();sw.hidden=it.length<2;
+  var it=resolvePick(),sw=$("islSw"),fl=fleetOn();if(sw){sw.hidden=it.length<2;
   sw.innerHTML=it.map(function(x){return '<button type="button" role="tab" aria-selected="'+(x.key===PICK)+'"'+(x.key===PICK?' class="on"':"")+' data-k="'+esc(x.key)+'" title="'+esc(x.title||"")+'">'+
     (x.color?'<i class="sq" style="background:'+x.color+'"></i>':"")+esc(x.label)+'</button>'}).join("");
-  Array.prototype.forEach.call(sw.querySelectorAll("button"),function(b){b.onclick=function(){PICK=b.dataset.k;try{localStorage.setItem(pickStore(),PICK)}catch(e){}cur=null;pinned=false;$("tip").style.display="none";render()}});
-  $("detailsCs").textContent=fl?(fleetView()?"every island of the fleet: per-island summary, trainer metrics side by side, syncer merges, task ledger, pool events":
-    "the picked island: trainer rounds, its releases, samplers and pools, backlog, release timeline, per-round drill-down; Fleet = run-wide ledgers"):
-    V.async?"trainer rounds, releases, samplers, backlog, release timeline, per-round drill-down, events":it.length?"per-round charts of the picked island, island health, events":"per-round charts, island health, events";
+  Array.prototype.forEach.call(sw.querySelectorAll("button"),function(b){b.onclick=function(){PICK=b.dataset.k;try{localStorage.setItem(pickStore(),PICK)}catch(e){}cur=null;pinned=false;if($("tip"))$("tip").style.display="none";render()}})}
+  if($("detailsCs"))$("detailsCs").textContent=fl?(fleetView()?"Fleet-wide trainer metric comparison across islands":
+    "Selected island: trainer rounds, releases, samplers, backlog, release timeline, utilization & distribution"):
+    V.async?"Trainer rounds, releases, samplers, backlog, release timeline & per-round drill-down":it.length?"Per-round charts & health for the selected island":"Per-round charts & island health";
 }
 function kind(){return layout==="auto"?O.run_kind:layout}
 /* why an island left: "left: evicted (preempted) at 05:09, replaced by <ticket>" */
 function leftText(s,l){return (s==="lost"?"lost":"left")+": "+(l.reason||"?")+(fin(l.ts)?" at "+clock(l.ts).slice(0,5):"")+(l.replaced_by?", replaced by "+l.replaced_by:"")}
-function stBadge(s,c){var m={ok:["ok","healthy"],starting:["wn","starting"],stopped:["mu","stopped"],stale:["bd","stale"],waiting:["wn","waiting"],lost:["bd","lost"],
-  left:["mu","left the run"],recovery:["bd","needs recovery"],done:["mu","finished"],unknown:["mu","no data"]}[s]||["mu",s];var t=m[1];
+function stBadge(s,c){var m=s==="left"?["mu","left the run"]:s==="recovery"?["bd","needs recovery"]:s==="unknown"?["mu","no data"]:uiStatus(s);var t=m[1];
   if(c){if(s==="starting"&&c.startup_slow)t="starting (slow)";if(s==="waiting"&&c.waiting_reason)t="waiting: "+c.waiting_reason;if((s==="left"||s==="lost")&&c.left)t=leftText(s,c.left);
     // its pool removed / retired it but it still runs: draining, or a release that failed (still billed)
     if(c.pool_removed&&!c.left){var pr=c.pool_removed;if(pr.released){m=["bd"];t="active after release"}else if(s==="ok"||s==="waiting"||s==="starting"){m=["wn"];t="draining ("+(pr.reason||"retired")+")"}else t+=" · "+(pr.reason||"retired")+", not released"}}
@@ -98,25 +108,91 @@ function header(){
   $("layoutBtn").textContent="Layout: "+(layout==="auto"?"auto ("+(O.run_kind==="single_island"?"single island":"multi-island")+")":(layout==="single_island"?"single island (temporary)":"multi-island (temporary)"));
   $("navSub").textContent=(O.global_status||{}).text||"";
 }
+/* trim repetitive heartbeat / BCAST boilerplate out of visible summary rows; full prose lives in ⓘ & drawer */
+function cleanAlertDetail(a){
+  var d=String(a.detail||""),extra="";
+  if(a.rule==="heartbeat"){
+    var m=/\((no heartbeat events[^)]*)\)\s*/i.exec(d);
+    if(m){extra=d;d=d.replace(m[0],"").replace(/\s*\(threshold[^)]*\)/i,"").trim()}
+  }else if(a.rule==="diloco_bcast_backlog"){
+    var semi=d.indexOf(";");if(semi>0){extra=d;d=d.slice(0,semi).trim()}
+  }else if(d.length>140){extra=d;d=d.slice(0,136)+"…"}
+  return {short:d,info:extra}}
+/* frontend-only alert grouping (overview.alerts stays untouched): <= 3 summary rows in #alertBox, full verbatim list in drawer */
+function groupAlerts(allIssues,brk){
+  var byRule={},order=[];
+  allIssues.forEach(function(a){
+    var key=a.rule||("title:"+a.title);
+    if(!byRule[key]){byRule[key]=[];order.push(key)}
+    byRule[key].push(a);
+  });
+  var groups=order.map(function(key){
+    var items=byRule[key],worst=Math.min.apply(null,items.map(function(x){return x.sev})),first=items[0];
+    if(items.length===1){
+      var cd=cleanAlertDetail(first);
+      return {sev:worst,rule:key,count:1,title:first.title,detail:cd.short,info:cd.info,
+        isBrk:!!first.isBrk,flipIsland:first.flipIsland!=null?first.flipIsland:null};
+    }
+    var fullTip=items.map(function(x){return x.title+(x.detail?" — "+x.detail:"")}).join("\n");
+    if(key==="diloco_bcast_backlog"){
+      var ages=items.map(function(x){var m=/oldest\s+([^,;]+)/.exec(x.title||"");return m?m[1]:null}).filter(Boolean);
+      var who=items.map(function(x){var m=/^(trainer\s+\S+):/.exec(x.title||"");return m?m[1]:x.island!=null?"trainer "+x.island:null}).filter(Boolean);
+      return {sev:worst,rule:key,count:items.length,title:items.length+" trainers · BCAST pending",
+        detail:(ages.length?"worst age "+ages[ages.length-1]:"merged fragments waiting for publish")+(who.length?" ("+who.join(", ")+")":""),info:fullTip,isBrk:false,flipIsland:null};
+    }
+    if(key==="heartbeat"){
+      var hwho=items.map(function(x){var m=/^(island\s+\S+|sampler\s+\S+|trainer\s+\S+)/i.exec(x.title||"");return m?m[1]:null}).filter(Boolean);
+      return {sev:worst,rule:key,count:items.length,title:items.length+" nodes · heartbeat stale",
+        detail:hwho.length?hwho.join(", "):items.map(function(x){return x.title}).slice(0,3).join(", "),info:fullTip,isBrk:false,flipIsland:null};
+    }
+    if(key==="breaker_check"){
+      var rules=items.map(function(x){return x.checkRule||x.title}).filter(Boolean);
+      var d0=String(items[0].detail||"");
+      var dShort=d0.length>80?d0.slice(0,79).replace(/\s+\S*$/,"")+"…":d0;
+      return {sev:worst,rule:key,count:items.length,title:items.length+" breaker dependency checks",
+        detail:rules.join(", ")+" — "+dShort,info:fullTip,isBrk:true,flipIsland:null};
+    }
+    return {sev:worst,rule:key,count:items.length,title:items.length+" "+first.title,
+      detail:items.map(function(x){return x.title}).slice(0,3).join(" · "),info:fullTip,
+      isBrk:items.some(function(x){return x.isBrk}),flipIsland:items[0].flipIsland!=null?items[0].flipIsland:null};
+  });
+  groups.sort(function(a,b){return a.sev-b.sev});
+  return groups}
 function kpis(){
   var gs=O.global_status||{},c=O.cost||{},ru=c.run_up||null,isl=(O.islands||[]).find(function(x){return x.id===SEL})||{},last=RS[RS.length-1]||{};
   var rate=(c.islands||[]).reduce(function(a,r){return a+(fin(r.rate_usd_h)?r.rate_usd_h:0)},0);
-  var dur=fin(O.data_ts)&&fin(O.first_ts)?O.data_ts-O.first_ts:null;
+  var runDur=fin(O.data_ts)&&fin(O.first_ts)?O.data_ts-O.first_ts:null;
   var pubs=RS.map(function(r){return r.published_version}).filter(fin);
   var lvl={ok:"ok",warn:"wn",bad:"bd",muted:"mu"}[gs.level]||"mu";
   var cards=[["Status",'<span class="st '+lvl+'"><i></i>'+esc(gs.text||"n/a")+'</span>',(O.alerts||[]).length+" alerts",true],
     ["Estimated cost",fin(c.total_usd)?"$"+f(c.total_usd,1):"n/a",(rate?"$"+f(rate,2):"n/a")+"/h ("+((c.gpu_only||[]).length?"some GPU only":"GPU+CPU+memory")+")"+(fin(c.budget_pct)?" · budget "+f(c.budget_pct,0)+"%":"")],
     ["Rounds",String(RS.length),pubs.length?"published up to v"+Math.max.apply(null,pubs):"nothing published yet"],
-    ["Duration",hm(dur),isl.starting?"starting for "+hm(isl.startup_s):"first to last event"],
+    ["Duration",hm(runDur),isl.starting?"starting for "+hm(isl.startup_s):"first to last event"],
     ["Run uptime",ru&&fin(ru.cumulative_runtime_h)?hm(ru.cumulative_runtime_h*3600):"n/a",ru?(ru.ups+" up(s)"+(fin(ru.current_up_runtime_h)?" · this up "+hm(ru.current_up_runtime_h*3600):"")+(fin(ru.spend_usd_estimate)?" · spend $"+f(ru.spend_usd_estimate,1):"")):"no run up state"],
     ["Throughput",f(last.tok_s,0),"tok/s, last round"]];
   $("kpis").innerHTML=cards.map(function(x){return '<div class="kpi'+(x[3]?" main":"")+'"><div class="k">'+x[0]+'</div><div class="v">'+x[1]+'</div><div class="s">'+esc(x[2])+'</div></div>'}).join("");
-  // breaker trips and loud dependency checks stay up here, each linked to the Breakers panel at the bottom
-  var al=O.alerts||[],brk=typeof YetoBrk!=="undefined"&&V&&V.breakers,extra=brk?YetoBrk.alertRows(V):"";$("alertBox").hidden=!al.length&&!extra;
-  $("alertBox").innerHTML="<h2>Alerts</h2>"+al.map(function(a){return '<div><span class="st '+(a.sev===0?"bd":a.sev===1?"wn":"mu")+'"><i></i>'+["critical","warning","info"][a.sev]+'</span> <b>'+esc(a.title)+'</b> <span class="note">'+esc(a.detail)+'</span>'+(brk&&(a.rule==="breaker"||a.rule==="guard_drops")?" "+YetoBrk.link():"")+
-    (a.rule==="flips_floor"&&a.island!=null?' <a href="#aFlipBox" class="brkjump" data-flip="'+esc(a.island)+'">MXFP4 flips ↓</a>':"")+'</div>'}).join("")+extra;
+  // collect all verbatim issues (backend overview.alerts + loud breaker dependency checks) for drawer + grouped <=3 summary
+  var al=O.alerts||[],brk=typeof YetoBrk!=="undefined"&&V&&V.breakers;
+  var loudChecks=brk&&YetoBrk.loud?YetoBrk.loud(V):[];
+  var allIssues=al.map(function(a){return {sev:fin(a.sev)?a.sev:2,rule:a.rule||"alert",title:a.title||"",detail:a.detail||"",island:a.island,
+    isBrk:!!(brk&&(a.rule==="breaker"||a.rule==="guard_drops")),flipIsland:a.rule==="flips_floor"&&a.island!=null?a.island:null}})
+    .concat(loudChecks.map(function(x){return {sev:x.level==="error"?0:1,rule:"breaker_check",checkRule:x.rule,
+      title:"breaker dependency check "+x.rule,detail:x.message||"",isBrk:true,flipIsland:null}}));
+  allIssues.sort(function(a,b){return a.sev-b.sev});
+  LAST_ISSUES=allIssues;
+  $("alertBox").hidden=!allIssues.length;
+  var groups=groupAlerts(allIssues,brk),shown=groups.slice(0,3),hasMore=groups.length>3||allIssues.length>shown.length;
+  var hdr='<h2>Alerts'+(allIssues.length?' <span class="note">('+allIssues.length+')</span>':"")+
+    (hasMore?' <button type="button" class="btn al-more" data-drawer="1">All '+allIssues.length+' issues &#9656;</button>':"")+'</h2>';
+  $("alertBox").innerHTML=allIssues.length?hdr+shown.map(function(g){
+    return '<div class="al-row"><span class="st '+(g.sev===0?"bd":g.sev===1?"wn":"mu")+'"><i></i>'+["critical","warning","info"][g.sev]+'</span> <b>'+esc(g.title)+'</b> '+
+      (g.detail?'<span class="note">'+esc(g.detail)+'</span>':"")+(g.info?" "+infoBtn(g.info,"Alert details"):"")+
+      (g.isBrk&&brk?" "+YetoBrk.link():"")+
+      (g.flipIsland!=null?' <a href="#/island/'+esc(g.flipIsland)+'?focus=aFlipBox" class="brkjump" data-flip="'+esc(g.flipIsland)+'">MXFP4 flips &rarr;</a>':"")+'</div>'}).join(""):"";
   if(!alertBound){alertBound=true;$("alertBox").addEventListener("click",function(e){var t=e.target;if(!t||!t.getAttribute)return;
-    if(t.getAttribute("data-brk")&&typeof YetoBrk!=="undefined")YetoBrk.open();if(t.getAttribute("data-flip")!=null){e.preventDefault();jumpFlips(t.getAttribute("data-flip"))}})}
+    if(t.getAttribute("data-brk")&&typeof YetoBrk!=="undefined"){if(e.preventDefault)e.preventDefault();if(YetoBrk.jump)YetoBrk.jump();else YetoBrk.open()}
+    if(t.getAttribute("data-drawer")&&typeof YetoShell!=="undefined"&&YetoShell&&YetoShell.openDrawer){if(e.preventDefault)e.preventDefault();YetoShell.openDrawer()}
+    if(t.getAttribute("data-flip")!=null){e.preventDefault();var fid=t.getAttribute("data-flip");if(typeof YetoShell!=="undefined"&&YetoShell&&YetoShell.goView)YetoShell.goView("islands",{island:fid,focus:"aFlipBox"});else jumpFlips(fid)}})}
 }
 /* the flips_floor alert's link: pick its trainer in Details, then bring its MXFP4 flips chart into view */
 function jumpFlips(iid){var it=pickItems().filter(function(x){return x.tid===String(iid)})[0];
@@ -132,13 +208,14 @@ function islReward(c){if(c.reward!=null)return c.reward;var sp=spOf(c);return sp
 function islPhase(c){if(c.phase)return c.phase;var sp=spOf(c);if(!sp)return null;if(sp.ended||/^(done|stopped|left|lost|finished)$/.test(String(c.status||"")))return "stopped";var lt=String(sp.last_type||"");
   if(/drain/.test(lt))return "draining";if(/policy_load|load_checked|start_on_latest/.test(lt))return "loading policy";
   if(/backlog_full|_waiting$/.test(lt))return "waiting (backlog full)";if(/_start$|_join$|_lease$/.test(lt))return "starting";return "sampling"}
-/* syncer merges (a run with a syncer): a fleet shows them under "Fleet" */
+/* syncer merges (a run with a syncer): lives in Sync workspace, formatted as human-readable durations */
 function syncerPanel(show){
   var on=show&&kind()==="multi_island"&&!!V.usage.syncer;$("syncerBox").hidden=!on;if(!on)return;
   var all=V.rounds_syncer||[],sc=YetoTbl.cap("syncer-merges",all.slice().reverse(),{def:10,total:(V.table_totals||{}).rounds_syncer,unit:"merges"});
-  $("syncer").innerHTML=YetoTbl.spark([["quorum ms","quorum_ms"],["merge ms","merge_ms"],["responded","responded"]].map(function(x){return {label:x[0],vals:all.map(function(r){return r[x[1]]}),fmt:function(v){return f(v,0)}}}))+sc.bar+
-    YetoTbl.table('<tr><th>global round</th><th>expected / responded</th><th>missed</th><th>quorum ms</th><th>merge ms</th><th>resends</th></tr>',sc.rows.map(function(r){
-    return '<tr><td class="num">'+esc(r.round)+'</td><td class="num">'+f(r.expected,0)+' / '+f(r.responded,0)+'</td><td>'+(r.missed.length?'<span class="bd">'+esc(r.missed.map(function(m){return cardOf(m)?lbl(m):m}).join(", "))+'</span>':'<span class="note">none</span>')+'</td><td class="num">'+f(r.quorum_ms,0)+'</td><td class="num">'+f(r.merge_ms,0)+'</td><td class="num">'+esc(r.resend)+'</td></tr>'}).join(""))
+  $("syncer").innerHTML=YetoTbl.spark([["quorum wait","quorum_ms",true],["merge time","merge_ms",true],["responded","responded",false]].map(function(x){
+    return {label:x[0],vals:all.map(function(r){return r[x[1]]}),fmt:x[2]?function(v){return dur(v/1000)}:function(v){return f(v,0)}}}))+sc.bar+
+    YetoTbl.table('<tr><th>global round</th><th>expected / responded</th><th>missed</th><th>quorum wait</th><th>merge time</th><th>resends</th></tr>',sc.rows.map(function(r){
+    return '<tr><td class="num">'+esc(r.round)+'</td><td class="num">'+f(r.expected,0)+' / '+f(r.responded,0)+'</td><td>'+(r.missed.length?'<span class="bd">'+esc(r.missed.map(function(m){return cardOf(m)?lbl(m):m}).join(", "))+'</span>':'<span class="note">—</span>')+'</td><td class="num" title="'+(fin(r.quorum_ms)?esc(Math.round(r.quorum_ms)+" ms"):"")+'">'+(fin(r.quorum_ms)?dur(r.quorum_ms/1000):dashCell("not recorded"))+'</td><td class="num" title="'+(fin(r.merge_ms)?esc(Math.round(r.merge_ms)+" ms"):"")+'">'+(fin(r.merge_ms)?dur(r.merge_ms/1000):dashCell("not recorded"))+'</td><td class="num">'+esc(r.resend)+'</td></tr>'}).join(""))
 }
 /* chart 1: metric per round; reward gets the p10-p90 band; < 5 points: dots only, no line */
 var xOf=null;
@@ -161,7 +238,7 @@ function chartMetric(){
   if(metric==="trunc"||metric==="logprob_diff"){series=ids.map(function(id){var rr=(V.islands[id]||{}).rounds||[];return {id:id,pts:rr.filter(function(r){return fin(r[metric])}).map(function(r){return [r.round+1,r[metric]]})}})}
   var all=[];series.forEach(function(s){s.pts.forEach(function(p){all.push(p)})});
   var band=metric==="reward"&&!multi?RS.filter(function(r){return fin(r.p10)&&fin(r.p90)}):[];
-  var box=$("cMetric");box.innerHTML="";var W=boxW(box,560),H=250,m={l:52,r:16,t:12,b:26};
+  var box=$("cMetric");box.innerHTML="";var W=boxW(box,560),H=200,m={l:52,r:16,t:12,b:26};
   var mname=(METRICS.filter(function(x){return x[0]===metric})[0]||[0,metric])[1];
   $("legMetric").innerHTML=(multi?ids.map(function(id){return '<span><i class="sw" style="background:'+islColor(id)+'"></i>'+esc(lbl(id))+'</span>'}).join("")+'<span>'+esc(mname)+'</span>':
     '<span><i class="sw" style="background:var(--T)"></i>'+esc(mname)+(ids.length?" · "+esc(lbl(ids[0])):"")+'</span>')+
@@ -196,7 +273,7 @@ function chartMetric(){
 function chartDur(){
   $("legDur").innerHTML=PH.map(function(p){return '<span><i class="sw" style="background:var(--'+p[0]+')"></i>'+p[1]+'</span>'}).join("");
   var box=$("cDur");box.innerHTML="";
-  if(!RS.some(function(r){return Object.keys(r.dur).length})){box.innerHTML='<div class="note">no phase data (no rl_timeline_span in the tapes)</div>';return}
+  if(!RS.some(function(r){return Object.keys(r.dur).length})){box.innerHTML='<div class="note">no phase data '+infoBtn("Requires rl_timeline_span events on the tapes","Phase data")+'</div>';return}
   var dc=YetoTbl.cap("round-time",RS,{def:10,tail:true,unit:"rounds"}),rows=dc.rows;box.innerHTML=dc.bar;
   var W=boxW(box,420),rowH=24,m={l:64,r:60,t:2,b:2},H=m.t+m.b+rowH*rows.length;
   var s=el("svg",{viewBox:"0 0 "+W+" "+H,role:"img","aria-label":"Per-round time breakdown"},box);
@@ -218,7 +295,7 @@ function chartTl(){
   $("legTl").innerHTML=PH.map(function(p){return '<span><i class="sw" style="background:var(--'+p[0]+')"></i>'+p[1]+'</span>'}).join("")+
     (su!=null?'<span title="first event of the island to its driver start: load weights, form the Ray cluster, start the inference engine">startup before the first round: '+durTxt(su)+'</span>':"");
   var segs=[];RS.forEach(function(r){Object.keys(r.phases).forEach(function(k){segs.push([k,r.phases[k][0],r.phases[k][1],r.round])})});
-  if(!segs.length){box.innerHTML='<div class="nodata">no phase data (no rl_timeline_span / rl_driver_phase in the tapes)</div>';return}
+  if(!segs.length){box.innerHTML='<div class="nodata">no phase data '+infoBtn("Requires rl_timeline_span / rl_driver_phase events on the tapes","Phase timeline")+'</div>';return}
   var t0=Math.min.apply(null,segs.map(function(q){return q[1]})),t1=Math.max.apply(null,segs.map(function(q){return q[2]}));
   var W=boxW(box,1000),LH=26,m={l:70,r:16,t:4,b:22},H=m.t+2*LH+m.b,sx=function(t){return m.l+(t-t0)*(W-m.l-m.r)/((t1-t0)||1)};
   var s=el("svg",{viewBox:"0 0 "+W+" "+H,role:"img","aria-label":"Phase timeline"},box);
@@ -271,8 +348,19 @@ function utilRuns(){
   (V.compare||[]).forEach(function(c){var u=c.util||{},k=u[SEL]?SEL:Object.keys(u)[0];runs.push({label:c.label,run:c.run,util:k!=null?u[k]:null})});
   return runs}
 function runHead(r,i,n){return n>1?'<div class="rl"><i class="sw" style="background:'+RUN_COLORS[i]+'"></i>'+esc(r.label)+' · <span class="mono">'+esc(r.run||"unnamed run")+'</span></div>':""}
+/* Cutoff columns: hide any metric column with >= 50% unknown (>= 3 rows) or 100% unknown (1-2 rows).
+   If zero cutoff metric columns survive, the whole table folds to Ops -> Not collected. */
+var UCUT_COLS=[["submitted groups",function(x){return (x.cutoff||{}).submitted_groups}],
+  ["target groups",function(x){return (x.cutoff||{}).target_groups}],
+  ["dropped groups",function(x){return (x.cutoff||{}).discarded_groups}],
+  ["dropped trajectories",function(x){return (x.cutoff||{}).discarded_trajectories}],
+  ["dropped tokens",function(x){return (x.cutoff||{}).discarded_tokens}],
+  ["filtered groups",function(x){return (x.cutoff||{}).filtered_groups}]];
+function uColHidden(rr,fn){if(!rr||!rr.length)return true;var u=0;rr.forEach(function(x){if(!fin(fn(x)))u++});
+  return u===rr.length||(rr.length>=3&&u*2>=rr.length)}
+function uCutCols(rr){return UCUT_COLS.filter(function(c){return !uColHidden(rr,c[1])})}
 /* which utilization charts have data: a chart without any is not drawn, it is named under "Panels not used in this run" */
-var USEC=[["uCutBox","Cutoff drop / carry-over","no rl_rollout_cutoff on the tapes",function(u){return (u.rounds||[]).some(function(x){return x.cutoff})}],
+var USEC=[["uCutBox","Cutoff drop / carry-over","no rl_rollout_cutoff metrics (all unknown or absent on the tapes)",function(u){var rr=u.rounds||[];return rr.some(function(x){return x.cutoff})&&uCutCols(rr).length>0}],
   ["uDoneBox","Trajectory completion curve","no trajectory start / end times (rl_trajectory_reward timing fields)",function(u){return (u.rounds||[]).some(function(x){return (x.done||[]).length})}],
   ["uPhBox","Four-part timing","trajectory events lack the generation / tool / judge / sandbox timing fields",function(u){return (u.rounds||[]).some(function(x){return UPH.some(function(p){return fin((x.phases||{})[p[0]])})})}],
   ["uTrBox","Trajectories of a round","no per-trajectory timing on the tapes",function(u){return (u.trajectories||[]).some(function(t){return UPH.some(function(p){return fin(t[p[0]])})})}],
@@ -293,21 +381,25 @@ function util(show){
   if(runs.length>1)ctl+=' <button class="btn'+(uMode==="side"?" on":"")+'" data-mode="side">side by side</button><button class="btn'+(uMode==="overlay"?" on":"")+'" data-mode="overlay">overlay</button>';
   $("utilCtl").innerHTML=ctl;
   Array.prototype.forEach.call($("utilCtl").querySelectorAll("button"),function(b){b.onclick=function(){
-    if(b.dataset.mode)uMode=b.dataset.mode;else uRound="all";util()}});
-  var us=$("utilRound");if(us&&us.addEventListener)us.onchange=function(){uRound=us.value===""?"all":+us.value;util()};
+    if(b.dataset.mode)uMode=b.dataset.mode;else uRound="all";util(true)}});
+  var us=$("utilRound");if(us&&us.addEventListener)us.onchange=function(){uRound=us.value===""?"all":+us.value;util(true)};
   uCut(runs);uDone(runs);uPh(runs);uTr(runs);uLoad(runs);uCarry(runs);
 }
 function uCut(runs){
-  $("uCut").innerHTML=runs.map(function(r,i){var rr=((r.util||{}).rounds||[]);
-    if(!rr.some(function(x){return x.cutoff}))return '<div>'+runHead(r,i,runs.length)+'<div class="note">no data (no rl_rollout_cutoff)</div></div>';
+  var miss=function(v,d){return fin(v)?f(v,d==null?0:d):(multiOn()?dashCell("not recorded"):"unknown")};
+  $("uCut").innerHTML=runs.map(function(r,i){var rr=((r.util||{}).rounds||[]),cols=uCutCols(rr);
+    if(!rr.some(function(x){return x.cutoff})||!cols.length)return '<div>'+runHead(r,i,runs.length)+'<div class="note">not collected '+infoBtn("No cutoff metrics recorded (rl_rollout_cutoff)","Cutoff")+'</div></div>';
+    var hasGen=!uColHidden(rr,function(x){return x.gen_s});
+    var gone=UCUT_COLS.filter(function(c){return cols.indexOf(c)<0}).map(function(c){return c[0]});
     // newest rounds first; a picked round stays in the table even when it is older than the shown ones
     var tc=YetoTbl.cap("cutoff-rounds",rr.slice().reverse(),{def:10,total:(r.util||{}).rounds_total,unit:"rounds"}),shown=tc.rows.slice();
     if(uRound!=="all"&&shown.every(function(x){return x.round!==uRound}))shown=shown.concat(rr.filter(function(x){return x.round===uRound}));
+    var head='<tr><th>round</th>'+(hasGen?'<th>generation s</th>':"")+cols.map(function(c){return '<th>'+esc(c[0])+'</th>'}).join("")+'</tr>';
     return '<div>'+runHead(r,i,runs.length)+YetoTbl.spark([["generation s",function(x){return x.gen_s}],["dropped groups",function(x){return (x.cutoff||{}).discarded_groups}],["dropped trajectories",function(x){return (x.cutoff||{}).discarded_trajectories}]].map(function(s){
         return {label:s[0],vals:rr.map(s[1]),fmt:function(v){return unk(v)}}}))+tc.bar+
-      YetoTbl.table('<tr><th>round</th><th>generation s</th><th>submitted groups</th><th>target groups</th><th>dropped groups</th><th>dropped trajectories</th><th>dropped tokens</th><th>filtered groups</th></tr>',
-      shown.map(function(x){var c=x.cutoff||{};return '<tr'+(x.round===uRound?' class="hl"':"")+'><td class="num">'+x.round+'</td><td class="num">'+unk(x.gen_s)+'</td><td class="num">'+unk(c.submitted_groups)+'</td><td class="num">'+unk(c.target_groups)+
-        '</td><td class="num">'+unk(c.discarded_groups)+'</td><td class="num">'+unk(c.discarded_trajectories)+'</td><td class="num">'+unk(c.discarded_tokens)+'</td><td class="num">'+unk(c.filtered_groups)+'</td></tr>'}).join(""))+'</div>'}).join("");
+      (gone.length?'<div class="note">hidden (&ge;50% unknown): '+esc(gone.join(", "))+" "+infoBtn("Columns where >=50% of rounds have unknown values are hidden to reduce noise.","Hidden cutoff columns")+'</div>':"")+
+      YetoTbl.table(head,shown.map(function(x){return '<tr'+(x.round===uRound?' class="hl"':"")+'><td class="num">'+x.round+'</td>'+(hasGen?'<td class="num">'+miss(x.gen_s)+'</td>':"")+
+        cols.map(function(c){return '<td class="num">'+miss(c[1](x))+'</td>'}).join("")+'</tr>'}).join(""))+'</div>'}).join("");
 }
 function uSel(rr){return uRound==="all"?rr:rr.filter(function(x){return x.round===uRound})}
 function uDone(runs){
@@ -320,7 +412,7 @@ function uDone(runs){
     var head=g.length===1?runHead(g[0][0],g[0][1],runs.length):"";
     if(!lines.length){host.innerHTML=head+'<div class="note">no data (no trajectory start/end times)</div>';return}
     if(div)div.innerHTML=head;
-    var W=560,H=210,m={l:40,r:12,t:10,b:26};
+    var W=boxW(host,560),H=200,m={l:40,r:12,t:10,b:26};
     var xm=Math.max.apply(null,lines.map(function(l){return Math.max(fin(l.cut)?l.cut:0,l.done.length?l.done[l.done.length-1]:0)}).concat([1]));
     var ym=Math.max.apply(null,lines.map(function(l){return l.done.length}).concat([1]));
     var sx=function(v){return m.l+v*(W-m.l-m.r)/xm},sy=function(v){return m.t+(1-v/ym)*(H-m.t-m.b)};
@@ -343,7 +435,7 @@ function uPh(runs){
     if(!rr.length){div.innerHTML=runHead(r,i,runs.length)+'<div class="note">no data (trajectory events lack the four-part timing fields)</div>';return}
     var pc=YetoTbl.cap("timing-rounds",rr,{def:10,tail:true,unit:"rounds"});rr=pc.rows;
     div.innerHTML=runHead(r,i,runs.length)+pc.bar;
-    var W=480,rowH=24,m={l:52,r:110,t:4,b:4},H=m.t+m.b+rowH*rr.length;
+    var W=boxW(div,480),rowH=24,m={l:52,r:110,t:4,b:4},H=m.t+m.b+rowH*rr.length;
     var mx=Math.max.apply(null,rr.map(function(x){return UPH.reduce(function(a,p){return a+(x.phases[p[0]]||0)},0)}).concat([1]));
     var s=el("svg",{viewBox:"0 0 "+W+" "+H,role:"img","aria-label":"Four-part timing"},div);
     rr.forEach(function(x,k){var y0=m.t+k*rowH;if(x.round===uRound)el("rect",{x:0,y:y0,width:W,height:rowH,fill:"var(--band)"},s);
@@ -361,7 +453,7 @@ function uTr(runs){
     if(!tr.length){div.innerHTML=runHead(r,i,runs.length)+'<div class="note">no data</div>';return}
     var tcap=YetoTbl.cap("round-trajectories",tr,{def:20,unit:"trajectories"});tr=tcap.rows;
     div.innerHTML=runHead(r,i,runs.length)+tcap.bar.replace("latest ","longest ");
-    var W=480,rowH=14,m={l:8,r:70,t:2,b:2},H=m.t+m.b+rowH*tr.length;
+    var W=boxW(div,480),rowH=14,m={l:8,r:70,t:2,b:2},H=m.t+m.b+rowH*tr.length;
     var mx=Math.max.apply(null,tr.map(function(t){return UPH.reduce(function(a,p){return a+(t[p[0]]||0)},0)}).concat([1]));
     var s=el("svg",{viewBox:"0 0 "+W+" "+H,role:"img","aria-label":"Four-part timing per trajectory"},div);
     tr.forEach(function(t,k){var y0=m.t+k*rowH,xe=phBar(s,y0+2,rowH-4,t,W,m,mx);
@@ -376,12 +468,12 @@ function uLoad(runs){
   runs.forEach(function(r,i){var div=document.createElement?document.createElement("div"):box;if(div!==box)box.appendChild(div);
     var u=r.util||{},ld=(u.load||[]).filter(function(p){return fin(p[0])});
     if(!ld.length){div.innerHTML=runHead(r,i,runs.length)+'<div class="note">no data (no rl_load_sample)</div>';return}
-    div.innerHTML=runHead(r,i,runs.length)+(u.load_has_kv?"":'<div class="note">KV: not in this tape (SGLang did not report kv_used_tokens)</div>');
+    div.innerHTML=runHead(r,i,runs.length)+(u.load_has_kv?"":'<div class="note">KV not reported '+infoBtn("SGLang did not report kv_used_tokens on this tape","KV usage")+'</div>');
     var t0=ld[0][0],t1=ld[ld.length-1][0];
     var spans=(u.rounds||[]).filter(function(x){return x.gen}).map(function(x){return [x.gen[0],x.gen[1],x.round]});
     if(uRound!=="all"){var sp=spans.filter(function(q){return q[2]===uRound})[0];if(sp){var pad=(sp[1]-sp[0])*.1;t0=sp[0]-pad;t1=sp[1]+pad;ld=ld.filter(function(p){return p[0]>=t0&&p[0]<=t1})}}
     var kvm=Math.max.apply(null,ld.map(function(p){return fin(p[1])?p[1]:0}).concat([.01])),qm=Math.max.apply(null,ld.map(function(p){return fin(p[2])?p[2]:0}).concat([1]));
-    var W=560,H=180,m={l:40,r:36,t:8,b:22},sx=function(t){return m.l+(t-t0)*(W-m.l-m.r)/((t1-t0)||1)};
+    var W=boxW(div,560),H=200,m={l:40,r:36,t:8,b:22},sx=function(t){return m.l+(t-t0)*(W-m.l-m.r)/((t1-t0)||1)};
     var syk=function(v){return m.t+(1-v/kvm)*(H-m.t-m.b)},syq=function(v){return m.t+(1-v/qm)*(H-m.t-m.b)};
     var s=el("svg",{viewBox:"0 0 "+W+" "+H,role:"img","aria-label":"KV usage and queueing"},div),g=el("g",{"class":"grid"},s);
     spans.forEach(function(q){var a=Math.max(q[0],t0),b=Math.min(q[1],t1);if(b>a)el("rect",{x:sx(a),y:m.t,width:sx(b)-sx(a),height:H-m.t-m.b,fill:"var(--band)"},s)});
@@ -406,7 +498,7 @@ function chartNodes(){
   $("legNodes").innerHTML=ks.map(function(k){return '<span><i class="sw" style="background:'+col(k)+'"></i>node '+esc(k)+(k==="0"?" (driver)":"")+'</span>'}).join("");
   var all=[];ks.forEach(function(k){ns[k].forEach(function(p){all.push(p)})});
   var t0=Math.min.apply(null,all.map(function(p){return p[0]})),t1=Math.max.apply(null,all.map(function(p){return p[0]})),vm=Math.max.apply(null,all.map(function(p){return p[1]}).concat([1]));
-  var W=boxW(box,560),H=210,m={l:44,r:16,t:8,b:26},sx=function(t){return m.l+(t-t0)*(W-m.l-m.r)/((t1-t0)||1)},sy=function(v){return m.t+(1-v/vm)*(H-m.t-m.b)};
+  var W=boxW(box,560),H=200,m={l:44,r:16,t:8,b:26},sx=function(t){return m.l+(t-t0)*(W-m.l-m.r)/((t1-t0)||1)},sy=function(v){return m.t+(1-v/vm)*(H-m.t-m.b)};
   var s=el("svg",{viewBox:"0 0 "+W+" "+H,role:"img","aria-label":"GPU memory per node"},box),g=el("g",{"class":"grid"},s);
   [0,.5,1].forEach(function(q){el("line",{x1:m.l,x2:W-m.r,y1:sy(vm*q),y2:sy(vm*q)},g);el("text",{x:m.l-6,y:sy(vm*q)+4,"text-anchor":"end"},s).textContent=(vm*q).toFixed(0)});
   // no line across a gap (3x the usual spacing): an island down or restarted draws two pieces, not a diagonal
@@ -414,7 +506,7 @@ function chartNodes(){
     el("path",{d:YetoExt.segments(P,P).map(function(G){return "M"+G.map(function(p){return sx(p[0])+","+sy(p[1])}).join("L")}).join(""),fill:"none",stroke:col(k),"stroke-width":2},s)});
   tAxis(s,t0,t1,sx,H);
   var hasU=ks.some(function(k){return ns[k].some(function(p){return fin(p[2])})});
-  $("nodesNote").textContent="Source: per-node host probe or the island's NVML samples (rl_resource_sample)."+(hasU?"":" GPU utilization: not sampled in this tape (older probes record memory only).");
+  $("nodesNote").innerHTML=infoBtn("Source: per-node host probe or NVML samples (rl_resource_sample)."+(hasU?"":" GPU utilization not sampled in this tape."),"GPU memory source");
 }
 /* island health of a synchronous run; an async run has it in its island block (header, Samplers & pools) */
 function islands(){
@@ -650,9 +742,9 @@ function spTable(ctx){
         (mm&&i===0?'<td class="num"'+rs+'>'+mmCell(mmv.logprob_diff)+'</td><td class="num"'+rs+'>'+mmCell(mmv.tis_clip)+'</td>':"")+'</tr>'}).join("")}).join("");
   var notes=[];
   if(gone.length)notes.push("hidden: "+gone.map(function(c){return c[0]}).join(", ")+" (no sampler of this island reports it)");
-  if(fl&&!mm)notes.push("logprob |diff| / TIS clipfrac per pool: not reported (the trainer steps carry no per-pool mismatch split)");
-  if(ctx.sids.some(function(id){var x=S[id]||{};return !fin(x.samples)}))notes.push(fl?"—: a sampler without rl_sampler_engine_round (a Miles native sampler) reports no zero-variance, truncated, dropped or reward counts":"a sampler without rl_sampler_engine_round (Miles-generating samplers, older yeto versions) has no truncated / reward counts; zero-variance then comes from the trainer");
-  return YetoTbl.table(head,body)+(notes.length?'<div class="note">'+esc(notes.join(" · "))+'</div>':"")}
+  if(fl&&!mm)notes.push("logprob |diff| / TIS clipfrac per pool: not reported (trainer steps carry no per-pool mismatch split)");
+  if(ctx.sids.some(function(id){var x=S[id]||{};return !fin(x.samples)}))notes.push(fl?"—: a sampler without engine round summaries reports no zero-variance, truncated, dropped or reward counts":"a sampler without rl_sampler_engine_round (Miles-generating samplers, older yeto versions) has no truncated / reward counts; zero-variance then comes from the trainer");
+  return YetoTbl.table(head,body)+(notes.length?(fl?'<div class="note">'+infoBtn(notes.join(" · "),"Sampler table notes")+'</div>':'<div class="note">'+esc(notes.join(" · "))+'</div>'):"")}
 /* a fleet sampler cell: every "n/a" in its text (not inside a tag's attributes) is a dash */
 function naText(h){return String(h).replace(/(<[^>]*>)|\bn\/a\b/g,function(m,tag){return tag||'<span class="note" title="not on this sampler\'s tape">—</span>'})}
 /* trainer totals as one row of chips: zero and missing counts are named once at the end, not one chip each */
@@ -696,7 +788,7 @@ function asyncPanel(){
   $("aTrNote").textContent=tid!=null?lbl(tid):"";
   $("aTrainer").innerHTML=!rr.length?'<div class="nodata">no trained rounds on '+(tid!=null?esc(lbl(tid)):"this island")+' yet</div>'+(tid!=null?trChips(T,T.trained_groups>0):""):
     trChips(T,true)+trTable(rr,ar,"trainer-rounds"+ctx.key)+
-    (rr.some(function(r){return r.resp_derived})?'<div class="note">* mean response length = trained response tokens ÷ trained samples (rl_rollout_carry_over), the tape has no batch summary</div>':"");
+    (rr.some(function(r){return r.resp_derived})?'<div class="note">* derived response length '+infoBtn("mean response length = trained response tokens ÷ trained samples (rl_rollout_carry_over); tape has no batch summary","Derived response length")+'</div>':"");
   // releases of this island
   var nRel=fin(ctx.relTotal)?ctx.relTotal:ctx.rel.length;
   $("aRelNote").textContent=ctx.fleet?(fin(x.latest)?"latest v"+x.latest+" · ":"")+nRel+" on this island":nRel?nRel+" in total":"";
@@ -745,7 +837,7 @@ function blChart(box,leg,b){
   var t0=Math.min.apply(null,all),t1=Math.max.apply(null,all),wr=!b.has_reads,vm=Math.max.apply(null,pts.map(function(p){return wr?p[1]:fin(p[3])?p[3]:0}).concat([2]));
   // no read position on the tapes (no trainer, or none released yet): the backlog is unknown, the groups written are drawn instead
   rk.forEach(function(k){rep[k].forEach(function(p){vm=Math.max(vm,p[1])})});
-  var W=boxW(box,560),H=210,m={l:44,r:16,t:10,b:22},sx=function(t){return m.l+(t-t0)*(W-m.l-m.r)/((t1-t0)||1)},sy=function(v){return m.t+(1-v/vm)*(H-m.t-m.b)};
+  var W=boxW(box,560),H=200,m={l:44,r:16,t:10,b:22},sx=function(t){return m.l+(t-t0)*(W-m.l-m.r)/((t1-t0)||1)},sy=function(v){return m.t+(1-v/vm)*(H-m.t-m.b)};
   var s=el("svg",{viewBox:"0 0 "+W+" "+H,role:"img","aria-label":"Buffer backlog"},box),g=el("g",{"class":"grid"},s);
   [0,.5,1].forEach(function(q){el("line",{x1:m.l,x2:W-m.r,y1:sy(vm*q),y2:sy(vm*q)},g);el("text",{x:m.l-6,y:sy(vm*q)+4,"text-anchor":"end"},s).textContent=Math.round(vm*q)});
   var bp=pts.filter(function(p){return fin(p[3])});
@@ -755,8 +847,9 @@ function blChart(box,leg,b){
   var nf=0,na=0;rk.forEach(function(k){rep[k].forEach(function(p){if(p[2])nf++;else na++;
     el("title",{},el("circle",{cx:sx(p[0]),cy:sy(p[1]),r:3.5,fill:p[2]?"var(--bad)":"var(--good)"},s)).textContent=lbl(k)+": "+(p[2]?"backlog_full":"admitted")+" at "+clock(p[0])+" ("+f(p[1],0)+" groups)"})});
   tAxis(s,t0,t1,sx,H);
+  var blNote=b.has_reads&&b.read_source&&b.read_source!=="buffer_selected"?"read position from "+b.read_source+" (no rl_policy_released.buffer_selected yet)":(!b.has_reads?"no read position on the tapes (no rl_policy_released.buffer_selected): backlog unknown":"");
   leg.innerHTML='<span><i class="sw" style="background:var(--T)"></i>backlog (written '+f(b.written,0)+' · '+(fleetOn()&&!fin(b.read)?"not read yet":'read position '+f(b.read,0))+')</span>'+(wr&&!bp.length?'<span>dashed: groups written so far</span>':"")+(nf?'<span><i class="sw" style="background:var(--bad);border-radius:50%"></i>sampler reported backlog_full ('+nf+')</span>':"")+(na?'<span><i class="sw" style="background:var(--good);border-radius:50%"></i>admitted ('+na+')</span>':"")+
-    (b.has_reads&&b.read_source&&b.read_source!=="buffer_selected"?'<span>read position = '+esc(b.read_source)+' (no rl_policy_released.buffer_selected yet)</span>':"")+(b.has_reads?"":'<span>no read position on the tapes (no rl_policy_released.buffer_selected): backlog unknown</span>');
+    (blNote?" "+infoBtn(blNote,"Backlog read position"):"");
 }
 /* the task dispense ledger (rl_dispense_*): slots by state, claims still held and who holds them. A sampler hands
    back the slots it did not write as "release" events on every reload: counted, not listed */
@@ -851,7 +944,7 @@ function aFlipChart(ctx){
   var zero=rows.some(function(r){return ["value","code","up","down"].some(function(k){return F(r,k)===0})});
   var tick=function(d){var e=d+2;return e>=0?Math.pow(10,e)+"%":e>=-4?Math.pow(10,e).toFixed(-e)+"%":"1e"+e+"%"},step=Math.max(1,Math.ceil((hi-lo)/4)),ticks=[];
   for(var d=hi;d>=lo;d-=step)ticks.push(d);
-  var W=boxW(box,460),H=210,m={l:12+6.6*Math.max.apply(null,ticks.map(function(d){return tick(d).length})),r:14,t:10,b:26},ZG=zero?16:0,
+  var W=boxW(box,460),H=200,m={l:12+6.6*Math.max.apply(null,ticks.map(function(d){return tick(d).length})),r:14,t:10,b:26},ZG=zero?16:0,
     v0=rows[0].policy_version,v1=rows[rows.length-1].policy_version,y0=H-m.b;
   var sx=function(v){return m.l+(v1===v0?(W-m.l-m.r)/2:(v-v0)*(W-m.l-m.r)/(v1-v0))},
     sy=function(v){if(!(v>0))return y0;var l=Math.min(hi,Math.max(lo,Math.log10(v)));return m.t+(hi-l)/(hi-lo)*(y0-ZG-m.t)};
@@ -881,25 +974,31 @@ function aFlipChart(ctx){
     '<span>'+sw("var(--ink2)","2px dashed")+'FP4 codes (±0 flips not counted)</span><span>'+sw("var(--P)")+'E8M0 scales up</span><span>'+sw("var(--R)")+'E8M0 scales down</span>'+
     (missing.length?'<span>'+sw("var(--ink2)","1.5px dotted")+'not measured</span>':"");
 }
-/* "Fleet": one row per island of the fleet (the summary each island block opens with); a setting the island
-   does not override and no tape names is the fleet's shared trainer flag */
+/* "Fleet": one row per island of the fleet (hidden when YetoShell is active since Overview -> Trainers owns entity rows) */
 function fleetUnset(x){return x.plan?'<span class="note" title="the fleet plan sets no per-island value: the shared trainer argv value">shared</span>':
   '<span class="note" title="no fleet plan and no tape names it">—</span>'}
 function fleetBox(){
-  var on=fleetView();$("fleetBox").hidden=!on;if(!on)return;
+  var on=fleetView(),shellOn=typeof YetoShell!=="undefined"&&!!YetoShell;
+  if($("fleetBox"))$("fleetBox").hidden=!on||shellOn;
+  if(!on)return;
   var I=V.async.islands||[];
   $("fleetTbl").innerHTML=YetoTbl.table('<tr><th class="l">island</th><th class="l">trainer</th><th class="l">pools</th><th>latest release</th><th>backlog</th><th>trained groups</th><th>stale dropped</th><th title="policy age of the trained groups, last round">policy age (last round)</th><th>release every</th><th>max policy age</th></tr>',
     I.map(function(x){var b=x.backlog||{},pts=b.points||[],last=pts.length?pts[pts.length-1]:null,pa=x.policy_age||{},t=x.trainer!=null?String(x.trainer):null,tc=t!=null?cardOf(t):null;
+      var paCell=fin(pa.mean_last)?"mean "+f(pa.mean_last,2)+(fin(pa.max_last)?" · max "+f(pa.max_last,0):""):(x.trained_groups>0?dashCell("not recorded"):'<span class="note">no trained round</span>');
       return '<tr><td class="l"><b>Island '+esc(x.island)+'</b>'+(x.name?' <span class="note">'+esc(x.name)+'</span>':"")+'</td><td class="l">'+(tc?nameCell(t)+" "+stBadge(tc.status,tc):'<span class="note">not on the tapes yet</span>')+'</td><td class="l">'+
         x.pools.map(function(p){return esc(p.name)+' <span class="note">'+p.samplers.length+'</span>'}).join(", ")+'</td><td class="num">'+(fin(x.latest)?"v"+x.latest:"none")+'</td><td class="num">'+(last&&fin(last[3])?f(last[3],0):pts.length?'<span class="note" title="its trainer has not read the lane yet">'+(fin(b.written)?f(b.written,0)+' written, ':'')+'not read yet</span>':'<span class="note">no rounds</span>')+'</td><td class="num">'+f(x.trained_groups,0)+
-        '</td><td class="num">'+f(pa.stale_groups,0)+'</td><td class="num">'+(fin(pa.mean_last)?"mean "+f(pa.mean_last,2)+" · max "+f(pa.max_last,0):'<span class="note">no trained round</span>')+'</td><td class="num">'+(fin(x.release_every)?x.release_every:fleetUnset(x))+'</td><td class="num">'+(fin(x.max_policy_age)?x.max_policy_age:fleetUnset(x))+'</td></tr>'}).join(""));
+        '</td><td class="num">'+f(pa.stale_groups,0)+'</td><td class="num">'+paCell+'</td><td class="num">'+(fin(x.release_every)?x.release_every:fleetUnset(x))+'</td><td class="num">'+(fin(x.max_policy_age)?x.max_policy_age:fleetUnset(x))+'</td></tr>'}).join(""));
 }
-/* the run-wide ledgers: two to a row, one alone takes the row */
+/* the run-wide ledgers: in the 6-workspace shell, Syncer lives in Sync and Dispense/Pool live in Ops (always populated);
+   without the shell, they follow Fleet / single-island visibility */
 function runWide(){
-  var A=V.async,show=!fleetOn()||fleetView();
+  var A=V.async,shellOn=typeof YetoShell!=="undefined"&&!!YetoShell,show=shellOn||!fleetOn()||fleetView();
   syncerPanel(show);aDisp(A,O.islands||[],show);aPool(A,show);
-  var n=["syncerBox","aDispBox","aPoolBox"].filter(function(id){return !$(id).hidden}).length;
-  $("runWide").className="dg2"+(n<2?" one":"");$("runWide").hidden=!n;
+  if($("runWide")){
+    var ids=shellOn?["aDispBox","aPoolBox"]:["syncerBox","aDispBox","aPoolBox"];
+    var n=ids.filter(function(id){return $(id)&&!$(id).hidden}).length;
+    $("runWide").className="dg2"+(n<2?" one":"");$("runWide").hidden=!n;
+  }
 }
 /* the per-round drill-down follows the picked island; "Fleet" keeps only the trainers' metric chart */
 function roundsPanel(){var fv=fleetView();
@@ -907,14 +1006,24 @@ function roundsPanel(){var fv=fleetView();
   $("roundsIsl").textContent=fv?"· every trainer of the fleet":SEL!=null&&(O.islands||[]).length>1?"· "+lbl(SEL):"";
   chartMetric();if(!fv){chartDur();chartTl();chartNodes()}highlight()}
 function render(){
-  if(!V)return;O=V.overview;FOLDS=[];
-  picker();
-  RS=SEL!=null?((V.islands[SEL]||{}).rounds||[]):[];
-  header();kpis();fleetBox();asyncPanel();roundsPanel();util(!fleetView());islands();runWide();cost();events();cmds();folds();spot();
-  if(typeof YetoExt!=="undefined")YetoExt.render(V,OFFLINE);
-  if(typeof YetoTopo!=="undefined")YetoTopo.render(V,OFFLINE);
-  if(typeof YetoBrk!=="undefined")YetoBrk.render(V);
-  if(typeof YetoTbl!=="undefined"&&YetoTbl.hint)YetoTbl.hint();
+  if(!V||rendering)return;rendering=true;
+  try{
+    O=V.overview;FOLDS=[];
+    picker();
+    RS=SEL!=null?((V.islands[SEL]||{}).rounds||[]):[];
+    header();kpis();fleetBox();asyncPanel();roundsPanel();util(!fleetView());islands();runWide();cost();events();cmds();folds();spot();
+    var scope={pick:PICK,sel:SEL,fleetView:fleetView(),fleetOn:fleetOn(),asyncCtx:V.async&&!fleetView()?asyncCtx():null,issues:LAST_ISSUES};
+    if(typeof YetoExt!=="undefined")YetoExt.render(V,OFFLINE,scope);
+    if(typeof YetoTopo!=="undefined")YetoTopo.render(V,OFFLINE);
+    if(typeof YetoBrk!=="undefined")YetoBrk.render(V);
+    if(typeof YetoTbl!=="undefined"&&YetoTbl.hint)YetoTbl.hint();
+    if(typeof YetoShell!=="undefined"&&YetoShell){
+      var d=V.topology&&V.topology.diloco;
+      var hasSync=!!((V.usage&&V.usage.syncer)||(d&&(d.kind==="island"||d.kind==="synced_group"))||(V.rounds_syncer&&V.rounds_syncer.length));
+      if(YetoShell.setTabsVisible)YetoShell.setTabsVisible({overview:true,islands:true,sync:hasSync,training:true,cost:true,ops:true});
+      if(YetoShell.syncAnchors)YetoShell.syncAnchors();
+    }
+  }finally{rendering=false}
 }
 // the server runs newer page code than this tab (redeployed): reload once per build, else say so
 function stale(b){if(!b||typeof YETO_BUILD!=="string"||b===YETO_BUILD)return;var done=null;
@@ -929,6 +1038,13 @@ function load(){
 }
 if(typeof YetoExt!=="undefined")YetoExt.setReload(load);
 if(typeof YetoTbl!=="undefined")YetoTbl.setRender(render); // "+50" / "all" under a long table: draw again from the data in hand
-var resizeT=null;if(typeof window!=="undefined"&&window.addEventListener)window.addEventListener("resize",function(){clearTimeout(resizeT);resizeT=setTimeout(render,250)}); // charts drawn at the box width
+if(typeof YetoShell!=="undefined"&&YetoShell){
+  if(YetoShell.registerRedraw)YetoShell.registerRedraw(function(){if(V)render()});
+  if(YetoShell.onScopeSelect)YetoShell.onScopeSelect(function(id){
+    if(!V)return;var it=pickItems(),want=String(id),hit=it.filter(function(x){return x.key===want||x.key==="i"+want||String(x.tid)===want})[0];
+    if(hit&&hit.key!==PICK){PICK=hit.key;try{localStorage.setItem(pickStore(),PICK)}catch(e){}cur=null;pinned=false;render()}
+  });
+}
+var resizeT=null;if(typeof window!=="undefined"&&window.addEventListener&&!(typeof YetoShell!=="undefined"&&YetoShell&&YetoShell.registerRedraw))window.addEventListener("resize",function(){clearTimeout(resizeT);resizeT=setTimeout(render,250)}); // charts drawn at the box width
 load();if(!OFFLINE)setInterval(load,POLL_MS);
 })();

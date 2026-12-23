@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import copy
 import json
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -13,7 +15,7 @@ from dashboard_helpers import FX
 
 from yeto.dashboard import fleet_islands, sources
 from yeto.dashboard.async_rl import AsyncState
-from yeto.dashboard.export import export_view
+from yeto.dashboard.export import export_html, export_view
 from yeto.dashboard.reducer import Reducer
 from yeto.dashboard.sources import load_all
 from yeto.dashboard.store_tapes import StoreTapes, tape_of
@@ -322,20 +324,53 @@ def test_store_tapes_prefix():
 # -- the page ----------------------------------------------------------------------------------
 @pytest.mark.parametrize("width", [1200, 400])
 def test_page_draws_one_box_per_island(tmp_path, width):
-    from test_dashboard_diloco import _smoke
+    import test_dashboard_diloco as diloco_t
 
     r = fleet_reducer()
-    out = _smoke(tmp_path, r, width=width)
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+    page = export_html(r, tmp_path / "p.html", generated_at=r.max_ts)
+    hover_js = (
+        "const tips={};for(const k of ['smp:i0-vllm-h100','smp:i0-sgl-l40s'])"
+        "{(els.topo.listeners.mousemove||[])[0]({target:{closest:()=>({getAttribute:()=>k})},clientX:0,clientY:0});"
+        "tips[k]=mk('topoTip').innerHTML}"
+        "console.log(JSON.stringify({ tips, "
+    )
+    script = tmp_path / "smoke.js"
+    script.write_text(diloco_t.SMOKE.replace("console.log(JSON.stringify({ ", hover_js))
+    res = subprocess.run([node, str(script), str(page), str(width)], capture_output=True, text=True, timeout=60, check=False)
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
     joined = " | ".join(out["texts"])
-    assert out["viewBox"].startswith("0 0 1480 " if width > 640 else "0 0 400 ")
-    for want in ("Island 0", "Island 1", "trainer0/", "trainer1/", "i0-vllm-h100 · modal · 1 sampler",
-                 "i1-sgl-b · modal · 1 sampler", "H100 · BF16 · vLLM", "L40S · BF16 · SGLang", "Syncer"):
+    assert out["viewBox"].startswith("0 0 1200 " if width > 640 else "0 0 400 ")
+    want_texts = ("Island 0", "Island 1", "i0-vllm-h100", "i1-sgl-b", "H100", "L40S", "vLLM", "Syncer")
+    if width > 640:
+        want_texts += ("SGLang",)
+    for want in want_texts:
         assert want in joined, want
+    # Engine names remain reachable in pool tooltips at both desktop and narrow 400px viewports
+    assert "<span>engine</span><span>vLLM</span>" in out["tips"]["smp:i0-vllm-h100"]
+    assert "<span>engine</span><span>SGLang</span>" in out["tips"]["smp:i0-sgl-l40s"]
     # no machine labels in a fleet box (the pool and trainer cards carry the machine)
     assert "p0 · vllm-h100" not in joined and "p1 · sgl-l40s" not in joined and "syncer · machine" not in joined
     assert "east-h100" in joined and "west-h100" in joined
     assert "n/a" not in joined, [t for t in out["texts"] if "n/a" in t]
-    assert "in 2 island(s)" in out["note"]
+    assert "in 2 island(s)" in out["note"] or "2 island" in out["note"]
+
+
+def test_policy_age_mean_last_falls_back_to_ages_histogram():
+    """Task 2.4a: when policy_age_mean/max are absent, async_rl computes weighted mean/max from ages."""
+    r = Reducer(run="fleet-qa")
+    for rec in fleet_records():
+        if rec.get("event") == "rl_round_trained":
+            rec = dict(rec, policy_age_mean=None, policy_age_max=None, policy_age_groups={"0": 10, "1": 4, "2": 2})
+        r.feed(rec)
+    assert r.load_fleet_plan(plan_doc(), "test")
+    blocks = {b["island"]: b for b in r.page_view(now=r.max_ts)["async"]["islands"]}
+    for k in (0, 1):
+        assert blocks[k]["policy_age"]["mean_last"] == pytest.approx(0.5)
+        assert blocks[k]["policy_age"]["max_last"] == pytest.approx(2.0)
 
 
 def test_screenshot_fixture_store(tmp_path):

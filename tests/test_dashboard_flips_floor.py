@@ -200,6 +200,30 @@ def test_the_page_lists_the_alert_with_a_link_to_the_flips_chart(tmp_path):
     assert res.returncode == 0, res.stderr
     page = json.loads(res.stdout)
     assert "trainer 0: released MXFP4 experts not changing" in page["alerts"]
-    assert 'data-flip="0"' in page["alerts"] and "MXFP4 flips ↓" in page["alerts"]
+    assert 'data-flip="0"' in page["alerts"] and 'href="#/island/0?focus=aFlipBox"' in page["alerts"]
+    assert "MXFP4 flips &rarr;" in page["alerts"]
     assert page["flip"]["hidden"] is False
     assert page["flip_jump"] == {"scrolled": 1, "prevented": True}
+    # Clicking the alert link routes via YetoShell to the islands workspace for island 0 and focuses #aFlipBox
+    route_script = tmp_path / "route.js"
+    route_script.write_text(
+        'const fs=require("fs");const html=fs.readFileSync(process.argv[2],"utf8");'
+        'const data=html.match(/<script type="application\\/json" id="yeto-data">([\\s\\S]*?)<\\/script>/)[1];'
+        'const app=html.match(/<script>\\n([\\s\\S]*?)\\n<\\/script>/)[1];'
+        'const els={};function nd(id){return {id,innerHTML:"",textContent:"",hidden:false,style:{},dataset:{},children:[],attrs:{},'
+        'listeners:{},classList:{add(){},remove(){},toggle(){},contains(){return false}},setAttribute(k,v){this.attrs[k]=String(v)},'
+        'removeAttribute(){},appendChild(c){this.children.push(c);return c},addEventListener(t,f){(this.listeners[t]=this.listeners[t]||[]).push(f)},'
+        'getBoundingClientRect(){return {left:0,top:0,width:560,height:400}},querySelectorAll(){return []}}}'
+        'function mk(id){if(!els[id]){els[id]=nd(id);if(id==="yeto-data")els[id].textContent=data}return els[id]}'
+        'global.document={documentElement:nd("html"),body:nd("body"),getElementById:mk,createElementNS:()=>nd(null),createElement:()=>nd(null),querySelectorAll:()=>[],title:""};'
+        'global.navigator={};global.localStorage={getItem(){return null},setItem(){}};global.location={hash:"",search:""};'
+        'global.setInterval=()=>0;global.setTimeout=()=>0;eval(app);'
+        'const before=YetoShell.currentView();let scrolled=0,prevented=false;'
+        'mk("aFlipBox").scrollIntoView=()=>{scrolled+=1};'
+        'els.alertBox.listeners.click[0]({target:{getAttribute:(k)=>k==="data-flip"?"0":null},preventDefault(){prevented=true}});'
+        'console.log(JSON.stringify({before,after:YetoShell.currentView(),hash:global.location.hash,flipHidden:mk("aFlipBox").hidden,scrolled,prevented}));'
+    )
+    route_res = subprocess.run([node, str(route_script), str(out)], capture_output=True, text=True, timeout=60)
+    assert route_res.returncode == 0, route_res.stderr
+    routed = json.loads(route_res.stdout)
+    assert routed == {"before": "overview", "after": "islands", "hash": "#/island/0", "flipHidden": False, "scrolled": 1, "prevented": True}

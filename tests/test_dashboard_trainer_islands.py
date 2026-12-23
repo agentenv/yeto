@@ -179,7 +179,9 @@ def test_a_round_open_when_the_run_ended_stops_its_clock(tmp_path):
     joined = " | ".join(out["texts"])
     assert "1 unmerged at the end" in joined and "in flight 1" not in joined
     assert "open 30s when the run ended" in joined and "PUSH 1/2 t25 · unmerged at the end" in out["matrix"]
-    assert "Fragment rounds in flight / BCAST pending" in out["kpis"] and "1 unmerged at the end" in out["kpis"]
+    # Verbose Fragment rounds KPI card cut; stopped-clock unmerged round survives in the Syncer stat
+    assert "Fragment rounds in flight / BCAST pending" not in out["kpis"]
+    assert '<div class="kt">Syncer</div>' in out["kpis"] and "1 unmerged at the end" in out["kpis"]
 
 
 def test_a_round_open_while_no_trainer_is_up_is_stale(tmp_path):
