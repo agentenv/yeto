@@ -7,6 +7,10 @@ Supports:
   sharding: slot_id % tp_world_size == tp_rank.
 - Zero /dev/shm large allocations via direct mmap and streaming file reads.
 - 16-layer modified pre_attn weight override loader with layer/shape validation.
+- Sealed dense state loader (``sealed_pre_attn_dense.pt``: the 16 layers' pre_attn, the
+  ``PKMLookaheadReader`` of every mounted layer, ``CausalMeanCenterer.ema_mean`` and
+  ``gamma``) with per-parameter SHA-256 verification against the training seal and the
+  archive manifest.
 - Step-0 zero-table (v_s == 0) generation and verification.
 """
 
@@ -15,11 +19,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import struct
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import torch
 
@@ -32,9 +37,16 @@ from yeto.sglang_prm_v6.int4_peer_swiglu import (
 )
 from yeto.sglang_prm_v6.router_hyb13 import (
     MOUNTED_LAYERS,
+    READER_STATE_KEYS,
     SLOTS_PER_BANK,
     TOTAL_BANKS,
+    PRMArtifactError,
+    file_sha256,
 )
+
+QUANT_FORMAT_INT4_SYM_G32 = "int4_sym_g32"
+# Manifest / seal-file keys that may carry the sealed dense digests, most specific first.
+SEALED_DIGEST_KEYS: Tuple[str, ...] = ("sealed_dense_sha256", "pre_attn_sha256", "sha256")
 
 
 @dataclass
@@ -67,6 +79,10 @@ class PRMArchiveManifest:
     quant_format: str = "int4_sym_g32"
     shards: List[Dict[str, Any]] = field(default_factory=list)
     pre_attn_override: Optional[str] = None
+    # Sealed Wave-1 dense digests this archive was trained against: a per-parameter map
+    # ``{name: sha256}`` or one digest string. ``pre_attn_sha256`` is the older, narrower key.
+    sealed_dense_sha256: Optional[Union[str, Dict[str, str]]] = None
+    pre_attn_sha256: Optional[Union[str, Dict[str, str]]] = None
 
     def __post_init__(self) -> None:
         if not self.bank_ids and self.active_bank_ids:
@@ -149,6 +165,8 @@ def load_prm_manifest(archive_dir: Union[str, Path]) -> PRMArchiveManifest:
         quant_format=data.get("quant_format", "int4_sym_g32"),
         shards=data.get("shards", []),
         pre_attn_override=data.get("pre_attn_override"),
+        sealed_dense_sha256=data.get("sealed_dense_sha256"),
+        pre_attn_sha256=data.get("pre_attn_sha256"),
     )
 
 
@@ -162,6 +180,7 @@ def create_prm_archive(
     zero_table: bool = False,
     shard_count: int = 2,
     pre_attn_override_file: Optional[str] = None,
+    sealed_dense_sha256: Optional[Union[str, Dict[str, str]]] = None,
 ) -> Path:
     """Create a synthetic/test PRM-V6 archive with manifest and binary shards.
 
@@ -247,6 +266,7 @@ def create_prm_archive(
         quant_format="int4_sym_g32",
         shards=shards_meta,
         pre_attn_override=pre_attn_override_file,
+        sealed_dense_sha256=sealed_dense_sha256,
     )
 
     manifest_path = out_dir / "prm_manifest.json"
@@ -364,6 +384,7 @@ def export_miles_prm_archive(
     start_bank: int = 0,
     zero_table: bool = False,
     pre_attn_override_file: Optional[str] = None,
+    sealed_dense_sha256: Optional[Union[str, Dict[str, str]]] = None,
 ) -> Path:
     """Export a PRM archive in Miles quant_int4_g32 per-(layer_idx, bank_id) format.
 
@@ -434,6 +455,7 @@ def export_miles_prm_archive(
         "slot_stride_bytes": slot_stride,
         "shards": shards_meta,
         "pre_attn_override": pre_attn_override_file,
+        "sealed_dense_sha256": sealed_dense_sha256,
     }
 
     manifest_path = out_dir / "prm_manifest.json"
@@ -460,6 +482,14 @@ def merge_wave_archives(
         m = load_prm_manifest(w_path)
         if base_manifest is None:
             base_manifest = m
+        elif (m.sealed_dense_sha256, m.pre_attn_sha256) != (
+            base_manifest.sealed_dense_sha256,
+            base_manifest.pre_attn_sha256,
+        ):
+            raise PRMArtifactError(
+                f"wave archive {w_path} was trained against a different sealed dense state than "
+                f"{wave_dirs[0]}: their manifests' sealed digests differ"
+            )
         all_banks.extend(m.active_bank_ids)
 
         for shard in m.shards:
@@ -488,6 +518,8 @@ def merge_wave_archives(
         "slot_stride_bytes": base_manifest.slot_stride_bytes,
         "shards": all_shards,
         "pre_attn_override": base_manifest.pre_attn_override,
+        "sealed_dense_sha256": base_manifest.sealed_dense_sha256,
+        "pre_attn_sha256": base_manifest.pre_attn_sha256,
     }
 
     with open(out_dir / "prm_manifest.json", "w", encoding="utf-8") as f:
@@ -519,6 +551,13 @@ def load_pre_attn_override(
                 loaded_dict[key] = handle.get_tensor(key)
     else:
         loaded_dict = torch.load(str(path), map_location="cpu", weights_only=True)
+        if isinstance(loaded_dict, Mapping) and _is_sealed_dense_payload(loaded_dict):
+            # a sealed dense state: its pre_attn section is the override
+            loaded_dict = _split_sealed_dense_payload(loaded_dict, str(path))[0]
+
+    if not isinstance(loaded_dict, Mapping) or not all(isinstance(t, torch.Tensor) for t in loaded_dict.values()):
+        raise PRMArtifactError(f"pre_attn override {override_path} is not a flat name -> tensor mapping")
+    loaded_dict = dict(loaded_dict)
 
     # Validate layer indices in weight keys
     # Keys typically match: model.layers.{layer_id}.self_attn.*
@@ -538,3 +577,356 @@ def load_pre_attn_override(
                 )
 
     return loaded_dict
+
+
+# ----------------------------------------------------------------------------
+# Sealed dense state (pre_attn + PKMLookaheadReader + CausalMeanCenterer + gamma)
+# ----------------------------------------------------------------------------
+_LAYER_KEY_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+_WRAPPER_PREFIX_RE = re.compile(r"^(?:module\.)+")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_STRUCTURED_SECTIONS = ("pre_attn", "readers", "centerers", "gamma")
+
+
+def compute_tensor_sha256(tensor: torch.Tensor) -> str:
+    """SHA-256 of a tensor's raw storage bytes (the training side's ``compute_param_sha256``)."""
+    data = tensor.detach().cpu().contiguous()
+    return hashlib.sha256(data.reshape(-1).view(torch.uint8).numpy().tobytes()).hexdigest()
+
+
+def canonical_seal_digest(digests: Mapping[str, str]) -> str:
+    """The one digest of a per-parameter map (the training side's ``normalize_sealed_dense_sha256``):
+    SHA-256 of its canonical JSON (sorted keys, lower-case digests, no whitespace)."""
+    canonical = {str(name): str(digest).strip().lower() for name, digest in digests.items()}
+    payload = json.dumps(canonical, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def key_layer_id(name: str) -> Optional[int]:
+    """The decoder layer index in a parameter path (``...layers.<N>....``), or None."""
+    match = _LAYER_KEY_RE.search(name)
+    return int(match.group(1)) if match else None
+
+
+@dataclass
+class SealedDenseState:
+    """The parsed, integrity-checked sealed dense state of one training run."""
+
+    path: str
+    file_sha256: str
+    # original parameter path -> tensor, mounted layers' pre_attn only
+    pre_attn: Dict[str, torch.Tensor]
+    # layer -> PKMLookaheadReader state_dict (gamma, k1, k2, q_proj.weight, q_ln.weight)
+    readers: Dict[int, Dict[str, torch.Tensor]]
+    # layer -> {"ema_mean": tensor}
+    centerers: Dict[int, Dict[str, torch.Tensor]]
+    # layer -> gamma_l (the Reader's gamma)
+    gamma: Dict[int, torch.Tensor]
+    # canonical parameter name -> SHA-256 of every tensor in the file
+    param_sha256: Dict[str, str]
+    wave_id: Optional[int] = None
+    # per-parameter digest maps the file declares about itself (each already checked against its tensors)
+    declared_sha256: Dict[str, Dict[str, str]] = field(default_factory=dict)
+
+    def accepted_digests(self) -> Dict[str, str]:
+        """Single-digest forms that identify this state: the file's SHA-256, and the canonical digest of
+        the full per-parameter map and of every verified map the file declares."""
+        accepted = {self.file_sha256: "file", canonical_seal_digest(self.param_sha256): "all parameters"}
+        for key, digests in self.declared_sha256.items():
+            accepted[canonical_seal_digest(digests)] = key
+        return accepted
+
+    def verify(self, expected: Union[str, Mapping[str, Any]], source: str = "expected_sha256", tp_rank: int = 0) -> int:
+        """Check ``expected`` (one digest, or a per-parameter map / seal wrapper) against this state.
+
+        One digest is the file's SHA-256 or the canonical digest of a per-parameter map (what a
+        merged manifest records). Returns the number of per-parameter digests compared (0 for
+        one digest). Any
+        parameter the seal names that this file lacks, any differing digest, and an empty seal
+        raise ``PRMArtifactError`` (a ``ValueError``).
+        """
+        resolved = resolve_sealed_digests(expected, tp_rank=tp_rank)
+        if resolved is None:
+            raise PRMArtifactError(f"{source} carries no sealed dense digest")
+        if isinstance(resolved, str):
+            accepted = self.accepted_digests()
+            if resolved not in accepted:
+                raise PRMArtifactError(
+                    f"sealed dense state {self.path} SHA-256 mismatch against {source}: expected {resolved}, "
+                    f"got {sorted(accepted)} (file digest / canonical per-parameter digests)"
+                )
+            return 0
+        if not resolved:
+            raise PRMArtifactError(f"{source} holds an empty digest map: it would accept any sealed dense state")
+        missing = sorted(name for name in resolved if name not in self.param_sha256)
+        if missing:
+            raise PRMArtifactError(
+                f"sealed dense state {self.path} lacks {len(missing)} parameter(s) sealed in {source}: {missing[:4]}"
+            )
+        differing = sorted(name for name, digest in resolved.items() if self.param_sha256[name] != digest)
+        if differing:
+            raise PRMArtifactError(
+                f"sealed dense state {self.path} SHA-256 mismatch against {source} on {len(differing)} "
+                f"parameter(s): {differing[:4]}"
+            )
+        return len(resolved)
+
+
+def resolve_sealed_digests(
+    expected: Union[None, str, os.PathLike, Mapping[str, Any]], tp_rank: int = 0
+) -> Union[None, str, Dict[str, str]]:
+    """Normalize a seal into a file digest (str) or a per-parameter ``{name: sha256}`` map.
+
+    Accepts a digest string, a path to a seal JSON, a per-parameter map, or a wrapper holding
+    one under ``sealed_dense_sha256`` / ``pre_attn_sha256`` / ``sha256`` (and per TP rank under
+    ``per_rank_sha256``, as the training side writes for a TP-sharded seal).
+    """
+    if expected is None:
+        return None
+    if isinstance(expected, (str, os.PathLike)):
+        text = str(expected).strip()
+        if _SHA256_RE.match(text.lower()):
+            return text.lower()
+        if not os.path.isfile(text):
+            raise FileNotFoundError(f"sealed digest file not found (and not a SHA-256 hex digest): {text}")
+        with open(text, "r", encoding="utf-8") as f:
+            return resolve_sealed_digests(json.load(f), tp_rank=tp_rank)
+    if not isinstance(expected, Mapping):
+        raise PRMArtifactError(f"sealed digest must be a hex digest or a mapping, got {type(expected).__name__}")
+    per_rank = expected.get("per_rank_sha256")
+    if isinstance(per_rank, Mapping) and str(tp_rank) in per_rank:
+        return resolve_sealed_digests(per_rank[str(tp_rank)], tp_rank=tp_rank)
+    for key in SEALED_DIGEST_KEYS:
+        inner = expected.get(key)
+        if isinstance(inner, Mapping) or (isinstance(inner, str) and _SHA256_RE.match(inner.strip().lower())):
+            return resolve_sealed_digests(inner, tp_rank=tp_rank)
+    digests: Dict[str, str] = {}
+    for name, digest in expected.items():
+        if not isinstance(digest, str) or not _SHA256_RE.match(digest.strip().lower()):
+            raise PRMArtifactError(f"sealed digest map entry {name!r} is not a SHA-256 hex digest")
+        digests[_WRAPPER_PREFIX_RE.sub("", str(name))] = digest.strip().lower()
+    return digests
+
+
+def _is_sealed_dense_payload(payload: Mapping[str, Any]) -> bool:
+    if isinstance(payload.get("state"), Mapping):
+        return True
+    return any(isinstance(payload.get(section), Mapping) for section in ("readers", "centerers"))
+
+
+def _layer_keyed(section: Mapping[Any, Any], what: str, source: str) -> Dict[int, Any]:
+    out: Dict[int, Any] = {}
+    for layer, value in section.items():
+        try:
+            out[int(layer)] = value
+        except (TypeError, ValueError):
+            raise PRMArtifactError(f"{source}: {what} key {layer!r} is not a layer index") from None
+    return out
+
+
+def _split_sealed_dense_payload(
+    payload: Mapping[str, Any], source: str
+) -> Tuple[
+    Dict[str, torch.Tensor],
+    Dict[int, Dict[str, torch.Tensor]],
+    Dict[int, Dict[str, torch.Tensor]],
+    Dict[str, torch.Tensor],
+]:
+    """``(pre_attn, readers, centerers, named)`` of a sealed payload; ``named`` maps canonical names to tensors.
+
+    Two layouts are read: the training side's flat ``{"state": {parameter path: tensor}}`` (Reader
+    under ``...layers.N....reader.*``, Centerer under ``...layers.N....centerer.*``, everything else
+    is pre_attn) and the structured ``{"pre_attn", "readers", "centerers", "gamma"}``.
+    """
+    pre_attn: Dict[str, torch.Tensor] = {}
+    readers: Dict[int, Dict[str, torch.Tensor]] = {}
+    centerers: Dict[int, Dict[str, torch.Tensor]] = {}
+    named: Dict[str, torch.Tensor] = {}
+
+    flat = payload.get("state")
+    if isinstance(flat, Mapping):
+        for raw_name, tensor in flat.items():
+            if not isinstance(tensor, torch.Tensor):
+                raise PRMArtifactError(f"{source}: state[{raw_name!r}] is not a tensor")
+            name = _WRAPPER_PREFIX_RE.sub("", str(raw_name))
+            if name in named:
+                raise PRMArtifactError(f"{source}: parameter {name!r} appears twice")
+            named[name] = tensor
+            layer = key_layer_id(name)
+            for marker, bucket in ((".reader.", readers), (".centerer.", centerers)):
+                if marker in name:
+                    if layer is None:
+                        raise PRMArtifactError(f"{source}: {name!r} has no layer index")
+                    bucket.setdefault(layer, {})[name.split(marker, 1)[1]] = tensor
+                    break
+            else:
+                pre_attn[name] = tensor
+        return pre_attn, readers, centerers, named
+
+    for section in _STRUCTURED_SECTIONS:
+        if section in payload and not isinstance(payload[section], Mapping):
+            raise PRMArtifactError(f"{source}: section {section!r} is not a mapping")
+    for name, tensor in (payload.get("pre_attn") or {}).items():
+        if not isinstance(tensor, torch.Tensor):
+            raise PRMArtifactError(f"{source}: pre_attn[{name!r}] is not a tensor")
+        canonical = _WRAPPER_PREFIX_RE.sub("", str(name))
+        pre_attn[canonical] = tensor
+        named[canonical] = tensor
+    for layer, state in _layer_keyed(payload.get("readers") or {}, "readers", source).items():
+        if not isinstance(state, Mapping):
+            raise PRMArtifactError(f"{source}: readers[{layer}] is not a state_dict")
+        readers[layer] = dict(state)
+    for layer, state in _layer_keyed(payload.get("centerers") or {}, "centerers", source).items():
+        centerers[layer] = dict(state) if isinstance(state, Mapping) else {"ema_mean": state}
+    for layer, value in _layer_keyed(payload.get("gamma") or {}, "gamma", source).items():
+        gamma = torch.as_tensor(value, dtype=torch.float32)
+        reader = readers.setdefault(layer, {})
+        if "gamma" in reader and not torch.equal(reader["gamma"].to(torch.float32).reshape(()), gamma.reshape(())):
+            raise PRMArtifactError(f"{source}: gamma[{layer}] differs from readers[{layer}]['gamma']")
+        reader["gamma"] = gamma.reshape(())
+    for kind, bucket in (("readers", readers), ("centerers", centerers)):
+        for layer, state in bucket.items():
+            for key, tensor in state.items():
+                if not isinstance(tensor, torch.Tensor):
+                    raise PRMArtifactError(f"{source}: {kind}[{layer}][{key!r}] is not a tensor")
+                named[f"{kind}.{layer}.{key}"] = tensor
+    return pre_attn, readers, centerers, named
+
+
+def load_sealed_dense_state(
+    dense_path: Union[str, Path],
+    expected_sha256: Union[None, str, os.PathLike, Mapping[str, Any]] = None,
+    expected_layers: Optional[Sequence[int]] = MOUNTED_LAYERS,
+    require_pre_attn: bool = True,
+    tp_rank: int = 0,
+) -> SealedDenseState:
+    """Load and verify the training side's sealed dense state (``sealed_pre_attn_dense.pt``).
+
+    The file must exist and hold, for every layer of ``expected_layers``, a complete
+    ``PKMLookaheadReader`` state (``q_proj.weight``, ``q_ln.weight``, ``k1``, ``k2``, ``gamma``)
+    and ``CausalMeanCenterer.ema_mean``, plus the mounted layers' pre_attn (unless
+    ``require_pre_attn`` is False). Every tensor is hashed (SHA-256 of its raw bytes, the
+    training side's per-parameter digest); digests embedded in the file are checked against
+    its own tensors, and ``expected_sha256`` (a file digest, a per-parameter map, a seal
+    wrapper, or the path of a seal JSON) is enforced strictly: any mismatch raises ``ValueError``.
+    """
+    if not dense_path:
+        raise FileNotFoundError("sealed dense state path is empty: pass --prm-sealed-dense-path")
+    path = Path(dense_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"sealed dense state file not found: {dense_path}")
+    source = str(path)
+    digest = file_sha256(path)
+    payload = torch.load(source, map_location="cpu", weights_only=True)
+    if not isinstance(payload, Mapping) or not _is_sealed_dense_payload(payload):
+        raise PRMArtifactError(
+            f"{source} is not a sealed dense state: expected a 'state' mapping or 'readers'/'centerers' sections"
+        )
+    pre_attn, readers, centerers, named = _split_sealed_dense_payload(payload, source)
+
+    if expected_layers is not None:
+        layers = [int(layer) for layer in expected_layers]
+        missing_readers = [layer for layer in layers if layer not in readers]
+        missing_centerers = [layer for layer in layers if layer not in centerers]
+        if missing_readers or missing_centerers:
+            raise PRMArtifactError(
+                f"{source} is incomplete: no PKMLookaheadReader for layers {missing_readers}, "
+                f"no CausalMeanCenterer for layers {missing_centerers}"
+            )
+        foreign = sorted({key_layer_id(name) for name in pre_attn} - set(layers) - {None})
+        if foreign:
+            raise PRMArtifactError(f"{source} holds pre_attn of layers {foreign}, which are not mounted layers {layers}")
+        unlayered = sorted(name for name in pre_attn if key_layer_id(name) is None)
+        if unlayered:
+            raise PRMArtifactError(f"{source} holds dense tensors outside any decoder layer: {unlayered[:4]}")
+        if require_pre_attn:
+            without = [layer for layer in layers if not any(key_layer_id(name) == layer for name in pre_attn)]
+            if without:
+                raise PRMArtifactError(f"{source} has no pre_attn tensors for mounted layers {without}")
+    for layer, state in readers.items():
+        if set(state) != set(READER_STATE_KEYS):
+            raise PRMArtifactError(
+                f"{source}: PKMLookaheadReader of layer {layer} has keys {sorted(state)}, "
+                f"expected {sorted(READER_STATE_KEYS)}"
+            )
+    for layer, state in centerers.items():
+        if set(state) != {"ema_mean"}:
+            raise PRMArtifactError(
+                f"{source}: CausalMeanCenterer of layer {layer} has keys {sorted(state)}, expected ['ema_mean']"
+            )
+    for name, tensor in named.items():
+        if tensor.is_floating_point() and not torch.isfinite(tensor.to(torch.float32)).all():
+            raise PRMArtifactError(f"{source}: {name!r} holds non-finite values")
+
+    wave_id = payload.get("wave_id")
+    sealed = SealedDenseState(
+        path=source,
+        file_sha256=digest,
+        pre_attn=pre_attn,
+        readers=readers,
+        centerers=centerers,
+        gamma={layer: state["gamma"] for layer, state in readers.items()},
+        param_sha256={name: compute_tensor_sha256(tensor) for name, tensor in named.items()},
+        wave_id=int(wave_id) if isinstance(wave_id, int) else None,
+    )
+    for key in SEALED_DIGEST_KEYS:  # integrity: the digests the file declares about itself
+        embedded = payload.get(key)
+        if isinstance(embedded, Mapping) and embedded:
+            sealed.verify(embedded, source=f"{source}[{key!r}]", tp_rank=tp_rank)
+            resolved = resolve_sealed_digests(embedded, tp_rank=tp_rank)
+            if isinstance(resolved, dict):
+                sealed.declared_sha256[key] = resolved
+    if expected_sha256 is not None:
+        sealed.verify(expected_sha256, source="expected_sha256", tp_rank=tp_rank)
+    return sealed
+
+
+def verify_manifest_sealed_digest(manifest: PRMArchiveManifest, sealed: SealedDenseState, tp_rank: int = 0) -> int:
+    """The archive must be ``int4_sym_g32`` and trained against exactly this sealed dense state.
+
+    Raises when the manifest's quant format is something else, when it carries no sealed
+    digest (``sealed_dense_sha256``, or the older ``pre_attn_sha256``), or when a digest
+    differs. Returns the number of per-parameter digests compared.
+    """
+    formats = {str(manifest.quant_format), str(manifest.format)}
+    if not any(QUANT_FORMAT_INT4_SYM_G32 in fmt for fmt in formats):
+        raise PRMArtifactError(f"PRM archive format {sorted(formats)} is not {QUANT_FORMAT_INT4_SYM_G32}")
+    compared = -1
+    for key in ("sealed_dense_sha256", "pre_attn_sha256"):
+        seal = getattr(manifest, key)
+        if seal:
+            compared = max(compared, 0) + sealed.verify(seal, source=f"prm_manifest.json[{key!r}]", tp_rank=tp_rank)
+    if compared < 0:
+        raise PRMArtifactError(
+            "prm_manifest.json carries no sealed_dense_sha256 / pre_attn_sha256: the archive cannot be tied "
+            f"to the sealed dense state {sealed.path}"
+        )
+    return compared
+
+
+def export_sealed_dense_state(
+    path: Union[str, Path],
+    pre_attn: Mapping[str, torch.Tensor],
+    readers: Mapping[int, Mapping[str, torch.Tensor]],
+    centerers: Mapping[int, Mapping[str, torch.Tensor]],
+    layer_prefix: str = "decoder.layers",
+    wave_id: int = 1,
+) -> Dict[str, str]:
+    """Write a sealed dense state in the training side's flat layout; returns its per-parameter digests.
+
+    For fixtures and tooling: ``pre_attn`` keys are full parameter paths, Reader / Centerer
+    states land under ``<layer_prefix>.<N>.prm_module.{reader,centerer}.*``.
+    """
+    state: Dict[str, torch.Tensor] = {str(name): tensor.detach().cpu() for name, tensor in pre_attn.items()}
+    for kind, section in (("reader", readers), ("centerer", centerers)):
+        for layer, module_state in section.items():
+            for key, tensor in module_state.items():
+                state[f"{layer_prefix}.{int(layer)}.prm_module.{kind}.{key}"] = tensor.detach().cpu()
+    state = {name: state[name] for name in sorted(state)}
+    digests = {name: compute_tensor_sha256(tensor) for name, tensor in state.items()}
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(out.name + ".tmp")
+    torch.save({"wave_id": wave_id, "sealed_dense_sha256": digests, "state": state}, str(tmp))
+    os.replace(tmp, out)
+    return digests

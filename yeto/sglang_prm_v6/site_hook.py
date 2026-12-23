@@ -19,16 +19,26 @@ Two entry points:
      Without an adapter the wrappers are a single dict lookup followed by the original call.
   3. ``sglang.srt.models.registry``: Kimi-K3.x model classes get ``KimiK31PRMModelOverlay``
      attached after construction, with forward hooks on the mounted decoder layers.
-  4. ``sglang.srt.managers.scheduler_output_processor_mixin`` / ``tokenizer_manager``: a
-     finished request that asked for ``return_prm_routing`` ships its serialized routing
-     through SGLang's ``Req.customized_info`` -> ``BatchTokenIDOutput.customized_info``
-     channel, and the tokenizer side lands it as a dict in ``meta_info["prm_routing"]``.
+  4. ``sglang.srt.managers.scheduler_components.output_streamer`` / ``tokenizer_manager``:
+     ``SchedulerOutputStreamer.stream_output`` stages the serialized routing of each finished
+     request that asked for ``return_prm_routing`` into SGLang's ``Req.customized_info`` ->
+     ``BatchTokenIDOutput.customized_info`` channel, and the tokenizer side lands it as a dict
+     in ``meta_info["prm_routing"]``.
   5. ``sglang.srt.model_executor.forward_batch_info``: ``ForwardBatch.init_new`` (the batch
      the ``ModelRunner`` hands to ``model.forward``) is the per-token input producer. From
      each request's context (``Req.custom_params["prm_v6"]`` / banks recorded with
      ``set_request_prm_routing`` or locked by the RadixCache transform) it writes
      ``prm_stage1_bank_ids`` [T, 4], ``prm_active_mask`` [T] and ``prm_system_prefix_len``
      onto the ForwardBatch, or the online Stage-1 routing inputs for a single request.
+
+Trained artifacts: ``--prm-router-path``, ``--prm-sealed-dense-path`` and
+``--prm-sealed-sha256-path`` are injected into ``ServerArgs`` with the other PRM flags and
+carried to the model mount hook (and to spawned schedulers through the environment). With
+``--enable-prm-v6`` the server refuses to start unless the fitted router, the sealed dense
+state and the archive are given, exist and verify; the mount hook then loads them into the
+overlay and writes the trained pre_attn over the base model (again after ``load_weights``,
+and checked once more before the first PRM forward). Every exported ``prm_routing`` carries
+the SHA-256 of the router and the sealed dense state the server really loaded.
 
 Fail-closed rules (only once ``--enable-prm-v6`` is really active): a PRM-mounted model
 forward without PRM inputs raises instead of silently serving the base model; a batch
@@ -52,6 +62,7 @@ import copy
 import dataclasses
 import importlib.abc
 import importlib.machinery
+import importlib.util
 import logging
 import os
 import random
@@ -90,16 +101,36 @@ ENV_STAGE1_LAYER = "YETO_SGLANG_PRM_STAGE1_LAYER"
 ENV_ALLOW_UNPATCHED_CACHE = "YETO_SGLANG_PRM_ALLOW_UNPATCHED_CACHE"
 # Environment mirror of the parsed CLI flags, exported for spawned SGLang subprocesses.
 ENV_ARG_PREFIX = "YETO_SGLANG_PRM_ARG_"
-# SGLang's own --disable-cuda-graph, mirrored by export_prm_args_to_env for spawned schedulers.
+# SGLang's own --disable-cuda-graph / --disable-radix-cache, mirrored by export_prm_args_to_env
+# for spawned schedulers.
 CLI_DISABLE_CUDA_GRAPH = "--disable-cuda-graph"
 ENV_DISABLE_CUDA_GRAPH = ENV_ARG_PREFIX + "DISABLE_CUDA_GRAPH"
+CLI_DISABLE_RADIX_CACHE = "--disable-radix-cache"
+ENV_DISABLE_RADIX_CACHE = ENV_ARG_PREFIX + "DISABLE_RADIX_CACHE"
+# SGLang prefix-cache flags incompatible with PRM-V6 until bank-aware UnifiedRadixCache /
+# external-cache adapters are wired (follow-up).
+CONFLICTING_RADIX_ARGS: tuple[tuple[str, str], ...] = (
+    ("radix_cache_backend", "--radix-cache-backend"),
+    ("enable_hierarchical_cache", "--enable-hierarchical-cache"),
+    ("enable_lmcache", "--enable-lmcache"),
+    ("enable_flexkv", "--enable-flexkv"),
+    ("enable_session_radix_cache", "--enable-session-radix-cache"),
+    ("enable_unified_cache_external_linker", "--enable-unified-cache-external-linker"),
+)
 
 TARGET_SERVER_ARGS = "sglang.srt.server_args"
 TARGET_RADIX_CACHE = "sglang.srt.mem_cache.radix_cache"
 TARGET_MODEL_REGISTRY = "sglang.srt.models.registry"
-TARGET_SCHEDULER_OUTPUT = "sglang.srt.managers.scheduler_output_processor_mixin"
+TARGET_SCHEDULER_OUTPUT = "sglang.srt.managers.scheduler_components.output_streamer"
 TARGET_TOKENIZER_MANAGER = "sglang.srt.managers.tokenizer_manager"
 TARGET_FORWARD_BATCH = "sglang.srt.model_executor.forward_batch_info"
+SCHEDULER_TARGET_MODULES: tuple[str, ...] = (
+    TARGET_SERVER_ARGS,
+    TARGET_RADIX_CACHE,
+    TARGET_MODEL_REGISTRY,
+    TARGET_SCHEDULER_OUTPUT,
+    TARGET_FORWARD_BATCH,
+)
 DEFAULT_TARGET_MODULES: tuple[str, ...] = (
     TARGET_SERVER_ARGS,
     TARGET_RADIX_CACHE,
@@ -130,11 +161,22 @@ OVERLAY_ATTR = "_yeto_prm_overlay"
 _MISSING = object()
 _installed = False
 _runtime_lock = threading.RLock()
-_runtime_patched_modules: set = set()
+_installed_targets: set[str] = set()
+_runtime_patched_modules: set[str] = set()
 # (owner, attribute, previous value or _MISSING) in patch order, for uninstall_runtime_hooks().
 _restore_log: list[tuple[Any, str, Any]] = []
 # "<Class>.<attr>" -> why: SGLang internals a hook needed but did not find (API drift).
 _missing_hooks: dict[str, str] = {}
+
+
+def _record_missing_hook(name: str, reason: str) -> None:
+    _missing_hooks[name] = reason
+    logger.warning(
+        "PRM-V6 hook target %s is %s (SGLang API drift?); that hook is not installed. "
+        "This is fatal only once --enable-prm-v6 is active.",
+        name,
+        reason,
+    )
 
 
 def _hook_target(owner: Any, attr: str) -> Any:
@@ -142,9 +184,8 @@ def _hook_target(owner: Any, attr: str) -> Any:
     target = getattr(owner, attr, None)
     if not callable(target):
         name = f"{getattr(owner, '__name__', type(owner).__name__)}.{attr}"
-        _missing_hooks[name] = "missing" if target is None else f"not callable ({type(target).__name__})"
-        logger.warning("PRM-V6 hook target %s is %s (SGLang API drift?); that hook is not installed. "
-                       "This is fatal only once --enable-prm-v6 is active.", name, _missing_hooks[name])
+        reason = "missing" if target is None else f"not callable ({type(target).__name__})"
+        _record_missing_hook(name, reason)
         return None
     return target
 
@@ -154,14 +195,112 @@ def missing_runtime_hooks() -> dict[str, str]:
     return dict(_missing_hooks)
 
 
-def assert_runtime_hooks_complete() -> None:
-    """Raise when PRM-V6 is active but some hook could not be installed (fail closed)."""
-    if _missing_hooks and is_runtime_enabled():
-        raise RuntimeError(
-            "PRM-V6 is enabled (--enable-prm-v6) but these SGLang internals were missing when the hooks were "
-            f"installed: {sorted(_missing_hooks.items())}. The PRM path would be incomplete; use the pinned "
-            "SGLang of docker/sampler-k31-prm or update yeto/sglang_prm_v6/site_hook.py."
-        )
+def _module_spec_exists(module_name: str) -> bool:
+    try:
+        return importlib.util.find_spec(module_name) is not None
+    except (ModuleNotFoundError, ValueError, ImportError):
+        return False
+
+
+def _is_target_patched(name: str, module: Any) -> bool:
+    if name == TARGET_SERVER_ARGS:
+        owner = getattr(module, "ServerArgs", None)
+    elif name == TARGET_RADIX_CACHE:
+        owner = getattr(module, "RadixCache", None)
+    elif name == TARGET_MODEL_REGISTRY:
+        owner = getattr(module, "ModelRegistry", None)
+    elif name == TARGET_SCHEDULER_OUTPUT:
+        owner = getattr(module, "SchedulerOutputStreamer", None)
+        if not isinstance(owner, type):
+            owner = getattr(module, "SchedulerOutputProcessorMixin", None)
+    elif name == TARGET_TOKENIZER_MANAGER:
+        owner = getattr(module, "TokenizerManager", None)
+    elif name == TARGET_FORWARD_BATCH:
+        owner = getattr(module, "ForwardBatch", None)
+    else:
+        return False
+    return bool(owner is not None and getattr(owner, "__dict__", {}).get("_yeto_prm_v6_patched", False))
+
+
+def _apply_patcher(name: str, module: Any, patcher: Callable[[ModuleType], Any]) -> str:
+    changed = patcher(module)
+    patched = _is_target_patched(name, module) if name in _PATCHERS else bool(changed)
+    if patched:
+        _runtime_patched_modules.add(name)
+        return "patched" if changed else "already-patched"
+    _runtime_patched_modules.discard(name)
+    return "missing"
+
+
+def _check_target_patched(name: str) -> str | None:
+    """Return a failure reason if ``name`` is not actually patched, else ``None``."""
+    if name in _runtime_patched_modules:
+        loaded = sys.modules.get(name)
+        if loaded is None or _is_target_patched(name, loaded):
+            return None
+        _runtime_patched_modules.discard(name)
+    loaded = sys.modules.get(name)
+    patcher = _PATCHERS.get(name)
+    if loaded is not None and patcher is not None:
+        if _apply_patcher(name, loaded, patcher) in ("patched", "already-patched"):
+            _pending_lazy.pop(name, None)
+            return None
+        return "patch failed (missing class/method)"
+    if name in _pending_lazy:
+        if not _module_spec_exists(name):
+            return "target module not found (lazy hook never triggered)"
+        return "lazy hook still pending (target module not imported/patched)"
+    if not _module_spec_exists(name):
+        return "target module not found (hook not installed)"
+    return "hook not installed/patched"
+
+
+def assert_runtime_hooks_complete(
+    required_targets: Iterable[str] | None = None,
+    *,
+    allow_deferred_tokenizer: bool = False,
+) -> None:
+    """Raise when PRM-V6 is active but any hook is missing, unpatched, or stuck lazy (fail closed).
+
+    ``required_targets`` defaults to the targets registered by ``install_runtime_hooks()``
+    (or ``DEFAULT_TARGET_MODULES`` when ``install_runtime_hooks()`` was never called).
+    ``allow_deferred_tokenizer=True`` is used by ``Model.__init__`` inside an SGLang
+    Scheduler/TP-worker process where ``TokenizerManager`` runs in a separate process:
+    all scheduler-side hooks must be actively patched, and ``TARGET_TOKENIZER_MANAGER``
+    must exist as an importable module.
+    """
+    if not is_runtime_enabled():
+        return
+    with _runtime_lock:
+        problems: dict[str, str] = dict(_missing_hooks)
+        if required_targets is not None:
+            targets = tuple(required_targets)
+        elif _installed_targets:
+            targets = tuple(sorted(_installed_targets))
+        else:
+            targets = DEFAULT_TARGET_MODULES
+
+        for name in targets:
+            if (
+                allow_deferred_tokenizer
+                and name == TARGET_TOKENIZER_MANAGER
+                and name in _pending_lazy
+                and name not in sys.modules
+            ):
+                if not _module_spec_exists(name):
+                    problems[name] = "target module not found (lazy hook never triggered)"
+                continue
+            reason = _check_target_patched(name)
+            if reason is not None:
+                problems.setdefault(name, reason)
+
+        if problems:
+            raise RuntimeError(
+                "PRM-V6 is enabled (--enable-prm-v6) but required SGLang runtime hooks are incomplete "
+                f"(missing or unpatched internals): {sorted(problems.items())}. The PRM path would be "
+                "incomplete; use the pinned SGLang of docker/sampler-k31-prm or update "
+                "yeto/sglang_prm_v6/site_hook.py."
+            )
 
 
 # ----------------------------------------------------------------------------
@@ -224,6 +363,84 @@ def assert_cuda_graph_disabled(server_args: Any = None) -> None:
         )
 
 
+def _conflicting_radix_flags(args_obj: Any, *, check_argv: bool = False) -> list[str]:
+    conflicts: list[str] = []
+    if args_obj is not None:
+        for attr, flag in CONFLICTING_RADIX_ARGS:
+            val = getattr(args_obj, attr, None)
+            if val:
+                conflicts.append(f"{flag}={val!r}" if isinstance(val, str) else flag)
+        if getattr(args_obj, "enable_radix_cache", False):
+            conflicts.append("--enable-radix-cache")
+    if check_argv:
+        for flag in ("--no-disable-radix-cache", "--enable-radix-cache"):
+            if flag in sys.argv and flag not in conflicts:
+                conflicts.append(flag)
+    return conflicts
+
+
+def enforce_prm_radix_cache_policy(args_obj: Any) -> None:
+    """Force ``disable_radix_cache=True`` when ``--enable-prm-v6`` is active and refuse explicit
+    radix/external prefix-cache options.
+
+    Stock SGLang >= 0.5.x constructs ``UnifiedRadixCache`` (or PureSWA / LMCache / FlexKV), none
+    of which subclass legacy ``RadixCache``, so legacy ``RadixCache`` hooks would not intercept
+    them and cross-bank prefix KV sharing would silently poison generations. Until a bank-aware
+    ``UnifiedRadixCache`` adapter is wired, PRM-V6 fails closed by disabling prefix caching.
+    """
+    if not getattr(args_obj, "enable_prm_v6", False):
+        return
+    if os.environ.get(ENV_ALLOW_UNPATCHED_CACHE) == "1":
+        return
+    conflicts = _conflicting_radix_flags(args_obj, check_argv=True)
+    if conflicts:
+        raise ValueError(
+            "--enable-prm-v6 forces --disable-radix-cache because SGLang's UnifiedRadixCache / "
+            "PureSWA / LMCache / FlexKV backends are not yet wrapped for bank-aware prefix isolation; "
+            f"refusing conflicting flags: {', '.join(conflicts)}. Remove them (or set "
+            f"{ENV_ALLOW_UNPATCHED_CACHE}=1 to explicitly accept unprotected prefix sharing)."
+        )
+    try:
+        setattr(args_obj, "disable_radix_cache", True)
+    except (AttributeError, TypeError):
+        object.__setattr__(args_obj, "disable_radix_cache", True)
+
+
+def radix_cache_disabled(server_args: Any = None) -> bool:
+    """Whether this SGLang process runs with ``--disable-radix-cache``."""
+    args = server_args if server_args is not None else _global_server_args()
+    if args is not None:
+        if _conflicting_radix_flags(args):
+            return False
+        if hasattr(args, "disable_radix_cache"):
+            return bool(getattr(args, "disable_radix_cache", False))
+    if os.environ.get(ENV_DISABLE_RADIX_CACHE, "").strip().lower() in ("1", "true", "yes", "on"):
+        return True
+    return CLI_DISABLE_RADIX_CACHE in sys.argv
+
+
+def assert_radix_cache_disabled(server_args: Any = None) -> None:
+    """Refuse PRM-V6 serving with SGLang prefix caching active (fail closed against
+    unwrapped ``UnifiedRadixCache`` / PureSWA / LMCache / FlexKV cross-bank KV poisoning)."""
+    if os.environ.get(ENV_ALLOW_UNPATCHED_CACHE) == "1":
+        return
+    args = server_args if server_args is not None else _global_server_args()
+    conflicts = _conflicting_radix_flags(args, check_argv=True)
+    if conflicts:
+        raise RuntimeError(
+            "PRM-V6 is enabled but conflicting SGLang prefix-cache options are active "
+            f"({', '.join(conflicts)}): UnifiedRadixCache / PureSWA / LMCache / FlexKV are not yet "
+            f"wrapped for bank-aware isolation. Remove those flags or set {ENV_ALLOW_UNPATCHED_CACHE}=1."
+        )
+    if not radix_cache_disabled(args):
+        raise RuntimeError(
+            "PRM-V6 is enabled but SGLang radix prefix caching is not disabled: SGLang's "
+            "UnifiedRadixCache / PureSWA / LMCache / FlexKV bypass the legacy RadixCache hook and "
+            f"would share prefix KV across different PRM banks. Launch with {CLI_DISABLE_RADIX_CACHE} "
+            f"(enforced automatically by ServerArgs.from_cli_args) or set {ENV_ALLOW_UNPATCHED_CACHE}=1."
+        )
+
+
 def get_cache_mode() -> str:
     """Return configured PRM cache mode ('salt' or 'turn_composite')."""
     val = os.environ.get(ENV_CACHE_MODE, "").strip().lower()
@@ -269,6 +486,7 @@ def export_prm_args_to_env(server_args: Any) -> None:
         return
     os.environ[ENV_ENABLE_PRM] = "1"
     os.environ[ENV_DISABLE_CUDA_GRAPH] = "1" if bool(getattr(server_args, "disable_cuda_graph", False)) else "0"
+    os.environ[ENV_DISABLE_RADIX_CACHE] = "1" if bool(getattr(server_args, "disable_radix_cache", False)) else "0"
     mode = getattr(server_args, "prm_radix_mode", None)
     if mode in VALID_CACHE_MODES:
         os.environ[ENV_CACHE_MODE] = str(mode)
@@ -278,10 +496,56 @@ def export_prm_args_to_env(server_args: Any) -> None:
             os.environ[ENV_ARG_PREFIX + dest.upper()] = str(value)
 
 
+# ServerArgs dest -> CLI flag of the trained artifacts a PRM-V6 server cannot start without.
+REQUIRED_ARTIFACT_ARGS: tuple[tuple[str, str], ...] = (
+    ("prm_router_path", "--prm-router-path"),
+    ("prm_sealed_dense_path", "--prm-sealed-dense-path"),
+    ("prm_archive_dir", "--prm-archive-dir"),
+)
+OPTIONAL_ARTIFACT_ARGS: tuple[tuple[str, str], ...] = (
+    ("prm_sealed_sha256_path", "--prm-sealed-sha256-path"),
+    ("prm_pre_attn_override", "--prm-pre-attn-override"),
+)
+# Keys stamped on every exported prm_routing: what this server process really loaded.
+ROUTING_ATTESTATION_KEYS: tuple[str, ...] = ("router_sha256", "sealed_dense_sha256")
+_loaded_artifacts: dict[str, Any] = {}
+
+
+def loaded_prm_artifacts() -> dict[str, Any]:
+    """Paths and SHA-256 digests of the trained artifacts the mounted overlay loaded (empty: none)."""
+    return dict(_loaded_artifacts)
+
+
+def assert_prm_artifact_args(server_args: Any) -> None:
+    """Fail at argument time (before the slow base-weight load) when ``--enable-prm-v6`` is set but a
+    trained artifact path is missing or does not exist. The mount hook verifies contents and digests."""
+    if not getattr(server_args, "enable_prm_v6", False):
+        return
+    problems: list[str] = []
+    for dest, flag in REQUIRED_ARTIFACT_ARGS:
+        value = getattr(server_args, dest, None)
+        if not value:
+            problems.append(f"{flag} is not set")
+        elif not os.path.exists(str(value)):
+            problems.append(f"{flag} {value} does not exist")
+    for dest, flag in OPTIONAL_ARTIFACT_ARGS:
+        value = getattr(server_args, dest, None)
+        if value and not os.path.exists(str(value)):
+            problems.append(f"{flag} {value} does not exist")
+    if problems:
+        raise ValueError(
+            "--enable-prm-v6 needs every trained PRM-V6 artifact (" + "; ".join(problems) + "): refusing to "
+            "start with a randomly initialized router / Reader or an un-overridden pre_attn"
+        )
+
+
 def patch_server_args_module(module: ModuleType) -> bool:
     """Inject PRM-V6 flags into ``ServerArgs.add_cli_args`` / ``from_cli_args`` (idempotent)."""
     server_args_cls = getattr(module, "ServerArgs", None)
-    if server_args_cls is None or server_args_cls.__dict__.get("_yeto_prm_v6_patched", False):
+    if not isinstance(server_args_cls, type):
+        _record_missing_hook(f"{getattr(module, '__name__', type(module).__name__)}.ServerArgs", "missing")
+        return False
+    if server_args_cls.__dict__.get("_yeto_prm_v6_patched", False):
         return False
 
     from yeto.sglang_prm_v6.kimi_k31_prm_v6 import register_prm_v6_args
@@ -310,6 +574,8 @@ def patch_server_args_module(module: ModuleType) -> bool:
         orig_from = raw_from.__func__
 
         def from_cli_args(cls: Any, args: Any) -> Any:
+            if getattr(args, "enable_prm_v6", False):
+                enforce_prm_radix_cache_policy(args)
             instance = orig_from(cls, args)
             for dest in _prm_arg_defaults():
                 if hasattr(args, dest):
@@ -317,6 +583,8 @@ def patch_server_args_module(module: ModuleType) -> bool:
                         setattr(instance, dest, getattr(args, dest))
                     except (AttributeError, TypeError):  # frozen / slotted ServerArgs variants
                         object.__setattr__(instance, dest, getattr(args, dest))
+            enforce_prm_radix_cache_policy(instance)
+            assert_prm_artifact_args(instance)
             export_prm_args_to_env(instance)
             return instance
 
@@ -655,7 +923,10 @@ def patch_radix_cache_module(module: ModuleType, mode: str | None = None, force_
     """Wrap ``RadixCache.__init__`` / ``match_prefix`` / ``insert`` (and the per-request
     ``cache_finished_req`` / ``cache_unfinished_req`` scopes) in ``module`` (idempotent)."""
     radix_cls = getattr(module, "RadixCache", None)
-    if radix_cls is None or radix_cls.__dict__.get("_yeto_prm_v6_patched", False):
+    if not isinstance(radix_cls, type):
+        _record_missing_hook(f"{getattr(module, '__name__', type(module).__name__)}.RadixCache", "missing")
+        return False
+    if radix_cls.__dict__.get("_yeto_prm_v6_patched", False):
         return False
 
     original_init = _hook_target(radix_cls, "__init__")
@@ -947,20 +1218,47 @@ def attach_prm_overlay_to_model(
     if device is None:
         param = next(iter(model.parameters()), None) if hasattr(model, "parameters") else None
         device = param.device if param is not None else torch.device("cpu")
+    # Building the overlay loads and verifies the router, the sealed dense state (Readers, Centerers,
+    # gamma) and the archive seal; with PRM-V6 enabled any missing or mismatching artifact raises here.
     overlay = KimiK31PRMModelOverlay(config, device=device).to(device)
     overlay.eval()
+    # The trained pre_attn goes over the base model now, and again after SGLang's load_weights.
+    _apply_pre_attn_override(model, overlay)
     if stage1_layer is None:
         stage1_layer = int(os.environ.get(ENV_STAGE1_LAYER, DEFAULT_STAGE1_LAYER))
     handles = _install_layer_hooks(model, overlay, stage1_layer)
     model.__dict__[OVERLAY_ATTR] = overlay
     model.__dict__["_yeto_prm_hook_handles"] = handles
+    _loaded_artifacts.clear()
+    _loaded_artifacts.update(overlay.loaded_artifacts)
+    if overlay.loaded_artifacts:
+        logger.info("PRM-V6 trained artifacts loaded: %s", overlay.loaded_artifacts)
     return overlay
+
+
+def _apply_pre_attn_override(model: Any, overlay: Any) -> int:
+    """Write the overlay's trained pre_attn tensors over ``model``; returns how many were written.
+
+    Raises when PRM-V6 must serve trained artifacts and there is nothing to write or a tensor does
+    not fit the base model. The first PRM forward re-checks the written values.
+    """
+    applied = overlay.apply_pre_attn_override(model)
+    overlay.__dict__["_yeto_pre_attn_verified"] = False
+    return len(applied)
+
+
+def _verify_pre_attn_once(model: Any, overlay: Any) -> None:
+    if overlay.__dict__.get("_yeto_pre_attn_verified", False):
+        return
+    overlay.verify_pre_attn_override(model)
+    overlay.__dict__["_yeto_pre_attn_verified"] = True
 
 
 def detach_prm_overlay_from_model(model: Any) -> None:
     for handle in model.__dict__.pop("_yeto_prm_hook_handles", []):
         handle.remove()
-    model.__dict__.pop(OVERLAY_ATTR, None)
+    if model.__dict__.pop(OVERLAY_ATTR, None) is not None:
+        _loaded_artifacts.clear()
 
 
 def _server_args_from_env() -> Any:
@@ -1005,9 +1303,10 @@ def patch_model_class_for_prm_v6(model_cls: type, force_enable: bool | None = No
         enabled = is_runtime_enabled() if force_enable is None else force_enable
         if enabled:
             assert_cuda_graph_disabled()  # before the (slow) weight load
+            assert_radix_cache_disabled()  # refuse unwrapped UnifiedRadixCache / external KV caches
         original_init(self, *args, **kwargs)
         if enabled:
-            assert_runtime_hooks_complete()
+            assert_runtime_hooks_complete(allow_deferred_tokenizer=True)
             attach_prm_overlay_to_model(self)
 
     def wrapped_forward(self: Any, *args: Any, **kwargs: Any) -> Any:
@@ -1024,6 +1323,7 @@ def patch_model_class_for_prm_v6(model_cls: type, force_enable: bool | None = No
                     f"hook ({TARGET_FORWARD_BATCH}) did not run. Refusing to serve the base model silently."
                 )
             return original_forward(self, *args, **kwargs)
+        _verify_pre_attn_once(self, overlay)  # the base weights must still hold the trained pre_attn
         input_ids = kwargs.get("input_ids", args[0] if args else None)
         state = _ForwardState(overlay=overlay, inputs=inputs, input_ids=input_ids)
         if inputs.stage1_bank_ids is not None:
@@ -1046,7 +1346,23 @@ def patch_model_class_for_prm_v6(model_cls: type, force_enable: bool | None = No
                 _lock_online_routed_banks(forward_batch, state.bank_ids)
         return result
 
-    for fn, orig in ((wrapped_init, original_init), (wrapped_forward, original_forward)):
+    wrapped: list[tuple[Any, Any]] = [(wrapped_init, original_init), (wrapped_forward, original_forward)]
+    # SGLang fills the base weights through ``load_weights`` after ``__init__`` (i.e. after the overlay
+    # is mounted), which would silently undo the pre_attn override: write it again right after.
+    original_load_weights = getattr(model_cls, "load_weights", None)
+    if callable(original_load_weights):
+
+        def wrapped_load_weights(self: Any, *args: Any, **kwargs: Any) -> Any:
+            result = original_load_weights(self, *args, **kwargs)
+            overlay = self.__dict__.get(OVERLAY_ATTR)
+            if overlay is not None:
+                _apply_pre_attn_override(self, overlay)
+            return result
+
+        wrapped.append((wrapped_load_weights, original_load_weights))
+        _set_patched(model_cls, "load_weights", wrapped_load_weights)
+
+    for fn, orig in wrapped:
         fn.__wrapped__ = orig  # type: ignore[attr-defined]
         fn.__name__ = orig.__name__
         fn.__qualname__ = getattr(orig, "__qualname__", orig.__name__)
@@ -1140,6 +1456,17 @@ def prm_routing_from_per_token(
             span_banks.append([int(b) for b in banks[i]])
             i = j
     return serialize_prm_routing(system_prefix_len, seq_len, spans, span_banks)
+
+
+def attest_prm_routing(routing: dict[str, Any]) -> dict[str, Any]:
+    """Stamp the SHA-256 of the router and the sealed dense state this process loaded onto a routing
+    payload, so an OPD sampler can prove its rollouts came from the fitted artifacts. A server that
+    loaded none (unit tests) stamps nothing."""
+    for key in ROUTING_ATTESTATION_KEYS:
+        value = _loaded_artifacts.get(key)
+        if value:
+            routing[key] = value
+    return routing
 
 
 def export_last_prm_routing(model_or_overlay: Any) -> dict[str, Any] | None:
@@ -1249,7 +1576,7 @@ def _stage_prm_routing(reqs: Sequence[Any]) -> None:
             continue
         routing = prm_routing_for_request(req)
         if routing is not None:
-            payloads.append((req, routing))
+            payloads.append((req, attest_prm_routing(routing)))
     if not payloads:
         return
     staged = {id(req) for req, _ in payloads}
@@ -1288,48 +1615,88 @@ def _unwrap_prm_routing_entries(recv_obj: Any) -> None:
 def patch_response_meta_info_for_prm_v6(scheduler_output_cls: Any = None, tokenizer_manager_cls: Any = None) -> bool:
     """Wire ``meta_info["prm_routing"]`` through stock SGLang's ``customized_info`` channel.
 
-    * scheduler side (``stream_output_generation``): stage the routing of finished requests
-      that asked for it (``custom_params["prm_v6"]["return_prm_routing"]``);
-    * tokenizer side (``_handle_batch_output``): turn the per-token carrier list back into the
-      routing dict so ``meta_info["prm_routing"]`` is exactly the io_protocol payload.
+    * scheduler side (``SchedulerOutputStreamer.stream_output`` in
+      ``sglang.srt.managers.scheduler_components.output_streamer``, with legacy fallback for
+      an explicitly passed ``SchedulerOutputProcessorMixin.stream_output_generation``): stage
+      the routing of finished requests that asked for it
+      (``custom_params["prm_v6"]["return_prm_routing"]``);
+    * tokenizer side (``TokenizerManager._handle_batch_output``): turn the per-token carrier
+      list back into the routing dict so ``meta_info["prm_routing"]`` is exactly the
+      io_protocol payload.
 
     Accepts the classes or their modules; idempotent; returns True if anything was patched.
     """
     changed = False
-    sched = getattr(scheduler_output_cls, "SchedulerOutputProcessorMixin", scheduler_output_cls)
-    original_stream = None
-    if isinstance(sched, type) and not sched.__dict__.get("_yeto_prm_v6_patched", False):
-        original_stream = _hook_target(sched, "stream_output_generation")
-    if original_stream is not None:
+    if scheduler_output_cls is not None:
+        sched: type | None = None
+        method_name = "stream_output"
+        if isinstance(scheduler_output_cls, type):
+            sched = scheduler_output_cls
+            if not sched.__dict__.get("_yeto_prm_v6_patched", False):
+                if callable(getattr(sched, "stream_output", None)):
+                    method_name = "stream_output"
+                elif callable(getattr(sched, "stream_output_generation", None)):
+                    method_name = "stream_output_generation"
+                elif sched.__name__ == "SchedulerOutputProcessorMixin":
+                    method_name = "stream_output_generation"
+        else:
+            streamer_cls = getattr(scheduler_output_cls, "SchedulerOutputStreamer", None)
+            if isinstance(streamer_cls, type):
+                sched = streamer_cls
+                method_name = "stream_output"
+            else:
+                legacy_cls = getattr(scheduler_output_cls, "SchedulerOutputProcessorMixin", None)
+                if isinstance(legacy_cls, type):
+                    sched = legacy_cls
+                    method_name = "stream_output_generation"
+                else:
+                    mod_name = getattr(scheduler_output_cls, "__name__", type(scheduler_output_cls).__name__)
+                    _record_missing_hook(f"{mod_name}.SchedulerOutputStreamer", "missing")
 
-        def stream_output_generation(self: Any, reqs: Any, *args: Any, **kwargs: Any) -> Any:
-            try:
-                _stage_prm_routing(list(reqs or []))
-            except Exception:
-                logger.exception("PRM-V6 routing staging failed; continuing without prm_routing")
-            return original_stream(self, reqs, *args, **kwargs)
+        original_stream = None
+        if sched is not None and not sched.__dict__.get("_yeto_prm_v6_patched", False):
+            original_stream = _hook_target(sched, method_name)
+        if sched is not None and original_stream is not None:
 
-        stream_output_generation.__wrapped__ = original_stream  # type: ignore[attr-defined]
-        stream_output_generation.__name__ = original_stream.__name__
-        _set_patched(sched, "stream_output_generation", stream_output_generation)
-        _set_patched(sched, "_yeto_prm_v6_patched", True)
-        changed = True
+            def wrapped_stream(self: Any, *args: Any, **kwargs: Any) -> Any:
+                reqs = args[0] if args else kwargs.get("reqs")
+                try:
+                    _stage_prm_routing(list(reqs or []))
+                except Exception:
+                    logger.exception("PRM-V6 routing staging failed; continuing without prm_routing")
+                return original_stream(self, *args, **kwargs)
 
-    tok = getattr(tokenizer_manager_cls, "TokenizerManager", tokenizer_manager_cls)
-    original_handle = None
-    if isinstance(tok, type) and not tok.__dict__.get("_yeto_prm_v6_patched", False):
-        original_handle = _hook_target(tok, "_handle_batch_output")
-    if original_handle is not None:
+            wrapped_stream.__wrapped__ = original_stream  # type: ignore[attr-defined]
+            wrapped_stream.__name__ = original_stream.__name__
+            _set_patched(sched, method_name, wrapped_stream)
+            _set_patched(sched, "_yeto_prm_v6_patched", True)
+            changed = True
 
-        def _handle_batch_output(self: Any, recv_obj: Any, *args: Any, **kwargs: Any) -> Any:
-            _unwrap_prm_routing_entries(recv_obj)
-            return original_handle(self, recv_obj, *args, **kwargs)
+    if tokenizer_manager_cls is not None:
+        if isinstance(tokenizer_manager_cls, type):
+            tok: type | None = tokenizer_manager_cls
+        else:
+            cand = getattr(tokenizer_manager_cls, "TokenizerManager", None)
+            if isinstance(cand, type):
+                tok = cand
+            else:
+                mod_name = getattr(tokenizer_manager_cls, "__name__", type(tokenizer_manager_cls).__name__)
+                _record_missing_hook(f"{mod_name}.TokenizerManager", "missing")
+                tok = None
+        original_handle = None
+        if tok is not None and not tok.__dict__.get("_yeto_prm_v6_patched", False):
+            original_handle = _hook_target(tok, "_handle_batch_output")
+        if tok is not None and original_handle is not None:
 
-        _handle_batch_output.__wrapped__ = original_handle  # type: ignore[attr-defined]
-        _handle_batch_output.__name__ = original_handle.__name__
-        _set_patched(tok, "_handle_batch_output", _handle_batch_output)
-        _set_patched(tok, "_yeto_prm_v6_patched", True)
-        changed = True
+            def _handle_batch_output(self: Any, recv_obj: Any, *args: Any, **kwargs: Any) -> Any:
+                _unwrap_prm_routing_entries(recv_obj)
+                return original_handle(self, recv_obj, *args, **kwargs)
+
+            _handle_batch_output.__wrapped__ = original_handle  # type: ignore[attr-defined]
+            _handle_batch_output.__name__ = original_handle.__name__
+            _set_patched(tok, "_handle_batch_output", _handle_batch_output)
+            _set_patched(tok, "_yeto_prm_v6_patched", True)
+            changed = True
     return changed
 
 
@@ -1534,8 +1901,14 @@ def _lock_online_routed_banks(forward_batch: Any, bank_ids: Any) -> None:
 
 def patch_forward_batch_for_prm_v6(module_or_cls: Any) -> bool:
     """Wrap ``ForwardBatch.init_new(batch, model_runner)`` with the PRM input producer (idempotent)."""
-    fb_cls = getattr(module_or_cls, "ForwardBatch", module_or_cls)
-    if not isinstance(fb_cls, type) or fb_cls.__dict__.get("_yeto_prm_v6_patched", False):
+    if isinstance(module_or_cls, type):
+        fb_cls = module_or_cls
+    else:
+        fb_cls = getattr(module_or_cls, "ForwardBatch", None)
+        if not isinstance(fb_cls, type):
+            _record_missing_hook(f"{getattr(module_or_cls, '__name__', type(module_or_cls).__name__)}.ForwardBatch", "missing")
+            return False
+    if fb_cls.__dict__.get("_yeto_prm_v6_patched", False):
         return False
     if _hook_target(fb_cls, "init_new") is None:
         return False
@@ -1564,6 +1937,10 @@ def patch_forward_batch_for_prm_v6(module_or_cls: Any) -> bool:
 def _patch_model_registry_module(module: ModuleType) -> bool:
     registry = getattr(module, "ModelRegistry", None)
     if registry is None:
+        _record_missing_hook(f"{getattr(module, '__name__', type(module).__name__)}.ModelRegistry", "missing")
+        return False
+    if not hasattr(registry, "resolve_model_cls"):
+        _record_missing_hook(f"{getattr(registry, '__name__', type(registry).__name__)}.resolve_model_cls", "missing")
         return False
     already = registry.__dict__.get("_yeto_prm_v6_patched", False)
     patched = patch_model_registry_for_prm_v6(module)
@@ -1592,7 +1969,11 @@ class _PRMModuleLoader(importlib.abc.Loader):
     def exec_module(self, module: ModuleType) -> None:
         self.wrapped.exec_module(module)
         if self.patcher is not None:
-            self.patcher(module)
+            with _runtime_lock:
+                _pending_lazy.pop(module.__name__, None)
+                if not _pending_lazy:
+                    sys.meta_path[:] = [f for f in sys.meta_path if not isinstance(f, _PRMRuntimeFinder)]
+                _apply_patcher(module.__name__, module, self.patcher)
         elif module.__name__ == TARGET_RADIX_CACHE:
             patch_radix_cache_module(module)
 
@@ -1631,9 +2012,6 @@ class _PRMRuntimeFinder(importlib.abc.MetaPathFinder):
                 break
         if spec is None or spec.loader is None:
             return None
-        _pending_lazy.pop(fullname, None)
-        if not _pending_lazy and self in sys.meta_path:
-            sys.meta_path.remove(self)
         spec.loader = _PRMModuleLoader(spec.loader, patcher)
         return spec
 
@@ -1667,15 +2045,14 @@ def install_runtime_hooks(
             patcher = _PATCHERS.get(name)
             if patcher is None:
                 raise ValueError(f"Unknown PRM-V6 runtime hook target '{name}'. Choose from {sorted(_PATCHERS)}")
+            _installed_targets.add(name)
             if module is None:
                 module = sys.modules.get(name)
             if module is None:
                 _arm_lazy_patch(name, patcher)
                 status[name] = "armed"
                 continue
-            changed = patcher(module)
-            status[name] = "patched" if changed else "already-patched"
-            _runtime_patched_modules.add(name)
+            status[name] = _apply_patcher(name, module, patcher)
     return status
 
 
@@ -1693,8 +2070,10 @@ def uninstall_runtime_hooks() -> None:
                 setattr(owner, attr, previous)
         _pending_lazy.clear()
         sys.meta_path[:] = [f for f in sys.meta_path if not isinstance(f, _PRMRuntimeFinder)]
+        _installed_targets.clear()
         _runtime_patched_modules.clear()
         _missing_hooks.clear()
+        _loaded_artifacts.clear()
 
 
 # ----------------------------------------------------------------------------

@@ -35,6 +35,14 @@ OPD replay JSONL contract (one JSON object per line, exactly these keys in this 
                             ``code_math`` / ``agent_tool``, as in ``opd_bank_stratifier``).
 ==========================  ==================================================================
 
+Trained artifacts: the PRM-V6 samplers must be started with ``--prm-router-path`` and
+``--prm-sealed-dense-path`` (``sglang_prm_server_args`` builds those flags), and this driver
+is given the same two paths. It validates both files up front and then requires every
+response to attest, in ``prm_routing``, the SHA-256 of the sealed dense state the server
+loaded, and for every prompt without pre-filled ``stage1_banks`` the SHA-256 of the fitted
+router that produced its banks. A sampler that loaded another router, another dense state or
+none at all (random initialization) has its samples rejected.
+
 Every record satisfies ``validate_opd_replay_record``. The miles OPD loader recomputes the
 L26 hidden states from ``token_ids`` through the frozen early layers; no float hidden states
 are stored.
@@ -99,6 +107,9 @@ OPD_SUMMARY_JSON = "opd_rollout_summary.json"
 SUMMARY_SCHEMA = "yeto.sglang_prm_v6.opd_rollout_summary/v1"
 ROUTED_EXPERTS_ENCODINGS = ("list", "b64")
 CUSTOM_PARAMS_KEY = "prm_v6"
+# prm_routing keys a PRM-V6 server stamps with the SHA-256 of the artifacts it loaded (site_hook).
+ATTEST_ROUTER_KEY = "router_sha256"
+ATTEST_SEALED_DENSE_KEY = "sealed_dense_sha256"
 DEFAULT_NUM_MOE_LAYERS = 92
 DEFAULT_MOE_TOPK = 8
 
@@ -271,6 +282,12 @@ class OPDRolloutConfig:
     writer_queue_size: int = 256
     # Replay JSONL path; empty: <output_dir>/opd_rollouts.jsonl. Rejects and summary stay in output_dir.
     output_jsonl: str = ""
+    # Trained artifacts the samplers were started with (the CLI requires the first two). When set,
+    # the files are validated at start and every response must attest the same SHA-256.
+    prm_router_path: str = ""
+    prm_sealed_dense_path: str = ""
+    prm_sealed_sha256_path: str = ""
+    prm_archive_dir: str = ""
 
     def __post_init__(self) -> None:
         if not self.endpoints:
@@ -284,6 +301,103 @@ class OPDRolloutConfig:
 
 
 Transport = Callable[[str, dict[str, Any], float], dict[str, Any]]
+
+
+def _bank_set_arg(banks: Sequence[int]) -> str:
+    """Compact ``--prm-active-banks`` value: sorted inclusive ranges, e.g. ``0-63`` or ``0-3,9``."""
+    ordered = sorted({int(b) for b in banks})
+    parts: list[str] = []
+    start = prev = ordered[0]
+    for bank in ordered[1:] + [None]:  # type: ignore[list-item]
+        if bank is not None and bank == prev + 1:
+            prev = bank
+            continue
+        parts.append(str(start) if start == prev else f"{start}-{prev}")
+        if bank is not None:
+            start = prev = bank
+    return ",".join(parts)
+
+
+def sglang_prm_server_args(config: OPDRolloutConfig) -> list[str]:
+    """PRM-V6 flags every SGLang sampler of this OPD run must be launched with.
+
+    ``--prm-router-path`` and ``--prm-sealed-dense-path`` are always present: an OPD sampler is
+    never started without the fitted router and the sealed dense state. Raises ``ValueError``
+    when the config lacks either.
+    """
+    missing = [
+        flag
+        for flag, value in (
+            ("--prm-router-path", config.prm_router_path),
+            ("--prm-sealed-dense-path", config.prm_sealed_dense_path),
+        )
+        if not value
+    ]
+    if missing:
+        raise ValueError(
+            f"OPD samplers cannot be started without {' and '.join(missing)}: sampling through an unfitted "
+            "router or a randomly initialized Reader is forbidden"
+        )
+    args = [
+        "--enable-prm-v6",
+        "--prm-router-path", config.prm_router_path,
+        "--prm-sealed-dense-path", config.prm_sealed_dense_path,
+    ]  # fmt: skip
+    if config.prm_sealed_sha256_path:
+        args += ["--prm-sealed-sha256-path", config.prm_sealed_sha256_path]
+    if config.prm_archive_dir:
+        args += ["--prm-archive-dir", config.prm_archive_dir]
+    if config.wave_active_banks:
+        args += ["--prm-active-banks", _bank_set_arg(config.wave_active_banks)]
+    args += ["--prm-radix-mode", config.radix_mode, "--disable-cuda-graph"]
+    return args
+
+
+def verify_prm_artifacts(config: OPDRolloutConfig) -> dict[str, str]:
+    """Validate the configured trained artifacts; returns ``{router_sha256, sealed_dense_sha256, ...}``.
+
+    The router file must exist and be a complete ``router_schema_version`` 2 state; the sealed
+    dense state must exist and, when a seal JSON is configured, match it parameter by parameter.
+    Nothing configured returns ``{}`` (library use without attestation; the CLI forbids it).
+    """
+    if not (config.prm_router_path or config.prm_sealed_dense_path):
+        return {}
+    sglang_prm_server_args(config)  # both or neither
+    from yeto.sglang_prm_v6.archive_loader import load_sealed_dense_state
+    from yeto.sglang_prm_v6.router_hyb13 import (
+        ROUTER_SCHEMA_VERSION,
+        ROUTER_STATE_KEYS,
+        PRMArtifactError,
+        file_sha256,
+        read_router_state_file,
+    )
+
+    state, router_sha = read_router_state_file(config.prm_router_path)
+    version = state.get("router_schema_version")
+    if version is None or int(version) != ROUTER_SCHEMA_VERSION:
+        raise PRMArtifactError(
+            f"Stage-1 router {config.prm_router_path} is not router_schema_version {ROUTER_SCHEMA_VERSION}"
+        )
+    absent = sorted(set(ROUTER_STATE_KEYS) - set(state))
+    if absent:
+        raise PRMArtifactError(f"Stage-1 router {config.prm_router_path} lacks {absent}")
+    if not os.path.isfile(config.prm_sealed_dense_path):
+        raise FileNotFoundError(f"sealed dense state file not found: {config.prm_sealed_dense_path}")
+    if config.prm_sealed_sha256_path:
+        # parameter-by-parameter check against the training seal (layer set comes from the file itself)
+        sealed_sha = load_sealed_dense_state(
+            config.prm_sealed_dense_path,
+            expected_sha256=config.prm_sealed_sha256_path,
+            expected_layers=None,
+        ).file_sha256
+    else:
+        sealed_sha = file_sha256(config.prm_sealed_dense_path)
+    return {
+        "router_path": config.prm_router_path,
+        ATTEST_ROUTER_KEY: router_sha,
+        "sealed_dense_path": config.prm_sealed_dense_path,
+        ATTEST_SEALED_DENSE_KEY: sealed_sha,
+    }
 
 
 def http_generate(endpoint: str, payload: dict[str, Any], timeout_s: float) -> dict[str, Any]:
@@ -374,6 +488,34 @@ class OPDRolloutRunner:
         self._reject_reasons: Counter = Counter()
         self._group_stats: dict[int, Counter] = defaultdict(Counter)
         self._stats_lock = threading.Lock()
+        # Fails here, before any request, on a missing / legacy / mismatching artifact.
+        self.prm_artifacts: dict[str, str] = verify_prm_artifacts(config)
+
+    def server_prm_args(self) -> list[str]:
+        """The PRM-V6 flags the SGLang samplers of this run must be launched with."""
+        return sglang_prm_server_args(self.config)
+
+    def _check_attestation(self, prompt: OPDPromptSpec, routing: Mapping[str, Any]) -> None:
+        """Reject a sample whose server did not load the configured sealed dense state, or whose
+        Stage-1 banks were routed online by anything but the configured fitted router."""
+        if not self.prm_artifacts:
+            return
+        expected_dense = self.prm_artifacts[ATTEST_SEALED_DENSE_KEY]
+        got_dense = routing.get(ATTEST_SEALED_DENSE_KEY)
+        if got_dense != expected_dense:
+            raise _RejectedSample(
+                "sealed_dense_attestation",
+                f"server loaded sealed dense state {got_dense!r}, expected {expected_dense}",
+            )
+        if prompt.stage1_banks:
+            return  # banks were forced by the prompt: the router did not route this sample
+        expected_router = self.prm_artifacts[ATTEST_ROUTER_KEY]
+        got_router = routing.get(ATTEST_ROUTER_KEY)
+        if got_router != expected_router:
+            raise _RejectedSample(
+                "router_attestation",
+                f"stage1 banks were routed by router {got_router!r}, expected the fitted router {expected_router}",
+            )
 
     # -- request / response -------------------------------------------------
     def _cache_salt(self, prompt: OPDPromptSpec) -> str:
@@ -463,6 +605,7 @@ class OPDRolloutRunner:
         routed_seq_len = int((meta_info[KEY_PRM_ROUTING] or {}).get("seq_len", -1))
         if routed_seq_len != seq_len:
             raise _RejectedSample("prm_routing_seq_len", f"prm_routing.seq_len {routed_seq_len} != {seq_len}")
+        self._check_attestation(prompt, meta_info[KEY_PRM_ROUTING] or {})
         routed_experts = self._routed_experts_field(meta_info, seq_len)
         experts_for_protocol = None
         if routed_experts is not None:
@@ -688,6 +831,7 @@ class OPDRolloutRunner:
             "min_tokens_per_bank": self.config.min_tokens_per_bank,
             "banks_below_min_tokens": below,
             "coverage_ok": not uncovered and not below,
+            "prm_artifacts": dict(self.prm_artifacts),
             "elapsed_s": round(time.time() - started, 3),
         }
 
@@ -723,6 +867,32 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Replay JSONL path (default: <output-dir>/opd_rollouts.jsonl), e.g. "
         "/workspace/prm_opd/wave_1_opd_rollouts.jsonl as the wave plan's opd_replay_jsonl.",
     )
+    parser.add_argument(
+        "--prm-router-path",
+        default=None,
+        help="Fitted Stage-1 router (router_hyb13.pt) the samplers were started with. Required: samples "
+        "whose banks were routed by any other router are rejected.",
+    )
+    parser.add_argument(
+        "--prm-sealed-dense-path",
+        default=None,
+        help="Sealed dense state (pre_attn + Reader + EMA + gamma) the samplers were started with. Required.",
+    )
+    parser.add_argument(
+        "--prm-sealed-sha256-path",
+        default=None,
+        help="Optional training seal JSON; the sealed dense state is verified against it before sampling.",
+    )
+    parser.add_argument(
+        "--prm-archive-dir",
+        default=None,
+        help="int4_sym_g32 archive of the samplers; only used to print their launch flags.",
+    )
+    parser.add_argument(
+        "--print-sglang-prm-args",
+        action="store_true",
+        help="Validate the artifacts, print the PRM-V6 flags every sampler must be launched with, and exit.",
+    )
     parser.add_argument("--wave-id", type=int, default=1)
     parser.add_argument("--wave-active-banks", default=None, help="Bank set of this wave, e.g. '0-63'.")
     parser.add_argument("--n-samples", type=int, default=8)
@@ -750,8 +920,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = build_arg_parser().parse_args(argv)
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    # Not argparse-required so a parser built for other purposes still parses, but an OPD run
+    # without the fitted router and the sealed dense state never starts.
+    if not args.prm_router_path or not args.prm_sealed_dense_path:
+        parser.error("--prm-router-path and --prm-sealed-dense-path are required")
     tokenizer = None
     if args.tokenizer:
         from transformers import AutoTokenizer
@@ -775,9 +950,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         min_tokens_per_bank=args.min_tokens_per_bank,
         resume=not args.no_resume,
         output_jsonl=args.output_jsonl or "",
+        prm_router_path=args.prm_router_path,
+        prm_sealed_dense_path=args.prm_sealed_dense_path,
+        prm_sealed_sha256_path=args.prm_sealed_sha256_path or "",
+        prm_archive_dir=args.prm_archive_dir or "",
     )
+    runner = OPDRolloutRunner(config)  # validates the artifacts before anything is sampled
+    if args.print_sglang_prm_args:
+        print(json.dumps(runner.server_prm_args()))
+        return 0
     prompts = load_prompts(args.prompts, tokenizer=tokenizer)
-    summary = OPDRolloutRunner(config).run(prompts)
+    summary = runner.run(prompts)
     print(json.dumps({k: summary[k] for k in ("records_total", "records_rejected", "reject_reasons", "coverage_ok")}))
     attempted = summary["records_total"] - summary["records_resumed"] + summary["records_rejected"]
     if summary["records_total"] == 0:

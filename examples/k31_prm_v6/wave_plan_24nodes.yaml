@@ -120,6 +120,17 @@ launcher:
   sparse_grad: true              # --sparse-grad (dense PRM-table grads are ~69 GB per layer)
   # --checkpoint-interval: dual-slot rolling 0.83 TB NVMe snapshot every 250 steps (~1.5 h at ~21 s/step).
   checkpoint_interval: 250
+  # --lr-pre-attn, always passed explicitly: the trainer's own fallback is --lr-reader (1e-4), which
+  # disturbs q_lora -> DSA Indexer during the Wave 1 Polish.
+  lr_pre_attn: 1.5e-5
+  # --opd-kl-mode when no Stage 1 attestation selected one; a verified Stage 1 attestation's
+  # selected_kl_mode replaces it for every wave's OPD.
+  opd_kl_mode: "forward_kl"
+  # Wave 1 Polish tail / OPD long-sequence mix (--polish-long-seq-len / --polish-long-seq-ratio).
+  # 0 / 0.0 = off and neither flag is passed. Turn on (e.g. 32768 / 0.1) only with a Miles commit
+  # whose trainer accepts both flags; the long-context gate below decides whether it was enough.
+  polish_long_seq_len: 0
+  polish_long_seq_ratio: 0.0
   # ssh_port unset: each host's Port / HostKeyAlias comes from ~/.ssh/config (SSHPiper friendly).
   precompile_sparse_adamw: true
   # Leave empty: each node's NCCL_IB_HCA comes from the cluster_preflight report.
@@ -128,7 +139,7 @@ launcher:
 bootstrap:
   miles_repository: "https://github.com/agentenv/miles.git"
   # Immutable 40-hex commit of the 24-node PRM-V6 trainer (k31/mxfp4-sr); never a branch name.
-  miles_ref: "e581148af7dc5a4d9f65075eaf6bca7a0be35a82"
+  miles_ref: "ac78bdc72aaf46a042de5d30106f9cd60d6d732c"
   # The old trainer image pins k31/mxfp4-sr 0001c88f, which predates PRM-V6; the
   # bootstrap installs the PRM-V6 Miles in place over it.
   superseded_image_commit: "0001c88f65b00aa7af3191372f88822a2d75855f"
@@ -147,6 +158,22 @@ gates:
   stage1_attestation_path: "/workspace/prm_attestations/stage1_attestation.json"
   stage2_attestation_path: "/workspace/prm_attestations/stage2_attestation.json"
   kl_acceptance_threshold: 0.030
+  # The Stage 1 attestation must name this model and hardware. Both attestations are verified
+  # with $YETO_PRM_ATTESTATION_HMAC_KEY: an unset key is a gate error (no unkeyed SHA-256 fallback).
+  stage1_expected_model: "Qwen3-30B-A3B"
+  stage1_expected_hardware: "8xB200"
+  allow_unsigned_sha256_for_test: false
+
+# Wave 1 long-context regression gate: after the OPD D_KL acceptance and before pre_attn + Reader +
+# EMA are sealed. The report compares the post-OPD Wave 1 model with the frozen base model on
+# retrieval / needle-in-a-haystack at every required context length; a larger accuracy drop blocks
+# the seal and Wave 2.
+long_context_gate:
+  enabled: true
+  required_context_lens: [65536, 262144]   # 64k and 256k
+  max_accuracy_drop: 0.02                  # absolute, baseline - candidate
+  min_samples: 50
+  report_path: "/workspace/prm_waves/wave_1_int4_g32/long_context_regression_report.json"
 
 # Steps derive from token budgets, rounded up: CPT ceil(tokens / (global_batch_size *
 # seq_len)), OPD ceil(tokens / (opd_global_batch_size * seq_len)).
@@ -198,8 +225,18 @@ waves:
     active_banks_count: 64
     enforce_sealed_pre_attn: true
 
+# Stage 5: the four archives must carry one sealed dense digest; the audit is the forward D_KL
+# evaluation of the merged 256 banks (int4_sym_g32 dequantized + sealed dense state). The waves'
+# own OPD reports are recorded as a baseline only.
 stage5:
   merge_target_dir: "/workspace/prm_final/merged_256_banks_int4_g32"
-  global_kl_threshold: 0.030
-  tempering_max_banks: 64
+  # Report of the merged-state evaluation: merged_256_bank_eval=true, quant_format=int4_sym_g32,
+  # shard_set_sha256 of the merged manifest, per_bank_p95_kl for all 256 banks.
+  merged_kl_report_path: "/workspace/prm_final/merged_256_banks_int4_g32/merged_256_bank_kl_report.json"
+  global_kl_threshold: 0.030     # per-bank p95 D_KL of the merged state
+  tempering_max_banks: 64        # more failing banks than this stops Stage 5
+  tempering_max_rounds: 2
+  tempering_opd_tokens_budget: 100000000   # 0.1B tokens of short white-box OPD per round
+  # Targeted rollout replay of the failing banks ({round} = tempering round).
+  tempering_replay_jsonl: "/workspace/prm_opd/stage5_temper_r{round}_rollouts.jsonl"
   final_serving_mode: "2x8 B200 ddr5_offload"
