@@ -72,6 +72,39 @@ _MODE = (
         "compile on the target GPU. unfused materializes the full score matrix "
         "(short sequences only). Recipes with flash-only kernels refuse non-flash.",
     ),
+    shared_flag(
+        "--rl-miles-upstream-passthrough",
+        action="store_true",
+        default=False,
+        help=(
+            "generic recipe opt-in: enable upstream radixark/miles passthrough for "
+            "upstream-native models (e.g. Qwen4-35B-A3B, official Kimi-K3.1, "
+            "DeepSeek-V4.1) without requiring closed recipe enum entries, while "
+            "still enforcing FAULT_TOLERANCE_FLAGS rejection and adapter ownership checks"
+        ),
+    ),
+    shared_flag(
+        "--rl-miles-passthrough-argv",
+        action="append",
+        default=None,
+        metavar="ARGV",
+        help=(
+            "with --rl-miles-upstream-passthrough: repeatable shell-quoted upstream "
+            "Miles argument string (or JSON list of tokens) merged into the translated "
+            "launch argv with FT-flag rejection and conflict detection"
+        ),
+    ),
+    shared_flag(
+        "--rl-miles-verify-mode",
+        choices=("pin_locked", "upstream_probed"),
+        default="pin_locked",
+        help=(
+            "Miles runtime verification mode: pin_locked (default, exact fork commit/"
+            "origin/source-hash lock for frozen customer images) or upstream_probed "
+            "(overlay manifest + fail-closed capability/symbol probing for upstream "
+            "radixark/miles images)"
+        ),
+    ),
 )
 
 _MODEL = (

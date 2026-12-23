@@ -146,6 +146,41 @@ ADAPTER_OWNED_FLAGS = frozenset(
         "--mask-offpolicy-in-partial-rollout",
     }
 )
+# Homogeneous thin-path native upstream Miles weight-transfer modes.
+HOMOGENEOUS_WEIGHT_TRANSFER_MODES = frozenset(
+    {
+        "p2p",
+        "broadcast",
+        "broadcast_packed",
+        "gpu-delta",
+        "disk-delta",
+    }
+)
+# Narrow allowlist of ADAPTER_OWNED_FLAGS that homogeneous thin-path passthrough
+# may provide (validated against HOMOGENEOUS_WEIGHT_TRANSFER_MODES; conflicts with
+# adapter-forced values still fail loudly).
+HOMOGENEOUS_THIN_PATH_ALLOWED_FLAGS = frozenset(
+    {
+        "--update-weight-transfer-mode",
+    }
+)
+# Yeto peripheral observation / rollout metadata hooks emitted alongside core
+# Miles training/Megatron/SGLang/weight-sync flags.
+YETO_OBSERVATION_HOOK_FLAGS = frozenset(
+    {
+        "--rollout-sample-filter-path",
+        "--rollout-all-samples-process-path",
+        "--buffer-filter-path",
+    }
+)
+_MEGATRON_TO_HF_MODES = frozenset({"bridge", "raw"})
+_OPPOSING_SWITCH_PAIRS = (
+    ("--offload-train", "--no-offload-train"),
+    ("--gradient-accumulation-fusion", "--no-gradient-accumulation-fusion"),
+    ("--host-sync-free", "--no-host-sync-free"),
+    ("--sglang-enable-deterministic-inference", "--no-sglang-enable-deterministic-inference"),
+    ("--deterministic-mode", "--no-deterministic-mode"),
+)
 # Parsed-namespace attributes that must stay off (post-normalization check).
 _FT_NAMESPACE_OFF = (
     "indep_dp",
@@ -298,6 +333,52 @@ def _check_sglang_tp(value, config):
     )
 
 
+def _check_model_recipe_name(value, config):
+    from yeto.rl.engine.run_config import KNOWN_RECIPES, RECIPE_GENERIC
+
+    passthrough = getattr(config, "upstream_passthrough", None)
+    enabled = bool(getattr(passthrough, "enabled", False))
+    if enabled:
+        if value != RECIPE_GENERIC:
+            return (
+                f"upstream passthrough requires model_recipe.name={RECIPE_GENERIC!r}, "
+                f"got {value!r}"
+            )
+        return None
+    if value not in KNOWN_RECIPES:
+        return (
+            f"unknown model recipe {value!r} (known recipes: "
+            f"{', '.join(sorted(KNOWN_RECIPES))}); enable --rl-miles-upstream-passthrough "
+            f"on {RECIPE_GENERIC!r} for upstream-native models"
+        )
+    return None
+
+
+def _check_passthrough_argv_leaf(value, config):
+    passthrough = getattr(config, "upstream_passthrough", None)
+    if value and not bool(getattr(passthrough, "enabled", False)):
+        return "--rl-miles-passthrough-argv requires --rl-miles-upstream-passthrough"
+    return None
+
+
+def _check_homogeneous_thin_path_leaf(value, config):
+    passthrough = getattr(config, "upstream_passthrough", None)
+    if value and not bool(getattr(passthrough, "enabled", False)):
+        return "--rl-homogeneous-thin-path requires --rl-miles-upstream-passthrough"
+    return None
+
+
+def _check_verify_mode_leaf(value, _config):
+    from yeto.rl.engine.run_config import MILES_VERIFY_MODES
+
+    if value not in MILES_VERIFY_MODES:
+        return (
+            f"unsupported Miles verify mode {value!r} "
+            f"(expected one of {', '.join(MILES_VERIFY_MODES)})"
+        )
+    return None
+
+
 _GEOMETRY_FIELDS = (
     "num_layers hidden_size num_attention_heads num_query_groups kv_channels "
     "ffn_hidden_size max_position_embeddings vocab_size normalization "
@@ -310,7 +391,7 @@ _GEOMETRY_FIELDS = (
 LEAF_POLICY: dict[str, _Check] = {
     "hf_checkpoint": _ok,
     "ref_load": _ok,
-    "model_recipe.name": _ok,
+    "model_recipe.name": _check_model_recipe_name,
     "model_recipe.provider_class": _ok,
     "model_recipe.training_attention_backend": _ok,
     "model_recipe.gdn.gated_delta_net": _ok,
@@ -486,6 +567,10 @@ LEAF_POLICY: dict[str, _Check] = {
                     "release_archive_max_pending", "release_stream_chunk_mib",
                     "release_stream_hash", "release_stream_fanout",
                     "until_trainers_end", "feeds_learner")},
+    "upstream_passthrough.enabled": _ok,
+    "upstream_passthrough.argv": _check_passthrough_argv_leaf,
+    "upstream_passthrough.homogeneous_thin_path": _check_homogeneous_thin_path_leaf,
+    "upstream_passthrough.verify_mode": _check_verify_mode_leaf,
 }
 
 
@@ -764,6 +849,198 @@ def check_extra_argv(extra_argv: Sequence[str], algorithm: AlgorithmSpec | None 
         raise MilesConfigError(str(exc)) from exc
 
 
+def _extract_single_value_flag(
+    tokens: Sequence[str], flag: str
+) -> tuple[str | None, tuple[str, ...]]:
+    """Extract ``--flag VALUE`` / ``--flag=VALUE`` from ``tokens`` with conflict detection."""
+    found: str | None = None
+    remaining: list[str] = []
+    items = list(tokens)
+    i = 0
+    while i < len(items):
+        token = items[i]
+        name, eq, inline = token.partition("=")
+        if name != flag:
+            remaining.append(token)
+            i += 1
+            continue
+        if eq:
+            value = inline
+            i += 1
+        else:
+            if i + 1 >= len(items) or items[i + 1].startswith("--"):
+                raise MilesConfigError(f"{flag} requires a value")
+            value = items[i + 1]
+            i += 2
+        if not value:
+            raise MilesConfigError(f"{flag} requires a non-empty value")
+        if found is not None and found != value:
+            raise MilesConfigError(
+                f"conflicting {flag} values in passthrough argv: {found!r} vs {value!r}"
+            )
+        found = value
+    return found, tuple(remaining)
+
+
+def _split_flag_entries(tokens: Sequence[str]) -> list[tuple[str, tuple[str, ...], tuple[str, ...]]]:
+    """Parse ``tokens`` into ``(flag, values, raw_tokens)`` entries (``flag=""`` for bare tokens)."""
+    entries: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = []
+    items = list(tokens)
+    i = 0
+    while i < len(items):
+        token = items[i]
+        if not token.startswith("--"):
+            entries.append(("", (token,), (token,)))
+            i += 1
+            continue
+        name, eq, inline = token.partition("=")
+        if eq:
+            entries.append((name, (inline,), (token,)))
+            i += 1
+            continue
+        vals: list[str] = []
+        raw: list[str] = [token]
+        i += 1
+        while i < len(items) and not items[i].startswith("--"):
+            vals.append(items[i])
+            raw.append(items[i])
+            i += 1
+        entries.append((name, tuple(vals), tuple(raw)))
+    return entries
+
+
+def check_passthrough_argv(
+    passthrough_argv: Sequence[str],
+    *,
+    homogeneous_thin_path: bool = False,
+    algorithm: AlgorithmSpec | None = None,
+) -> tuple[AlgorithmSpec | None, tuple[str, ...], dict[str, Any], str | None]:
+    """Validate ``--rl-miles-passthrough-argv`` without silent overrides.
+
+    * Unconditionally rejects ``FAULT_TOLERANCE_FLAGS`` and decoupled PPO breakers.
+    * Allows ``--update-weight-transfer-mode`` ONLY when ``homogeneous_thin_path=True``
+      and the value is in :data:`HOMOGENEOUS_WEIGHT_TRANSFER_MODES`.
+    * Rejects all other ``ADAPTER_OWNED_FLAGS`` conflicts loudly via :func:`check_extra_argv`.
+    """
+    reject_fault_tolerance_flags(passthrough_argv)
+    _refuse_decoupled_ppo_breakers(passthrough_argv)
+    transfer_mode: str | None = None
+    remaining: tuple[str, ...] = tuple(passthrough_argv)
+    if homogeneous_thin_path:
+        transfer_mode, remaining = _extract_single_value_flag(
+            remaining, "--update-weight-transfer-mode"
+        )
+        if transfer_mode is not None and transfer_mode not in HOMOGENEOUS_WEIGHT_TRANSFER_MODES:
+            raise MilesConfigError(
+                f"unsupported homogeneous thin-path --update-weight-transfer-mode "
+                f"{transfer_mode!r}; expected one of "
+                f"{', '.join(sorted(HOMOGENEOUS_WEIGHT_TRANSFER_MODES))}"
+            )
+    if algorithm is None:
+        check_extra_argv(remaining, None)
+        return None, remaining, {}, transfer_mode
+    spec, remaining, absorbed = check_extra_argv(remaining, algorithm)
+    return spec, remaining, dict(absorbed), transfer_mode
+
+
+def _reconcile_passthrough_argv(
+    adapter_argv: Sequence[str],
+    passthrough_argv: Sequence[str],
+    *,
+    implicit_flags: Sequence[str] = (),
+) -> tuple[str, ...]:
+    """Detect conflicts between adapter-emitted flags and passthrough flags.
+
+    Conflicting values (or opposing switches like ``--offload-train`` vs
+    ``--no-offload-train``) raise :class:`MilesConfigError`; exact duplicates are
+    deduplicated so no flag is emitted twice. ``implicit_flags`` records adapter
+    boolean defaults that are active without emitting an explicit token (e.g.
+    ``--gradient-accumulation-fusion`` when ``--rl-gradient-accumulation-fusion``
+    omits ``--no-gradient-accumulation-fusion``).
+    """
+    if not passthrough_argv:
+        return ()
+    adapter_map: dict[str, tuple[str, ...]] = {flag: () for flag in implicit_flags}
+    for flag, vals, _raw in _split_flag_entries(adapter_argv):
+        if flag:
+            adapter_map[flag] = vals
+    opposing: dict[str, str] = {}
+    for pos, neg in _OPPOSING_SWITCH_PAIRS:
+        opposing[pos] = neg
+        opposing[neg] = pos
+
+    seen_passthrough: dict[str, tuple[str, ...]] = {}
+    out: list[str] = []
+    for flag, vals, raw in _split_flag_entries(passthrough_argv):
+        if not flag:
+            out.extend(raw)
+            continue
+        if flag in opposing and opposing[flag] in adapter_map:
+            raise MilesConfigError(
+                f"passthrough flag {flag} conflicts with adapter-emitted {opposing[flag]}"
+            )
+        if flag in opposing and opposing[flag] in seen_passthrough:
+            raise MilesConfigError(
+                f"conflicting passthrough flags: {opposing[flag]} and {flag}"
+            )
+        if flag in seen_passthrough:
+            if seen_passthrough[flag] != vals:
+                raise MilesConfigError(
+                    f"conflicting passthrough values for {flag}: "
+                    f"{seen_passthrough[flag]!r} vs {vals!r}"
+                )
+            continue
+        if flag in adapter_map:
+            if adapter_map[flag] != vals:
+                raise MilesConfigError(
+                    f"passthrough flag {flag} ({' '.join(vals) or '<switch>'}) conflicts with "
+                    f"adapter-owned value ({' '.join(adapter_map[flag]) or '<switch>'})"
+                )
+            seen_passthrough[flag] = vals
+            continue
+        seen_passthrough[flag] = vals
+        out.extend(raw)
+    return tuple(out)
+
+
+def strip_yeto_observation_hooks(argv: Sequence[str]) -> tuple[str, ...]:
+    """Remove Yeto-owned peripheral observation hooks from ``argv``.
+
+    Returns the pure Miles/Megatron/SGLang/weight-sync launch argv for
+    zero-diff parity verification against upstream Miles reference commands.
+    """
+    out: list[str] = []
+    items = list(argv)
+    i = 0
+    while i < len(items):
+        token = items[i]
+        name, eq, _ = token.partition("=")
+        if name in YETO_OBSERVATION_HOOK_FLAGS:
+            i += 1 if eq else 2
+            continue
+        out.append(token)
+        i += 1
+    return tuple(out)
+
+
+def canonical_miles_flag_map(argv: Sequence[str]) -> dict[str, tuple[str, ...] | bool]:
+    """Parse a Miles ``train.py ...`` argv into a canonical ``flag -> value|True`` map.
+
+    Flags appearing more than once raise :class:`MilesConfigError`, guaranteeing
+    no hidden duplicate overrides survive parity comparison.
+    """
+    tokens = list(argv[1:] if argv and argv[0] == "train.py" else argv)
+    parsed: dict[str, tuple[str, ...] | bool] = {}
+    for flag, vals, _raw in _split_flag_entries(tokens):
+        if not flag:
+            raise MilesConfigError(f"unexpected positional token in Miles argv: {vals!r}")
+        value: tuple[str, ...] | bool = True if not vals else vals
+        if flag in parsed:
+            raise MilesConfigError(f"duplicate flag in Miles argv: {flag}")
+        parsed[flag] = value
+    return parsed
+
+
 def critic_load_argv(config: Any, algorithm: AlgorithmSpec) -> list[str]:
     """rl-algo-critic-family: ``--critic-load`` of the ports main stage.
 
@@ -879,9 +1156,41 @@ def translate_run_config(
     if not isinstance(algorithm, AlgorithmSpec):
         raise TypeError("algorithm must be an AlgorithmSpec")
     check_config_mapped(config)
+    passthrough_cfg = getattr(config, "upstream_passthrough", None)
+    passthrough_enabled = bool(getattr(passthrough_cfg, "enabled", False))
+    homogeneous_thin_path = bool(getattr(passthrough_cfg, "homogeneous_thin_path", False))
+    raw_passthrough_argv: tuple[str, ...] = (
+        tuple(getattr(passthrough_cfg, "argv", ())) if passthrough_enabled else ()
+    )
+
     algorithm, extra_argv, absorbed = check_extra_argv(extra_argv, algorithm)
+    thin_path_transfer_mode: str | None = None
+    passthrough_model_name: str | None = None
+    passthrough_bridge_mode: str | None = None
+    remaining_passthrough: tuple[str, ...] = ()
+    if passthrough_enabled and raw_passthrough_argv:
+        algorithm, remaining_passthrough, passthrough_absorbed, thin_path_transfer_mode = (
+            check_passthrough_argv(
+                raw_passthrough_argv,
+                homogeneous_thin_path=homogeneous_thin_path,
+                algorithm=algorithm,
+            )
+        )
+        absorbed = {**absorbed, **passthrough_absorbed}
+        passthrough_model_name, remaining_passthrough = _extract_single_value_flag(
+            remaining_passthrough, "--model-name"
+        )
+        passthrough_bridge_mode, remaining_passthrough = _extract_single_value_flag(
+            remaining_passthrough, "--megatron-to-hf-mode"
+        )
+        if passthrough_bridge_mode is not None and passthrough_bridge_mode not in _MEGATRON_TO_HF_MODES:
+            raise MilesConfigError(
+                f"unsupported --megatron-to-hf-mode {passthrough_bridge_mode!r} in passthrough argv; "
+                f"expected one of {', '.join(sorted(_MEGATRON_TO_HF_MODES))}"
+            )
+    combined_extra_argv = (*extra_argv, *remaining_passthrough)
     check_pipeline_split(config.geometry.num_layers, config.parallel.pipeline_parallel,
-                         config.parallel.uneven_pipeline_layers, extra_argv)
+                         config.parallel.uneven_pipeline_layers, combined_extra_argv)
     problems = algorithm.rejections()
     if problems:
         raise MilesConfigError("algorithm spec rejected: " + "; ".join(problems))
@@ -891,9 +1200,9 @@ def translate_run_config(
         "rollout_batch_size": config.batch.groups_per_round,
         "rollout_max_response_len": config.batch.rollout_max_response_len,
         "context_parallel_size": int(getattr(config.parallel, "context_parallel", 1) or 1),
-        "multi_lora": any(t.split("=", 1)[0] == "--multi-lora" for t in extra_argv),
+        "multi_lora": any(t.split("=", 1)[0] == "--multi-lora" for t in combined_extra_argv),
         # rl-algo-critic-family 2.3: critic GPU counts / deploy-component / indep-dp
-        "extra_argv": tuple(extra_argv),
+        "extra_argv": combined_extra_argv,
         "reward_function": config.algorithm.reward_function,
         "actor_num_nodes": config.parallel.actor_num_nodes,
         "actor_num_gpus_per_node": config.parallel.actor_num_gpus_per_node,
@@ -939,16 +1248,16 @@ def translate_run_config(
         adam_eps = validate_adam_eps(getattr(config.algorithm, "adam_eps", None))
     except ConfigError as exc:
         raise MilesConfigError(str(exc)) from exc
-    extra_adam_eps = argv_adam_eps(extra_argv)
+    extra_adam_eps = argv_adam_eps(combined_extra_argv)
     if adam_eps is not None and extra_adam_eps is not None and adam_eps != extra_adam_eps:
         raise MilesConfigError(
             f"adam_eps conflict: --rl-adam-eps sets {adam_eps:g}, "
             f"extra argv sets {ADAM_EPS_FLAG} {extra_adam_eps:g}"
         )
     recipe_extra_argv = (
-        (*extra_argv, ADAM_EPS_FLAG, str(adam_eps))
+        (*combined_extra_argv, ADAM_EPS_FLAG, str(adam_eps))
         if adam_eps is not None and extra_adam_eps is None
-        else extra_argv
+        else combined_extra_argv
     )
     from .lr_schedule import lr_schedule_argv
     from .models import glm5_next, nemotron_h
@@ -991,9 +1300,24 @@ def translate_run_config(
     rollout_overlap = (max_policy_age > 0 and request.kind != "colocated" and sample_buffer is None
                        and not rollout_ahead)
 
+    if homogeneous_thin_path and sample_buffer is not None:
+        raise MilesConfigError(
+            "--rl-homogeneous-thin-path cannot be combined with a sample buffer / "
+            "cross-cloud release store; use --rl-sample-role both"
+        )
     if request.kind == "colocated":
+        if thin_path_transfer_mode is not None:
+            raise MilesConfigError(
+                f"--update-weight-transfer-mode {thin_path_transfer_mode!r} conflicts with "
+                "colocated placement (colocated uses CUDA IPC)"
+            )
         placement_values = ["--colocate"]
     elif request.trainer_only:
+        if thin_path_transfer_mode is not None:
+            raise MilesConfigError(
+                f"--update-weight-transfer-mode {thin_path_transfer_mode!r} cannot be set "
+                "on a trainer-only placement (no rollout engines)"
+            )
         # Samples come from the store: Miles starts no engine and syncs no weights.
         placement_values = ["--debug-train-only"]
     else:
@@ -1008,9 +1332,16 @@ def translate_run_config(
                     "a LoRA fixed partition publishes over NCCL broadcast every round; "
                     "the trainer must stay resident (no offload_train)"
                 )
+            if thin_path_transfer_mode is not None and thin_path_transfer_mode != "broadcast":
+                raise MilesConfigError(
+                    f"--update-weight-transfer-mode {thin_path_transfer_mode!r} conflicts with "
+                    "LoRA fixed partition (adapter requires 'broadcast')"
+                )
             # upstream protocol.py:73-89: only broadcast (or colocate CUDA IPC)
             # supports LoRA; p2p/disk-delta assert no LoRA.
             placement_values += ["--update-weight-transfer-mode", "broadcast"]
+        elif thin_path_transfer_mode is not None:
+            placement_values += ["--update-weight-transfer-mode", thin_path_transfer_mode]
         if request.placement_map_arg is not None:
             # fork-M1 (--yeto-placement-map): explicit role -> bundle map
             # (ClusterConfig.yeto_placement_map on k31/b4+).
@@ -1046,12 +1377,17 @@ def translate_run_config(
     elif recipe.name == RECIPE_DEEPSEEK_V41:
         model_name = deepseek_v41.MODEL_NAME  # the recipe replaces the geometry flags below
     else:
-        model_name = recipe.provider_class
+        model_name = passthrough_model_name or recipe.provider_class
         if recipe.name == RECIPE_GENERIC:
             # Megatron's default dropout is 0.1; the Miles recipes train RL with
             # none (the policy's train-time log-probs must match the rollout's)
             model_recipe_values = ["--attention-dropout", "0.0", "--hidden-dropout", "0.0"]
 
+    megatron_to_hf_mode = (
+        passthrough_bridge_mode
+        if passthrough_bridge_mode is not None
+        else kimi_k31_release.megatron_to_hf_mode(recipe.name)
+    )
     values: list[str] = [
         "train.py",
         "--train-backend", "megatron",
@@ -1061,7 +1397,7 @@ def translate_run_config(
         # checkpoint and exports through its own converters (raw). kimi_k31: the
         # partial-experts trainer loads the MXFP4 checkpoint through the Miles mbridge
         # plugin and publishes through the Direct iterator (raw).
-        "--megatron-to-hf-mode", kimi_k31_release.megatron_to_hf_mode(recipe.name),
+        "--megatron-to-hf-mode", megatron_to_hf_mode,
         "--model-name", model_name,
         *model_recipe_values,
         "--num-layers", str(geometry.num_layers),
@@ -1335,7 +1671,7 @@ def translate_run_config(
             values.extend(str(port) for port in agent.session_server_port)
         if agent.session_server_workers is not None:
             values.extend(("--session-server-workers", str(agent.session_server_workers)))
-        if "--miles-router-timeout" not in _flags(extra_argv):
+        if "--miles-router-timeout" not in _flags(combined_extra_argv):
             values.extend(("--miles-router-timeout", str(SESSION_UPSTREAM_TIMEOUT_S)))
         if agent.tito_model:
             resolver = tito_parser_resolver or _resolve_tito_parsers
@@ -1447,6 +1783,23 @@ def translate_run_config(
         values = _full_recompute_for_mxfp4_experts(values)
     if recipe.name == RECIPE_DEEPSEEK_V41:
         values = _deepseek_v41_values(values, config, deepseek_v41)
+    if remaining_passthrough:
+        implicit_adapter_switches: list[str] = []
+        if config.train_memory.gradient_accumulation_fusion:
+            implicit_adapter_switches.append("--gradient-accumulation-fusion")
+        if getattr(config, "host_sync_free", True):
+            implicit_adapter_switches.append("--host-sync-free")
+        if not serving.deterministic_inference:
+            implicit_adapter_switches.append("--no-sglang-enable-deterministic-inference")
+        if not getattr(config, "deterministic_trainer", False):
+            implicit_adapter_switches.append("--no-deterministic-mode")
+        values.extend(
+            _reconcile_passthrough_argv(
+                values[1:],
+                remaining_passthrough,
+                implicit_flags=implicit_adapter_switches,
+            )
+        )
     values.extend(extra_argv)
     train_extra = train_extra_argv(recipe.name, os.environ.get(TRAIN_EXTRA_ENV, ""))
     if LOG_PROBS_CHUNK_FLAG in train_extra:
@@ -1454,7 +1807,7 @@ def translate_run_config(
         values = drop_flag_value(values, LOG_PROBS_CHUNK_FLAG)
     if any(flag in train_extra for flag in PIPELINE_SPLIT_FLAGS):
         check_pipeline_split(geometry.num_layers, parallel.pipeline_parallel,
-                             parallel.uneven_pipeline_layers, (*extra_argv, *train_extra))
+                             parallel.uneven_pipeline_layers, (*combined_extra_argv, *train_extra))
     values.extend(train_extra)
     reject_fault_tolerance_flags(values[1:])  # generated argv never carries FT flags
     _refuse_decoupled_ppo_breakers(values)  # also when the spec emitted the flag
@@ -1462,6 +1815,9 @@ def translate_run_config(
     # (also re-checked on the parsed namespace by validate_parsed_args).
     check_session_server_partial_rollout(agent.use_session_server, "--partial-rollout" in values)
 
+    effective_full_parameter_sync = (
+        False if (passthrough_enabled and not config.yeto_policy_sync) else full_parameter_sync
+    )
     return MilesLaunchArgs(
         argv=tuple(values),
         placement=request,
@@ -1475,7 +1831,7 @@ def translate_run_config(
             **({"yeto_rollout_quant_fp8_source": serving.rollout_quant_fp8_source}
                if getattr(serving, "rollout_quant_fp8_source", FP8_SOURCE_ENGINE) != FP8_SOURCE_ENGINE else {}),
             **_full_parameter_optimizer_attrs(trainable, config.train_memory,
-                                              full_parameter_sync=full_parameter_sync,
+                                              full_parameter_sync=effective_full_parameter_sync,
                                               data_parallel=config.parallel.data_parallel,
                                               builds_trainer=not _is_sampler_island(sample_buffer),
                                               parallel=config.parallel,

@@ -505,6 +505,17 @@ _PLACEMENT = (
                 help="rl-multinode-island (ruling 2026-10-04 v2): let the trainer TP*CP group "
                 "span nodes (default: TP stays inside a node, refused otherwise); same as cfg "
                 "parallel.allow_cross_node_tp; journaled as topology.layout.cross_node_tp"),
+    shared_flag(
+        "--rl-homogeneous-thin-path",
+        action="store_true",
+        default=False,
+        help=(
+            "single-cluster homogeneous thin path: allow direct trainer/rollout "
+            "node-ratio placement (e.g. 2T3R, 1T4R) and native weight transfer "
+            "(p2p, broadcast_packed, gpu-delta, disk-delta) without requiring a "
+            "cross-cloud release store; requires upstream passthrough mode"
+        ),
+    ),
     # rl-mixed-island-placement: per-island placement values (yeto.rl.engine.island_placement)
     cli_flag("--rl-island-placement", action="append", default=None,
              metavar="ISLAND:KEY=VALUE",

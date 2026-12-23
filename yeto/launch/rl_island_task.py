@@ -215,6 +215,28 @@ def _rl_matrix_merge_flag(args) -> str:
     return "" if merge == "avg" else f" --rl-sync-matrix-merge {merge}"
 
 
+def _rl_upstream_passthrough_flags(args) -> str:
+    """Upstream passthrough, homogeneous thin-path, and runtime verify-mode flags;
+    emitted only when non-default so existing island commands stay byte-identical."""
+    from ..rl.engine.run_config import DEFAULT_MILES_VERIFY_MODE, resolve_upstream_passthrough
+
+    cfg = resolve_upstream_passthrough(args)
+    flags = ""
+    if cfg.enabled:
+        flags += " --rl-miles-upstream-passthrough"
+    for entry in getattr(args, "rl_miles_passthrough_argv", None) or ():
+        text = str(entry)
+        if text.startswith("-") and not any(ch.isspace() for ch in text):
+            flags += f" --rl-miles-passthrough-argv={shlex.quote(text)}"
+        else:
+            flags += f" --rl-miles-passthrough-argv {shlex.quote(text)}"
+    if cfg.homogeneous_thin_path:
+        flags += " --rl-homogeneous-thin-path"
+    if cfg.verify_mode != DEFAULT_MILES_VERIFY_MODE:
+        flags += f" --rl-miles-verify-mode {shlex.quote(cfg.verify_mode)}"
+    return flags
+
+
 def _rl_layout_flags(args) -> str:
     """The shape-free layout flags; "" with the default shape-bound layout (argv unchanged)."""
 
@@ -337,6 +359,7 @@ def make_miles_island_task(
     flags = (
         f" --model {shlex.quote(args.model)}"
         f" --rl-model-recipe {shlex.quote(args.rl_model_recipe)}"
+        + _rl_upstream_passthrough_flags(args)
         + (
             f" --rl-transformer-impl {args.rl_transformer_impl}"
             if getattr(args, "rl_transformer_impl", "transformer_engine") != "transformer_engine"

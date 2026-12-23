@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import math
+import shlex
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -62,6 +63,25 @@ RECIPE_DEEPSEEK_V41 = "deepseek_v41"
 DEEPSEEK_V41_LORA_TARGETS = ("attention", "auto", "all-linear")
 TRANSFORMER_IMPLS = ("transformer_engine", "local")
 GATED_DELTA_NET = "gated_delta_net"
+KNOWN_RECIPES = frozenset({
+    RECIPE_GENERIC,
+    RECIPE_QWEN3_5,
+    RECIPE_DEEPSEEK_V4_FLASH,
+    RECIPE_QWEN3_8_NEXT,
+    RECIPE_GLM5_NEXT,
+    RECIPE_NEMOTRON_H,
+    RECIPE_KIMI_K31,
+    RECIPE_DEEPSEEK_V41,
+})
+MILES_VERIFY_MODES = ("pin_locked", "upstream_probed")
+DEFAULT_MILES_VERIFY_MODE = "pin_locked"
+HOMOGENEOUS_WEIGHT_TRANSFER_MODES = frozenset({
+    "p2p",
+    "broadcast",
+    "broadcast_packed",
+    "gpu-delta",
+    "disk-delta",
+})
 
 
 # --------------------------------------------------------------------------
@@ -628,6 +648,117 @@ class AgentConfig:
 
 
 @dataclass(frozen=True)
+class UpstreamPassthroughConfig:
+    """Opt-in upstream Miles passthrough & homogeneous thin-path configuration.
+
+    Defaults (disabled, empty argv, ``pin_locked`` verification) preserve
+    non-passthrough strict leaf checks, closed recipes, and translated argv
+    byte-for-byte.
+    """
+
+    enabled: bool = False
+    argv: tuple[str, ...] = ()
+    homogeneous_thin_path: bool = False
+    verify_mode: str = DEFAULT_MILES_VERIFY_MODE
+
+    def __post_init__(self) -> None:
+        if self.verify_mode not in MILES_VERIFY_MODES:
+            raise ValueError(
+                f"--rl-miles-verify-mode must be one of {', '.join(MILES_VERIFY_MODES)}, "
+                f"got {self.verify_mode!r}"
+            )
+        if not isinstance(self.argv, tuple) or any(not isinstance(t, str) for t in self.argv):
+            raise ValueError("upstream_passthrough.argv must be a tuple of strings")
+        if not self.enabled and self.argv:
+            raise ValueError(
+                "--rl-miles-passthrough-argv requires --rl-miles-upstream-passthrough"
+            )
+        if not self.enabled and self.homogeneous_thin_path:
+            raise ValueError(
+                "--rl-homogeneous-thin-path requires --rl-miles-upstream-passthrough"
+            )
+
+
+def parse_passthrough_argv(raw: Any) -> tuple[str, ...]:
+    """Normalize ``--rl-miles-passthrough-argv`` into a flat tuple of argv tokens.
+
+    Accepts ``None``, a shell-quoted string, a JSON array of strings, or a
+    sequence of tokens / shell-quoted flag groups (from ``action="append"``).
+    """
+
+    if raw is None or raw == "":
+        return ()
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return ()
+        if text.startswith("["):
+            try:
+                parsed = json.loads(text)
+            except ValueError as exc:
+                raise ValueError(
+                    f"--rl-miles-passthrough-argv: invalid JSON token list: {exc}"
+                ) from None
+            if not isinstance(parsed, list) or any(not isinstance(t, str) for t in parsed):
+                raise ValueError(
+                    "--rl-miles-passthrough-argv JSON value must be a list of strings"
+                )
+            return tuple(parsed)
+        try:
+            return tuple(shlex.split(text))
+        except ValueError as exc:
+            raise ValueError(
+                f"--rl-miles-passthrough-argv: invalid shell syntax: {exc}"
+            ) from None
+    if isinstance(raw, (list, tuple)):
+        tokens: list[str] = []
+        for item in raw:
+            if not isinstance(item, str):
+                raise ValueError(
+                    f"--rl-miles-passthrough-argv elements must be strings, got {type(item).__name__}"
+                )
+            stripped = item.strip()
+            if not stripped:
+                continue
+            if stripped.startswith("[") and stripped.endswith("]"):
+                try:
+                    parsed = json.loads(stripped)
+                except ValueError:
+                    parsed = None
+                if isinstance(parsed, list) and all(isinstance(t, str) for t in parsed):
+                    tokens.extend(parsed)
+                    continue
+            if stripped.startswith("--") and any(ch.isspace() for ch in stripped):
+                try:
+                    tokens.extend(shlex.split(stripped))
+                except ValueError as exc:
+                    raise ValueError(
+                        f"--rl-miles-passthrough-argv: invalid shell syntax: {exc}"
+                    ) from None
+            else:
+                tokens.append(item)
+        return tuple(tokens)
+    raise ValueError(
+        "--rl-miles-passthrough-argv must be a shell-quoted string or sequence of strings"
+    )
+
+
+def resolve_upstream_passthrough(args) -> UpstreamPassthroughConfig:
+    """Resolve ``--rl-miles-upstream-passthrough`` and companion flags."""
+
+    enabled = bool(getattr(args, "rl_miles_upstream_passthrough", False))
+    homogeneous = bool(getattr(args, "rl_homogeneous_thin_path", False))
+    argv = parse_passthrough_argv(getattr(args, "rl_miles_passthrough_argv", None))
+    verify_mode = getattr(args, "rl_miles_verify_mode", None) or DEFAULT_MILES_VERIFY_MODE
+    return UpstreamPassthroughConfig(
+        enabled=enabled,
+        argv=argv,
+        homogeneous_thin_path=homogeneous,
+        verify_mode=str(verify_mode),
+    )
+
+
+@dataclass(frozen=True)
 class RLRunConfig:
     hf_checkpoint: str
     ref_load: str
@@ -673,6 +804,7 @@ class RLRunConfig:
     # writes or reads the durable sample buffer. None = role both (unchanged).
     sample_buffer: SampleBufferConfig | None = None
     train_memory: TrainMemoryConfig = TrainMemoryConfig()
+    upstream_passthrough: UpstreamPassthroughConfig = UpstreamPassthroughConfig()
 
 
 # --------------------------------------------------------------------------
@@ -762,7 +894,9 @@ def full_parameter_layout_problem(*, data_parallel: int, actor_num_nodes: int, r
                                   island_gpus: int | None = None,
                                   island_gpus_per_node: int | None = None,
                                   colocated: bool = False,
-                                  single_island_no_sync: bool = False) -> str | None:
+                                  single_island_no_sync: bool = False,
+                                  upstream_passthrough: bool = False,
+                                  homogeneous_thin_path: bool = False) -> str | None:
     """Why the Miles full-parameter mode refuses this layout; None when it accepts it.
 
     Four layouts are accepted:
@@ -793,6 +927,11 @@ def full_parameter_layout_problem(*, data_parallel: int, actor_num_nodes: int, r
       section 4.1). The island GPUs split evenly into engines of
       ``--rollout-num-gpus-per-engine``.
     """
+    if homogeneous_thin_path and sample_role != sample_roles.BOTH:
+        return (
+            "--rl-homogeneous-thin-path runs trainer and rollout directly on one cluster "
+            "(--rl-sample-role both) without a cross-cloud release store"
+        )
     if sample_role == sample_roles.SAMPLER:
         if rollout_gpus not in (None, 0):
             return ("a full-parameter sampler island is its own engine partition: every island "
@@ -808,7 +947,7 @@ def full_parameter_layout_problem(*, data_parallel: int, actor_num_nodes: int, r
             return ("a full-parameter trainer that reads samples from the store starts no "
                     "inference engine: --rollout-num-gpus must be 0 or absent")
         return None
-    if data_parallel != 1 and (gap := _rules().full_parameter_dp_replica_gap()) is not None:
+    if not upstream_passthrough and data_parallel != 1 and (gap := _rules().full_parameter_dp_replica_gap()) is not None:
         return ("dense full-parameter GRPO with engines on the island requires DP=1 "
                 f"with this Miles pin (DP>1 needs {gap})")
     if colocated and rollout_gpus in (None, 0):
@@ -932,17 +1071,39 @@ def resolve_rl_run_config(
     elif not target_modules:
         raise ValueError("PEFT selected no LoRA target modules")
 
+    passthrough = resolve_upstream_passthrough(args)
+    recipe = getattr(args, "rl_model_recipe", None) or RECIPE_GENERIC
+    if recipe not in KNOWN_RECIPES:
+        raise ValueError(
+            f"unknown --rl-model-recipe {recipe!r} (known recipes: "
+            f"{', '.join(sorted(KNOWN_RECIPES))}); to run an upstream-native model "
+            f"without a closed recipe enum, pass --rl-model-recipe {RECIPE_GENERIC} "
+            "with --rl-miles-upstream-passthrough"
+        )
+    if passthrough.enabled and recipe != RECIPE_GENERIC:
+        raise ValueError(
+            f"--rl-miles-upstream-passthrough requires --rl-model-recipe {RECIPE_GENERIC} "
+            f"(got {recipe!r})"
+        )
+
     from ..codex_backend import QWEN35_MODEL, QWEN35_REVISION
 
-    gdn = select_gdn_recipe(provider)
-    # #65: Miles runs gated-delta-net hybrids (Qwen3.5 / Qwen3.6 dense)
-    # through its own layer spec, not the generic GPT provider path; the
-    # pinned Codex profile is one such model, and Bridge reports the
-    # capability on the provider for every other checkpoint of the family.
-    qwen35_recipe = gdn.gated_delta_net or (
-        getattr(args, "model", None) == QWEN35_MODEL
-        and getattr(args, "model_revision", None) == QWEN35_REVISION
-    )
+    if passthrough.enabled:
+        # Upstream passthrough keeps RECIPE_GENERIC open for upstream-native models
+        # (including hybrid GDN models such as Qwen4-35B-A3B) without forcing legacy
+        # Qwen3.5 bshd/TP1 constraints.
+        gdn = GdnRecipe(gated_delta_net=False)
+        qwen35_recipe = False
+    else:
+        gdn = select_gdn_recipe(provider)
+        # #65: Miles runs gated-delta-net hybrids (Qwen3.5 / Qwen3.6 dense)
+        # through its own layer spec, not the generic GPT provider path; the
+        # pinned Codex profile is one such model, and Bridge reports the
+        # capability on the provider for every other checkpoint of the family.
+        qwen35_recipe = gdn.gated_delta_net or (
+            getattr(args, "model", None) == QWEN35_MODEL
+            and getattr(args, "model_revision", None) == QWEN35_REVISION
+        )
 
     hidden = _positive_int(provider, "hidden_size")
     heads = _positive_int(provider, "num_attention_heads")
@@ -986,8 +1147,7 @@ def resolve_rl_run_config(
     if not is_moe and expert_parallel != 1:
         raise ValueError("EP>1 requires a MoE model")
     rules.check_expert_parallel(actor_gpus, expert_parallel)
-    fn_variant = qwen3_8_next_variant(args, provider)
-    recipe = getattr(args, "rl_model_recipe", RECIPE_GENERIC)
+    fn_variant = None if passthrough.enabled else qwen3_8_next_variant(args, provider)
     # Routed-expert LoRA under EP: the generic recipe exports it through Megatron-Bridge
     # (grouped-expert adapters, one per expert, gathered over EP; state_plugin), the
     # native Flash-Next plugin and the Kimi-K3.1 plugin (shared-outer expert LoRA)
@@ -1043,20 +1203,47 @@ def resolve_rl_run_config(
         )
     data_parallel = actor_gpus // model_parallel
     dedicated_rollout_gpus: int | None = None
+    resolved_island_gpus_per_node = (
+        int(getattr(args, "rl_island_gpus_per_node", None))
+        if getattr(args, "rl_island_gpus_per_node", None) is not None
+        else None
+    )
     if parameter_mode == "full":
         rollout_gpus = getattr(args, "rollout_num_gpus", None)
         rollout_gpus_per_engine = getattr(args, "rollout_num_gpus_per_engine", None)
         role = sample_roles.sample_role(args)
-        island_gpus_per_node = getattr(args, "rl_island_gpus_per_node", None)
+        island_gpus_per_node = resolved_island_gpus_per_node
         # Engines on the trainer GPUs (one island without outer sync only)
         colocated = (role == sample_roles.BOTH and rollout_gpus in (None, 0)
                      and getattr(args, "rl_placement", "colocated") == "colocated")
+        if (
+            passthrough.homogeneous_thin_path
+            and island_gpus_per_node is None
+            and not colocated
+            and role == sample_roles.BOTH
+            and type(rollout_gpus) is int
+            and rollout_gpus > 0
+            and (
+                args.actor_num_nodes > 1
+                or (
+                    args.actor_num_gpus_per_node >= 8
+                    and rollout_gpus >= args.actor_num_gpus_per_node
+                    and rollout_gpus % args.actor_num_gpus_per_node == 0
+                )
+            )
+        ):
+            # Multi-node homogeneous thin-path clusters (e.g. 2T3R, 1T4R on 8-GPU
+            # nodes) share a uniform per-node GPU count across trainer and rollout nodes.
+            island_gpus_per_node = int(args.actor_num_gpus_per_node)
+            resolved_island_gpus_per_node = island_gpus_per_node
         if problem := full_parameter_layout_problem(
                 data_parallel=data_parallel, actor_num_nodes=args.actor_num_nodes,
                 rollout_gpus=rollout_gpus, rollout_gpus_per_engine=rollout_gpus_per_engine,
                 sample_role=role, island_gpus=actor_gpus, island_gpus_per_node=island_gpus_per_node,
                 colocated=colocated,
-                single_island_no_sync=bool(getattr(args, "rl_single_island_no_sync", False))):
+                single_island_no_sync=bool(getattr(args, "rl_single_island_no_sync", False)),
+                upstream_passthrough=passthrough.enabled,
+                homogeneous_thin_path=passthrough.homogeneous_thin_path):
             raise ValueError(problem)
         if role == sample_roles.TRAINER:
             rollout_gpus = 0  # trainer-only island (Miles --debug-train-only): no engine
@@ -1216,7 +1403,7 @@ def resolve_rl_run_config(
                 "the Qwen3.8-Flash-Next recipe needs --no-sglang-deterministic-inference "
                 "(FlashInfer GDN prefill is not supported with deterministic inference)"
             )
-    elif _is_nemotron_h(provider):
+    elif not passthrough.enabled and _is_nemotron_h(provider):
         _nemotron_h_recipe().check_provider(provider, parameter_mode=parameter_mode)
         # Miles run_nemotron_3_nano.py: --attention-backend auto
         recipe_name, attention_backend = RECIPE_NEMOTRON_H, "auto"
@@ -1379,10 +1566,7 @@ def resolve_rl_run_config(
             uneven_pipeline_layers=uneven_pipeline_layers,
             standby_gpus=standby_gpus,
             rollout_cell_names=_rollout_cell_names(args, dedicated_rollout_gpus),
-            island_gpus_per_node=(int(getattr(args, "rl_island_gpus_per_node", None))
-                                  if getattr(args, "rl_island_gpus_per_node", None) is not None
-                                  # m5: a multi-node colocated island keeps it too (node rules)
-                                  else None),
+            island_gpus_per_node=resolved_island_gpus_per_node,
             bundle_map=_island_bundle_map(args, dedicated_rollout_gpus),
             allow_cross_node_tp=bool(getattr(args, "rl_allow_cross_node_tp", False)),
             allow_cross_node_engine_tp=bool(getattr(args, "rl_allow_cross_node_engine_tp", False)),
@@ -1505,6 +1689,7 @@ def resolve_rl_run_config(
                           if getattr(args, "rl_elastic_window_s", None) else None),
         sample_buffer=sample_roles.resolve(args, groups_per_round=args.groups_per_round),
         train_memory=_train_memory(args),
+        upstream_passthrough=passthrough,
     )
 
 
