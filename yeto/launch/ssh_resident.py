@@ -144,7 +144,7 @@ def is_resident(args: Any, spec: Any, island: int, num_islands: int) -> bool:
     from yeto.rl.engine import sample_roles
 
     role = getattr(sample_roles.island_args(args, island, num_islands), "rl_sample_role", None)
-    return role != sample_roles.SAMPLER
+    return role not in (sample_roles.SAMPLER, sample_roles.CONVERTIBLE)
 
 
 def check(args: Any, specs: Any) -> None:
@@ -155,11 +155,14 @@ def check(args: Any, specs: Any) -> None:
     from .sky_ops import learner_cluster_names
     from .ssh_trainer_island import code_source, inventory_trainer_nodes, run_image, trainer_leases
 
+    spec_list = list(specs)
+    resident = [m for m, spec in enumerate(spec_list) if is_resident(args, spec, m, len(spec_list))]
+    if not resident:
+        return
     leases = trainer_leases(args)  # None without lease_store (and in a dry run): the check as before
-    names = learner_cluster_names(args.cluster_prefix, list(specs)) if leases is not None else None
-    for m, spec in enumerate(specs):
-        if not is_resident(args, spec, m, len(specs)):
-            continue
+    names = learner_cluster_names(args.cluster_prefix, spec_list) if leases is not None else None
+    for m in resident:
+        spec = spec_list[m]
         try:
             nodes = inventory_trainer_nodes(args, spec, leases=leases, name=names[m] if names else None)
             run_image(args, nodes)

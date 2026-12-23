@@ -1196,10 +1196,14 @@ class Run:
         problems += up_fleet.rollout_fields_problems(plan, argv, specs)
         refused, notes = up_fleet.release_form_lines(plan, specs, argv)
         problems += refused
+        sf_problems, sf_notes = up_fleet.shape_free_problems(self.cfg, plan, argv)
+        problems += sf_problems
+        el_problems, el_notes = up_fleet.ssh_elastic_problems(self.cfg, plan, argv)
+        problems += el_problems
         from yeto.rl import fleet  # noqa: PLC0415
 
         cadence = up_fleet.release_every_warnings(plan, argv, specs, step_s=fleet.island_step_s(self.cfg))
-        for line in notes + cadence:
+        for line in notes + sf_notes + el_notes + cadence:
             _log(f"preflight: {line}")
         for line in up_fleet.syncer_lines(plan, argv, self.cfg.get("syncer")):
             _log(f"preflight: {line}")
@@ -1333,11 +1337,17 @@ class Run:
             except Exception:  # noqa: BLE001 - an unreadable pool config: the pool dry-run says so
                 target = 0
             rows.append((ref.name, target, self.node_usd_per_h(i)))
-        return up_fleet.budget_lines(self.fleet_plan(), pools=rows,
+        plan = self.fleet_plan()
+        el_rate, el_summary = up_fleet.ssh_elastic_budget(
+            self.cfg, plan, [str(a) for a in self.cfg["trainer"]["argv"]]
+        )
+        return up_fleet.budget_lines(plan, pools=rows,
                                      syncer_usd_per_h=breakers_fleet.syncer_price(self.cfg),
                                      usd=self.breaker_param("run.budget", "usd"),
                                      wall_h=self.breaker_param("run.wall_clock", "hours"),
-                                     sandbox_usd_per_h=breakers_fleet.sandbox_price(self.cfg))
+                                     sandbox_usd_per_h=breakers_fleet.sandbox_price(self.cfg),
+                                     ssh_elastic_usd_per_h=el_rate,
+                                     ssh_elastic_summary=el_summary)
 
     # -- steps
     def preflight(self, *, dry_run: bool = False) -> bool:

@@ -599,15 +599,189 @@ def syncer_lines(plan: Any, trainer_argv: Sequence[str], syncer: dict[str, Any] 
     return out
 
 
+def shape_free_problems(cfg: dict[str, Any], plan: Any,
+                        trainer_argv: Sequence[str]) -> tuple[list[str], list[str]]:
+    """Fail-closed shape-free full-parameter DiLoCo preflight over all islands.
+
+    Delegates directly to :func:`yeto.rl.engine.shape_free_preflight.validate_fleet_shape_free`.
+    Returns ``([], [])`` when ``layout_mode`` is omitted or default ``shape-bound``
+    (zero drift for existing configs).
+    """
+    from yeto.rl.engine.shape_free_preflight import validate_fleet_shape_free  # noqa: PLC0415
+
+    report = validate_fleet_shape_free(cfg, trainer_argv=trainer_argv, raise_on_error=False)
+    return list(report.problems), report.summary_lines()
+
+
+def _resolve_elastic_inventory(
+    elastic: dict[str, Any],
+    trainer_argv: Sequence[str],
+    island_cfg: dict[str, Any] | None = None,
+) -> Any:
+    """Resolve an SSH elastic pool's inventory (path or pre-loaded NodeList)."""
+    from yeto.launch.node_inventory import load_inventory  # noqa: PLC0415
+
+    raw = elastic.get("inventory")
+    if raw is None:
+        raw = _argv_value([str(a) for a in trainer_argv], "--rl-node-inventory")
+    if raw is None and isinstance(island_cfg, dict):
+        for entry in island_cfg.get("samplers") or ():
+            if isinstance(entry, dict):
+                provider = entry.get("provider")
+                if isinstance(provider, dict) and provider.get("kind") == "ssh" and provider.get("inventory"):
+                    raw = provider["inventory"]
+                    break
+    if raw is None:
+        return None
+    if isinstance(raw, list):
+        return raw
+    return load_inventory(str(raw))
+
+
+def _elastic_entries(cfg: dict[str, Any], plan: Any) -> list[tuple[str, Any, dict[str, Any], dict[str, Any] | None]]:
+    """Collect ``(where, island_or_None, elastic_dict, island_cfg_or_None)`` declarations."""
+    out: list[tuple[str, Any, dict[str, Any], dict[str, Any] | None]] = []
+    fleet_sec = cfg.get("fleet") if isinstance(cfg.get("fleet"), dict) else {}
+    if isinstance(fleet_sec.get("ssh_elastic"), dict):
+        out.append(("fleet.ssh_elastic", None, dict(fleet_sec["ssh_elastic"]), None))
+    raw_islands = cfg.get("islands") if isinstance(cfg.get("islands"), list) else []
+    for island in getattr(plan, "islands", ()) or ():
+        icfg = raw_islands[island.index] if island.index < len(raw_islands) else None
+        raw_el = getattr(island, "ssh_elastic", None)
+        if raw_el is None and isinstance(icfg, dict):
+            tr = icfg.get("trainer") if isinstance(icfg.get("trainer"), dict) else {}
+            raw_el = tr.get("ssh_elastic") if isinstance(tr.get("ssh_elastic"), dict) else icfg.get("ssh_elastic")
+        if isinstance(raw_el, dict):
+            out.append((island_label(island), island, dict(raw_el), icfg if isinstance(icfg, dict) else None))
+    return out
+
+
+def ssh_elastic_problems(cfg: dict[str, Any], plan: Any,
+                         trainer_argv: Sequence[str]) -> tuple[list[str], list[str]]:
+    """Per-island / fleet preflight for SSH bidirectional elastic pools.
+
+    Validates shared ``lease_store``, ``min_rollout_nodes >= 1``, hysteresis
+    watermarks, non-preemptible hardware compatibility, and ``fabric_group``
+    placement via :func:`yeto.launch.ssh_convertible_pool.validate_ssh_elastic_nodes`.
+    Returns ``([], [])`` when no SSH elastic pool is declared (zero diff).
+    """
+    entries = _elastic_entries(cfg, plan)
+    if not entries:
+        return [], []
+
+    from yeto.launch.node_inventory import InventoryError, lease_store_of  # noqa: PLC0415
+    from yeto.launch.ssh_convertible_pool import (  # noqa: PLC0415
+        SshElasticConfig,
+        validate_ssh_elastic_nodes,
+    )
+
+    problems: list[str] = []
+    notes: list[str] = []
+    for where, island, elastic, icfg in entries:
+        if island is not None and not str(island.gpu).startswith("ssh:"):
+            problems.append(
+                f"{where}: ssh_elastic requires an ssh: trainer cluster (got {island.gpu!r})"
+            )
+            continue
+        try:
+            ecfg = SshElasticConfig.from_mapping(
+                elastic,
+                allow_extra=("inventory", "lease_store", "usd_per_node_hour", "nodes"),
+            )
+        except ValueError as exc:
+            problems.append(f"{where}: {exc}")
+            continue
+        try:
+            nodes = _resolve_elastic_inventory(elastic, trainer_argv, icfg)
+        except (OSError, InventoryError, ValueError) as exc:
+            problems.append(f"{where}: SSH inventory unreadable: {exc}")
+            continue
+        if nodes is None:
+            problems.append(
+                f"{where}: SSH bidirectional elastic pool requires an SSH node inventory "
+                "(set ssh_elastic.inventory or --rl-node-inventory) with a shared lease_store"
+            )
+            continue
+        lease_store = elastic.get("lease_store") or lease_store_of(nodes)
+        found = validate_ssh_elastic_nodes(
+            nodes,
+            lease_store=lease_store,
+            min_trainers=ecfg.min_trainers,
+            max_trainers=ecfg.max_trainers,
+            min_rollout_nodes=ecfg.min_rollout_nodes,
+            trainer_precision=ecfg.trainer_precision,
+            where=where,
+        )
+        if found:
+            problems.extend(found)
+        else:
+            notes.append(
+                f"{where}: SSH bidirectional elastic pool verified ({len(nodes)} nodes, "
+                f"trainers {ecfg.min_trainers}..{ecfg.max_trainers}, "
+                f"min_rollout_nodes {ecfg.min_rollout_nodes}, "
+                f"drain {ecfg.drain_mode}, lease_store {lease_store})"
+            )
+    return problems, notes
+
+
+def ssh_elastic_budget(cfg: dict[str, Any], plan: Any,
+                       trainer_argv: Sequence[str]) -> tuple[float, str]:
+    """Compute hourly USD rate and concise label for declared SSH elastic pools.
+
+    Returns ``(0.0, "")`` when no SSH elastic pool is declared so default budget
+    lines remain byte-for-byte unchanged.
+    """
+    entries = _elastic_entries(cfg, plan)
+    if not entries:
+        return 0.0, ""
+    total = 0.0
+    parts: list[str] = []
+    for where, island, elastic, icfg in entries:
+        label = island.name if island is not None else "fleet"
+        rate_per_node = elastic.get("usd_per_node_hour")
+        nodes_count = elastic.get("nodes")
+        if rate_per_node is None or nodes_count is None:
+            try:
+                nodes = _resolve_elastic_inventory(elastic, trainer_argv, icfg)
+            except Exception:  # noqa: BLE001
+                nodes = None
+            if nodes is not None:
+                if nodes_count is None:
+                    nodes_count = len(nodes)
+                if rate_per_node is None:
+                    # Sum per-node declared card price if present (own hardware defaults to $0/h).
+                    inv_total = sum(
+                        max(0.0, float(n.price_per_card_hour or 0.0)) * int(n.cards_per_node)
+                        for n in nodes
+                    )
+                    total += inv_total
+                    parts.append(
+                        f"{label} {len(nodes)} nodes ({elastic.get('min_trainers', 1)}.."
+                        f"{elastic.get('max_trainers', 2)}T) ${inv_total:g}"
+                    )
+                    continue
+        n_val = int(nodes_count or 0)
+        p_val = max(0.0, float(rate_per_node or 0.0))
+        sub = n_val * p_val
+        total += sub
+        parts.append(
+            f"{label} {n_val} x ${p_val:g} ({elastic.get('min_trainers', 1)}.."
+            f"{elastic.get('max_trainers', 2)}T)"
+        )
+    return total, ", ".join(parts)
+
+
 def budget_lines(plan: Any, *, pools: Sequence[tuple[str, int, float]], syncer_usd_per_h: float,
-                 usd: float | None, wall_h: float | None, sandbox_usd_per_h: float = 0.0) -> list[str]:
+                 usd: float | None, wall_h: float | None, sandbox_usd_per_h: float = 0.0,
+                 ssh_elastic_usd_per_h: float = 0.0, ssh_elastic_summary: str = "") -> list[str]:
     """The fleet's hourly cost estimate and what ``budget.usd`` buys of it. ``pools``:
     ``(compiled name, target samplers, usd per node hour)`` of each pool; ``sandbox_usd_per_h``:
     the agentic pools' sandboxes (``fleet.sandbox_usd_per_h``)."""
     pool_h = sum(max(0, n) * max(0.0, price) for _name, n, price in pools)
     islands_h = sum(max(0.0, i.usd_per_h or 0.0) for i in plan.islands)
     sandbox_h = max(0.0, sandbox_usd_per_h)
-    hourly = pool_h + islands_h + max(0.0, syncer_usd_per_h) + sandbox_h
+    elastic_h = max(0.0, ssh_elastic_usd_per_h)
+    hourly = pool_h + islands_h + max(0.0, syncer_usd_per_h) + sandbox_h + elastic_h
     listed = ", ".join(f"{name} {n} x ${price:g}" for name, n, price in pools)
     def island_price(i: Any) -> str:
         if i.usd_per_h is None:
@@ -616,9 +790,15 @@ def budget_lines(plan: Any, *, pools: Sequence[tuple[str, int, float]], syncer_u
         return f"{i.name} ${i.usd_per_h:g}" + (f" with {miles} Miles sampler(s)" if miles else "")
 
     trainers = ", ".join(island_price(i) for i in plan.islands)
+    elastic_part = ""
+    if elastic_h > 0 or ssh_elastic_summary:
+        elastic_part = f" + ssh_elastic ${elastic_h:.2f}/h" + (
+            f" ({ssh_elastic_summary})" if ssh_elastic_summary else ""
+        )
     line = (f"fleet: budget estimate ${hourly:.2f}/h = pools ${pool_h:.2f}/h ({listed}) + trainers "
             f"${islands_h:.2f}/h ({trainers}) + syncer ${max(0.0, syncer_usd_per_h):.2f}/h"
-            + (f" + sandboxes ${sandbox_h:.2f}/h" if sandbox_h else ""))
+            + (f" + sandboxes ${sandbox_h:.2f}/h" if sandbox_h else "")
+            + elastic_part)
     if wall_h is not None:
         line += f"; over the {wall_h:g} h wall clock ${hourly * wall_h:.2f}"
     if usd is not None:

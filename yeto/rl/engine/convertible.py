@@ -339,6 +339,22 @@ class NodePool:
                 out.append(name)
         return out
 
+    def rollout_capable_nodes(self) -> list[str]:
+        """Nodes currently serving rollout (fixed rollout + convertible in ROLLOUT role)."""
+        return self.doing_rollout()
+
+    def trainer_nodes(self) -> list[str]:
+        """Nodes currently serving training (fixed trainer + convertible in TRAINER role)."""
+        out = []
+        for name, spec in self.specs.items():
+            node = self.convertible.get(name)
+            if node is not None:
+                if node.role is Role.TRAINER:
+                    out.append(name)
+            elif spec.node_class is NodeClass.TRAINER:
+                out.append(name)
+        return out
+
     def total_capacity(self) -> float:
         """Rollout capacity with every rollout-capable node doing rollout."""
         return sum(s.capacity for s in self.specs.values() if s.does_rollout)
@@ -347,21 +363,43 @@ class NodePool:
         skip = set(without)
         return sum(self.specs[n].capacity for n in self.doing_rollout() if n not in skip)
 
-    def check_conversion(self, names: Sequence[str]) -> float:
+    def check_conversion(self, names: Sequence[str], *, min_rollout_nodes: int = 1) -> float:
         """Rollout capacity lost by converting ``names`` to trainer. Raises
-        :class:`LastRolloutNodeError` if no node would be left doing rollout."""
+        :class:`LastRolloutNodeError` if fewer than ``max(1, min_rollout_nodes)``
+        rollout-capable nodes would remain."""
+        if isinstance(min_rollout_nodes, bool) or not isinstance(min_rollout_nodes, int) or min_rollout_nodes < 1:
+            raise ValueError(
+                f"min_rollout_nodes must be an integer >= 1 (unconditional last-rollout-node guard), "
+                f"got {min_rollout_nodes!r}"
+            )
         rolling = set(self.doing_rollout())
         for name in names:
             if name not in self.convertible or name not in rolling:
                 raise ConversionError(f"node {name}: not a convertible node doing rollout")
-        if not rolling - set(names):
+        remaining = rolling - set(names)
+        floor = max(1, int(min_rollout_nodes))
+        if len(remaining) == 0:
             raise LastRolloutNodeError(
                 f"converting {sorted(names)} leaves no node doing rollout "
                 "(the last rollout-capable node is never converted)")
+        if len(remaining) < floor:
+            raise LastRolloutNodeError(
+                f"converting {sorted(names)} leaves {len(remaining)} rollout-capable node(s), "
+                f"below required minimum {floor} (the last rollout-capable node is never converted)")
         return self.capacity() - self.capacity(without=names)
 
     def in_role(self, role: Role) -> list[ConvertibleNode]:
         return [n for n in self.convertible.values() if n.role is role]
+
+    def idle_metrics(self) -> dict[str, Any]:
+        """Per-node and aggregate idle time of convertible nodes in the pool."""
+        per_node = {name: node.idle_seconds() for name, node in sorted(self.convertible.items())}
+        return {
+            "total_idle_seconds": sum(per_node.values()),
+            "per_node_idle_seconds": per_node,
+            "rollout_nodes": len(self.doing_rollout()),
+            "trainer_nodes": len(self.trainer_nodes()),
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -490,26 +528,87 @@ class Selection:
 
 
 def select_group(candidates: Iterable[NodeProfile], needs: TrainerNeeds, *, group_size: int,
-                 rollout_nodes: Iterable[str]) -> Selection:
+                 rollout_nodes: Iterable[str], min_rollout_nodes: int = 1) -> Selection:
     """The best ``group_size`` convertible nodes by :func:`rank_nodes`.
 
     ``candidates`` are the convertible nodes doing rollout; ``rollout_nodes`` are all
     nodes doing rollout (convertible or not). Holds when fewer than ``group_size``
-    candidates pass the hard conditions, or when the group would leave no node doing
-    rollout (the last rollout node is never converted)."""
+    candidates pass the hard conditions, or when the group would leave fewer than
+    ``max(1, min_rollout_nodes)`` rollout-capable nodes (the last rollout node is
+    never converted)."""
     if group_size < 1:
         raise ValueError(f"group_size must be >= 1, got {group_size}")
+    if isinstance(min_rollout_nodes, bool) or not isinstance(min_rollout_nodes, int) or min_rollout_nodes < 1:
+        raise ValueError(f"min_rollout_nodes must be an integer >= 1, got {min_rollout_nodes!r}")
     candidates = list(candidates)
     ranked, refused = rank_nodes(candidates, needs)
     if len(ranked) < group_size:
         return Selection((), tuple(ranked), refused,
                          note=f"hold:only {len(ranked)} eligible convertible nodes doing rollout")
     group = tuple(r.name for r in ranked[:group_size])
-    if not set(rollout_nodes) - set(group):
+    remaining = set(rollout_nodes) - set(group)
+    if len(remaining) < max(1, int(min_rollout_nodes)):
         return Selection((), tuple(ranked), refused, note="hold:last_rollout_node")
     by_name = {c.name: c for c in candidates}
     lost = sum(by_name[n].capacity or 0.0 for n in group)
     return Selection(group, tuple(ranked), refused, lost_capacity=lost)
+
+
+# ---------------------------------------------------------------------------
+# Hysteresis & anti-oscillation configuration
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class HysteresisConfig:
+    """Hysteresis watermarks, dwell cooldown, and pool bounds for bidirectional
+    elastic conversion (e.g. ``1T4R <-> 2T3R``).
+
+    * ``scale_up_backlog``: backlog batches at or above which rollout -> trainer triggers.
+    * ``scale_down_backlog``: backlog batches at or below which trainer -> rollout triggers
+      (strictly less than ``scale_up_backlog`` to maintain a deadband).
+    * ``min_dwell_s``: minimum cooldown seconds between consecutive conversions.
+    * ``min_rollout_nodes``: minimum active rollout-capable nodes (unconditionally >= 1).
+    * ``min_trainers``: minimum trainer nodes kept active (fixed + convertible).
+    * ``max_trainers``: optional upper cap on active trainer nodes (fixed + convertible).
+    """
+
+    scale_up_backlog: int
+    scale_down_backlog: int
+    min_dwell_s: float = 60.0
+    min_rollout_nodes: int = 1
+    min_trainers: int = 0
+    max_trainers: int | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.scale_up_backlog, bool) or not isinstance(self.scale_up_backlog, int) \
+                or self.scale_up_backlog < 1:
+            raise ValueError(f"scale_up_backlog must be an integer >= 1, got {self.scale_up_backlog!r}")
+        if isinstance(self.scale_down_backlog, bool) or not isinstance(self.scale_down_backlog, int) \
+                or self.scale_down_backlog < 0:
+            raise ValueError(f"scale_down_backlog must be an integer >= 0, got {self.scale_down_backlog!r}")
+        if self.scale_down_backlog >= self.scale_up_backlog:
+            raise ValueError(
+                f"scale_down_backlog ({self.scale_down_backlog}) must be strictly less than "
+                f"scale_up_backlog ({self.scale_up_backlog}) to prevent oscillation"
+            )
+        if isinstance(self.min_dwell_s, bool) or not isinstance(self.min_dwell_s, (int, float)) \
+                or not math.isfinite(self.min_dwell_s) or self.min_dwell_s < 0:
+            raise ValueError(f"min_dwell_s must be a finite number >= 0, got {self.min_dwell_s!r}")
+        if isinstance(self.min_rollout_nodes, bool) or not isinstance(self.min_rollout_nodes, int) \
+                or self.min_rollout_nodes < 1:
+            raise ValueError(
+                f"min_rollout_nodes must be an integer >= 1 (rollout_capable_nodes >= 1 invariant), "
+                f"got {self.min_rollout_nodes!r}"
+            )
+        if isinstance(self.min_trainers, bool) or not isinstance(self.min_trainers, int) \
+                or self.min_trainers < 0:
+            raise ValueError(f"min_trainers must be an integer >= 0, got {self.min_trainers!r}")
+        if self.max_trainers is not None:
+            if isinstance(self.max_trainers, bool) or not isinstance(self.max_trainers, int) \
+                    or self.max_trainers < max(1, self.min_trainers):
+                raise ValueError(
+                    f"max_trainers must be an integer >= max(1, min_trainers={self.min_trainers}), "
+                    f"got {self.max_trainers!r}"
+                )
 
 
 # ---------------------------------------------------------------------------
@@ -532,11 +631,19 @@ class ConversionScheduler:
     The ski-rental stop counts only the time the converted group waits in
     ``TRAINER`` role with an empty backlog, i.e. the time it does neither.
 
-    A start that would convert the last rollout-capable node holds instead. Each
-    decision carries the rollout capacity it takes away (negative: gives back)
-    and the capacity after it, and is journaled with the pool capacity. The group
-    is chosen by :func:`select_group` (five levels, GOAL §7.1 item 14); the
-    ranking goes into the journal record."""
+    When hysteresis watermarks (:class:`HysteresisConfig` or ``scale_up_backlog`` /
+    ``scale_down_backlog``) and/or ``min_dwell_s`` are configured, the scheduler
+    applies separate scale-up and scale-down backlog watermarks, enforces minimum
+    dwell cooldown to damp oscillation, and supports multi-step bidirectional ratios
+    such as ``1T4R <-> 2T3R`` while respecting ``min_trainers`` / ``max_trainers``.
+
+    Unconditionally preserves ``rollout_capable_nodes >= max(1, min_rollout_nodes)``:
+    a conversion that would leave no rollout-capable node holds with
+    ``hold:last_rollout_node`` and records the decision event. Each decision carries
+    the rollout capacity it takes away (negative: gives back) and the capacity after
+    it, and is journaled with the pool capacity. The group is chosen by
+    :func:`select_group` (five levels, GOAL §7.1 item 14); the ranking goes into the
+    journal record."""
 
     inner: TrainerScheduler
     pool: NodePool
@@ -547,10 +654,104 @@ class ConversionScheduler:
     needs: TrainerNeeds = TrainerNeeds(precision="bf16")
     profiles: Callable[[str], NodeProfile | None] | None = None
     last_selection: Selection | None = None
+    # optional hysteresis watermarks, anti-oscillation cooldown, and elastic bounds
+    hysteresis: HysteresisConfig | None = None
+    scale_up_backlog: int | None = None
+    scale_down_backlog: int | None = None
+    min_dwell_s: float = 0.0
+    min_rollout_nodes: int = 1
+    min_trainers: int = 0
+    max_trainers: int | None = None
+    clock: Callable[[], float] = time.monotonic
+    _last_conversion_at: float | None = field(default=None, init=False, repr=False)
+    _last_node_conversion_at: dict[str, float] = field(default_factory=dict, init=False, repr=False)
+    _conversion_count: int = field(default=0, init=False, repr=False)
+    _conversion_seconds_total: float = field(default=0.0, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.group_size < 1:
             raise ValueError(f"group_size must be >= 1, got {self.group_size}")
+        if self.hysteresis is not None:
+            self.scale_up_backlog = self.hysteresis.scale_up_backlog
+            self.scale_down_backlog = self.hysteresis.scale_down_backlog
+            self.min_dwell_s = float(self.hysteresis.min_dwell_s)
+            self.min_rollout_nodes = int(self.hysteresis.min_rollout_nodes)
+            self.min_trainers = int(self.hysteresis.min_trainers)
+            self.max_trainers = self.hysteresis.max_trainers
+        if isinstance(self.min_rollout_nodes, bool) or not isinstance(self.min_rollout_nodes, int) \
+                or self.min_rollout_nodes < 1:
+            raise ValueError(
+                f"min_rollout_nodes must be an integer >= 1 (rollout_capable_nodes >= 1 invariant), "
+                f"got {self.min_rollout_nodes!r}"
+            )
+        if isinstance(self.min_dwell_s, bool) or not isinstance(self.min_dwell_s, (int, float)) \
+                or not math.isfinite(self.min_dwell_s) or self.min_dwell_s < 0:
+            raise ValueError(f"min_dwell_s must be a finite number >= 0, got {self.min_dwell_s!r}")
+        self.min_dwell_s = float(self.min_dwell_s)
+        if isinstance(self.min_trainers, bool) or not isinstance(self.min_trainers, int) \
+                or self.min_trainers < 0:
+            raise ValueError(f"min_trainers must be an integer >= 0, got {self.min_trainers!r}")
+        if self.max_trainers is not None:
+            if isinstance(self.max_trainers, bool) or not isinstance(self.max_trainers, int) \
+                    or self.max_trainers < max(1, self.min_trainers):
+                raise ValueError(
+                    f"max_trainers must be an integer >= max(1, min_trainers={self.min_trainers}), "
+                    f"got {self.max_trainers!r}"
+                )
+        if self.scale_up_backlog is not None:
+            if isinstance(self.scale_up_backlog, bool) or not isinstance(self.scale_up_backlog, int) \
+                    or self.scale_up_backlog < 1:
+                raise ValueError(f"scale_up_backlog must be an integer >= 1, got {self.scale_up_backlog!r}")
+        if self.scale_down_backlog is not None:
+            if isinstance(self.scale_down_backlog, bool) or not isinstance(self.scale_down_backlog, int) \
+                    or self.scale_down_backlog < 0:
+                raise ValueError(f"scale_down_backlog must be an integer >= 0, got {self.scale_down_backlog!r}")
+        if self.scale_up_backlog is not None and self.scale_down_backlog is not None \
+                and self.scale_down_backlog >= self.scale_up_backlog:
+            raise ValueError(
+                f"scale_down_backlog ({self.scale_down_backlog}) must be strictly less than "
+                f"scale_up_backlog ({self.scale_up_backlog})"
+            )
+
+    def _uses_hysteresis(self) -> bool:
+        return (self.hysteresis is not None
+                or self.scale_up_backlog is not None
+                or self.scale_down_backlog is not None
+                or self.max_trainers is not None)
+
+    def dwell_remaining_s(self) -> float:
+        """Seconds remaining before the next conversion is allowed under ``min_dwell_s``."""
+        if self.min_dwell_s <= 0.0 or self._last_conversion_at is None:
+            return 0.0
+        elapsed = max(0.0, float(self.clock()) - self._last_conversion_at)
+        return max(0.0, self.min_dwell_s - elapsed)
+
+    def mark_conversion(self, *, at: float | None = None, nodes: Iterable[str] = (),
+                        receipts: Sequence[ConversionReceipt] = ()) -> None:
+        """Record a completed conversion timestamp (for external/async executors that do
+        not drive :meth:`apply` synchronously) to enforce ``min_dwell_s`` and metrics."""
+        stamp = float(self.clock() if at is None else at)
+        self._last_conversion_at = stamp
+        for name in nodes:
+            self._last_node_conversion_at[str(name)] = stamp
+        for receipt in receipts:
+            self._last_node_conversion_at[receipt.node] = stamp
+            self._conversion_count += 1
+            self._conversion_seconds_total += max(0.0, float(receipt.seconds))
+        if not receipts and nodes:
+            self._conversion_count += len(list(nodes))
+
+    def metrics(self) -> dict[str, Any]:
+        """Pool conversion and idle-time metrics for telemetry and monitoring."""
+        out = self.pool.idle_metrics()
+        out.update({
+            "conversion_count": self._conversion_count,
+            "conversion_seconds_total": self._conversion_seconds_total,
+            "dwell_remaining_s": self.dwell_remaining_s(),
+            "min_dwell_s": self.min_dwell_s,
+            "min_rollout_nodes": max(1, int(self.min_rollout_nodes)),
+        })
+        return out
 
     def lifecycle_state(self) -> LifecycleState:
         if self.pool.in_role(Role.TO_TRAINER) or self.pool.in_role(Role.TO_ROLLOUT):
@@ -561,21 +762,17 @@ class ConversionScheduler:
                prices: Mapping[str, float] | None = None) -> ConversionDecision:
         state = self.lifecycle_state()
         self.last_selection = None
-        decision = self.inner.decide(backlog, state, prices)
-        out = ConversionDecision(capacity_after=self.pool.capacity())
-        if isinstance(decision, Start):
-            out = self._plan_to_trainer()
-        elif isinstance(decision, Stop):
-            names = tuple(n.name for n in self.pool.in_role(Role.TRAINER))
-            back = sum(self.pool.specs[n].capacity for n in names)
-            out = ConversionDecision(to_rollout=names, lost_capacity=-back,
-                                     capacity_after=self.pool.capacity() + back,
-                                     note=f"stop:{decision.reason.name}")
+        if self._uses_hysteresis():
+            out = self._decide_hysteresis(backlog, state, prices)
+        else:
+            out = self._decide_inner(backlog, state, prices)
         if self.record is not None and (out.to_trainer or out.to_rollout or out.note):
             self.record(CONVERSION_DECISION_KIND, tx_id=None,
                         inputs={"lifecycle_state": state.value, "batches": backlog.batches,
                                 "samples": backlog.samples, "capacity": self.pool.capacity(),
-                                "total_capacity": self.pool.total_capacity()},
+                                "total_capacity": self.pool.total_capacity(),
+                                "rollout_nodes": len(self.pool.doing_rollout()),
+                                "trainer_nodes": len(self.pool.trainer_nodes())},
                         decision={"to_trainer": list(out.to_trainer),
                                   "to_rollout": list(out.to_rollout),
                                   "lost_capacity": out.lost_capacity,
@@ -585,14 +782,109 @@ class ConversionScheduler:
                            and (out.to_trainer or out.note.startswith("hold:")) else {}))
         return out
 
+    def _decide_inner(self, backlog: BacklogStats, state: LifecycleState,
+                      prices: Mapping[str, float] | None) -> ConversionDecision:
+        decision = self.inner.decide(backlog, state, prices)
+        out = ConversionDecision(capacity_after=self.pool.capacity())
+        if isinstance(decision, Start):
+            if self.dwell_remaining_s() > 0.0:
+                return ConversionDecision(capacity_after=self.pool.capacity(), note="hold:min_dwell_s")
+            out = self._plan_to_trainer()
+        elif isinstance(decision, Stop):
+            if not backlog.data_ended and self.dwell_remaining_s() > 0.0:
+                return ConversionDecision(capacity_after=self.pool.capacity(), note="hold:min_dwell_s")
+            names = tuple(n.name for n in self.pool.in_role(Role.TRAINER))
+            back = sum(self.pool.specs[n].capacity for n in names)
+            out = ConversionDecision(to_rollout=names, lost_capacity=-back,
+                                     capacity_after=self.pool.capacity() + back,
+                                     note=f"stop:{decision.reason.name}")
+        return out
+
+    def _decide_hysteresis(self, backlog: BacklogStats, state: LifecycleState,
+                           prices: Mapping[str, float] | None) -> ConversionDecision:
+        if state is LifecycleState.WARMING:
+            return ConversionDecision(capacity_after=self.pool.capacity())
+        convertible_trainers = self.pool.in_role(Role.TRAINER)
+        if backlog.data_ended:
+            if not convertible_trainers:
+                return ConversionDecision(capacity_after=self.pool.capacity())
+            names = tuple(n.name for n in convertible_trainers)
+            back = sum(self.pool.specs[n].capacity for n in names)
+            return ConversionDecision(to_rollout=names, lost_capacity=-back,
+                                      capacity_after=self.pool.capacity() + back,
+                                      note="stop:FINISHED")
+
+        total_trainers = len(self.pool.trainer_nodes())
+        rollout_nodes = self.pool.doing_rollout()
+        floor_rollout = max(1, int(self.min_rollout_nodes))
+
+        want_up = False
+        want_down = False
+        inner_stop_note = "scale_down:backlog"
+        if self.scale_up_backlog is not None:
+            want_up = backlog.batches >= self.scale_up_backlog
+        if self.scale_down_backlog is not None:
+            want_down = (backlog.batches <= self.scale_down_backlog
+                         and len(convertible_trainers) > 0
+                         and total_trainers > self.min_trainers)
+        if self.scale_up_backlog is None or self.scale_down_backlog is None:
+            inner_dec = self.inner.decide(backlog, state, prices)
+            if self.scale_up_backlog is None and isinstance(inner_dec, Start):
+                want_up = True
+            if self.scale_down_backlog is None and isinstance(inner_dec, Stop) \
+                    and len(convertible_trainers) > 0 and total_trainers > self.min_trainers:
+                want_down = True
+                inner_stop_note = f"stop:{inner_dec.reason.name}"
+
+        if want_up:
+            # Unconditional last-rollout-node refusal takes precedence when only 1 rollout node stays.
+            if len(rollout_nodes) - self.group_size < floor_rollout:
+                return ConversionDecision(capacity_after=self.pool.capacity(),
+                                          note="hold:last_rollout_node")
+            if self.max_trainers is not None and total_trainers + self.group_size > self.max_trainers:
+                return ConversionDecision(capacity_after=self.pool.capacity(),
+                                          note="hold:max_trainers")
+            if self.dwell_remaining_s() > 0.0:
+                return ConversionDecision(capacity_after=self.pool.capacity(), note="hold:min_dwell_s")
+            planned = self._plan_to_trainer()
+            if planned.to_trainer and not planned.note:
+                return ConversionDecision(
+                    to_trainer=planned.to_trainer,
+                    lost_capacity=planned.lost_capacity,
+                    capacity_after=planned.capacity_after,
+                    note="scale_up:backlog",
+                )
+            return planned
+
+        if want_down:
+            if self.dwell_remaining_s() > 0.0:
+                return ConversionDecision(capacity_after=self.pool.capacity(), note="hold:min_dwell_s")
+            can_release = min(self.group_size, len(convertible_trainers),
+                              max(0, total_trainers - self.min_trainers))
+            if can_release < 1:
+                return ConversionDecision(capacity_after=self.pool.capacity())
+            # Return the convertible trainer with the largest rollout capacity first (tie-break by name).
+            ordered = sorted(convertible_trainers,
+                             key=lambda n: (-self.pool.specs[n.name].capacity, n.name))
+            names = tuple(n.name for n in ordered[:can_release])
+            back = sum(self.pool.specs[n].capacity for n in names)
+            return ConversionDecision(to_rollout=names, lost_capacity=-back,
+                                      capacity_after=self.pool.capacity() + back,
+                                      note=inner_stop_note)
+
+        # Inside hysteresis deadband: hold silently to avoid thrashing.
+        return ConversionDecision(capacity_after=self.pool.capacity())
+
     def _plan_to_trainer(self) -> ConversionDecision:
+        floor_rollout = max(1, int(self.min_rollout_nodes))
         candidates = [self._profile(n.name) for n in self.pool.in_role(Role.ROLLOUT)]
         selection = select_group(candidates, self.needs, group_size=self.group_size,
-                                 rollout_nodes=self.pool.doing_rollout())
+                                 rollout_nodes=self.pool.doing_rollout(),
+                                 min_rollout_nodes=floor_rollout)
         self.last_selection = selection
         if not selection.group:
             return ConversionDecision(capacity_after=self.pool.capacity(), note=selection.note)
-        lost = self.pool.check_conversion(selection.group)
+        lost = self.pool.check_conversion(selection.group, min_rollout_nodes=floor_rollout)
         return ConversionDecision(to_trainer=selection.group, lost_capacity=lost,
                                   capacity_after=self.pool.capacity() - lost)
 
@@ -616,5 +908,7 @@ class ConversionScheduler:
                 raise ConversionError("to_rollout needs the published version")
             receipts.append(self.pool.convertible[name].to_rollout(
                 version, expected_checksum=expected_checksum))
-        self.events.extend(r.event() for r in receipts)
+        if receipts:
+            self.mark_conversion(receipts=receipts)
+            self.events.extend(r.event() for r in receipts)
         return receipts
