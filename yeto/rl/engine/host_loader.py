@@ -98,7 +98,7 @@ from __future__ import annotations
 import inspect
 import threading
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -127,6 +127,8 @@ WAITING_EVENT = "rl_sampler_waiting"
 WAITING_FOR_ENGINES = "engines"  # rl_sampler_waiting reason: the host started before any engine
 WAITING_FOR_RELEASE = "release_refused"  # rl_sampler_waiting reason: every engine refused the start release
 PREFETCH_EVENT = "rl_session_host_prefetch"  # one resolve: who got the files, who was taken out
+SEED_REELECTED_EVENT = "rl_session_host_seed_reelected"
+SEED_FALLBACK_EVENT = "rl_session_host_seed_fallback"
 NO_ENGINE = "no_engine"  # ReleaseNotLoaded.reason: no engine up, nothing was sent
 ENGINES_FAILED = "engines_failed"  # every engine failed, not all on the release itself
 REFUSED_BY_EVERY_ENGINE = "release_refused:every_engine"  # counted (module doc)
@@ -708,6 +710,15 @@ class AgentResolvingReleases:
     def __init__(self, store: Any, pool: HostEnginePool, *, quorum_s: float,
                  poll_s: float = DEFAULT_PREFETCH_POLL_S, emit: Callable[..., None] | None = None,
                  direct_stream_enabled: bool = False,
+                 pool_zone: str | None = None,
+                 direct_stream_config: Any = None,
+                 static_entries: Sequence[Any] = (),
+                 fanout: int = 2,
+                 seeds_per_zone: int = 1,
+                 seed_stall_timeout_s: float | None = None,
+                 max_seed_reelections: int | None = None,
+                 late_joiner_grace_s: float | None = None,
+                 on_seed_reelected: Callable[[dict[str, Any]], None] | None = None,
                  clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep) -> None:
         if float(quorum_s) <= 0 or float(poll_s) <= 0:
             raise ValueError("quorum_s and poll_s must be > 0")
@@ -717,6 +728,39 @@ class AgentResolvingReleases:
         self.poll_s = float(poll_s)
         self.emit = (lambda *_a, **_k: None) if emit is None else emit
         self.direct_stream_enabled = bool(direct_stream_enabled)
+        self.direct_stream_config = direct_stream_config
+        self.pool_zone = (
+            pool_zone
+            if pool_zone is not None
+            else (None if direct_stream_config is None else getattr(direct_stream_config, "pool_zone", None))
+        )
+        self.static_entries = tuple(static_entries)
+        self.fanout = max(1, int(fanout))
+        self.seeds_per_zone = max(1, min(2, int(seeds_per_zone)))
+        self.seed_stall_timeout_s = float(
+            seed_stall_timeout_s
+            if seed_stall_timeout_s is not None
+            else getattr(direct_stream_config, "chunk_timeout_s", 30.0)
+        )
+        self.stream_timeout_s: float | None = (
+            None
+            if direct_stream_config is None
+            else getattr(direct_stream_config, "stream_timeout_s", None)
+        )
+        self.max_seed_reelections = max(
+            0,
+            int(
+                max_seed_reelections
+                if max_seed_reelections is not None
+                else getattr(direct_stream_config, "max_seed_reelections", 2)
+            ),
+        )
+        self.late_joiner_grace_s: float | None = (
+            None if late_joiner_grace_s is None else float(late_joiner_grace_s)
+        )
+        self.on_seed_reelected = on_seed_reelected
+        self.last_topology: Any = None
+        self.last_reelections: list[dict[str, Any]] = []
         self.clock = clock
         self.sleep = sleep
 
@@ -731,25 +775,271 @@ class AgentResolvingReleases:
     def records(self) -> list[PolicyRelease]:
         return self.store.records()
 
+    def _build_direct_stream_topology(self, up_ids: Sequence[str]) -> tuple[list[Any], Any]:
+        from .session_host import collect_pool_fanout_members  # noqa: PLC0415
+        from .weight_fanout import build_pool_topology  # noqa: PLC0415
+
+        fanout_members = collect_pool_fanout_members(
+            self.pool,
+            static_entries=self.static_entries,
+            up_ids=up_ids,
+            default_pool_zone=self.pool_zone,
+        )
+        if not fanout_members:
+            return [], None
+        pool_topo = build_pool_topology(
+            fanout_members,
+            fanout=self.fanout,
+            seeds_per_zone=self.seeds_per_zone,
+        )
+        return fanout_members, pool_topo
+
+    def _hint_for_engine(
+        self,
+        engine_id: str,
+        *,
+        zone_topologies: Mapping[str, Any],
+        reelections_by_zone: Mapping[str, int],
+        failed_seeds_by_zone: Mapping[str, list[str]],
+        caller_hint: Mapping[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        from .session_host import build_direct_stream_hint  # noqa: PLC0415
+
+        hint: dict[str, Any] = {}
+        for zone, ztopo in zone_topologies.items():
+            if engine_id in ztopo.members:
+                hint = build_direct_stream_hint(
+                    ztopo,
+                    engine_id,
+                    late_joiner_grace_s=self.late_joiner_grace_s,
+                    chunk_timeout_s=(
+                        self.seed_stall_timeout_s if self.direct_stream_config is not None else None
+                    ),
+                    stream_timeout_s=self.stream_timeout_s,
+                    reelection_attempt=reelections_by_zone.get(zone, 0),
+                    failed_seeds=failed_seeds_by_zone.get(zone, ()),
+                )
+                break
+        if not hint:
+            if self.pool_zone is not None:
+                hint["pool_zone"] = self.pool_zone
+            if self.late_joiner_grace_s is not None:
+                hint["late_joiner_grace_s"] = self.late_joiner_grace_s
+        if caller_hint is not None:
+            hint.update(dict(caller_hint))
+        return hint if hint else None
+
+    def _check_seed_failover(
+        self,
+        *,
+        seq: int,
+        release: PolicyRelease,
+        record: Mapping[str, Any],
+        now: float,
+        members: Mapping[str, Any],
+        asked: dict[str, Any],
+        on_disk: list[str],
+        errors: dict[str, Mapping[str, Any]],
+        fanout_members: list[Any],
+        zone_topologies: dict[str, Any],
+        failed_seeds_by_zone: dict[str, list[str]],
+        reelections_by_zone: dict[str, int],
+        fallback_zones: set[str],
+        seed_progress: dict[str, tuple[int, float]],
+        reelection_events: list[dict[str, Any]],
+        caller_hint: Mapping[str, Any] | None,
+    ) -> None:
+        from .session_host import build_direct_stream_hint, reelect_zone_seed  # noqa: PLC0415
+
+        up_set = set(self.pool.up_ids())
+        on_disk_set = set(on_disk)
+
+        for zone, ztopo in list(zone_topologies.items()):
+            if zone in fallback_zones or not ztopo.seeds:
+                continue
+            zone_waiting = [eid for eid in asked if eid in ztopo.members]
+            if not zone_waiting:
+                continue
+            seed_id = ztopo.primary_seed
+            if seed_id in on_disk_set:
+                continue
+
+            fail_reason: str | None = None
+            if seed_id not in up_set or seed_id in errors:
+                fail_reason = "seed_down"
+            else:
+                seed_member = members.get(seed_id)
+                seed_st = None if seed_member is None else seed_member.agent_stream_status(seq)
+                if seed_st is None:
+                    fail_reason = "seed_down"
+                else:
+                    st_name = str(seed_st.get("state") or "idle")
+                    if st_name in ("failed", "fallback_store", "aborted"):
+                        fail_reason = str(seed_st.get("fallback_reason") or "seed_failed")
+                    elif st_name != "ready":
+                        cur_chunks = int(seed_st.get("verified_chunks") or 0)
+                        prev = seed_progress.get(seed_id)
+                        if prev is None or cur_chunks > prev[0]:
+                            seed_progress[seed_id] = (cur_chunks, now)
+                        elif now - prev[1] >= self.seed_stall_timeout_s:
+                            fail_reason = "seed_stalled"
+
+            if fail_reason is None:
+                continue
+
+            failed_list = failed_seeds_by_zone.setdefault(zone, [])
+            if seed_id not in failed_list:
+                failed_list.append(seed_id)
+
+            surviving_waiting = [eid for eid in zone_waiting if eid != seed_id and eid in up_set]
+            attempt = reelections_by_zone.get(zone, 0)
+            new_ztopo = None
+            detail: dict[str, Any] = {}
+
+            if surviving_waiting and attempt < self.max_seed_reelections:
+                statuses: dict[str, Mapping[str, Any]] = {}
+                for eid in ztopo.members:
+                    if eid in failed_list or eid not in up_set:
+                        continue
+                    m = members.get(eid)
+                    st = None if m is None else m.agent_stream_status(seq)
+                    if isinstance(st, Mapping):
+                        statuses[eid] = st
+                new_ztopo, detail = reelect_zone_seed(
+                    zone,
+                    fanout_members,
+                    statuses,
+                    failed_seed_id=seed_id,
+                    excluded_ids=failed_list,
+                    fanout=self.fanout,
+                )
+
+            if new_ztopo is not None:
+                attempt += 1
+                reelections_by_zone[zone] = attempt
+                zone_topologies[zone] = new_ztopo
+                new_seed_id = new_ztopo.primary_seed
+                new_seed_chunks = int((statuses.get(new_seed_id) or {}).get("verified_chunks") or 0)
+                seed_progress[new_seed_id] = (new_seed_chunks, now)
+                ev = {
+                    "seq": seq,
+                    "release_version": int(release.version),
+                    "pool_zone": zone,
+                    "old_seed_id": seed_id,
+                    "new_seed_id": new_seed_id,
+                    "reason": fail_reason,
+                    "attempt": attempt,
+                    "candidate_ratios": detail.get("candidate_ratios", {}),
+                    "failed_seeds": list(failed_list),
+                }
+                reelection_events.append(ev)
+                self.emit(SEED_REELECTED_EVENT, **ev)
+                if self.on_seed_reelected is not None:
+                    try:
+                        self.on_seed_reelected(dict(ev))
+                    except Exception:  # noqa: BLE001
+                        pass
+                # Push updated Seed & tree topology hints to surviving engines in this zone.
+                for eid in surviving_waiting:
+                    m = members.get(eid)
+                    if m is None:
+                        continue
+                    updated_hint = build_direct_stream_hint(
+                        new_ztopo,
+                        eid,
+                        late_joiner_grace_s=self.late_joiner_grace_s,
+                        chunk_timeout_s=(
+                            self.seed_stall_timeout_s if self.direct_stream_config is not None else None
+                        ),
+                        stream_timeout_s=self.stream_timeout_s,
+                        reelection_attempt=attempt,
+                        failed_seeds=failed_list,
+                    )
+                    if caller_hint is not None:
+                        updated_hint.update(dict(caller_hint))
+                    try:
+                        status, ready = m.agent_call(
+                            "POST",
+                            "/agent/prefetch",
+                            {"record": record, "from_store": False, "direct_stream_hint": updated_hint},
+                        )
+                    except SamplerEngineError:
+                        continue
+                    if status in PREFETCH_ANSWERED and isinstance(ready, Mapping):
+                        asked[eid] = ready
+            else:
+                fallback_zones.add(zone)
+                self.emit(
+                    SEED_FALLBACK_EVENT,
+                    seq=seq,
+                    release_version=int(release.version),
+                    pool_zone=zone,
+                    reason="seed_lost",
+                    affected_nodes=sorted(surviving_waiting),
+                    reelections_attempted=attempt,
+                    failed_seeds=list(failed_list),
+                )
+                for eid in surviving_waiting:
+                    m = members.get(eid)
+                    if m is None:
+                        continue
+                    fb_hint = {
+                        "pool_zone": zone,
+                        "failed_seeds": list(failed_list),
+                        "fallback_reason": "seed_lost",
+                    }
+                    try:
+                        status, ready = m.agent_call(
+                            "POST",
+                            "/agent/prefetch",
+                            {"record": record, "from_store": True, "direct_stream_hint": fb_hint},
+                        )
+                    except SamplerEngineError:
+                        continue
+                    if status in PREFETCH_ANSWERED and isinstance(ready, Mapping):
+                        asked[eid] = ready
+
     def resolve(self, release: PolicyRelease, *, from_store: bool = False,
                 direct_stream_hint: Mapping[str, Any] | None = None) -> AgentFetched:
         """Have every engine up fetch ``release`` and wait for the files on their disks
         (module doc); this host's disk is never touched.
 
-        When direct weight streaming is active, engines whose ``GET /agent/stream_status``
-        already reports a verified ``ready`` copy on disk are adopted directly without
-        triggering a redundant object-store download.
+        When direct weight streaming is active, elects per-``pool_zone`` Seeds and
+        populates topology metadata in ``direct_stream_hint``, monitors Seed health
+        for automatic bitmap-ranked Seed re-election on loss/stall, adopts already-ready
+        engines without redundant object-store downloads, and emits structured telemetry.
         """
         seq = int(release.seq)
         record = _record(release)
         members = self.pool.members()
+        up_ids = list(self.pool.up_ids())
         asked: dict[str, Any] = {}
         errors: dict[str, Mapping[str, Any]] = {}
         on_disk: list[str] = []
         telemetry_by_engine: dict[str, Mapping[str, Any]] = {}
         use_direct = self.direct_stream_enabled or direct_stream_hint is not None
 
-        for engine_id in self.pool.up_ids():
+        fanout_members: list[Any] = []
+        zone_topologies: dict[str, Any] = {}
+        failed_seeds_by_zone: dict[str, list[str]] = {}
+        reelections_by_zone: dict[str, int] = {}
+        fallback_zones: set[str] = set()
+        seed_progress: dict[str, tuple[int, float]] = {}
+        reelection_events: list[dict[str, Any]] = []
+
+        if use_direct and not from_store:
+            fanout_members, pool_topo = self._build_direct_stream_topology(up_ids)
+            self.last_topology = pool_topo
+            if pool_topo is not None:
+                zone_topologies = dict(pool_topo.zones)
+                now_init = self.clock()
+                for ztopo in zone_topologies.values():
+                    if ztopo.seeds:
+                        seed_progress[ztopo.primary_seed] = (0, now_init)
+        else:
+            self.last_topology = None
+
+        for engine_id in up_ids:
             member = members.get(engine_id)
             if member is None:
                 continue
@@ -766,7 +1056,17 @@ class AgentResolvingReleases:
                     telemetry_by_engine[engine_id] = dict(stream_info)
                     continue
             payload: dict[str, Any] = {"record": record, "from_store": bool(from_store)}
-            if direct_stream_hint is not None:
+            if use_direct and not from_store:
+                engine_hint = self._hint_for_engine(
+                    engine_id,
+                    zone_topologies=zone_topologies,
+                    reelections_by_zone=reelections_by_zone,
+                    failed_seeds_by_zone=failed_seeds_by_zone,
+                    caller_hint=direct_stream_hint,
+                )
+                if engine_hint is not None:
+                    payload["direct_stream_hint"] = engine_hint
+            elif direct_stream_hint is not None:
                 payload["direct_stream_hint"] = dict(direct_stream_hint)
             try:
                 status, ready = member.agent_call("POST", "/agent/prefetch", payload)
@@ -793,7 +1093,27 @@ class AgentResolvingReleases:
                     del asked[engine_id]
             if not asked:
                 break
-            if self.clock() - began >= self.quorum_s:
+            now = self.clock()
+            if use_direct and not from_store and zone_topologies:
+                self._check_seed_failover(
+                    seq=seq,
+                    release=release,
+                    record=record,
+                    now=now,
+                    members=members,
+                    asked=asked,
+                    on_disk=on_disk,
+                    errors=errors,
+                    fanout_members=fanout_members,
+                    zone_topologies=zone_topologies,
+                    failed_seeds_by_zone=failed_seeds_by_zone,
+                    reelections_by_zone=reelections_by_zone,
+                    fallback_zones=fallback_zones,
+                    seed_progress=seed_progress,
+                    reelection_events=reelection_events,
+                    caller_hint=direct_stream_hint,
+                )
+            if now - began >= self.quorum_s:
                 late = sorted(asked)
                 break
             self.sleep(self.poll_s)
@@ -806,8 +1126,14 @@ class AgentResolvingReleases:
                     continue
                 asked[engine_id] = ready if status == 200 and isinstance(ready, Mapping) else \
                     {"error_kind": "refused", "error": f"HTTP {status}: {str(ready)[:300]}"}
+        self.last_reelections = list(reelection_events)
         # recorded only (module doc): the load takes out an engine without the files
-        extra_fields = self._direct_stream_event_fields(telemetry_by_engine, waited_s=self.clock() - began)
+        extra_fields = self._direct_stream_event_fields(
+            telemetry_by_engine,
+            waited_s=self.clock() - began,
+            zone_topologies=zone_topologies if (use_direct and not from_store) else None,
+            reelection_events=reelection_events if reelection_events else None,
+        )
         self.emit(PREFETCH_EVENT, seq=seq, release_version=int(release.version), on_disk=sorted(on_disk),
                   late=late, failed={k: v.get("error_kind") for k, v in errors.items()},
                   waited_s=round(self.clock() - began, 3), from_store=bool(from_store), **extra_fields)
@@ -820,9 +1146,11 @@ class AgentResolvingReleases:
         telemetry: Mapping[str, Mapping[str, Any]],
         *,
         waited_s: float,
+        zone_topologies: Mapping[str, Any] | None = None,
+        reelection_events: Sequence[Mapping[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Aggregate direct-stream/fallback observability fields; empty dict when disabled."""
-        if not telemetry:
+        if not telemetry and not reelection_events:
             return {}
         delivery_sources: dict[str, str] = {}
         fallback_reasons: dict[str, str] = {}
@@ -850,7 +1178,14 @@ class AgentResolvingReleases:
             if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
                 mbps_values.append(float(val))
         if not delivery_sources:
-            return {}
+            if not reelection_events:
+                return {}
+            out_only: dict[str, Any] = {"seed_reelections": [dict(e) for e in reelection_events]}
+            if zone_topologies:
+                out_only["elected_seeds"] = {
+                    z: list(t.seeds) for z, t in sorted(zone_topologies.items()) if t.seeds
+                }
+            return out_only
         unique_sources = set(delivery_sources.values())
         if DELIVERY_STORE_FALLBACK in unique_sources:
             summary_source = DELIVERY_STORE_FALLBACK
@@ -868,7 +1203,7 @@ class AgentResolvingReleases:
             effective_mbps = round(total_bytes / (1_000_000.0 * max(waited_s, 1e-6)), 3)
         else:
             effective_mbps = 0.0
-        return {
+        out: dict[str, Any] = {
             "delivery_source": summary_source,
             "fallback_reason": summary_fallback,
             "delivery_sources": delivery_sources,
@@ -878,8 +1213,16 @@ class AgentResolvingReleases:
             "chunks_resumed": chunks_resumed,
             "wan_bytes": wan_bytes,
             "p2p_bytes": p2p_bytes,
+            "fanout_bytes": p2p_bytes,
             "store_bytes": store_bytes,
         }
+        if zone_topologies:
+            out["elected_seeds"] = {
+                z: list(t.seeds) for z, t in sorted(zone_topologies.items()) if t.seeds
+            }
+        if reelection_events:
+            out["seed_reelections"] = [dict(e) for e in reelection_events]
+        return out
 
     @staticmethod
     def _error(release: PolicyRelease, errors: Mapping[str, Mapping[str, Any]], late: list[str]) -> Exception:

@@ -29,6 +29,7 @@ import collections
 import concurrent.futures
 import hashlib
 import logging
+import math
 import os
 import threading
 import time
@@ -50,6 +51,7 @@ from .weight_stream import (
     DeltaBaseMissingError,
     DirectReleaseSession,
     DirectStreamSender,
+    Frame,
     FrameType,
     HASH_SHA256,
     IntegrityError,
@@ -96,6 +98,10 @@ DEFAULT_MAX_SEED_REELECTIONS = 2
 DEFAULT_SEED_STALL_TIMEOUT_S = 30.0
 DEFAULT_HEARTBEAT_TIMEOUT_S = 60.0
 DEFAULT_MAX_RELAY_CORRUPT = 3
+
+DEFAULT_WAN_LATE_JOINER_GRACE_S = 15.0
+DEFAULT_LATE_JOINER_GRACE_S = DEFAULT_WAN_LATE_JOINER_GRACE_S
+LAN_LATE_JOINER_GRACE_S = 0.0
 
 ROLE_SEED = "seed"
 ROLE_RELAY = "relay"
@@ -552,6 +558,83 @@ def build_pool_topology_from_records(
     merged_excluded = dict(skipped)
     merged_excluded.update(topo.excluded)
     return PoolTopology(zones=topo.zones, excluded=merged_excluded)
+
+
+def resolve_late_joiner_grace_s(
+    configured: float | None = None,
+    *,
+    wan: bool = True,
+    default_wan_s: float = DEFAULT_WAN_LATE_JOINER_GRACE_S,
+) -> float:
+    """Resolve ``late_joiner_grace_s`` (WAN default ``15.0`` s; overridable to ``0.0`` in LAN/tests)."""
+    if configured is not None:
+        if (
+            isinstance(configured, bool)
+            or not isinstance(configured, (int, float))
+            or not math.isfinite(float(configured))
+            or float(configured) < 0.0
+        ):
+            raise ValueError(f"late_joiner_grace_s must be a finite number >= 0, got {configured!r}")
+        return float(configured)
+    return float(default_wan_s) if wan else LAN_LATE_JOINER_GRACE_S
+
+
+def build_direct_stream_hint(
+    topology: "ZoneTopology | PoolTopology | None" = None,
+    *,
+    engine_id: str | None = None,
+    pool_zone: str | None = None,
+    late_joiner_grace_s: float | None = None,
+    wan: bool = True,
+    stream_timeout_s: float | None = None,
+    chunk_timeout_s: float | None = None,
+    max_parallel_streams: int | None = None,
+) -> dict[str, Any]:
+    """Build a structured ``direct_stream_hint`` dict for ``EngineAgent.prefetch`` / ``SessionHost``.
+
+    Populates WAN ``late_joiner_grace_s`` (default ``15.0`` s, overridable to ``0.0``),
+    elected ``pool_zone`` Seed(s), and per-node tree parent/children metadata when a
+    :class:`ZoneTopology` or :class:`PoolTopology` is provided.
+    """
+    hint: dict[str, Any] = {
+        "late_joiner_grace_s": resolve_late_joiner_grace_s(late_joiner_grace_s, wan=wan),
+    }
+    if stream_timeout_s is not None:
+        hint["stream_timeout_s"] = float(stream_timeout_s)
+    if chunk_timeout_s is not None:
+        hint["chunk_timeout_s"] = float(chunk_timeout_s)
+    if max_parallel_streams is not None:
+        hint["max_parallel_streams"] = int(max_parallel_streams)
+
+    ztopo: ZoneTopology | None = None
+    if isinstance(topology, ZoneTopology):
+        ztopo = topology
+    elif isinstance(topology, PoolTopology):
+        if pool_zone is not None and pool_zone in topology.zones:
+            ztopo = topology.zones[pool_zone]
+        elif engine_id is not None:
+            ztopo = topology.zone_for(engine_id)
+
+    if ztopo is not None:
+        hint["pool_zone"] = ztopo.pool_zone
+        hint["seeds"] = list(ztopo.seeds)
+        if ztopo.seeds:
+            hint["primary_seed"] = ztopo.primary_seed
+        hint["fanout"] = int(ztopo.fanout)
+        hint["member_count"] = len(ztopo.members)
+        hint["seed_endpoints"] = {
+            sid: ztopo.members[sid].fanout_endpoint
+            for sid in ztopo.seeds
+            if sid in ztopo.members
+        }
+        if engine_id is not None and engine_id in ztopo.members:
+            hint["engine_id"] = engine_id
+            hint["role"] = ztopo.roles.get(engine_id)
+            hint["parent"] = ztopo.parent_for(engine_id)
+            hint["children"] = list(ztopo.all_children_of(engine_id))
+    elif pool_zone is not None:
+        hint["pool_zone"] = pool_zone
+    return hint
 
 
 # ------------------------------------------------------------------ bounded ring buffer + disk spill
@@ -1349,6 +1432,8 @@ class FanoutNode:
         max_relay_corrupt: int = DEFAULT_MAX_RELAY_CORRUPT,
         stream_timeout_s: float = 15.0,
         manifest_wait_timeout_s: float = 15.0,
+        late_joiner_grace_s: float | None = DEFAULT_WAN_LATE_JOINER_GRACE_S,
+        owns_transport: bool = False,
         allowed_sender_roles: frozenset[str] = DEFAULT_ALLOWED_SENDER_ROLES,
         blake3_hasher: Callable[[bytes | bytearray | memoryview], str] | None = None,
         delta_materializer: Callable[[PolicyRelease, Path], Path] | None = None,
@@ -1365,6 +1450,8 @@ class FanoutNode:
         self.run_id = run_id
         self.service = service_route(run_id, engine_id)
         inferred_role = getattr(getattr(transport, "identity", None), "role", None)
+        if inferred_role is None:
+            inferred_role = getattr(getattr(transport, "local_identity", None), "role", None)
         self.sender_role = sender_role or inferred_role or ROLE_RELAY
         self.ring_buffer_bytes = int(ring_buffer_bytes)
         self.ack_window = max(1, int(ack_window))
@@ -1372,6 +1459,8 @@ class FanoutNode:
         self.max_relay_corrupt = max(1, int(max_relay_corrupt))
         self.stream_timeout_s = float(stream_timeout_s)
         self.manifest_wait_timeout_s = float(manifest_wait_timeout_s)
+        self.late_joiner_grace_s = resolve_late_joiner_grace_s(late_joiner_grace_s, wan=True)
+        self._owns_transport = bool(owns_transport)
         self.allowed_sender_roles = allowed_sender_roles
         self._blake3_hasher = blake3_hasher
         self._delta_materializer = delta_materializer
@@ -1411,7 +1500,26 @@ class FanoutNode:
 
     @property
     def fanout_endpoint(self) -> str:
-        return f"mtls://{self.address}"
+        addr = self.address
+        if addr.startswith("unix://"):
+            return addr
+        return f"mtls://{addr}"
+
+    def direct_stream_hint(
+        self,
+        topology: ZoneTopology | PoolTopology | None = None,
+        *,
+        wan: bool = True,
+    ) -> dict[str, Any]:
+        """Build a ``direct_stream_hint`` payload for this node's ``pool_zone``."""
+        return build_direct_stream_hint(
+            topology,
+            engine_id=self.engine_id,
+            pool_zone=self.pool_zone,
+            late_joiner_grace_s=self.late_joiner_grace_s,
+            wan=wan,
+            stream_timeout_s=self.stream_timeout_s,
+        )
 
     def start(self) -> StreamListener:
         with self._lock:
@@ -1730,135 +1838,177 @@ class FanoutNode:
             self._active_sockets.add(stream)
         try:
             peer = self.transport.peer_identity(stream)
-            hello = read_frame(stream)
-            if hello.frame_type != FrameType.HELLO:
-                raise ProtocolError(f"first frame must be HELLO, got {hello.frame_type.name}")
-            rk = ReleaseKey.from_dict(hello.header.get("release_key", {}))
-            if peer.run_id != self.run_id or peer.role not in self.allowed_sender_roles:
-                raise AuthenticationError(
-                    f"rejected unauthorized peer node={peer.node_id!r} run_id={peer.run_id!r} role={peer.role!r}"
-                )
-            hdr_run = str(hello.header.get("run_id") or "")
-            if hdr_run != peer.run_id:
-                raise AuthenticationError(
-                    f"HELLO run_id {hdr_run!r} does not match peer cert run_id {peer.run_id!r}"
-                )
-            with self._lock:
-                if rk in self._fallbacks:
-                    self._safe_send_abort(stream, rk, reason="fallback_store")
-                    return
-            session, pipeline = self._get_or_create_session(rk)
-            if session.state == SessionState.READY:
-                # Already committed READY: advertise complete bitmaps and ack manifest idempotently.
-                write_frame(
-                    stream,
-                    FrameType.RESUME,
-                    {
-                        "release_key": rk.to_dict(),
-                        "accepted_hash_alg": session.hash_alg,
-                        "file_bitmaps": session.file_bitmaps_b64(),
-                    },
-                )
-                recv_buf = bytearray(session.chunk_bytes)
-                while not self.is_stopped:
+            pending_hello: Frame | None = None
+            while not self.is_stopped:
+                if pending_hello is not None:
+                    hello = pending_hello
+                    pending_hello = None
+                else:
                     try:
-                        ftype, _flags, hdr, _payload_view = read_frame_into(stream, recv_buf)
+                        hello = read_frame(stream)
                     except EOFError:
                         break
+                if hello.frame_type != FrameType.HELLO:
+                    raise ProtocolError(f"first frame must be HELLO, got {hello.frame_type.name}")
+                rk = ReleaseKey.from_dict(hello.header.get("release_key", {}))
+                if peer.run_id != self.run_id or peer.role not in self.allowed_sender_roles:
+                    raise AuthenticationError(
+                        f"rejected unauthorized peer node={peer.node_id!r} run_id={peer.run_id!r} role={peer.role!r}"
+                    )
+                hdr_run = str(hello.header.get("run_id") or "")
+                if hdr_run != peer.run_id:
+                    raise AuthenticationError(
+                        f"HELLO run_id {hdr_run!r} does not match peer cert run_id {peer.run_id!r}"
+                    )
+                with self._lock:
+                    if rk in self._fallbacks:
+                        self._safe_send_abort(stream, rk, reason="fallback_store")
+                        return
+                session, pipeline = self._get_or_create_session(rk)
+                if session.state == SessionState.READY:
+                    # Already committed READY: advertise complete bitmaps and ack manifest idempotently.
+                    write_frame(
+                        stream,
+                        FrameType.RESUME,
+                        {
+                            "release_key": rk.to_dict(),
+                            "accepted_hash_alg": session.hash_alg,
+                            "file_bitmaps": session.file_bitmaps_b64(),
+                        },
+                    )
+                    recv_buf = bytearray(session.chunk_bytes)
+                    reused_for_next_hello = False
+                    while not self.is_stopped:
+                        try:
+                            ftype, flags, hdr, payload_view = read_frame_into(stream, recv_buf)
+                        except EOFError:
+                            break
+                        if ftype == FrameType.HELLO:
+                            pending_hello = Frame(
+                                frame_type=ftype,
+                                header=hdr,
+                                payload=bytes(payload_view),
+                                flags=flags,
+                            )
+                            reused_for_next_hello = True
+                            break
+                        if ftype == FrameType.FILE_META:
+                            continue
+                        if ftype == FrameType.CHUNK_DATA:
+                            write_frame(
+                                stream,
+                                FrameType.CHUNK_ACK,
+                                {
+                                    "file_name": str(hdr["file_name"]),
+                                    "chunk_index": int(hdr["chunk_index"]),
+                                    "status": "duplicate",
+                                },
+                            )
+                        elif ftype == FrameType.RELEASE_MANIFEST:
+                            write_frame(
+                                stream,
+                                FrameType.READY_ACK,
+                                {"release_key": rk.to_dict(), "state": "ready"},
+                            )
+                            break
+                        elif ftype == FrameType.ABORT:
+                            break
+                    if not reused_for_next_hello:
+                        return
+                    continue
+                resume_hdr = session.handle_hello(hello.header, peer, track_stream=True)
+                tracked = True
+                completed = False
+                with self._lock:
+                    self._inbound_streams[rk] += 1
+                    self._last_progress[rk] = self._clock()
+                    self._last_heartbeat = self._clock()
+                pipeline.set_stream_params(hash_alg=session.hash_alg, chunk_bytes=session.chunk_bytes)
+                write_frame(stream, FrameType.RESUME, resume_hdr)
+
+                recv_buf = bytearray(session.chunk_bytes)
+                reused_for_next_hello = False
+
+                while not self.is_stopped:
+                    try:
+                        ftype, flags, hdr, payload_view = read_frame_into(stream, recv_buf)
+                    except EOFError:
+                        if not completed and any(not st.verified for st in session.files.values()):
+                            session.last_disconnect_error = "EOFError: stream closed before file completion"
+                        break
+                    if ftype == FrameType.HELLO:
+                        pending_hello = Frame(
+                            frame_type=ftype,
+                            header=hdr,
+                            payload=bytes(payload_view),
+                            flags=flags,
+                        )
+                        reused_for_next_hello = True
+                        break
                     if ftype == FrameType.FILE_META:
-                        continue
-                    if ftype == FrameType.CHUNK_DATA:
-                        write_frame(
-                            stream,
-                            FrameType.CHUNK_ACK,
-                            {
-                                "file_name": str(hdr["file_name"]),
-                                "chunk_index": int(hdr["chunk_index"]),
-                                "status": "duplicate",
-                            },
-                        )
+                        session.handle_file_meta(hdr)
+                        pipeline.announce_file(hdr)
+                    elif ftype == FrameType.CHUNK_DATA:
+                        ok, reply_hdr = session.handle_chunk_data(hdr, payload_view, sender_role=peer.role)
+                        if ok:
+                            with self._lock:
+                                self._last_progress[rk] = self._clock()
+                                self._last_heartbeat = self._clock()
+                                if peer.role == "trainer":
+                                    self.stats.wan_bytes_received += len(payload_view)
+                                else:
+                                    self.stats.p2p_bytes_received += len(payload_view)
+                                self._corrupt_counts[(rk, peer.node_id)] = 0
+                            write_frame(stream, FrameType.CHUNK_ACK, reply_hdr)
+                        else:
+                            write_frame(stream, FrameType.CHUNK_NACK, reply_hdr)
+                            if peer.role in (ROLE_SEED, ROLE_RELAY):
+                                should_abort = self._record_relay_corrupt(
+                                    rk=rk,
+                                    upstream_id=peer.node_id,
+                                    file_name=str(hdr.get("file_name", "")),
+                                    chunk_index=int(hdr.get("chunk_index", -1)),
+                                    reason=str(reply_hdr.get("reason") or "digest_mismatch"),
+                                )
+                                if should_abort:
+                                    self._safe_send_abort(stream, rk, reason="relay_corrupt")
+                                    break
                     elif ftype == FrameType.RELEASE_MANIFEST:
-                        write_frame(
-                            stream,
-                            FrameType.READY_ACK,
-                            {"release_key": rk.to_dict(), "state": "ready"},
-                        )
+                        self._wait_for_manifest_files(rk, session, hdr)
+                        ack_hdr = session.handle_release_manifest(hdr)
+                        write_frame(stream, FrameType.READY_ACK, ack_hdr)
+                        pipeline.announce_manifest(hdr)
+                        completed = True
+                        with self._file_cond:
+                            self._last_progress[rk] = self._clock()
+                            self._file_cond.notify_all()
+                        cb = self._on_release_ready
+                        if cb is not None:
+                            try:
+                                cb(session)
+                            except Exception as cb_exc:  # noqa: BLE001 - observer failure never breaks wire ACK
+                                _log.warning("fanout on_release_ready failed on %s: %s", self.engine_id, cb_exc)
                         break
                     elif ftype == FrameType.ABORT:
+                        reason = str(hdr.get("reason") or "peer_abort")
+                        if reason == "fallback_store":
+                            self.trigger_fallback(rk, reason=FALLBACK_REASON_SEED_LOST)
+                        elif reason != "relay_corrupt":
+                            session.abort(reason=reason)
+                        completed = True
                         break
-                return
-            resume_hdr = session.handle_hello(hello.header, peer, track_stream=True)
-            tracked = True
-            with self._lock:
-                self._inbound_streams[rk] += 1
-                self._last_progress[rk] = self._clock()
-                self._last_heartbeat = self._clock()
-            pipeline.set_stream_params(hash_alg=session.hash_alg, chunk_bytes=session.chunk_bytes)
-            write_frame(stream, FrameType.RESUME, resume_hdr)
-
-            recv_buf = bytearray(session.chunk_bytes)
-
-            while not self.is_stopped:
-                try:
-                    ftype, _flags, hdr, payload_view = read_frame_into(stream, recv_buf)
-                except EOFError:
-                    if not completed and any(not st.verified for st in session.files.values()):
-                        session.last_disconnect_error = "EOFError: stream closed before file completion"
-                    break
-                if ftype == FrameType.FILE_META:
-                    session.handle_file_meta(hdr)
-                    pipeline.announce_file(hdr)
-                elif ftype == FrameType.CHUNK_DATA:
-                    ok, reply_hdr = session.handle_chunk_data(hdr, payload_view, sender_role=peer.role)
-                    if ok:
-                        with self._lock:
-                            self._last_progress[rk] = self._clock()
-                            self._last_heartbeat = self._clock()
-                            if peer.role == "trainer":
-                                self.stats.wan_bytes_received += len(payload_view)
-                            else:
-                                self.stats.p2p_bytes_received += len(payload_view)
-                            self._corrupt_counts[(rk, peer.node_id)] = 0
-                        write_frame(stream, FrameType.CHUNK_ACK, reply_hdr)
                     else:
-                        write_frame(stream, FrameType.CHUNK_NACK, reply_hdr)
-                        if peer.role in (ROLE_SEED, ROLE_RELAY):
-                            should_abort = self._record_relay_corrupt(
-                                rk=rk,
-                                upstream_id=peer.node_id,
-                                file_name=str(hdr.get("file_name", "")),
-                                chunk_index=int(hdr.get("chunk_index", -1)),
-                                reason=str(reply_hdr.get("reason") or "digest_mismatch"),
-                            )
-                            if should_abort:
-                                self._safe_send_abort(stream, rk, reason="relay_corrupt")
-                                break
-                elif ftype == FrameType.RELEASE_MANIFEST:
-                    self._wait_for_manifest_files(rk, session, hdr)
-                    ack_hdr = session.handle_release_manifest(hdr)
-                    write_frame(stream, FrameType.READY_ACK, ack_hdr)
-                    pipeline.announce_manifest(hdr)
-                    completed = True
-                    with self._file_cond:
-                        self._last_progress[rk] = self._clock()
+                        raise ProtocolError(f"unexpected frame {ftype.name} during fanout session")
+
+                with self._lock:
+                    if tracked and rk is not None:
+                        self._inbound_streams[rk] = max(0, self._inbound_streams[rk] - 1)
                         self._file_cond.notify_all()
-                    cb = self._on_release_ready
-                    if cb is not None:
-                        try:
-                            cb(session)
-                        except Exception as cb_exc:  # noqa: BLE001 - observer failure never breaks wire ACK
-                            _log.warning("fanout on_release_ready failed on %s: %s", self.engine_id, cb_exc)
+                if session is not None and tracked:
+                    session.detach_stream(completed=completed or session.state == SessionState.READY)
+                    tracked = False
+                if not reused_for_next_hello:
                     break
-                elif ftype == FrameType.ABORT:
-                    reason = str(hdr.get("reason") or "peer_abort")
-                    if reason == "fallback_store":
-                        self.trigger_fallback(rk, reason=FALLBACK_REASON_SEED_LOST)
-                    elif reason != "relay_corrupt":
-                        session.abort(reason=reason)
-                    completed = True
-                    break
-                else:
-                    raise ProtocolError(f"unexpected frame {ftype.name} during fanout session")
         except AuthenticationError as exc:
             with self._lock:
                 self.security_rejections.append(str(exc))
@@ -1953,6 +2103,74 @@ class FanoutNode:
             pipeline.cancel()
         for sess in sessions:
             sess.close()
+        if self._owns_transport:
+            self.transport.close()
+
+
+def build_agent_fanout_node(
+    *,
+    engine_id: str,
+    pool_zone: str,
+    run_id: str,
+    cache_dir: Path | str,
+    transport: WeightStreamTransport | None = None,
+    ring_buffer_bytes: int = DEFAULT_RING_BUFFER_BYTES,
+    late_joiner_grace_s: float | None = None,
+    wan: bool = True,
+    listen_host: str = "127.0.0.1",
+    listen_port: int = 0,
+    listen_unix_path: Path | str | None = None,
+    inbound_peer_role: str = "trainer",
+    start: bool = True,
+    **fanout_kwargs: Any,
+) -> FanoutNode:
+    """Create (and optionally start) a :class:`FanoutNode` for ``engine_agent_entry``.
+
+    When ``transport`` is omitted, binds a loopback-only or ``0600`` UDS
+    :class:`~.weight_stream_fabric.FabricWeightStreamTransport` (preserving
+    zero external inbound compute ports) with WAN default ``late_joiner_grace_s``
+    (``15.0`` s, overridable to ``0.0`` in LAN/unit tests).
+    """
+    owns_transport = False
+    active_transport = transport
+    if active_transport is None:
+        from .weight_stream_fabric import FabricWeightStreamTransport  # noqa: PLC0415
+
+        active_transport = FabricWeightStreamTransport(
+            run_id=run_id,
+            local_identity=PeerIdentity(
+                cluster_id=pool_zone,
+                node_id=engine_id,
+                run_id=run_id,
+                role=ROLE_SEED,
+            ),
+            cluster_id=pool_zone,
+            listen_host=listen_host,
+            listen_port=listen_port,
+            listen_unix_path=listen_unix_path,
+            inbound_peer_role=inbound_peer_role,
+        )
+        owns_transport = True
+
+    eff_grace_s = resolve_late_joiner_grace_s(late_joiner_grace_s, wan=wan)
+    node = FanoutNode(
+        engine_id=engine_id,
+        pool_zone=pool_zone,
+        transport=active_transport,
+        cache_dir=Path(cache_dir),
+        run_id=run_id,
+        ring_buffer_bytes=ring_buffer_bytes,
+        late_joiner_grace_s=eff_grace_s,
+        owns_transport=owns_transport,
+        **fanout_kwargs,
+    )
+    if start:
+        try:
+            node.start()
+        except BaseException:
+            node.close()
+            raise
+    return node
 
 
 # ------------------------------------------------------------------ Seed health, re-election & fallback coordinator
@@ -1998,6 +2216,7 @@ class ZoneFanoutCoordinator:
         seed_stall_timeout_s: float = DEFAULT_SEED_STALL_TIMEOUT_S,
         heartbeat_timeout_s: float = DEFAULT_HEARTBEAT_TIMEOUT_S,
         max_relay_corrupt: int = DEFAULT_MAX_RELAY_CORRUPT,
+        late_joiner_grace_s: float | None = DEFAULT_WAN_LATE_JOINER_GRACE_S,
         required_disk_bytes: int = 0,
         on_reelection: Callable[[ReelectionEvent], None] | None = None,
         on_fallback_directive: Callable[[FallbackDirective], None] | None = None,
@@ -2011,6 +2230,7 @@ class ZoneFanoutCoordinator:
         self.seed_stall_timeout_s = float(seed_stall_timeout_s)
         self.heartbeat_timeout_s = float(heartbeat_timeout_s)
         self.max_relay_corrupt = max(1, int(max_relay_corrupt))
+        self.late_joiner_grace_s = resolve_late_joiner_grace_s(late_joiner_grace_s, wan=True)
         self.required_disk_bytes = int(required_disk_bytes)
         self._on_reelection = on_reelection
         self._on_fallback_directive = on_fallback_directive
@@ -2018,11 +2238,82 @@ class ZoneFanoutCoordinator:
 
         self._lock = threading.RLock()
         self._all_members: dict[str, FanoutMember] = dict(topology.members)
+        self.started_at: float = self._clock()
+        self.late_joiners_attached: list[str] = []
         self.failed_nodes: set[str] = set()
         self.corrupt_counts: dict[str, int] = collections.defaultdict(int)
         self.reelection_count: int = 0
         self.reelection_history: list[ReelectionEvent] = []
         self.fallback_directive: FallbackDirective | None = None
+
+    def within_late_joiner_grace(self, *, now: float | None = None) -> bool:
+        """Return True when ``now`` falls within the non-zero ``late_joiner_grace_s`` window."""
+        if self.late_joiner_grace_s <= 0.0:
+            return False
+        t = self._clock() if now is None else float(now)
+        return (t - self.started_at) <= self.late_joiner_grace_s
+
+    def attach_late_joiner(
+        self,
+        member: FanoutMember,
+        node: FanoutNode,
+        *,
+        now: float | None = None,
+    ) -> tuple[bool, ZoneTopology | None, str | None]:
+        """Attach a newly scaled-up sampler node to the live fanout tree within ``late_joiner_grace_s``.
+
+        Returns ``(attached, new_topology, reject_reason)``. When attached within
+        the grace window, the node is woven into the active zone tree (preserving
+        the current primary Seed) and immediately receives verified chunks/manifest
+        via in-pool P2P fanout without triggering object-store fallback.
+        """
+        with self._lock:
+            if self.fallback_directive is not None:
+                return False, None, "fallback_active"
+            if member.pool_zone != self.pool_zone:
+                return False, None, "pool_zone_mismatch"
+            if not self.within_late_joiner_grace(now=now):
+                return False, None, "late_joiner"
+            ok, why = check_member_eligibility(member, required_disk_bytes=self.required_disk_bytes)
+            if not ok:
+                return False, None, why or "ineligible"
+            self._all_members[member.engine_id] = member
+            self.nodes[member.engine_id] = node
+            self.failed_nodes.discard(member.engine_id)
+            current_seed = self.topology.primary_seed if self.topology.seeds else None
+            new_topology = build_zone_topology(
+                self.pool_zone,
+                self._all_members.values(),
+                fanout=self.topology.fanout,
+                seeds_per_zone=self.topology.seeds_per_zone,
+                required_disk_bytes=self.required_disk_bytes,
+                excluded_ids=self.failed_nodes,
+                preferred_seed=current_seed,
+            )
+            if not new_topology.seeds or member.engine_id not in new_topology.members:
+                return False, None, "ineligible"
+            self.topology = new_topology
+            if member.engine_id not in self.late_joiners_attached:
+                self.late_joiners_attached.append(member.engine_id)
+        self.apply_topology_to_nodes(new_topology)
+        return True, new_topology, None
+
+    def direct_stream_hint_for(
+        self,
+        engine_id: str,
+        *,
+        wan: bool = True,
+    ) -> dict[str, Any]:
+        """Return a ``direct_stream_hint`` payload for ``engine_id`` from this zone's topology."""
+        with self._lock:
+            topo = self.topology
+        return build_direct_stream_hint(
+            topo,
+            engine_id=engine_id,
+            pool_zone=self.pool_zone,
+            late_joiner_grace_s=self.late_joiner_grace_s,
+            wan=wan,
+        )
 
     def apply_topology_to_nodes(self, topology: ZoneTopology | None = None) -> None:
         topo = topology or self.topology
@@ -2234,6 +2525,7 @@ class PoolFanoutDistributor:
         max_seed_reelections: int = DEFAULT_MAX_SEED_REELECTIONS,
         seed_stall_timeout_s: float = DEFAULT_SEED_STALL_TIMEOUT_S,
         heartbeat_timeout_s: float = DEFAULT_HEARTBEAT_TIMEOUT_S,
+        late_joiner_grace_s: float | None = DEFAULT_WAN_LATE_JOINER_GRACE_S,
         settle_timeout_s: float = 15.0,
         stream_timeout_s: float = 15.0,
         clock: Callable[[], float] = time.monotonic,
@@ -2243,6 +2535,7 @@ class PoolFanoutDistributor:
         self.max_seed_reelections = max(0, int(max_seed_reelections))
         self.seed_stall_timeout_s = float(seed_stall_timeout_s)
         self.heartbeat_timeout_s = float(heartbeat_timeout_s)
+        self.late_joiner_grace_s = resolve_late_joiner_grace_s(late_joiner_grace_s, wan=True)
         self.settle_timeout_s = float(settle_timeout_s)
         self.stream_timeout_s = float(stream_timeout_s)
         self._clock = clock
@@ -2267,6 +2560,7 @@ class PoolFanoutDistributor:
             max_seed_reelections=self.max_seed_reelections,
             seed_stall_timeout_s=self.seed_stall_timeout_s,
             heartbeat_timeout_s=self.heartbeat_timeout_s,
+            late_joiner_grace_s=self.late_joiner_grace_s,
             clock=self._clock,
         )
         result = ZoneDistributionResult(pool_zone=zone_topology.pool_zone, release_key=release_key)

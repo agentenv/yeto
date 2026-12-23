@@ -90,6 +90,7 @@ import os
 import re
 import signal
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -156,13 +157,17 @@ TUNING = (("max_heal_failures", None, 1, True), ("heal_backoff_s", DEFAULT_HEAL_
 
 # optional engine_agent.direct_stream settings (opt-in; off when omitted)
 DIRECT_STREAM_KEYS = frozenset({
-    "enabled", "pool_zone", "fanout_endpoint", "chunk_timeout_s",
-    "max_seed_reelections", "max_buffer_mib",
+    "enabled", "pool_zone", "fanout_endpoint", "run_id", "chunk_timeout_s",
+    "stream_timeout_s", "max_seed_reelections", "max_buffer_mib",
+    "late_joiner_grace_s",
 })
 DEFAULT_DIRECT_STREAM_CHUNK_TIMEOUT_S = 30.0
+DEFAULT_DIRECT_STREAM_STREAM_TIMEOUT_S = 120.0
 DEFAULT_DIRECT_STREAM_MAX_SEED_REELECTIONS = 2
 DEFAULT_DIRECT_STREAM_MAX_BUFFER_MIB = 256
 MAX_DIRECT_STREAM_BUFFER_MIB = 1024
+DEFAULT_WAN_LATE_JOINER_GRACE_S = 15.0
+DIRECT_STREAM_LISTENING_EVENT = "rl_engine_agent_direct_stream_listening"
 _POOL_ZONE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}")
 
 
@@ -216,10 +221,20 @@ def parse_direct_stream(raw: Any, *, where: str = f"spec.{AGENT_SECTION}.direct_
     endpoint_raw = raw.get("fanout_endpoint")
     fanout_endpoint = (None if endpoint_raw is None
                        else validate_fanout_endpoint(endpoint_raw, where=f"{where}.fanout_endpoint"))
+    run_id_raw = raw.get("run_id")
+    run_id: str | None = None
+    if run_id_raw is not None:
+        if not isinstance(run_id_raw, str) or not run_id_raw.strip() or "/" in run_id_raw:
+            raise AgentSpecError(f"{where}.run_id must be a non-empty string without '/', got {run_id_raw!r}")
+        run_id = run_id_raw.strip()
     chunk_timeout_s = raw.get("chunk_timeout_s", DEFAULT_DIRECT_STREAM_CHUNK_TIMEOUT_S)
     if (isinstance(chunk_timeout_s, bool) or not isinstance(chunk_timeout_s, (int, float))
             or not math.isfinite(chunk_timeout_s) or chunk_timeout_s <= 0):
         raise AgentSpecError(f"{where}.chunk_timeout_s must be a positive finite number, got {chunk_timeout_s!r}")
+    stream_timeout_s = raw.get("stream_timeout_s", DEFAULT_DIRECT_STREAM_STREAM_TIMEOUT_S)
+    if (isinstance(stream_timeout_s, bool) or not isinstance(stream_timeout_s, (int, float))
+            or not math.isfinite(stream_timeout_s) or stream_timeout_s <= 0):
+        raise AgentSpecError(f"{where}.stream_timeout_s must be a positive finite number, got {stream_timeout_s!r}")
     reelections = raw.get("max_seed_reelections", DEFAULT_DIRECT_STREAM_MAX_SEED_REELECTIONS)
     if isinstance(reelections, bool) or not isinstance(reelections, int) or reelections < 0:
         raise AgentSpecError(f"{where}.max_seed_reelections must be an integer >= 0, got {reelections!r}")
@@ -229,13 +244,21 @@ def parse_direct_stream(raw: Any, *, where: str = f"spec.{AGENT_SECTION}.direct_
         raise AgentSpecError(
             f"{where}.max_buffer_mib must be an integer in 1..{MAX_DIRECT_STREAM_BUFFER_MIB}, "
             f"got {max_buffer_mib!r}")
+    late_joiner_grace_s = raw.get("late_joiner_grace_s", 0.0)
+    if (isinstance(late_joiner_grace_s, bool) or not isinstance(late_joiner_grace_s, (int, float))
+            or not math.isfinite(late_joiner_grace_s) or late_joiner_grace_s < 0):
+        raise AgentSpecError(
+            f"{where}.late_joiner_grace_s must be a finite number >= 0, got {late_joiner_grace_s!r}")
     return DirectStreamSettings(
         enabled=enabled,
         pool_zone=pool_zone,
         fanout_endpoint=fanout_endpoint,
+        run_id=run_id,
         chunk_timeout_s=float(chunk_timeout_s),
+        stream_timeout_s=float(stream_timeout_s),
         max_seed_reelections=int(reelections),
         max_buffer_mib=int(max_buffer_mib),
+        late_joiner_grace_s=float(late_joiner_grace_s),
     )
 
 
@@ -621,6 +644,7 @@ def route(agent: EngineAgent, method: str, path: str, query: Mapping[str, Any], 
         if hint is not None and not isinstance(hint, Mapping):
             raise AgentError(400, ERROR, f"direct_stream_hint must be a JSON object, got {type(hint).__name__}")
         if hint is not None:
+            _apply_direct_stream_hint_topology(agent, body.get("record"), hint)
             return 202, agent.prefetch(body.get("record"), from_store=bool(body.get("from_store", False)),
                                        direct_stream_hint=hint)
         return 202, agent.prefetch(body.get("record"), from_store=bool(body.get("from_store", False)))
@@ -685,6 +709,200 @@ def debug_enabled(environ: Mapping[str, str]) -> bool:
 
 # ---------------------------------------------------------------------- run
 
+def _wan_late_joiner_grace_default() -> float:
+    from . import weight_fanout  # noqa: PLC0415
+
+    return float(getattr(weight_fanout, "DEFAULT_WAN_LATE_JOINER_GRACE_S", DEFAULT_WAN_LATE_JOINER_GRACE_S))
+
+
+def _apply_direct_stream_hint_topology(
+    agent: EngineAgent,
+    record: Any,
+    hint: Mapping[str, Any],
+) -> None:
+    """Apply a ``pool_zone`` fanout topology hint onto the live ``FanoutNode`` receiver."""
+    ds = getattr(agent, "direct_stream", None)
+    receiver = None if ds is None else getattr(ds, "receiver", None)
+    set_topo = None if receiver is None else getattr(receiver, "set_topology", None)
+    if not callable(set_topo) or not isinstance(record, Mapping):
+        return
+    from .session_host import topology_from_hint  # noqa: PLC0415
+    from .weight_stream import ReleaseKey  # noqa: PLC0415
+
+    ztopo = topology_from_hint(hint)
+    if ztopo is None:
+        return
+    try:
+        rk = ReleaseKey(
+            seq=int(record["seq"]),
+            version=int(record["version"]),
+            path=str(record["path"]),
+            policy_hash=str(record["policy_hash"]),
+        )
+    except (KeyError, TypeError, ValueError):
+        return
+    try:
+        set_topo(rk, ztopo)
+    except Exception:  # noqa: BLE001 - hint topology errors never block prefetch
+        pass
+
+
+def _optional_fabric_client(environ: Mapping[str, str]) -> Any:
+    """Instantiate a :class:`~yeto.fabric_client.FabricClient` when bridge env vars are set."""
+    bridge_unix = str(environ.get("YETO_FABRIC_BRIDGE_UNIX") or "").strip() or None
+    bridge_tcp_raw = str(environ.get("YETO_FABRIC_BRIDGE_TCP") or "").strip() or None
+    admin_url = str(environ.get("YETO_FABRIC_ADMIN_URL") or "").strip() or None
+    if not bridge_unix and not bridge_tcp_raw:
+        return None
+    from yeto.fabric_client import FabricClient  # noqa: PLC0415
+
+    tcp_addr: tuple[str, int] | None = None
+    if bridge_tcp_raw:
+        host, _, port_s = bridge_tcp_raw.rpartition(":")
+        if not host or not port_s.isdigit():
+            raise AgentSpecError(f"invalid YETO_FABRIC_BRIDGE_TCP {bridge_tcp_raw!r}: expected host:port")
+        tcp_addr = (host.strip("[]"), int(port_s))
+    return FabricClient(
+        bridge_unix_path=bridge_unix,
+        bridge_tcp_addr=tcp_addr,
+        admin_url=admin_url,
+    )
+
+
+def build_direct_stream_receiver(
+    spec: Mapping[str, Any],
+    settings: AgentSettings,
+    *,
+    releases: Any,
+    environ: Mapping[str, str],
+    emit: Callable[..., None],
+    transport: Any = None,
+) -> AgentDirectStream:
+    """Instantiate a real loopback/UDS :class:`~yeto.rl.engine.weight_stream.StreamListener`
+    and :class:`~yeto.rl.engine.weight_fanout.FanoutNode` into :class:`AgentDirectStream`
+    (eliminating ``receiver=None``) with non-zero WAN default ``late_joiner_grace_s = 15.0``."""
+    from .weight_fanout import FanoutNode, ROLE_RELAY  # noqa: PLC0415
+    from .weight_stream import PeerIdentity  # noqa: PLC0415
+    from .weight_stream_fabric import FabricWeightStreamTransport  # noqa: PLC0415
+
+    ds_cfg = settings.direct_stream
+    assert ds_cfg is not None and ds_cfg.enabled
+
+    section = spec.get(AGENT_SECTION) if isinstance(spec.get(AGENT_SECTION), Mapping) else {}
+    raw_ds = section.get("direct_stream") if isinstance(section, Mapping) else None
+    reg_section = section.get("register") if isinstance(section, Mapping) else None
+
+    pool_zone = (
+        ds_cfg.pool_zone
+        or (reg_section.get("pool_zone") if isinstance(reg_section, Mapping) else None)
+        or "default"
+    )
+    run_id = (
+        ds_cfg.run_id
+        or str(environ.get("YETO_RUN_ID") or environ.get("YETO_FABRIC_RUN_ID") or "").strip()
+        or str(spec.get("run_id") or "").strip()
+        or f"run-{settings.engine_id}"
+    )
+
+    if isinstance(raw_ds, Mapping) and "late_joiner_grace_s" in raw_ds:
+        effective_grace_s = float(ds_cfg.late_joiner_grace_s)
+    elif str(environ.get("YETO_DIRECT_STREAM_LATE_JOINER_GRACE_S") or "").strip():
+        effective_grace_s = float(environ["YETO_DIRECT_STREAM_LATE_JOINER_GRACE_S"])
+    else:
+        effective_grace_s = (
+            float(ds_cfg.late_joiner_grace_s)
+            if ds_cfg.late_joiner_grace_s > 0.0
+            else _wan_late_joiner_grace_default()
+        )
+
+    cache_dir_raw = getattr(releases, "cache_dir", None)
+    cache_dir = (
+        Path(cache_dir_raw)
+        if cache_dir_raw is not None
+        else Path(tempfile.gettempdir()) / f"yeto-direct-stream-{settings.engine_id}"
+    )
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    listen_unix_raw = str(environ.get("YETO_FABRIC_LISTEN_UNIX") or "").strip() or None
+    listen_port_raw = str(environ.get("YETO_FABRIC_LISTEN_PORT") or "").strip()
+    listen_port = int(listen_port_raw) if listen_port_raw else 0
+
+    owned_transport = transport is None
+    if transport is None:
+        fabric_client = _optional_fabric_client(environ)
+        local_identity = PeerIdentity(
+            cluster_id=str(pool_zone),
+            node_id=settings.engine_id,
+            run_id=run_id,
+            role=ROLE_RELAY,
+        )
+        transport = FabricWeightStreamTransport(
+            run_id=run_id,
+            local_identity=local_identity,
+            client=fabric_client,
+            cluster_id=str(pool_zone),
+            listen_host=LISTEN_HOST,
+            listen_port=listen_port,
+            listen_unix_path=listen_unix_raw,
+            listen_timeout_s=ds_cfg.chunk_timeout_s,
+        )
+
+    fanout_node = FanoutNode(
+        engine_id=settings.engine_id,
+        pool_zone=str(pool_zone),
+        transport=transport,
+        cache_dir=cache_dir,
+        run_id=run_id,
+        ring_buffer_bytes=int(ds_cfg.max_buffer_mib) * (1 << 20),
+        stream_timeout_s=ds_cfg.stream_timeout_s,
+        manifest_wait_timeout_s=ds_cfg.stream_timeout_s,
+        late_joiner_grace_s=effective_grace_s,
+    )
+    try:
+        listener = fanout_node.start()
+    except BaseException:
+        fanout_node.close()
+        if owned_transport:
+            transport.close()
+        raise
+
+    if owned_transport:
+        orig_close = fanout_node.close
+
+        def _close_with_transport() -> None:
+            try:
+                orig_close()
+            finally:
+                transport.close()
+
+        fanout_node.close = _close_with_transport  # type: ignore[method-assign]
+
+    endpoint = ds_cfg.fanout_endpoint
+    if endpoint is None and not listener.address.startswith("unix://"):
+        endpoint = fanout_node.fanout_endpoint
+
+    bound = AgentDirectStream.from_config(
+        ds_cfg,
+        receiver=fanout_node,
+        close_on_stop=True,
+    )
+    assert bound is not None
+    bound.late_joiner_grace_s = effective_grace_s
+    bound.pool_zone = str(pool_zone)
+    bound.fanout_endpoint = endpoint
+
+    emit(
+        DIRECT_STREAM_LISTENING_EVENT,
+        engine_id=settings.engine_id,
+        pool_zone=str(pool_zone),
+        listen_address=listener.address,
+        fanout_endpoint=endpoint,
+        late_joiner_grace_s=effective_grace_s,
+        max_buffer_mib=int(ds_cfg.max_buffer_mib),
+    )
+    return bound
+
+
 def build_agent(spec: Mapping[str, Any], *, environ: Mapping[str, str], incarnation: str,
                 emit: Callable[..., None], engine: Any = None, releases: Any = None,
                 direct_stream: Any = None,
@@ -724,22 +942,37 @@ def build_agent(spec: Mapping[str, Any], *, environ: Mapping[str, str], incarnat
         fast_cache = WeightFastCache(settings.fast_cache, engine_id=settings.engine_id, store_key=store_key, emit=emit)
 
     direct_stream_obj: Any = direct_stream
+    owned_receiver = False
     if direct_stream_obj is None and settings.direct_stream is not None and settings.direct_stream.enabled:
-        direct_stream_obj = AgentDirectStream.from_config(settings.direct_stream)
+        direct_stream_obj = build_direct_stream_receiver(
+            spec,
+            settings,
+            releases=releases_obj,
+            environ=environ,
+            emit=emit,
+        )
+        owned_receiver = True
 
-    return EngineAgent(
-        engine, releases_obj,
-        engine_id=settings.engine_id, incarnation=incarnation, emit=emit,
-        checks=PostLoadChecks(**dict(spec.get("checks") or {})),
-        base_dir=spec.get("base_dir"), base_version=int(spec.get("base_version", 0)),
-        start_on_latest=bool(spec.get("start_on_latest", False)),
-        max_consecutive_load_failures=limits.get("sampler.load_failures.max_consecutive_n"),
-        expected_selection_sha256=None if spec.get("expert_selection_sha256") is None
-        else str(spec["expert_selection_sha256"]),
-        expected_trainable_sha256=None if spec.get("expert_trainable_sha256") is None
-        else str(spec["expert_trainable_sha256"]),
-        poll_s=settings.poll_s, fast_cache=fast_cache, direct_stream=direct_stream_obj,
-        on_fatal=on_fatal, **settings.tuning)
+    try:
+        return EngineAgent(
+            engine, releases_obj,
+            engine_id=settings.engine_id, incarnation=incarnation, emit=emit,
+            checks=PostLoadChecks(**dict(spec.get("checks") or {})),
+            base_dir=spec.get("base_dir"), base_version=int(spec.get("base_version", 0)),
+            start_on_latest=bool(spec.get("start_on_latest", False)),
+            max_consecutive_load_failures=limits.get("sampler.load_failures.max_consecutive_n"),
+            expected_selection_sha256=None if spec.get("expert_selection_sha256") is None
+            else str(spec["expert_selection_sha256"]),
+            expected_trainable_sha256=None if spec.get("expert_trainable_sha256") is None
+            else str(spec["expert_trainable_sha256"]),
+            poll_s=settings.poll_s, fast_cache=fast_cache, direct_stream=direct_stream_obj,
+            on_fatal=on_fatal, **settings.tuning)
+    except BaseException:
+        if owned_receiver and direct_stream_obj is not None and direct_stream_obj.receiver is not None:
+            close_fn = getattr(direct_stream_obj.receiver, "close", None)
+            if callable(close_fn):
+                close_fn()
+        raise
 
 
 def hide_store_credentials(engine: Any, environ: Mapping[str, str]) -> list[str]:

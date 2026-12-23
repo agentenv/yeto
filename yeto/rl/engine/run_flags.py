@@ -969,6 +969,13 @@ _RESUME = (
     shared_flag("--rl-release-stream-fanout", type=int, default=2, metavar="N",
                 help="with --rl-release-direct-stream: in-pool tree fanout degree per relay "
                 "node (1..8, 1 = pipeline chain, default 2)"),
+    shared_flag("--rl-direct-stream-parallel-streams", type=int, default=4, metavar="N",
+                help="with --rl-release-direct-stream: concurrent bulk fabric streams per "
+                "trainer push (1..16, default 4)"),
+    shared_flag("--rl-direct-stream-late-joiner-grace-s", type=float, default=15.0, metavar="S",
+                help="with --rl-release-direct-stream: WAN grace window in seconds for "
+                "late-joining samplers to attach to live fanout before object-store fallback "
+                "(>= 0, default 15.0)"),
     cli_flag("--rl-release-stream-wan-mbps", type=float, default=None, metavar="MB/S",
              help="Kimi-K3.1 full-parameter trainer with --rl-release-direct-stream: aggregate "
              "cross-WAN direct stream rate in MB/s for the release lag estimate (default: "

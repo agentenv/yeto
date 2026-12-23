@@ -651,6 +651,7 @@ class _OneShotDisconnectTransport(FabricWeightStreamTransport):
     """Real ``FabricWeightStreamTransport`` that drops the first outbound stream mid-transfer."""
 
     def __init__(self, *, disconnect_after_chunks: int, **kwargs: Any) -> None:
+        kwargs.setdefault("max_parallel_streams", 1)
         super().__init__(**kwargs)
         self._disconnect_after_chunks = disconnect_after_chunks
         self.disconnects_injected = 0
@@ -942,6 +943,307 @@ def test_e2e_real_fabric_multifile_weight_stream_with_resume_and_sha256(
         assert receiver_server.security_rejections
         assert not (cache_dir / rk_bad.path).exists()
     finally:
+        _stop_proc(ag_proc)
+        _stop_proc(gw_proc)
+        receiver_server.close()
+        receiver_transport.close()
+        try:
+            unix_sock.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def test_bulk_stream_pool_bounds_warm_reuse_control_isolation_and_identity() -> None:
+    """Unit test for bounded bulk stream pool (default 4, max 16), warm reuse,
+    control isolation (64 KiB vs 128 KiB), and strict run_id/role enforcement."""
+    mock_client = _MockFabricClient(rx_data=b"")
+    trainer_ident = TlsPeerIdentity(run_id="run-pool", role="learner", member_id="0")
+
+    # Default max_parallel_streams is 4; invalid values rejected.
+    default_t = FabricWeightStreamTransport(
+        run_id="run-pool",
+        local_identity=trainer_ident,
+        client=mock_client,  # type: ignore[arg-type]
+    )
+    assert default_t.max_parallel_streams == wsf.DEFAULT_MAX_PARALLEL_STREAMS == 4
+    assert default_t.tuning.max_parallel_streams == 4
+    default_t.close()
+
+    for bad_streams in (0, -1, 17, True):
+        with pytest.raises(ValueError, match="max_parallel_streams"):
+            FabricWeightStreamTransport(
+                run_id="run-pool",
+                local_identity=trainer_ident,
+                client=mock_client,  # type: ignore[arg-type]
+                max_parallel_streams=bad_streams,  # type: ignore[arg-type]
+            )
+
+    transport = FabricWeightStreamTransport(
+        run_id="run-pool",
+        local_identity=trainer_ident,
+        client=mock_client,  # type: ignore[arg-type]
+        max_parallel_streams=3,
+        peer_identities={
+            "seed-0": TlsPeerIdentity(run_id="run-pool", role="fabric-node", member_id="seed-0"),
+            "bad-run": TlsPeerIdentity(run_id="run-other", role="fabric-node", member_id="bad-run"),
+        },
+    )
+    try:
+        route = service_route("run-pool", "seed-0")
+        # Pre-warm 3 bulk streams -> opens 3 bulk streams (128 KiB lowat).
+        assert transport.warm_bulk_streams("seed-0", route, run_id="run-pool") == 3
+        st0 = transport.bulk_pool_stats()
+        assert st0.streams_opened == 3
+        assert st0.idle_streams == 3
+        assert st0.active_streams == 0
+        assert all(c["channel_class"] == "bulk" for c in mock_client.calls)
+        assert all(c["metadata"]["tcp_notsent_lowat"] == str(BULK_TCP_NOTSENT_LOWAT) for c in mock_client.calls)
+
+        # Acquire all 3 warm streams -> zero new dials!
+        held = [
+            transport.acquire_bulk_stream("seed-0", route, run_id="run-pool", timeout_s=1.0)
+            for _ in range(3)
+        ]
+        assert len(mock_client.calls) == 3
+        assert all(s.reused_from_pool for s in held)
+        assert all(s.channel_class == CHANNEL_CLASS_BULK for s in held)
+        assert all(s.notsent_lowat == BULK_TCP_NOTSENT_LOWAT for s in held)
+        st1 = transport.bulk_pool_stats()
+        assert st1.active_streams == 3
+        assert st1.peak_active_streams == 3
+        assert st1.streams_reused == 3
+
+        # 4th concurrent acquire hits bound and raises FabricStreamTimeoutError.
+        with pytest.raises(FabricStreamTimeoutError, match="bulk stream pool exhausted"):
+            transport.acquire_bulk_stream("seed-0", route, run_id="run-pool", timeout_s=0.05)
+
+        # Control channel stays strictly isolated from exhausted bulk pool (64 KiB lowat).
+        with transport.open_control_stream("seed-0", route, run_id="run-pool") as ctrl:
+            assert ctrl.channel_class == CHANNEL_CLASS_CONTROL
+            assert ctrl.notsent_lowat == CONTROL_TCP_NOTSENT_LOWAT
+        assert mock_client.calls[-1]["channel_class"] == "control"
+        assert mock_client.calls[-1]["metadata"]["tcp_notsent_lowat"] == str(CONTROL_TCP_NOTSENT_LOWAT)
+
+        # Release streams back to warm pool; verify wrong run_id is STILL rejected before pool hit!
+        for s in held:
+            transport.release_bulk_stream(s, reusable=True)
+        assert transport.bulk_pool_stats().idle_streams == 3
+
+        with pytest.raises(AuthenticationError, match="requested run_id"):
+            transport.acquire_bulk_stream("seed-0", route, run_id="run-wrong")
+        with pytest.raises(AuthenticationError, match="peer run_id"):
+            transport.acquire_bulk_stream("bad-run", service_route("run-pool", "bad-run"), run_id="run-pool")
+
+        # Unusable stream is closed & discarded rather than returned to warm pool.
+        with pytest.raises(RuntimeError):
+            with transport.bulk_stream_lease("seed-0", route, run_id="run-pool") as leased:
+                assert leased.reused_from_pool is True
+                raise RuntimeError("boom")
+        st_after = transport.bulk_pool_stats()
+        assert st_after.streams_discarded == 1
+        assert st_after.idle_streams == 2
+    finally:
+        transport.close()
+    assert transport.bulk_pool_stats().idle_streams == 0
+
+
+def test_e2e_real_fabric_multistream_parallel_striping_warm_reuse_and_control_isolation(
+    fabric_binary: Path, tmp_path: Path
+) -> None:
+    """Real yeto-fabric E2E: stripe 2 releases across 4 concurrent bulk streams
+    with warm connection reuse while isolating RELEASE_MANIFEST on control (64 KiB)."""
+    run_id = "c2-multistream-e2e"
+    receiver_node_id = "seed-0"
+    chunk_bytes = 32 * 1024
+
+    ca = RunCa.create(run_id)
+    gw_files = ca.issue_leaf("fabric-gateway", "gw-0").write_files(tmp_path / "gw-tls")
+    agent_files = ca.issue_leaf("fabric-node", receiver_node_id).write_files(tmp_path / "ag-tls")
+
+    def _build_release(seq: int, version: int, seed_byte: int):
+        src = tmp_path / f"staged-r{seq}"
+        src.mkdir()
+        payloads = {
+            "model-00001.safetensors": bytes((i * 29 + seed_byte) % 256 for i in range(chunk_bytes * 8)),
+            "model-00002.safetensors": bytes((i * 53 + seed_byte) % 256 for i in range(chunk_bytes * 8)),
+        }
+        specs: list[SendFileSpec] = []
+        files_map: dict[str, int] = {}
+        sha_map: dict[str, str] = {}
+        for rel_name, content in payloads.items():
+            p = src / rel_name
+            p.write_bytes(content)
+            digest = hashlib.sha256(content).hexdigest()
+            specs.append(SendFileSpec(file_name=rel_name, local_path=p, wire_sha256=digest, target_sha256=digest))
+            files_map[rel_name] = len(content)
+            sha_map[rel_name] = digest
+        ph = hashlib.sha256(json.dumps(sha_map, sort_keys=True).encode("utf-8")).hexdigest()
+        rk = ReleaseKey(seq=seq, version=version, path=f"r{seq}-v{version}", policy_hash=ph)
+        rec = asdict(
+            PolicyRelease(
+                seq=rk.seq,
+                version=rk.version,
+                policy_hash=rk.policy_hash,
+                path=rk.path,
+                files=files_map,
+                file_sha256=sha_map,
+                schema=SCHEMA,
+            )
+        )
+        return rk, specs, rec, payloads, sha_map
+
+    rk1, specs1, rec1, payloads1, sha1 = _build_release(1, 10, 7)
+    rk2, specs2, rec2, payloads2, sha2 = _build_release(2, 11, 31)
+
+    cache_dir = tmp_path / "seed-cache"
+    bulk_route = service_route(run_id, receiver_node_id)
+    receiver_transport = FabricWeightStreamTransport(
+        run_id=run_id,
+        local_identity=TlsPeerIdentity(run_id=run_id, role="fabric-node", member_id=receiver_node_id),
+        listen_host="127.0.0.1",
+        listen_port=0,
+        inbound_peer_role="trainer",
+    )
+    receiver_server = DirectStreamReceiverServer(
+        receiver_transport,
+        cache_dir=cache_dir,
+        run_id=run_id,
+        service=bulk_route,
+    )
+    bulk_listener = receiver_server.start()
+    assert isinstance(bulk_listener, wsf.FabricStreamListener)
+
+    gw_listen_port = _free_tcp_port()
+    gw_admin_port = _free_tcp_port()
+    unix_sock = Path(f"/tmp/yf-ms-e2e-{os.getpid()}-{secrets.token_hex(4)}.sock")
+    gw_proc: subprocess.Popen | None = None
+    ag_proc: subprocess.Popen | None = None
+    sender_transport: FabricWeightStreamTransport | None = None
+    try:
+        gw_proc = subprocess.Popen(
+            build_gateway_cmd(
+                fabric_binary,
+                listen=f"127.0.0.1:{gw_listen_port}",
+                tls_ca=gw_files.ca_path,
+                tls_cert=gw_files.cert_path,
+                tls_key=gw_files.key_path,
+                run_id=run_id,
+                bridge_unix=unix_sock,
+                admin_listen=f"127.0.0.1:{gw_admin_port}",
+                drain_timeout_s=10,
+            ),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        ag_proc = subprocess.Popen(
+            build_agent_cmd(
+                fabric_binary,
+                gateway=f"127.0.0.1:{gw_listen_port}",
+                tls_ca=agent_files.ca_path,
+                tls_cert=agent_files.cert_path,
+                tls_key=agent_files.key_path,
+                run_id=run_id,
+                node_id=receiver_node_id,
+                services=[bulk_listener.agent_service_spec()],
+                control_conns=1,
+                bulk_conns=4,
+                drain_timeout_s=10,
+            ),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        fabric_client = FabricClient(
+            bridge_unix_path=unix_sock,
+            admin_url=f"http://127.0.0.1:{gw_admin_port}",
+        )
+        _wait_until(
+            lambda: unix_sock.exists()
+            and any(
+                n.node_id == receiver_node_id
+                and n.control_healthy_conns >= 1
+                and n.bulk_healthy_conns >= 4
+                for n in fabric_client.list_nodes()
+            ),
+            timeout_s=10.0,
+        )
+
+        sender_transport = FabricWeightStreamTransport(
+            run_id=run_id,
+            local_identity=TlsPeerIdentity(run_id=run_id, role="learner", member_id="0"),
+            client=fabric_client,
+            max_parallel_streams=4,
+            peer_identities={
+                receiver_node_id: TlsPeerIdentity(
+                    run_id=run_id, role="fabric-node", member_id=receiver_node_id
+                )
+            },
+        )
+        sender = DirectStreamSender(
+            sender_transport,
+            sender_node_id="0",
+            sender_role="trainer",
+            chunk_bytes=chunk_bytes,
+            ack_window=2,
+        )
+        assert sender.max_parallel_streams == 4
+
+        # Release 1: stripes 16 chunks across 4 concurrent bulk streams + control manifest commit.
+        stats1 = sender.push_release(
+            peer_id=receiver_node_id,
+            service=bulk_route,
+            run_id=run_id,
+            release_key=rk1,
+            files=specs1,
+            manifest_record=rec1,
+            timeout_s=15.0,
+        )
+        assert stats1.parallel_streams_used == 4
+        assert stats1.chunks_sent == 16
+        pool_st1 = sender_transport.bulk_pool_stats()
+        assert pool_st1.streams_opened == 4
+        assert pool_st1.idle_streams == 4
+        assert pool_st1.peak_active_streams <= 4
+
+        sess1 = receiver_server.get_session(rk1)
+        assert sess1 is not None and sess1.state == SessionState.READY
+        assert sess1.verify_metrics()["verify_bytes"] >= sum(len(v) for v in payloads1.values())
+        for name, expected in payloads1.items():
+            assert (cache_dir / rk1.path / name).read_bytes() == expected
+            assert compute_file_sha256(cache_dir / rk1.path / name) == sha1[name]
+
+        # Release 2: reuses the 4 warm bulk streams without opening new bulk connections!
+        stats2 = sender.push_release(
+            peer_id=receiver_node_id,
+            service=bulk_route,
+            run_id=run_id,
+            release_key=rk2,
+            files=specs2,
+            manifest_record=rec2,
+            timeout_s=15.0,
+        )
+        assert stats2.parallel_streams_used == 4
+        assert stats2.streams_reused == 4
+        assert stats2.chunks_sent == 16
+        pool_st2 = sender_transport.bulk_pool_stats()
+        assert pool_st2.streams_opened == 4  # zero new bulk dials!
+        assert pool_st2.streams_reused >= 4
+
+        sess2 = receiver_server.get_session(rk2)
+        assert sess2 is not None and sess2.state == SessionState.READY
+        for name, expected in payloads2.items():
+            assert (cache_dir / rk2.path / name).read_bytes() == expected
+            assert compute_file_sha256(cache_dir / rk2.path / name) == sha2[name]
+
+        # Gateway metrics prove both isolated control (manifest commits) and bulk traffic flowed.
+        _wait_until(
+            lambda: sender_transport.fabric_metrics().get("control_bytes_tx", 0) > 0
+            and sender_transport.fabric_metrics().get("bulk_bytes_tx", 0)
+            >= sum(len(v) for v in payloads1.values()) + sum(len(v) for v in payloads2.values()),
+            timeout_s=5.0,
+        )
+    finally:
+        if sender_transport is not None:
+            sender_transport.close()
         _stop_proc(ag_proc)
         _stop_proc(gw_proc)
         receiver_server.close()
