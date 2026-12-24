@@ -112,13 +112,22 @@ if (els.topoLg && els.topoLg.listeners.click && els.topoLg.listeners.click.lengt
 }
 const legendAfter = els.topoLg ? els.topoLg.innerHTML : "";
 
-// Simulate hover tooltip on island 0 and pair 0
-let tipTrn0 = "", tipPair0 = "";
+// Simulate hover tooltip on island 0, pair 0, bottom-right Syncer edge, and top-left island
+let tipTrn0 = "", tipPair0 = "", tipBottomRight = null, tipTopLeft = null;
 if (topoEl && topoEl.listeners.mousemove && topoEl.listeners.mousemove.length) {
   topoEl.listeners.mousemove[0]({ target: { closest: () => ({ getAttribute: () => "trn:0" }) }, clientX: 0, clientY: 0 });
   tipTrn0 = mk("topoTip").innerHTML;
   topoEl.listeners.mousemove[0]({ target: { closest: () => ({ getAttribute: () => "pair:0:0" }) }, clientX: 0, clientY: 0 });
   tipPair0 = mk("topoTip").innerHTML;
+  const tp = mk("topoTip");
+  tp.offsetWidth = 300;
+  tp.offsetHeight = 220;
+  globalThis.window = Object.assign(globalThis.window || {}, { innerWidth: 1440, innerHeight: 900 });
+  topoEl.listeners.mousemove[0]({ target: { closest: () => ({ getAttribute: () => "syn:0" }) }, clientX: 1320, clientY: 820 });
+  tipBottomRight = { pos: tp.style.position, z: tp.style.zIndex, display: tp.style.display,
+    left: parseFloat(tp.style.left), top: parseFloat(tp.style.top), html: tp.innerHTML };
+  topoEl.listeners.mousemove[0]({ target: { closest: () => ({ getAttribute: () => "trn:0" }) }, clientX: 120, clientY: 200 });
+  tipTopLeft = { pos: tp.style.position, left: parseFloat(tp.style.left), top: parseFloat(tp.style.top) };
 }
 
 // Walk topology SVG geometry
@@ -199,6 +208,8 @@ console.log(JSON.stringify({
   matrixLagAgain,
   tipTrn0,
   tipPair0,
+  tipBottomRight,
+  tipTopLeft,
   shellCalls,
   elastic: els.elasticSwimlane ? els.elasticSwimlane.innerHTML : "",
 }));
@@ -416,3 +427,20 @@ def test_v1_golden_async_runs_keep_v1_topology_untouched(name):
         assert view.get("topology") == want["topology"], when
         got = [{k: a[k] for k in ("sev", "rule", "title", "detail", "island")} for a in view["overview"]["alerts"]]
         assert got == want["alerts"], when
+
+
+def test_topology_tooltip_uses_viewport_fixed_flip_and_never_clips_in_topobox(tmp_path):
+    """Hovering near bottom/right edges floats #topoTip fixed above/left of cursor without #topoBox clipping."""
+    css = (Path(__file__).resolve().parents[1] / "yeto" / "dashboard" / "static" / "ui.css").read_text()
+    assert "#topoBox { position: relative; min-width: 0; overflow: visible; }" in css
+
+    res = _run(tmp_path / "tip", fleet_reducer(), width=1200)
+    br = res["tipBottomRight"]
+    tl = res["tipTopLeft"]
+    assert br["pos"] == "fixed" and br["z"] == "60" and br["display"] == "block"
+    assert "Syncer" in br["html"]
+    # Flipped left of 1320 and above 820, staying completely within 1440x900
+    assert br["left"] < 1320 and br["left"] + 300 <= 1440 - 8
+    assert br["top"] < 820 and br["top"] + 220 <= 900 - 8 and br["top"] >= 8
+    # Normal top-left hover stays below/right of cursor
+    assert tl["pos"] == "fixed" and tl["left"] == 134 and tl["top"] == 214

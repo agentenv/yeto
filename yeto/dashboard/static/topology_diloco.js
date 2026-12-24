@@ -972,8 +972,17 @@ function tipHtml(key){
 
 function tip(e){var tp=$("topoTip");if(!tp||!L||!T)return;var g=e.target&&e.target.closest&&e.target.closest("[data-td]");
   if(!g){tp.style.display="none";return}var h=tipHtml(g.getAttribute("data-td"));if(!h){tp.style.display="none";return}
-  tp.innerHTML=h;tp.style.display="block";var hr=L.host.getBoundingClientRect(),x=e.clientX-hr.left+14,y=e.clientY-hr.top+14;
-  if(x+tp.offsetWidth>hr.width-4)x=e.clientX-hr.left-tp.offsetWidth-14;tp.style.left=Math.max(4,x)+"px";tp.style.top=y+"px"}
+  tp.innerHTML=h;tp.style.position="fixed";tp.style.zIndex="60";tp.style.display="block";
+  var vwW=(typeof window!=="undefined"&&fin(window.innerWidth)&&window.innerWidth>0)?window.innerWidth:1440;
+  var vhH=(typeof window!=="undefined"&&fin(window.innerHeight)&&window.innerHeight>0)?window.innerHeight:900;
+  var tw=tp.offsetWidth||240,th=tp.offsetHeight||160,pad=8,gap=14;
+  var cx=fin(e.clientX)?e.clientX:0,cy=fin(e.clientY)?e.clientY:0;
+  var x=cx+gap,y=cy+gap;
+  if(x+tw>vwW-pad)x=cx-tw-gap;
+  if(y+th>vhH-pad)y=cy-th-gap;
+  x=Math.max(pad,Math.min(x,Math.max(pad,vwW-tw-pad)));
+  y=Math.max(pad,Math.min(y,Math.max(pad,vhH-th-pad)));
+  tp.style.left=Math.round(x)+"px";tp.style.top=Math.round(y)+"px"}
 
 // -- compact <=4-item toggleable legend (no T/R/arch swatches) -------------------------
 function bindLegendClick(){
@@ -1006,6 +1015,7 @@ function render(view,offline){
   var t=view&&view.topology,lay=(view&&view.layout)||{};
   if(!t||!t.diloco){
     if(T){T=null;D=null;L=null;legend(false)}
+    var tp0=$("topoTip");if(tp0){tp0.style.display="none";tp0.style.position="";tp0.style.zIndex=""}
     var sh0=$("syncHero");if(sh0)sh0.innerHTML="";
     if(lay.kind)box.setAttribute("title","layout: "+(lay.kind==="async"?"async-grpo":lay.kind)+" ("+lay.reason+")");
     return false}
@@ -1044,6 +1054,7 @@ function render(view,offline){
   if(!bound){bound=true;
     host.addEventListener("mousemove",tip);
     host.addEventListener("mouseleave",function(){var tp=$("topoTip");if(tp)tp.style.display="none"});
+    if(typeof window!=="undefined"&&window.addEventListener)window.addEventListener("scroll",function(){var tp=$("topoTip");if(tp)tp.style.display="none"},{passive:true});
     host.addEventListener("click",function(e){
       if(!T||!D)return;
       var tg=e&&e.target;

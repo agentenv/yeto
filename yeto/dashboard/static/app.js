@@ -331,13 +331,22 @@ function tipHtml(r){
    count their own rounds) */
 function roundOf(rd){var r=RS.filter(function(x){return x.round===rd})[0];if(r)return r;var ids=metricIds();
   for(var i=0;i<ids.length;i++){r=((V.islands[ids[i]]||{}).rounds||[]).filter(function(x){return x.round===rd})[0];if(r)return r}return null}
-function showTip(e){var r=roundOf(cur);if(!r)return;var t=$("tip"),p=$("rounds").getBoundingClientRect();
-  t.innerHTML=tipHtml(r);t.style.display="block";var x=e.clientX-p.left+14,y=e.clientY-p.top+14,w=t.offsetWidth,h=t.offsetHeight;
-  if(x+w>p.width-8)x=e.clientX-p.left-w-14;if(y+h>p.height-8)y=Math.max(8,e.clientY-p.top-h-14);t.style.left=Math.max(8,x)+"px";t.style.top=y+"px"}
-function hideTip(){if(!pinned)$("tip").style.display="none"}
+function showTip(e){var r=roundOf(cur);if(!r)return;var t=$("tip");if(!t)return;
+  t.innerHTML=tipHtml(r);t.style.position="fixed";t.style.zIndex="60";t.style.display="block";
+  var vwW=(typeof window!=="undefined"&&fin(window.innerWidth)&&window.innerWidth>0)?window.innerWidth:1440;
+  var vhH=(typeof window!=="undefined"&&fin(window.innerHeight)&&window.innerHeight>0)?window.innerHeight:900;
+  var w=t.offsetWidth||240,h=t.offsetHeight||160,pad=8,gap=14;
+  var cx=fin(e.clientX)?e.clientX:0,cy=fin(e.clientY)?e.clientY:0;
+  var x=cx+gap,y=cy+gap;
+  if(x+w>vwW-pad)x=cx-w-gap;
+  if(y+h>vhH-pad)y=cy-h-gap;
+  x=Math.max(pad,Math.min(x,Math.max(pad,vwW-w-pad)));
+  y=Math.max(pad,Math.min(y,Math.max(pad,vhH-h-pad)));
+  t.style.left=Math.round(x)+"px";t.style.top=Math.round(y)+"px"}
+function hideTip(){if(!pinned&&$("tip"))$("tip").style.display="none"}
 $("rounds").addEventListener("keydown",function(e){if(!RS.length)return;var ids=RS.map(function(r){return r.round}),i=ids.indexOf(cur);
   if(e.key==="ArrowRight")i=Math.min(ids.length-1,i+1);else if(e.key==="ArrowLeft")i=Math.max(0,i<0?ids.length-1:i-1);else if(e.key==="Escape"){pinned=false;cur=null;$("tip").style.display="none";highlight();return}else return;
-  e.preventDefault();cur=ids[i];highlight();var t=$("tip");t.innerHTML=tipHtml(RS[i]);t.style.display="block";t.style.left="16px";t.style.top="48px"});
+  e.preventDefault();cur=ids[i];highlight();var t=$("tip");t.innerHTML=tipHtml(RS[i]);t.style.position="fixed";t.style.zIndex="60";t.style.display="block";t.style.left="16px";t.style.top="112px"});
 /* generation-stage utilization. Missing values -> "unknown"; no data -> hidden / "no data". */
 var uRound="all",uMode="side";
 var UPH=[["gen","generation","var(--R)"],["tool","tool execution","var(--i2)"],["judge","judging","var(--T)"],["sandbox","sandbox startup","var(--S)"]];

@@ -1003,7 +1003,7 @@ svg text.rt { fill: var(--ink2); font-size: 9.5px; }
   z-index: 15;
   color: var(--ink);
 }
-.tip { min-width: 220px; }
+.tip { min-width: 220px; max-height: calc(100vh - 16px); overflow-y: auto; }
 .tip .h { font-weight: 600; margin-bottom: 4px; }
 .tip .row { display: flex; justify-content: space-between; gap: 12px; }
 .tip .row span:last-child { font-family: var(--mono); }
@@ -1183,7 +1183,7 @@ table.qt tr.m td { font-size: var(--t-xs); }
 select { font: inherit; background: var(--surface-2); color: var(--ink); border: 1px solid var(--line); border-radius: var(--r-md); padding: 3px 6px; }
 
 /* ---------- Live Topology, Fragment Matrix & P-Cell Freshness Strip ---------- */
-#topoBox { position: relative; min-width: 0; }
+#topoBox { position: relative; min-width: 0; overflow: visible; }
 #topo .tpw { position: relative; }
 #topo svg { display: block; width: 100%; height: auto; overflow: visible; }
 #topo svg text { font: var(--t-xs) var(--sans); fill: var(--ink); }
