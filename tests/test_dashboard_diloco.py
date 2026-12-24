@@ -441,7 +441,8 @@ global.setInterval = () => 0; global.setTimeout = () => 0;
 eval(app);
 const texts = svg.map((n) => String(n.textContent || "")).filter(Boolean);
 const box = (svg.find((n) => /to syncer|to trainers/.test(n.attrs["aria-label"] || "")) || { attrs: {} }).attrs;
-console.log(JSON.stringify({ hidden: els.topoBox.hidden, note: els.topoNote.textContent, title: els.topoBox.attrs.title || null,
+console.log(JSON.stringify({ hidden: els.topoBox.hidden, note: els.topoNote.textContent, diag: els.topoNote.attrs["data-diag"] || null,
+  noteHtml: els.topoNote.innerHTML || "", title: els.topoBox.attrs.title || null,
   texts, label: box["aria-label"] || null, viewBox: box.viewBox || null, kpis: mk("rKpis").innerHTML, nodes: mk("rNodes").innerHTML,
   matrix: made.map((n) => n.innerHTML).filter((h) => /class="fm"/.test(h)).join(""), legend: mk("topoLg").innerHTML }));
 """
@@ -463,34 +464,42 @@ def test_page_draws_the_island_layout(tmp_path):
     out = _smoke(tmp_path, load("run-b"))
     joined = " | ".join(out["texts"])
     assert out["hidden"] is False and out["label"].startswith("islands (trainer + in-island rollout)")
-    assert out["viewBox"].startswith("0 0 1480 ") and "layout: island" in out["note"]
-    for want in ("Island 0", "Island 1", "Rollout · 1 engine", "round 28", "step 29", "outer sweep 6", "Syncer", "global step 24",
-                 "serving yeto:29:e5fd32df", "frag [21 22 23 24]", "n0 · l0-modal", "H100 ×2", "T*", "R*"):
+    # Compact 3-column layout (~1200 wide at 1200px viewport) and layout diagnostic demoted to ⓘ popover
+    assert out["viewBox"] == "0 0 1200 232"
+    assert "layout: island" in (out["diag"] or "") and 'class="info-btn"' in out["noteHtml"]
+    assert len(out["note"]) < 100
+    for want in ("Island 0", "Island 1", "round 28", "1 engine", "step 29", "outer sweep 6", "Syncer", "global step 24",
+                 "serving v29", "n0 · l0-modal", "T*", "R*"):
         assert want in joined, want
+    # Clutter moved off topology cards into tooltips / Fragment Matrix
+    assert "frag [21 22 23 24]" not in joined
     assert 'class="fm"' in out["matrix"] and ">f3<" in out["matrix"].replace("f3<span", "f3<") and "v24" in out["matrix"]
-    assert "Fragment delta PUSH" in out["legend"]
-    for want in ("Syncer global step / local steps", "Groups trained / rolled out", "in-island rollout engines 2 (fixed-partition)",
-                 "Fragment rounds in flight / BCAST pending"):
+    assert "Show versions" in out["matrix"] and 'class="fm-agebar"' in out["matrix"]
+    # Compact <=4-item toggleable legend without T/R/arch swatches
+    assert "Fragment delta PUSH" in out["legend"] and "topoLgBtn" in out["legend"]
+    assert out["legend"].count('class="tp-lg-item"') <= 4
+    assert "T trainer card" not in out["legend"] and "R rollout card" not in out["legend"]
+    for want in ("Islands", "Syncer", "step 24", "Throughput", "Reward", "Cost"):
         assert want in out["kpis"], want
+    assert out["kpis"].count('class="kc"') == 5
     assert "Syncer RSS" not in out["kpis"] and "samplers 0/0" not in out["kpis"]
-    assert "Local step / outer sweep" in out["nodes"] and "Last PUSH / BCAST applied" in out["nodes"] and "HBM peak" not in out["nodes"]
 
 
 def test_page_draws_colocated_islands_narrow(tmp_path):
     out = _smoke(tmp_path, load("run-a"), width=420)
     joined = " | ".join(out["texts"])
     assert out["viewBox"].startswith("0 0 400 ") and "T+R" in joined and "#2" in joined
-    assert "shared GPU" in out["kpis"]
+    assert "Syncer" in out["kpis"] and "step 16" in out["kpis"]
 
 
 def test_page_draws_the_synced_group(tmp_path):
     out = _smoke(tmp_path, load("k31-synced-group"))
     joined = " | ".join(out["texts"])
-    assert out["label"].startswith("samplers to store to trainers to syncer") and "layout: synced group" in out["note"]
-    for want in ("Trainer island 0", "Store", "samplers load trainer 0's weights", "syncer tape behind the islands",
-                 "  no negative lag drawn"):  # one syncer line folded at its " · " to stay inside the card
+    assert out["label"].startswith("samplers to store to trainers to syncer")
+    assert "layout: synced group" in (out["diag"] or "")
+    for want in ("Island 0", "Store", "trainer 0 weights", "syncer tape behind"):
         assert want in joined, want
-    assert "Buffer backlog" in out["kpis"] and "Fragment rounds in flight" in out["kpis"]
+    assert "Syncer" in out["kpis"] and "step 43" in out["kpis"] and out["kpis"].count('class="kc"') == 5
 
 
 def test_page_draws_two_shard_cards(tmp_path):
@@ -506,7 +515,7 @@ def test_page_draws_two_shard_cards(tmp_path):
 def test_async_grpo_page_keeps_v1(tmp_path):
     out = _smoke(tmp_path, load("async-e2e"))
     assert out["label"] == "samplers to run store to trainers" and "layout: async-grpo" in (out["title"] or "")
-    assert "Buffer backlog" in out["kpis"] and "Syncer step" not in out["kpis"] and "Round / policy" in out["nodes"]
+    assert "Policy" in out["kpis"] and "Syncer" not in out["kpis"] and "Round / policy" in out["nodes"]
     assert "Fragment delta PUSH" not in out["legend"]
 
 
@@ -563,8 +572,9 @@ def test_sft_raises_no_diloco_alert():
 def test_page_draws_the_sft_islands_on_the_sft_page(tmp_path):
     out = _smoke(tmp_path, load(SFT))
     joined = " | ".join(out["texts"])
-    assert out["hidden"] is False and out["label"] == "learner islands to syncer" and "layout: sft" in out["note"]
-    assert out["viewBox"].startswith("0 0 1480 ")
+    assert out["hidden"] is False and out["label"] == "learner islands to syncer"
+    assert "layout: sft" in (out["diag"] or "")
+    assert out["viewBox"].startswith("0 0 1200 ")
     for want in ("Island 0", "Learner 0 · fast island", "Learner 9 · slow island 9", "n0 · m01", "card ×8", "step 210",
                  "of 1510 · 120 merges", "H 32", "loss 0.6396"):
         assert want in joined, want
@@ -599,10 +609,9 @@ def test_a_terminal_full_parameter_round_stops_the_not_advancing_rules():
 def test_page_full_parameter_island_labels_its_gaps(tmp_path):
     out = _smoke(tmp_path, load("g5-fullparam"))
     joined = " | ".join(out["texts"])
-    assert "round 71" in joined and "8 groups / round (trainer side)" in joined and "no round yet" not in joined
-    assert "run ended · last 7 merge(s) → final cut" in joined and "BCAST pending" not in joined
-    assert "2 in run · 3 overwritten" in joined
-    assert "Groups trained / rolled out" in out["kpis"] and "952 / —" in out["kpis"]
+    assert "round 71" in joined and "8 grp/rnd" in joined and "no round yet" not in joined
+    assert "BCAST pending" not in joined
+    assert "Syncer" in out["kpis"] and "step 12" in out["kpis"]
     assert "not recorded" in out["kpis"] and "not trained yet" not in out["kpis"]
     assert "lag1" not in out["matrix"] and "lag2" not in out["matrix"] and "since anchor" not in out["matrix"]
     # the final-cut ack: an island's anchor below the syncer's committed version is its last applied one
@@ -635,7 +644,7 @@ def test_full_parameter_reward_reads_the_round_trajectory_mean(tmp_path):
     assert card["reward"] == pytest.approx(0.5)
     assert next(c for c in view["overview"]["islands"] if c["id"] == "1")["reward"] is None
     out = _smoke(tmp_path, r)
-    assert "not recorded" not in out["kpis"] and "mean of its trajectory rewards" in out["kpis"]
+    assert "not recorded" not in out["kpis"] and "0.500" in out["kpis"]
 
 
 def test_a_reported_reward_mean_wins_over_the_trajectory_mean():
@@ -668,8 +677,9 @@ def test_a_verl_island_kl_reads_not_reported_by_verl(tmp_path, marker):
     assert cards["0"]["backend"] == "verl" and cards["1"]["backend"] == "miles"  # its miles_commit
     out = _smoke(tmp_path, r)
     assert out["nodes"].count("not reported by verl") == 1
-    # each island's trainer card names its backend: verl, and Megatron for the Miles island
-    assert "verl · H100" in out["texts"] and "Megatron · H100" in out["texts"]
+    # each island's compact card names its backend: verl, and Megatron for the Miles island
+    joined = " | ".join(out["texts"])
+    assert "H100" in joined and " · verl" in joined and " · Megatron" in joined
 
 
 def _fullparam_fragments(tmp_path, *, wire=None, overwrite=False) -> Reducer:
@@ -727,8 +737,24 @@ def test_a_full_parameter_push_encoded_ahead_counts_its_wire_bytes_and_an_overwr
     (pf,) = [f for f in d["flows"] if f["k"] == "p" and f["i"] == "0" and f["f"] == t0["last_push"]["frag"]
              and f["t1"] == max(g["t1"] for g in d["flows"] if g["k"] == "p" and g["i"] == "0")]
     assert pf["b"] == 13.0, (step, pf)
-    joined = " | ".join(_smoke(tmp_path, r)["texts"])
-    assert f"t{step} base v" in joined and "0 MB wire" in joined and " · overwrite" in joined
+    # Zero text on lanes: wire bytes and overwrite details live in the lane & trainer hover tooltips
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+    page = export_html(r, tmp_path / "p.html", generated_at=r.max_ts)
+    tip_smoke = SMOKE.replace(
+        'legend: mk("topoLg").innerHTML',
+        'legend: mk("topoLg").innerHTML, tip0: (function(){ const h = els.topo; h.listeners.mousemove[0]({ target: { closest: () => ({ getAttribute: () => "pair:0:0" }) }, clientX: 0, clientY: 0 }); return mk("topoTip").innerHTML; })(), tip1: (function(){ const h = els.topo; h.listeners.mousemove[0]({ target: { closest: () => ({ getAttribute: () => "pair:1:0" }) }, clientX: 0, clientY: 0 }); return mk("topoTip").innerHTML; })()',
+    )
+    script = tmp_path / "tip_smoke.js"
+    script.write_text(tip_smoke)
+    res = subprocess.run([node, str(script), str(page), "1200"], capture_output=True, text=True, timeout=60, check=False)
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    joined = " | ".join(out["texts"])
+    assert f"t{step} base v" not in joined  # zero text drawn on lanes
+    assert f"t{step} base v" in out["tip0"] and "0 MB wire" in out["tip0"]
+    assert " · overwrite" in out["tip1"]
 
 
 def test_synced_group_trainers_following_samplers_are_buffer_trainers():
@@ -743,9 +769,8 @@ def test_synced_group_trainers_following_samplers_are_buffer_trainers():
 def test_page_draws_the_follow_lanes(tmp_path):
     out = _smoke(tmp_path, load("f1-follow"))
     joined = " | ".join(out["texts"])
-    assert "trainer0/" in joined and "trainer1/" in joined and "sampler(s) on their own store lane trainer0/" in joined
+    assert "trainer0/" in joined and "trainer1/" in joined
     assert "same GPU" not in joined and "T+R" not in joined and "time-share" not in joined
-    assert "not on its tape" in out["nodes"]
 
 
 def _replayed(name: str, until: float, extra: tuple = ()) -> Reducer:
@@ -846,3 +871,216 @@ def test_page_draws_the_pull_the_config_and_the_lost_link(tmp_path):
     joined = " | ".join(_smoke(tmp_path, reducer)["texts"])
     assert f"t{ahead} f{(ahead - 1) % 4}: PULL out · 20s · attempt 2 · 1 timeout" in joined
     assert "τ 2 · T 24 · lr 0.7" in joined and "link ✕" in joined
+
+
+# -- compact non-crossing geometry & Direction 2 low-noise hooks -----------------------------
+GEOM_HARNESS = r"""
+const fs = require("fs");
+const html = fs.readFileSync(process.argv[2], "utf8");
+const rawData = JSON.parse(html.match(/<script type="application\/json" id="yeto-data">([\s\S]*?)<\/script>/)[1]);
+const patch = process.argv[4] ? JSON.parse(process.argv[4]) : null;
+if (patch && rawData.page && rawData.page.topology && rawData.page.topology.diloco) {
+  const dl = rawData.page.topology.diloco;
+  if (patch.diloco) Object.assign(dl, patch.diloco);
+  if (patch.trainers) {
+    patch.trainers.forEach((tp, idx) => { if (dl.trainers[idx]) Object.assign(dl.trainers[idx], tp); });
+  }
+}
+const app = html.match(/<script>\n([\s\S]*?)\n<\/script>/)[1];
+const els = {}, svg = [], made = [];
+function node(id, tag) {
+  return { id, tag: tag || "", innerHTML: "", textContent: "", hidden: false, style: {}, dataset: {},
+    children: [], attrs: {}, listeners: {}, parentNode: null,
+    offsetWidth: 200, offsetHeight: 120, clientWidth: Number(process.argv[3] || 1200),
+    classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+    setAttribute(k, v) { this.attrs[k] = String(v); }, removeAttribute(k) { delete this.attrs[k]; },
+    getAttribute(k) { return this.attrs[k] != null ? this.attrs[k] : null; },
+    appendChild(c) { c.parentNode = this; this.children.push(c); return c; },
+    addEventListener(t, fn) { (this.listeners[t] = this.listeners[t] || []).push(fn); },
+    getBoundingClientRect() { return { left: 0, top: 0, width: Number(process.argv[3] || 1200), height: 344 }; },
+    querySelectorAll() { return []; } };
+}
+function mk(id) {
+  if (!els[id]) {
+    els[id] = node(id, "div");
+    if (id === "yeto-data") els[id].textContent = JSON.stringify(rawData);
+  }
+  return els[id];
+}
+global.document = { documentElement: node("html", "html"), getElementById: mk, querySelectorAll: () => [], title: "",
+  createElementNS: (ns, tag) => { const n = node(null, tag); svg.push(n); return n; },
+  createElement: (tag) => { const n = node(null, tag); made.push(n); return n; } };
+global.navigator = {}; global.localStorage = { getItem() { return null; }, setItem() {} };
+global.setInterval = () => 0; global.setTimeout = () => 0;
+eval(app);
+const topoSvg = svg.find((n) => n.tag === "svg" && /to syncer|to trainers/.test(n.attrs["aria-label"] || ""));
+function walk(n, tx, ty, hidden, out) {
+  if (!n) return;
+  const isHidden = hidden || n.attrs.display === "none" || n.attrs.visibility === "hidden";
+  let dx = tx, dy = ty;
+  const m = /^translate\(([-0-9.]+)[,\s]+([-0-9.]+)\)/.exec(n.attrs.transform || "");
+  if (m) { dx += Number(m[1]); dy += Number(m[2]); }
+  if (!isHidden && n.tag === "text" && String(n.textContent || "").trim()) {
+    const x = dx + Number(n.attrs.x || 0), y = dy + Number(n.attrs.y || 0);
+    const txt = String(n.textContent || "");
+    const w = txt.length * 6.2;
+    const anchor = n.attrs["text-anchor"] || "start";
+    const x0 = anchor === "end" ? x - w : anchor === "middle" ? x - w / 2 : x;
+    out.texts.push({ txt, x0, y0: y - 10, x1: x0 + w, y1: y + 2 });
+  }
+  if (!isHidden && n.tag === "path" && n.attrs["data-lane"]) {
+    out.lanes.push({ lane: n.attrs["data-lane"], island: n.attrs["data-island"], shard: n.attrs["data-shard"],
+      transport: n.attrs["data-transport"] || null, d: n.attrs.d || "", dash: n.style.strokeDasharray || "" });
+  }
+  (n.children || []).forEach((c) => walk(c, dx, dy, isHidden, out));
+}
+const geom = { texts: [], lanes: [] };
+walk(topoSvg, 0, 0, false, geom);
+const matrixBefore = made.map((n) => n.innerHTML).filter((h) => /class="fm"/.test(h)).join("");
+YetoTopoD.toggleVersions(true);
+const matrixVersions = made.map((n) => n.innerHTML).filter((h) => /class="fm"/.test(h)).join("");
+console.log(JSON.stringify({
+  viewBox: topoSvg.attrs.viewBox,
+  layout: YetoTopoD._layout(),
+  geom,
+  note: els.topoNote.textContent,
+  noteHtml: els.topoNote.innerHTML,
+  matrixHost: YetoTopoD._matrixHost(),
+  matrixBefore,
+  matrixVersions,
+  elastic: els.elasticSwimlane ? els.elasticSwimlane.innerHTML : "",
+}));
+"""
+
+
+def _parse_poly(d: str) -> list[tuple[float, float]]:
+    pts = []
+    for tok in d.lstrip("M").split("L"):
+        xs = tok.split(",")
+        if len(xs) == 2:
+            pts.append((float(xs[0]), float(xs[1])))
+    return pts
+
+
+def _seg_intersects_aabb(p0, p1, box) -> bool:
+    x0, y0 = p0
+    x1, y1 = p1
+    bx0, by0, bx1, by1 = box["x0"], box["y0"], box["x1"], box["y1"]
+    if max(x0, x1) < bx0 or min(x0, x1) > bx1 or max(y0, y1) < by0 or min(y0, y1) > by1:
+        return False
+    # Liang-Barsky clipping
+    dx, dy = x1 - x0, y1 - y0
+    t0, t1 = 0.0, 1.0
+    for p, q in ((-dx, x0 - bx0), (dx, bx1 - x0), (-dy, y0 - by0), (dy, by1 - y0)):
+        if p == 0:
+            if q < 0:
+                return False
+        else:
+            r = q / p
+            if p < 0:
+                if r > t1:
+                    return False
+                t0 = max(t0, r)
+            else:
+                if r < t0:
+                    return False
+                t1 = min(t1, r)
+    return t0 <= t1
+
+
+def _run_geom(tmp_path, reducer, *, width=1200, patch=None):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    page = export_html(reducer, tmp_path / "p.html", generated_at=reducer.max_ts)
+    script = tmp_path / "geom.js"
+    script.write_text(GEOM_HARNESS)
+    args = [node, str(script), str(page), str(width)]
+    if patch is not None:
+        args.append(json.dumps(patch))
+    res = subprocess.run(args, capture_output=True, text=True, timeout=60, check=False)
+    assert res.returncode == 0, res.stderr
+    return json.loads(res.stdout)
+
+
+def test_compact_topology_zero_lane_crossings_and_zero_text_collisions(tmp_path):
+    """P-d invariant: 58/17/25 columns, 96px cards with 16px gap, Syncer void < 24px,
+    ordered-port monotone curves with zero crossings and zero lane-text bbox collisions."""
+    out = _run_geom(tmp_path, load("run-b"), width=1200)
+    lay = out["layout"]
+    assert lay["VW"] == 1200 and lay["VH"] == 232
+    assert all(b["h"] == 96 for b in lay["boxes"])
+    assert lay["boxes"][1]["y"] - (lay["boxes"][0]["y"] + lay["boxes"][0]["h"]) == 16
+    assert abs(lay["synTop"] - lay["stackTop"]) < 24 and abs(lay["synBot"] - lay["stackBot"]) < 24
+    # 58% / 17% / 25% proportional column widths
+    usable = lay["VW"] - 24
+    assert abs(lay["cols"]["islands"]["w"] / usable - 0.58) < 0.02
+    assert abs(lay["cols"]["gutter"]["w"] / usable - 0.17) < 0.02
+    assert abs(lay["cols"]["syncer"]["w"] / usable - 0.25) < 0.02
+    # Zero lane-vs-text bounding box collisions
+    lanes = out["geom"]["lanes"]
+    texts = out["geom"]["texts"]
+    assert len(lanes) == 4  # 2 islands x (push + bcast)
+    for ln in lanes:
+        pts = _parse_poly(ln["d"])
+        assert len(pts) >= 2
+        for a, b in zip(pts, pts[1:]):
+            assert b[0] >= a[0] - 0.5  # monotone left-to-right
+            for tb in texts:
+                assert not _seg_intersects_aabb(a, b, tb), (ln, tb)
+    # Zero crossings between island 0 push lane and island 1 push lane
+    p0 = _parse_poly(next(x["d"] for x in lanes if x["lane"] == "push" and x["island"] == "0"))
+    p1 = _parse_poly(next(x["d"] for x in lanes if x["lane"] == "push" and x["island"] == "1"))
+    assert all(a[1] < b[1] for a, b in zip(p0, p1))
+    # Lag-heatcell matrix mounts in #syncHero and toggles "Show versions" on trainer rows
+    assert out["matrixHost"] == "syncHero"
+    assert 'data-show-versions="0"' in out["matrixBefore"] and 'data-show-versions="1"' in out["matrixVersions"]
+    tr_before = out["matrixBefore"].split("Trainer 0", 1)[1]
+    tr_after = out["matrixVersions"].split("Trainer 0", 1)[1]
+    assert ">v21<" not in tr_before and ">v21<" in tr_after
+
+
+def test_direction2_hooks_noop_when_absent_and_render_when_present(tmp_path):
+    """Direction 2 additive fields (yeto-fabric/R2 fallback, shape-free, SSH elastic role switches)
+    are strict no-ops when absent and render low-noise chips/bars/swimlane when populated."""
+    plain = _run_geom(tmp_path / "plain", load("run-b"))
+    assert "R2 fallback" not in json.dumps(plain["geom"])
+    assert "data-d2-transport" not in plain["matrixBefore"]
+    assert "hetero shapes" not in plain["noteHtml"] and plain["elastic"] == ""
+
+    patch = {
+        "trainers": [
+            {
+                "shape": {"tp": 2, "pp": 2, "ep": 4},
+                "transport": {"path": "yeto-fabric", "fabric_bytes": 900_000_000, "r2_bytes": 0, "push_p50_s": 0.18},
+            },
+            {
+                "shape": {"tp": 4, "pp": 1, "ep": 2},
+                "transport": {"path": "r2_fallback", "fallback": True, "fallback_reason": "fabric link down",
+                              "fabric_bytes": 200_000_000, "r2_bytes": 800_000_000, "push_p50_s": 1.4,
+                              "events": [{"from": "yeto-fabric", "to": "R2 fallback", "reason": "link down", "ts": 1000}]},
+                "role_switch": {"from": "sampler", "to": "trainer", "node": "gpu-3", "active": True},
+            },
+        ],
+    }
+    d2 = _run_geom(tmp_path / "d2", load("run-b"), patch=patch)
+    txts = [t["txt"] for t in d2["geom"]["texts"]]
+    # Healthy island 0 silent for yeto-fabric; degraded island 1 shows R2 fallback badge & dashed lane
+    assert txts.count("R2 fallback") == 1
+    assert "TP2·PP2·EP4" in txts and "TP4·PP1·EP2" in txts
+    assert any("sampler → trainer" in t for t in txts)
+    assert "hetero shapes" in d2["noteHtml"] and "hetero shapes" in d2["matrixBefore"]
+    assert "TP2·PP2·EP4" in d2["matrixBefore"] and "TP4·PP1·EP2" in d2["matrixBefore"]
+    assert 'data-d2-transport="1"' in d2["matrixBefore"] and "80% R2" in d2["matrixBefore"]
+    assert 'data-d2-elastic="1"' in d2["elastic"] and "gpu-3" in d2["elastic"]
+    # Even with all Direction 2 badges active, still zero lane-text bounding-box collisions
+    for ln in d2["geom"]["lanes"]:
+        if ln["island"] == "1":
+            assert ln["transport"] == "r2_fallback" and ln["dash"] == "6 4"
+        else:
+            assert ln["transport"] is None
+        pts = _parse_poly(ln["d"])
+        for a, b in zip(pts, pts[1:]):
+            for tb in d2["geom"]["texts"]:
+                assert not _seg_intersects_aabb(a, b, tb), (ln, tb)

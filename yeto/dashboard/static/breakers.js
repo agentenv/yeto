@@ -84,23 +84,26 @@ function summary(B){var c=B.counts||{},t=(B.trips||[])[0],f=loud(B),ne=f.filter(
   var dep=f.length?'<span class="st '+(ne?"bd":"wn")+'"><i></i>'+(ne?ne+" failing":"")+(ne&&f.length>ne?" · ":"")+(f.length>ne?(f.length-ne)+" warn":"")+" dependency check"+(f.length===1?"":"s")+'</span>':'<span class="note">no warn / fail dependency checks</span>';
   return '<b>'+esc(states)+'</b> · '+trip+' · '+dep}
 /* Alerts rows for the top of the page: the loud dependency checks (trips are alerts already),
-   each with a link down to this panel (it sits at the bottom, collapsed) */
+   each with a link down to this panel (it sits in Ops, collapsed by default) */
 function alertRows(V){var B=V&&V.breakers;if(!B)return "";
   return loud(B).map(function(x){return '<div><span class="st '+(x.level==="error"?"bd":"wn")+'"><i></i>'+(x.level==="error"?"critical":"warning")+'</span> <b>breaker dependency check '+esc(x.rule)+'</b> <span class="note">'+esc(x.message)+'</span> '+link()+'</div>'}).join("")}
-function link(){return '<a href="#brkBox" class="brkjump" data-brk="1">Breakers ↓</a>'}
+function loudChecks(V){var B=V&&V.breakers;return B?loud(B):[]}
+function link(){return '<a href="#brkBox" class="brkjump" data-brk="1">Breakers →</a>'}
 var detOpen=false;  // the viewer opened the panel (kept across the 5 s redraws)
-function openPanel(){detOpen=true;var d=$("brkDet");if(d&&!d.open)d.open=true}
+function openPanel(){detOpen=true;var box=$("brkBox");if(box)box.hidden=false;var d=$("brkDet");if(d&&!d.open)d.open=true}
+function jumpToPanel(){openPanel();if(typeof YetoShell!=="undefined"&&YetoShell&&typeof YetoShell.goView==="function")YetoShell.goView("ops",{focus:"breakers"})}
 function render(V){
   var box=$("brkBox"),B=V&&V.breakers;if(!box)return;box.hidden=!B;var nav=$("navBrk");if(nav)nav.style.display=B?"":"none";if(!B)return;
   var c=B.counts||{};
   $("brkNote").textContent=["armed","implicit","off","invariant"].filter(function(k){return c[k]}).map(function(k){return c[k]+" "+k}).join(" · ")+
     (B.trip_total?" · "+B.trip_total+" trips":"")+(B.acted_total?" · "+B.acted_total+" guard acts":"")+" · "+(B.resolved_from?"settings from "+B.resolved_from.split("/").slice(-2).join("/"):B.status_scopes?"settings from "+B.status_scopes+" process report(s)":"events only");
-  if(typeof location!=="undefined"&&location&&location.hash==="#brkBox")detOpen=true;
+  var hash=typeof location!=="undefined"&&location?String(location.hash||""):"";
+  if(hash==="#brkBox"||/[?&]focus=breakers\b/.test(hash))detOpen=true;
   $("brk").innerHTML='<details class="bdet" id="brkDet"'+(detOpen?" open":"")+'><summary class="bsum">'+summary(B)+' <span class="note">(click for every entry)</span></summary>'+
     banners(B)+switches(B)+'<div class="bgrid"><div>'+(B.layers||[]).map(layer).join("")+'</div><div><h3>Recent trips</h3>'+trips(B)+findings(B)+'</div></div></details>';
   var d=$("brkDet");if(d&&d.addEventListener)d.addEventListener("toggle",function(){detOpen=!!d.open});
   var bs=box.querySelectorAll?box.querySelectorAll(".bmore"):[];
   for(var i=0;i<bs.length;i++)bs[i].addEventListener("click",function(e){var k=e.currentTarget.getAttribute("data-layer");open[k]=!open[k];render(V)});
 }
-return {render:render,alertRows:alertRows,link:link,open:openPanel};
+return {render:render,alertRows:alertRows,loud:loudChecks,link:link,open:openPanel,jump:jumpToPanel};
 })();

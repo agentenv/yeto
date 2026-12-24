@@ -30,6 +30,12 @@ function click(b){var key=b.getAttribute("data-k"),def=+b.getAttribute("data-d")
   save();if(onChange)onChange()}
 /* a cut table in its own horizontally scrolling box; td cells stay on one line (class cpt) */
 function table(head,rowsHtml,cls){return '<div class="tw"><table class="c cpt'+(cls?" "+cls:"")+'">'+head+rowsHtml+'</table></div>'}
+/* dash with a hover reason for empty cells (L1/L2 progressive disclosure) */
+function dash(reason){return '<span class="note"'+(reason?' title="'+esc(reason)+'"':"")+'>—</span>'}
+/* compact info icon button carrying schema keys / calculation notes out of the main canvas */
+function info(tip){if(!tip)return "";return '<button type="button" class="info-btn" data-info="'+esc(tip)+'" title="'+esc(tip)+'" aria-label="Details">ⓘ</button>'}
+/* two-line clamped cell text with full text on hover */
+function clamp(text,title){var t=String(text==null?"":text);return '<div class="c2" title="'+esc(title!=null?title:t)+'">'+esc(t)+'</div>'}
 /* sparklines: [{label, vals (oldest first), fmt, title, tail}] -> one compact row, each over every value;
    tail: html after the last value */
 function spark(items){
@@ -54,5 +60,5 @@ function hint(root){root=root||(typeof document!=="undefined"?document:null);if(
   Array.prototype.forEach.call(root.querySelectorAll(".tw"),edge);
   if(!hooked&&typeof document!=="undefined"&&document.addEventListener){hooked=true;
     document.addEventListener("scroll",function(e){var t=e.target;if(t&&t.classList&&t.classList.contains("tw"))edge(t)},true)}}
-return {cap:cap,click:click,table:table,spark:spark,hint:hint,want:want,setRender:function(fn){onChange=fn},_state:function(){return ST}};
+return {cap:cap,click:click,table:table,dash:dash,info:info,clamp:clamp,spark:spark,hint:hint,want:want,setRender:function(fn){onChange=fn},_state:function(){return ST}};
 })();

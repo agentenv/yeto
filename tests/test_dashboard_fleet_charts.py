@@ -131,9 +131,12 @@ def test_rl_page_marks_waiting_round_and_card_time(tmp_path):
         pytest.skip("node not installed")
     recs = [("store:s0/b-old", x) for x in _sampler_tape("b-old", T0, 3, 0)]
     recs += [("store:s0/a-new", x) for x in _sampler_tape("a-new", T0 + 1000, 2, 3)[:-1]]
-    for rec in recs:
+    for rec in list(recs):
         if rec[1]["event"] == "rl_sampler_round":
             rec[1]["reward_mean"] = 0.5
+            recs.append((rec[0], {"event": "rl_sampler_engine_round", "sampler_id": rec[1]["sampler_id"],
+                                  "rollout_id": rec[1]["rollout_id"], "samples": 4, "reward_mean": 0.5,
+                                  "time_unix": rec[1]["time_unix"] + 1}))
     trainer = [{"event": "rl_round_trained", "learner_id": "0", "rollout_id": 0, "time_unix": T0 + 400,
                 "trained_groups": 8, "policy_age_mean": 2.0, "policy_age_max": 2, "reward_mean": 0.25},
                {"event": "rl_round_phases", "learner_id": "0", "rollout_id": 0, "time_unix": T0 + 410,
@@ -149,7 +152,9 @@ def test_rl_page_marks_waiting_round_and_card_time(tmp_path):
     # Async GRPO trainer table: a column no round reports (PPO KL here) is hidden and named
     hidden = out["atr"].split("hidden: ", 1)[1]
     assert "PPO KL" in hidden and ">PPO KL</th>" not in out["atr"] and ">policy ages</th>" in out["atr"]
-    assert "samplers do not train" in out["nodes"]
+    # role-pure split Trainers / Pools tables replace mixed-entity apology cells
+    assert "Trainers (" in out["nodes"] and "Pools &amp; samplers (" in out["nodes"]
+    assert "samplers do not train" not in out["nodes"]
 
 
 RL_SMOKE = r"""
@@ -219,10 +224,13 @@ def test_many_samplers_draw_one_aggregate_with_a_toggle(tmp_path):
     recs = []
     for n in range(4):
         tape = _sampler_tape(f"i{n}", T0 + 10 * n, 4, 0)
-        for x in tape:
+        for x in list(tape):
             x["sampler_id"] = f"s{n}"
             if x["event"] == "rl_sampler_round":
                 x["reward_mean"], x["generate_s"] = 0.25 * n, 30.0 + n
+                tape.append({"event": "rl_sampler_engine_round", "sampler_id": f"s{n}",
+                             "rollout_id": x["rollout_id"], "samples": 4, "reward_mean": 0.25 * n,
+                             "time_unix": x["time_unix"] + 1})
         recs += [(f"store:s{n}/i{n}", x) for x in tape]
     page = _rl_view_page(tmp_path, recs, T0 + 600)
     res = subprocess.run([node, "-e", RL_SMOKE, str(page)], capture_output=True, text=True, timeout=60)

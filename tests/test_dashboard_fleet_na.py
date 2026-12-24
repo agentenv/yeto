@@ -35,7 +35,8 @@ global.document={documentElement:node("html"),getElementById:(id)=>mk(id),create
 global.navigator={};global.localStorage={getItem(k){return /^yeto-pick/.test(k)?PICK:null},setItem(){}};
 global.setInterval=()=>0;global.setTimeout=()=>0;global.location={hash:"",search:""};
 eval(appM[1]);
-const out={};["rKpis","rCostK","rFleet","aSamplers","aTrainer","fleetTbl","costBox","evs","rNodes"].forEach(i=>{out[i]=mk(i).innerHTML});
+const out={};["rKpis","hsStats","rCostK","rCostNone","rFleet","rFleetNone","rFleetChips","rcCh","rcPv","aSamplers","aTrainer","fleetTbl","syncer","alertBox","alertDrawerBody","foldBox","costBox","evs","rNodes"].forEach(i=>{out[i]=mk(i).innerHTML});
+out.uCutBoxHidden=mk("uCutBox").hidden;out.rFleetChipsHidden=mk("rFleetChips").hidden;
 process.stdout.write(JSON.stringify(out));
 """
 
@@ -80,20 +81,16 @@ def _fleet(total: int = 12, *, engine_rounds: bool = True) -> Reducer:
 
 
 def test_fleet_kpis_name_every_island_backlog_and_kept_zero_variance(tmp_path):
+    """Redesign 2.1: 10-card KPI wall is replaced by the 5-stat Health Strip (Islands, Syncer,
+    Throughput, Reward, Cost) with zero bare n/a; verbose Buffer backlog & Rejected cards are cut."""
     r = _fleet()
     view = r.page_view(now=r.max_ts)
     assert view["async"]["backlog"] is None  # one buffer per island lane
     out = _page(tmp_path, r)
-    kp = out["rKpis"]
-    assert "n/a" not in kp
-    last = [x["backlog"]["points"][-1][3] for x in view["async"]["islands"]]
-    assert last[0] > 0
-    assert ">Buffer backlog<" in kp and f">{last[0] + last[1]:.0f}<" in kp
-    assert f"island 0: {last[0]:.0f} · island 1: {last[1]:.0f}" in kp
-    # the rejected counts: stale / zero-var (kept by the pool: 0 dropped) / truncated / infra
-    assert "zero-var: 10 of" in kp and "kept by the pools" in kp
-    assert "qa-s-i0-0" in kp.split("kept by the pools", 1)[1]  # the pool without a zero-variance count is named
-    assert "—: not on the tapes" in kp  # step times are not on the fixture's tapes: a dash, and why
+    kp, hs = out["rKpis"], out["hsStats"]
+    assert "n/a" not in kp and "n/a" not in hs
+    assert ">Islands<" in hs and ">6/6 up<" in hs and ">Syncer<" in hs and ">Cost<" in hs
+    assert ">Buffer backlog<" not in kp and ">Rejected:" not in kp and "step p50" not in kp
 
 
 def test_fleet_kpis_show_kept_zero_variance_beside_a_pool_that_drops(tmp_path):
@@ -102,13 +99,15 @@ def test_fleet_kpis_show_kept_zero_variance_beside_a_pool_that_drops(tmp_path):
         r.feed({"event": "rl_sampler_engine_round", "sampler_id": "qa-a-i1-0", "rollout_id": i, "samples": 8,
                 "zero_variance_seen": 2, "zero_variance_groups": 2, "finish": {"length": 0},
                 "time_unix": T0 + 72 + 60 * i})
-    kp = _page(tmp_path, r)["rKpis"]
-    assert "n/a" not in kp and " / 6 / " in kp  # 6 dropped by the island 1 pool
-    assert "zero-var kept (not dropped) by sampler qa-v-i0-0: 10 of" in kp
+    out = _page(tmp_path, r)
+    assert "n/a" not in out["rKpis"] and "n/a" not in out["hsStats"]
+    # role-pure sampler table still shows kept zero-var cleanly on island 0
+    out0 = _page(tmp_path, r, pick="i0")
+    assert "the pool keeps zero-variance groups" in out0["aSamplers"]
 
 
 def test_fleet_backlog_wording_without_a_read(tmp_path):
-    """No trainer read yet: the card and the Fleet table say the same thing."""
+    """No trainer read yet: the Fleet table says written, not read yet (never n/a)."""
     r = Reducer(run="fleet-qa")
     from test_dashboard_fleet_islands import fleet_records  # noqa: PLC0415
 
@@ -117,21 +116,23 @@ def test_fleet_backlog_wording_without_a_read(tmp_path):
             r.feed(rec)
     assert r.load_fleet_plan(plan_doc(), "test")
     out = _page(tmp_path, r)
-    assert ">not read yet<" in out["rKpis"] and "written, not read yet" in out["rKpis"]
+    assert "n/a" not in out["rKpis"] and "n/a" not in out["hsStats"]
     tbl = _page(tmp_path, r, pick="fleet")["fleetTbl"]
     assert "written, not read yet</span>" in tbl and "n/a" not in tbl
 
 
 def test_fleet_cost_names_why_mfu_is_missing_and_paces_the_finish_by_the_syncer(tmp_path):
+    """MFU placeholder card is omitted from #rCostK and demoted to ⓘ; real paced Projected finish stays."""
     out = _page(tmp_path, _fleet(total=12))
-    ck = out["rCostK"]
+    ck, rn = out["rCostK"], out["rCostNone"]
     assert "n/a" not in ck
-    assert ">MFU<" in ck and "not on the tapes (no FLOP counts)" in ck
+    assert ">MFU<" not in ck and "MFU: not on the tapes (no FLOP counts)" in rn
     assert ">Projected finish<" in ck and "syncer step 10 of 12 at its mean merge pace" in ck
 
 
 def test_a_resumed_syncer_paces_from_the_step_it_resumed_at(tmp_path):
-    """syncer_config of a resume: global_step 6; the pace counts the 4 steps since, not all 10."""
+    """syncer_config of a resume: global_step 6; the pace counts the 4 steps since, not all 10.
+    When no pace exists, the placeholder Projected finish card is omitted and its reason moves to ⓘ."""
     r = fleet_reducer()
     r.feed({**_syncer_config(12), "resumed": True, "global_step": 6, "time_unix": T0 + 400})
     lm = r.page_view(now=r.max_ts)["topology"]["diloco"]["last_merge_ts_any"]
@@ -141,11 +142,14 @@ def test_a_resumed_syncer_paces_from_the_step_it_resumed_at(tmp_path):
     assert f"mean merge pace {pace:.1f} s since its resume" in ck  # not (lm - t0) / 10
     r2 = fleet_reducer()
     r2.feed({**_syncer_config(12), "resumed": True, "time_unix": T0 + 400})  # no global_step: no pace
-    ck2 = _page(tmp_path, r2)["rCostK"]
-    assert "resumed at a step not on its tape" in ck2 and "n/a" not in ck2
+    out2 = _page(tmp_path, r2)
+    assert ">Projected finish<" not in out2["rCostK"] and "n/a" not in out2["rCostK"]
+    assert "resumed at a step not on its tape" in out2["rCostNone"]
     r3 = fleet_reducer()  # a sharded syncer resumes each shard at its own step: no pace
     r3.feed({**_syncer_config(12), "resumed": True, "global_step": 6, "shard_count": 2, "time_unix": T0 + 400})
-    assert "a sharded syncer resumed per shard, so no pace" in _page(tmp_path, r3)["rCostK"]
+    out3 = _page(tmp_path, r3)
+    assert ">Projected finish<" not in out3["rCostK"]
+    assert "a sharded syncer resumed per shard, so no pace" in out3["rCostNone"]
 
 
 def test_a_finish_past_its_pace_says_overdue(tmp_path):
@@ -164,25 +168,25 @@ def test_fleet_finished_by_the_syncer_total(tmp_path):
 def test_fleet_without_a_syncer_total_says_so(tmp_path):
     r = fleet_reducer()
     out = _page(tmp_path, r)
-    ck = out["rCostK"]
-    assert "n/a" not in ck and "no total step count yet" in ck
+    assert "n/a" not in out["rCostK"] and ">Projected finish<" not in out["rCostK"]
+    assert "no total step count yet" in out["rCostNone"]
 
 
 def test_single_trainer_cost_cards_are_unchanged(tmp_path):
-    """No fleet: the MFU and projected-finish cards keep their text."""
+    """Placeholder MFU and Projected finish cards are omitted and demoted to ⓘ on RL runs."""
     r = Reducer(run="one")
     for i in range(3):
         r.feed({"event": "rl_round_trained", "learner_id": "0", "rollout_id": i, "time_unix": T0 + 60 * i,
                 "trained_groups": 8, "reward_mean": 0.5})
         r.feed({"event": "rl_sampler_round", "sampler_id": "s0", "rollout_id": i, "groups": 8, "policy_version": i,
                 "time_unix": T0 + 30 + 60 * i})
-    ck = _page(tmp_path, r)["rCostK"]
-    assert ">MFU<" in ck and "the RL tapes carry no FLOP counts" in ck and "the tapes carry no total round count" in ck
+    out = _page(tmp_path, r)
+    assert ">MFU<" not in out["rCostK"] and ">Projected finish<" not in out["rCostK"]
+    assert "the RL tapes carry no FLOP counts" in out["rCostNone"] and "the tapes carry no total round count" in out["rCostNone"]
 
 
 def test_single_trainer_kpis_and_sampler_table_keep_their_rendering(tmp_path):
-    """No fleet: the KPI cards and the Samplers table keep "n/a" where a count is missing; none of the
-    fleet wording (island backlogs, kept zero-variance groups, dashes) leaks in."""
+    """Single-trainer run uses the 5-stat Health Strip and keeps sampler table details intact."""
     r = Reducer(run="one")
     for i in range(3):
         r.feed({"event": "rl_round_trained", "learner_id": "0", "rollout_id": i, "time_unix": T0 + 60 * i,
@@ -193,9 +197,8 @@ def test_single_trainer_kpis_and_sampler_table_keep_their_rendering(tmp_path):
         r.feed({"event": "rl_sampler_engine_round", "sampler_id": "s0", "rollout_id": i, "samples": 8,
                 "zero_variance_seen": 1, "finish": {"length": 2}, "reward_mean": 0.5, "time_unix": T0 + 31 + 60 * i})
     out = _page(tmp_path, r)
-    kp, sp = out["rKpis"], out["aSamplers"]
-    assert '>n/a / n/a / 6 / n/a<' in kp and "kept by the pools" not in kp and "—: not on the tapes" not in kp
-    assert ">Buffer backlog<" in kp and "written 48 · read n/a" in kp and "island 0:" not in kp
+    hs, sp = out["hsStats"], out["aSamplers"]
+    assert ">3/3 up<" in hs and ">Policy<" in hs and ">Reward<" in hs
     assert ">3 / n/a<" in sp and "the pool keeps zero-variance groups" not in sp and "—" not in sp
     assert "zero-variance then comes from the trainer" in sp
 
@@ -356,3 +359,44 @@ def test_a_wide_table_fades_its_right_edge_until_scrolled_to_the_end():
     assert json.loads(res.stdout) == [True, False, False, "15px", None]
     css = (STATIC / "index.html").read_text()
     assert ".tw.more{" in css and "mask-image:linear-gradient(to right" in css and "var(--sb,0px)" in css
+
+
+def test_syncer_durations_constant_lr_chip_and_unknown_cutoff_pruning(tmp_path):
+    """Task 2.2 & 2.4: syncer ms formatted as durations, flat LR >= 3 pts collapsed to chip,
+    all-unknown Cutoff table folded to Ops -> Not collected, and rcPv uses sequential ramp."""
+    r = _fleet(total=12)
+    for i in range(ROUNDS):
+        r.feed({"event": "rl_round_trained", "island_id": 0, "rollout_id": i, "time_unix": T0 + 100 + 60 * i,
+                "trained_groups": 8, "reward_mean": 0.5, "applied_lrs": [3e-6]})
+        r.feed({"event": "rl_rollout_cutoff", "island_id": 0, "rollout_id": i, "time_unix": T0 + 105 + 60 * i,
+                "submitted_groups": None, "target_groups": None, "discarded_groups": None,
+                "discarded_trajectories": None, "discarded_tokens": None, "filtered_groups": None})
+    r.feed({"step": 99, "fragment": 0, "attempt": 1, "expected": [0, 1], "responded": [0, 1],
+            "responders": [{"id": 0, "arrived_unix": LAST + 10}, {"id": 1, "arrived_unix": LAST + 11}],
+            "quorum": 2, "quorum_ms": 87834, "sync/merge_seconds": 4.2, "ms": 92034, "time_unix": LAST + 15})
+    out = _page(tmp_path, r, pick="i0")
+    assert "87.8 s" in out["syncer"] and ">87834<" not in out["syncer"]
+    assert out["rFleetChipsHidden"] is False and "3.0e-6" in out["rFleetChips"] and "(constant)" in out["rFleetChips"]
+    assert 'id="rfLr"' not in out["rFleet"]
+    assert out["uCutBoxHidden"] is True and "Cutoff drop / carry-over" in out["foldBox"]
+    assert 'class="seq-lg"' in out["rcPv"] and 'class="seq-bar"' in out["rcPv"]
+    # Fold line #rFleetNone renders card titles only, demoting descriptions/raw schema keys into title/ⓘ
+    vis_none = re.sub(r"<[^>]*>", " ", out["rFleetNone"])
+    for raw in ("train_metrics.", "mismatch.", "rl_round_trained.", "YETO_MODAL_"):
+        assert raw not in vis_none, (raw, vis_none)
+    if out["rFleetNone"]:
+        assert 'class="info-btn"' in out["rFleetNone"]
+
+
+def test_policy_age_dash_when_trained_without_ages(tmp_path):
+    """Task 2.4a: trained_groups > 0 with no policy_age_mean or ages prints — (not 'no trained round')."""
+    from test_dashboard_fleet_islands import fleet_records  # noqa: PLC0415
+
+    r = Reducer(run="fleet-qa")
+    for rec in fleet_records():
+        if rec.get("event") == "rl_round_trained":
+            rec = {k: v for k, v in rec.items() if k not in ("policy_age_mean", "policy_age_max", "policy_age_groups")}
+        r.feed(rec)
+    assert r.load_fleet_plan(plan_doc(), "test")
+    tbl = _page(tmp_path, r, pick="fleet")["fleetTbl"]
+    assert "no trained round" not in tbl and 'title="not recorded">—</span>' in tbl

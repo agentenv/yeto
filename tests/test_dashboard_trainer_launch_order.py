@@ -210,7 +210,10 @@ def test_the_trainers_outer_sweep_and_the_syncers_global_step_are_told_apart(tmp
     assert "24 merges · in sweep 6" in texts  # P 4: global step 24 closes sweep 6
     assert "Local step / outer sweep" in wide["nodes"]
     assert "outer sweep: every fragment merged at least that many times" in wide["nodes"]
-    assert "Syncer global step / local steps" in wide["kpis"] and "outer sweep 6" in wide["kpis"]
+    assert "29 / sweep 6" in wide["nodes"] and "32 / sweep 6" in wide["nodes"]
+    # Verbose multi-line Syncer/local KPI card cut; Syncer global step stays in Syncer stat vs trainer local steps in Trainers table
+    assert "Syncer global step / local steps" not in wide["kpis"]
+    assert '<div class="kt">Syncer</div><div class="kv" title="step 24">step 24</div>' in wide["kpis"]
     (tmp_path / "n").mkdir()
     narrow = _smoke(tmp_path / "n", load("run-b"), width=400)["texts"]
     assert "sweep 6" in narrow and "step 24" in narrow and "24 merges · sweep 6" in narrow

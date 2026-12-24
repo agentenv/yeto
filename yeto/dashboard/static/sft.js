@@ -7,7 +7,7 @@ var YetoExt=(function(){
 var PAL=["#3b82f6","#f97316","#14b8a6","#8b5cf6","#ec4899","#eab308","#22c55e","#06b6d4","#ef4444","#a3e635"];
 var GREY="#9ca3af",RANGES=[["run",0],["1h",1],["6h",6],["24h",24],["7d",168],["30d",720]];
 // "run" (the RL default; SFT keeps 24 h): the window is the run itself, first event -> now, so a one-hour run fills the charts
-var RANGE_H=24,RANGE_RUN=null,CH={},V=null,OFF=false,NOW=0,onReload=null,EXPAND={};
+var RANGE_H=24,RANGE_RUN=null,CH={},CH_OPTS={},V=null,OFF=false,NOW=0,onReload=null,EXPAND={};
 // END: the right edge of every time window. NOW while the run is live; once it ended (runEnded), its last
 // event plus a little room, so a finished run is not squeezed into the left edge of a window that runs to now
 var END=0,ENDED=false,RUN_SPAN=null;
@@ -115,22 +115,29 @@ function segments(P,all){var T=all.map(function(p){return p[0]}),g=[];for(var i=
    bucket (bars, s), vmarks [{t,color,label}] (marker strip above the plot) */
 function chart(id,opts){return chartTs(id,opts)}
 function chartTs(id,opts){
-  var box=$(id);if(!box)return;var t1=END,t0=END-RANGE_H*3600;
+  var box=$(id);if(!box)return;CH_OPTS[id]=opts;var t1=END,t0=END-RANGE_H*3600;
+  var cW=opts.rl?rlBoxW(box,420):W,cH=opts.rl?200:H;
   // opts.extra: per-island series behind an aggregate, drawn when the legend toggle is open
   var xs0=opts.extra||[],xon=xs0.length&&(EXPAND[id]!=null?EXPAND[id]:!!opts.extraOpen);
   var ser=(opts.series||[]).concat(xon?xs0:[]).map(function(s){var all=(s.pts||[]).filter(function(p){return fin(p[0])&&fin(p[1])}).sort(function(a,b){return a[0]-b[0]});
     return {name:s.name,color:s.color,dash:s.dash,width:s.width,dots:s.dots,band:s.band,empty:s.empty,legend:s.legend!==false,all:all,
     pts:all.filter(function(p){return p[0]>=t0&&p[0]<=t1})}});
-  var leg='<div class="lg">'+ser.filter(function(s){return s.legend}).map(function(s){return s.pts.length?'<span><i style="background:'+s.color+'"></i>'+esc(s.name)+'</span>':
-    '<span class="nd"><i style="background:#4b4b52"></i>'+esc(s.name)+' ('+esc(s.empty||"no data")+')</span>'}).join("")+
-    (opts.refs||[]).filter(function(r){return r.legend}).map(function(r){return '<span><i style="background:'+(r.color||GREY)+'"></i>'+esc(r.legend)+'</span>'}).join("")+
-    (xs0.length?'<span class="lgx" role="button" tabindex="0">'+(xon?"\u25be hide ":"\u25b8 show ")+esc(opts.extraLabel||"each island")+' ('+xs0.length+')</span>':"")+'</div>';
+  var leg;
+  if(opts.seqLegend){
+    leg='<div class="lg"><span class="seq-lg"><span>'+esc(opts.seqLegend.min)+'</span><i class="seq-bar"></i><span>'+esc(opts.seqLegend.max)+'</span><span class="note">('+esc(opts.seqLegend.count)+' versions)</span></span></div>';
+  }else{
+    leg='<div class="lg">'+ser.filter(function(s){return s.legend&&(!opts.rl||s.pts.length)}).map(function(s){return s.pts.length?'<span><i style="background:'+s.color+'"></i>'+esc(s.name)+'</span>':
+      '<span class="nd"><i style="background:#4b4b52"></i>'+esc(s.name)+' ('+esc(s.empty||"no data")+')</span>'}).join("")+
+      (opts.refs||[]).filter(function(r){return r.legend}).map(function(r){return '<span><i style="background:'+(r.color||GREY)+'"></i>'+esc(r.legend)+'</span>'}).join("")+
+      (xs0.length?'<span class="lgx" role="button" tabindex="0">'+(xon?"\u25be hide ":"\u25b8 show ")+esc(opts.extraLabel||"each island")+' ('+xs0.length+')</span>':"")+'</div>';
+  }
   var any=ser.some(function(s){return s.pts.length});
   ser=ser.filter(function(s){return s.pts.length}); // series without data are neither stacked nor drawn
   var bindX=function(){var b=box.querySelector&&box.querySelector(".lgx");if(b)b.onclick=b.onkeydown=function(e){if(e&&e.type==="keydown"&&e.key!=="Enter")return;EXPAND[id]=!xon;chartTs(id,opts)}};
   if(!any){box.innerHTML='<div class="empty">no data in '+overLabel()+'</div>'+leg;CH[id]=null;bindX();return}
   var stack=opts.kind==="stack"||opts.kind==="bars",span=t1-t0,bk=opts.bucket||Math.max(60,span/72);
   if(span/bk<4)bk=span<=3600?300:600; // range shorter than a few buckets: 5-10 min buckets
+  if(opts.minPts>0&&!stack){var uxs={};ser.forEach(function(s){s.pts.forEach(function(p){uxs[p[0]]=1})});if(Object.keys(uxs).length<opts.minPts){box.innerHTML="";CH[id]=null;return}}
   if(opts.kind==="stack"&&opts.interp){ // interpolate every series on one grid, then stack
     var gs=Math.max(30,span/180),gx=[];for(var gt=Math.ceil(t0/gs)*gs;gt<t1;gt+=gs)gx.push(gt);gx.push(t1);
     var lo0=Math.min.apply(null,ser.map(function(s){return s.pts[0][0]})),first=Math.max(t0,lo0-opts.interp);
@@ -139,6 +146,7 @@ function chartTs(id,opts){
   }else if(stack){ // bucket every series on a shared grid
     var keys={};ser.forEach(function(s){var b={};s.pts.forEach(function(p){var x=Math.floor(p[0]/bk)*bk;b[x]=(b[x]||0)+p[1];keys[x]=1});s.b=b});
     var xs=Object.keys(keys).map(Number).sort(function(a,b){return a-b}),acc={};
+    if(opts.minPts>0&&xs.length<opts.minPts){box.innerHTML="";CH[id]=null;return}
     ser.forEach(function(s){s.pts=xs.map(function(x){var lo=acc[x]||0,v=s.b[x]||0;acc[x]=lo+v;return [Math.min(t1,Math.max(t0,x+bk/2)),lo+v,lo,v]})});var NB=xs.length;
   }
   var vals=[];ser.forEach(function(s){s.pts.forEach(function(p){vals.push(p[1]);if((stack||s.band)&&p.length>2)vals.push(p[2])})});(opts.refs||[]).forEach(function(r){if(fin(r.y))vals.push(r.y)});
@@ -152,13 +160,13 @@ function chartTs(id,opts){
     for(var iv=ia;iv<ib+ist;iv+=ist)ticks.push(iv);lo=ticks[0];hi=ticks[ticks.length-1]} // counts / policy ages: whole numbers only
   var yf=opts.yfmt||function(v){return k(v)},yl=yf===dur?durAxis(ticks):(opts.yaxis||!opts.yfmt||opts.yfmt===k)?numAxis(ticks):yf;
   var ML=Math.max(30,Math.min(96,Math.ceil(8+5.4*Math.max.apply(null,ticks.map(function(v){return String(yl(v)).length})))));
-  var MK=markClusters(opts.vmarks,t0,t1,(t1-t0)/(W-ML-M.r)),MT=M.t+(MK.length?MARK_STRIP:0); // marks: a strip above the plot
-  var x=function(t){return ML+(t-t0)*(W-ML-M.r)/(t1-t0)},y=function(v){return MT+(hi-Math.min(v,off?hi:v))/(hi-lo)*(H-MT-M.b)};
-  var o=['<svg viewBox="0 0 '+W+' '+H+'" class="ch" role="img" aria-label="'+esc(opts.title||id)+'"><defs><clipPath id="cp-'+id+'"><rect x="'+(ML-4)+'" y="'+(MT-4)+'" width="'+(W-ML-M.r+8)+'" height="'+(H-MT-M.b+8)+'"/></clipPath></defs>'];
-  ticks.forEach(function(v){o.push('<line class="gl" x1="'+ML+'" x2="'+(W-M.r)+'" y1="'+y(v).toFixed(1)+'" y2="'+y(v).toFixed(1)+'"/><text x="'+(ML-6)+'" y="'+(y(v)+3.5).toFixed(1)+'" text-anchor="end">'+esc(yl(v))+'</text>')});
-  var ax=axisX(t0,t1);ax.ticks.forEach(function(t){o.push('<text x="'+x(t).toFixed(1)+'" y="'+(H-6)+'" text-anchor="middle">'+esc(ax.fmt(t))+'</text>')});
-  var PW=W-ML-M.r,bw=Math.max(1,Math.min(PW*bk/span*0.8,PW/Math.max(1,NB||1)*0.8));
-  if(MK.length){o.push('<g class="mks"><line class="gl" x1="'+ML+'" x2="'+(W-M.r)+'" y1="'+(MARK_STRIP+1)+'" y2="'+(MARK_STRIP+1)+'"/>'); // restarts / joins / exits: one small triangle per island color
+  var MK=markClusters(opts.vmarks,t0,t1,(t1-t0)/(cW-ML-M.r)),MT=M.t+(MK.length?MARK_STRIP:0); // marks: a strip above the plot
+  var x=function(t){return ML+(t-t0)*(cW-ML-M.r)/(t1-t0)},y=function(v){return MT+(hi-Math.min(v,off?hi:v))/(hi-lo)*(cH-MT-M.b)};
+  var o=['<svg viewBox="0 0 '+cW+' '+cH+'" class="ch" role="img" aria-label="'+esc(opts.title||id)+'"><defs><clipPath id="cp-'+id+'"><rect x="'+(ML-4)+'" y="'+(MT-4)+'" width="'+(cW-ML-M.r+8)+'" height="'+(cH-MT-M.b+8)+'"/></clipPath></defs>'];
+  ticks.forEach(function(v){o.push('<line class="gl" x1="'+ML+'" x2="'+(cW-M.r)+'" y1="'+y(v).toFixed(1)+'" y2="'+y(v).toFixed(1)+'"/><text x="'+(ML-6)+'" y="'+(y(v)+3.5).toFixed(1)+'" text-anchor="end">'+esc(yl(v))+'</text>')});
+  var ax=axisX(t0,t1);ax.ticks.forEach(function(t){o.push('<text x="'+x(t).toFixed(1)+'" y="'+(cH-6)+'" text-anchor="middle">'+esc(ax.fmt(t))+'</text>')});
+  var PW=cW-ML-M.r,bw=Math.max(1,Math.min(PW*bk/span*0.8,PW/Math.max(1,NB||1)*0.8));
+  if(MK.length){o.push('<g class="mks"><line class="gl" x1="'+ML+'" x2="'+(cW-M.r)+'" y1="'+(MARK_STRIP+1)+'" y2="'+(MARK_STRIP+1)+'"/>'); // restarts / joins / exits: one small triangle per island color
     MK.forEach(function(g){var mx0=x(g.t),cols=g.colors.slice(0,3);o.push('<g class="mk"><title>'+esc(g.items.map(function(m){return clock(m.t,true)+" "+(m.label||"")}).join("\n"))+'</title>'+
       '<rect x="'+(mx0-6).toFixed(1)+'" y="1" width="12" height="'+MARK_STRIP+'" fill="transparent"/>'+cols.map(function(cl,j){var cx0=mx0+(j-(cols.length-1)/2)*5;
         return '<path d="M'+(cx0-3).toFixed(1)+',4L'+(cx0+3).toFixed(1)+',4L'+cx0.toFixed(1)+','+(MARK_STRIP-1)+'Z" fill="'+cl+'"/>'}).join("")+
@@ -167,7 +175,7 @@ function chartTs(id,opts){
   ser.forEach(function(s){var P=s.pts;if(!P.length)return;var SG=opts.kind?[P]:segments(P,s.all);
     if(s.band){SG.forEach(function(G){if(G.length<2)return;o.push('<path d="'+G.map(function(p,i){return (i?"L":"M")+x(p[0]).toFixed(1)+","+y(p[1]).toFixed(1)}).join("")+
       G.slice().reverse().map(function(p){return "L"+x(p[0]).toFixed(1)+","+y(p[2]).toFixed(1)}).join("")+'Z" fill="'+s.color+'" fill-opacity=".16"/>')});return} // p10-p90 band
-    if(opts.kind==="bars"){P.forEach(function(p){if(p[3]>0)o.push('<rect x="'+Math.min(W-M.r-bw,Math.max(ML,x(p[0])-bw/2)).toFixed(1)+'" y="'+y(p[1]).toFixed(1)+'" width="'+bw.toFixed(1)+'" height="'+Math.max(0.5,y(p[2])-y(p[1])).toFixed(1)+'" fill="'+s.color+'"/>')});return}
+    if(opts.kind==="bars"){P.forEach(function(p){if(p[3]>0)o.push('<rect x="'+Math.min(cW-M.r-bw,Math.max(ML,x(p[0])-bw/2)).toFixed(1)+'" y="'+y(p[1]).toFixed(1)+'" width="'+bw.toFixed(1)+'" height="'+Math.max(0.5,y(p[2])-y(p[1])).toFixed(1)+'" fill="'+s.color+'"/>')});return}
     var line=SG.map(function(G){return G.map(function(p,i){return (i?"L":"M")+x(p[0]).toFixed(1)+","+y(p[1]).toFixed(1)}).join("")}).join("");
     if(opts.kind==="stack"){var base=P.slice().reverse().map(function(p){return "L"+x(p[0]).toFixed(1)+","+y(p[2]).toFixed(1)}).join("");
       o.push('<path d="'+line+base+'Z" fill="'+s.color+'" fill-opacity=".32"/>')}
@@ -180,16 +188,16 @@ function chartTs(id,opts){
       SG.forEach(function(G){if(G.length===1)o.push('<circle cx="'+x(G[0][0]).toFixed(1)+'" cy="'+y(G[0][1]).toFixed(1)+'" r="1.8" fill="'+s.color+'"/>')})}}); // a lone point between gaps
   o.push('</g>');
   if(off&&off.n)o.push('<text x="'+(ML+4)+'" y="'+(MT+16)+'" class="rt offn">\u25b2 '+off.n+' off scale \u00b7 max '+esc(yf(off.max))+'</text>');
-  if(zoom)o.push('<text x="'+(W-M.r-2)+'" y="'+(MT+8)+'" text-anchor="end" class="rt">'+esc(zoom)+'</text>');
-  (opts.refs||[]).forEach(function(r){if(!fin(r.y)||r.y<lo||r.y>hi)return;o.push('<line x1="'+ML+'" x2="'+(W-M.r)+'" y1="'+y(r.y).toFixed(1)+'" y2="'+y(r.y).toFixed(1)+'" stroke="'+(r.color||GREY)+'" stroke-dasharray="4 3" stroke-width="1"/>'+
-    (r.label?'<text x="'+(W-M.r-2)+'" y="'+(y(r.y)-4).toFixed(1)+'" text-anchor="end" class="rt">'+esc(r.label)+'</text>':""))});
-  o.push('<line class="cx" x1="0" x2="0" y1="'+MT+'" y2="'+(H-M.b)+'" visibility="hidden"/></svg>');
+  if(zoom)o.push('<text x="'+(cW-M.r-2)+'" y="'+(MT+8)+'" text-anchor="end" class="rt">'+esc(zoom)+'</text>');
+  (opts.refs||[]).forEach(function(r){if(!fin(r.y)||r.y<lo||r.y>hi)return;o.push('<line x1="'+ML+'" x2="'+(cW-M.r)+'" y1="'+y(r.y).toFixed(1)+'" y2="'+y(r.y).toFixed(1)+'" stroke="'+(r.color||GREY)+'" stroke-dasharray="4 3" stroke-width="1"/>'+
+    (r.label?'<text x="'+(cW-M.r-2)+'" y="'+(y(r.y)-4).toFixed(1)+'" text-anchor="end" class="rt">'+esc(r.label)+'</text>':""))});
+  o.push('<line class="cx" x1="0" x2="0" y1="'+MT+'" y2="'+(cH-M.b)+'" visibility="hidden"/></svg>');
   box.innerHTML='<div class="cw">'+o.join("")+'<div class="tt"></div></div>'+leg;bindX();
-  CH[id]={ser:ser,x:x,t0:t0,t1:t1,yf:yf,stack:stack,ml:ML,mk:MK};
+  CH[id]={ser:ser,x:x,t0:t0,t1:t1,yf:yf,stack:stack,ml:ML,mk:MK,w:cW};
   box.onmousemove=function(e){hover(id,box,e)};box.onmouseleave=function(){var t=box.querySelector&&box.querySelector(".tt");if(t)t.style.display="none";var c=box.querySelector&&box.querySelector(".cx");if(c)c.setAttribute("visibility","hidden")};
 }
 function hover(id,box,e){var c=CH[id];if(!c||!box.querySelector)return;var svg=box.querySelector("svg"),tt=box.querySelector(".tt"),cx=box.querySelector(".cx");if(!svg||!tt)return;
-  var b=svg.getBoundingClientRect(),vx=(e.clientX-b.left)*W/b.width;var t=c.t0+(vx-c.ml)*(c.t1-c.t0)/(W-c.ml-M.r);if(t<c.t0||t>c.t1){tt.style.display="none";return}
+  var cw=c.w||W,b=svg.getBoundingClientRect(),vx=(e.clientX-b.left)*cw/b.width;var t=c.t0+(vx-c.ml)*(c.t1-c.t0)/(cw-c.ml-M.r);if(t<c.t0||t>c.t1){tt.style.display="none";return}
   var rows=[],bestT=null;c.ser.forEach(function(s){var best=null,bd=1e18;s.pts.forEach(function(p){var d=Math.abs(p[0]-t);if(d<bd){bd=d;best=p}});
     if(best&&bd<(c.t1-c.t0)/20){bestT=best[0];rows.push('<div><i style="background:'+s.color+'"></i>'+esc(s.name)+'<b>'+esc(s.band?c.yf(best[2])+" \u2013 "+c.yf(best[1]):c.yf(c.stack?best[3]:best[1]))+'</b>'+
       (fin(best.raw)?'<b class="rw">round '+esc(c.yf(best.raw))+'</b>':"")+'</div>')}}); // a smoothed point also names its round's own value
@@ -259,9 +267,9 @@ function card(id,title,sub,wide){return '<div class="cc'+(wide?" wide":"")+'"><d
 function balanceGrid(id,minW,maxN){var g=$(id);if(!g||!g.style||!g.children)return;var n=g.children.length,w=g.clientWidth||0,gap=14;
   var c=Math.max(1,Math.min(maxN,Math.floor((w+gap)/(minW+gap))));if(c>2&&n>c&&n%c===1)c--;
   g.style.gridTemplateColumns=c>1?"repeat("+c+",minmax(0,1fr))":""}
-/* cards whose chart had no data in the range: drop them from the grid, list them in one line */
+/* cards whose chart had no data in the range: drop them from the grid, list titles with descriptions in title/ⓘ */
 function foldEmpty(ids,lineId){var gone=[];ids.forEach(function(x){if(CH[x[0]])return;var b=$(x[0]),cc=b&&b.parentNode;if(cc&&cc.parentNode){cc.parentNode.removeChild(cc);gone.push(x)}});
-  var ln=$(lineId);if(!ln)return;ln.hidden=!gone.length;ln.innerHTML=gone.length?'No data in '+esc(overLabel())+', card hidden: '+gone.map(function(x){return '<b>'+esc(x[1])+'</b>'+(x[2]?' ('+esc(x[2])+')':"")}).join(" \u00b7 "):""}
+  var ln=$(lineId);if(!ln)return;ln.hidden=!gone.length;ln.innerHTML=gone.length?'No data in '+esc(overLabel())+', card hidden: '+gone.map(function(x){return '<b'+(x[2]?' title="'+esc(x[2])+'"':'')+'>'+esc(x[1])+'</b>'+(x[2]?' '+rlInfo(x[2],x[1]):"")}).join(" \u00b7 "):""}
 
 /* histogram on a log axis, dashed p10/p90/p99, solid p50, outer 0.2% tails not drawn */
 function rank(sorted,q){if(!sorted.length)return null;return sorted[Math.min(sorted.length-1,Math.max(0,Math.ceil(q*sorted.length)-1))]} // nearest rank: always a sample
@@ -280,7 +288,7 @@ function bins(vals){
 function hist(vals,o){
   var B=bins(vals);
   if(!B||B.sorted.length<2)return '<div class="empty">'+(B?"one sample: "+esc(o.fmt(B.sorted[0])):"no data")+'</div>';
-  var nb=B.pct.length,w=300,h=118,m={l:30,r:8,t:26,b:18},mx=Math.max.apply(null,B.pct),yt=nice(0,mx,3),ym=yt[yt.length-1];
+  var nb=B.pct.length,w=o&&fin(o.w)&&o.w>=180?Math.round(o.w):300,h=124,m={l:32,r:10,t:26,b:18},mx=Math.max.apply(null,B.pct),yt=nice(0,mx,3),ym=yt[yt.length-1];
   var X=function(x){return m.l+(Math.log(x)-B.L0)/(B.L1-B.L0)*(w-m.l-m.r)},Y=function(f){return m.t+(1-f/ym)*(h-m.t-m.b)};
   var s=['<svg viewBox="0 0 '+w+' '+h+'" class="hs">'];
   yt.forEach(function(f){s.push('<line class="gl" x1="'+m.l+'" x2="'+(w-m.r)+'" y1="'+Y(f).toFixed(1)+'" y2="'+Y(f).toFixed(1)+'"/><text x="'+(m.l-4)+'" y="'+(Y(f)+3).toFixed(1)+'" text-anchor="end">'+(f*100).toFixed(0)+'%</text>')});
@@ -300,11 +308,22 @@ function qrow(lists){ // [[label, sorted vals, fmt, slowText]]
     qs.map(function(q){return '<tr'+(q[0]==="p50"?' class="b"':"")+'><td>'+q[0]+'</td>'+lists.map(function(l){return '<td>'+(l[1].length?esc(l[2](rank(l[1],q[1]))):'<span class="note" title="no samples in the window yet">—</span>')+'</td>'}).join("")+'</tr>'}).join("")+
     '<tr class="m"><td>'+esc(lists[0][4]||"Samples")+'</td>'+lists.map(function(l){return '<td>'+k(l[1].length,0)+'</td>'}).join("")+'</tr>'+
     '<tr class="m"><td>Slow</td>'+lists.map(function(l){return '<td>'+esc(l[3]||"")+'</td>'}).join("")+'</tr></table>'}
-function distCard(color,title,spec,parts){ // parts: [{title, vals, fmt, slow:[thr,text]}]
+function distCard(color,title,spec,parts,histSpecs){ // parts: [{title, vals, fmt, slow:[thr,text]}]
   var lists=parts.map(function(p){var s=p.vals.filter(fin).sort(function(a,b){return a-b});
     var slow=p.slow&&s.length?(100*s.filter(function(x){return p.slow[2]?x<p.slow[0]:x>p.slow[0]}).length/s.length).toFixed(1)+"% "+p.slow[1]:"";return [p.short||p.title,s,p.fmt,slow,p.count]});
   return '<div class="dc"><div class="dh"><span><i style="background:'+color+'"></i>'+esc(title)+'</span><span class="cs">'+esc(spec||"")+'</span></div>'+
-    '<div class="dg">'+parts.map(function(p){return '<div><div class="dt">'+esc(p.title)+'</div>'+hist(p.vals,{fmt:p.fmt,color:color})+'</div>'}).join("")+'</div>'+qrow(lists)+'</div>'}
+    '<div class="dg">'+parts.map(function(p){var hi=histSpecs?histSpecs.push({vals:p.vals,fmt:p.fmt,color:color})-1:-1;
+      return '<div><div class="dt">'+esc(p.title)+'</div><div class="dhist"'+(hi>=0?' data-hi="'+hi+'"':"")+'>'+hist(p.vals,{fmt:p.fmt,color:color})+'</div></div>'}).join("")+'</div>'+qrow(lists)+'</div>'}
+function fitHistSlots(box,histSpecs){
+  if(!box||!histSpecs||!histSpecs.length||typeof box.querySelectorAll!=="function")return;
+  var slots=box.querySelectorAll(".dhist[data-hi]");
+  for(var i=0;i<slots.length;i++){
+    var el=slots[i],idx=+(el.getAttribute("data-hi")),sp=histSpecs[idx];
+    if(!sp)continue;
+    var w=el.clientWidth||0;
+    if(w>=180)el.innerHTML=hist(sp.vals,{fmt:sp.fmt,color:sp.color,w:w});
+  }
+}
 
 /* ---------- SFT page ---------- */
 function col(S,name){return S.cols.indexOf(name)}
@@ -388,14 +407,16 @@ function sft(S){
   chart("fEv",{kind:"bars",series:cats.map(function(c){return {name:c[0].replace("_"," "),color:c[1],pts:ev.filter(function(e){return e[1]===c[0]}).map(function(e){return [e[0],1]})}}),yfmt:function(v){return +v.toFixed(1)+""}});
   // distribution
   $("sDistH").textContent="Distribution over "+overLabel();
-  var slowT=fin(ref)?ref*(refs.sft_slow_factor||1.1):null,dc=isls.map(function(I,i){var R=rowsIn(I,t0,t1);
+  var sHistSpecs=[],slowT=fin(ref)?ref*(refs.sft_slow_factor||1.1):null,dc=isls.map(function(I,i){var R=rowsIn(I,t0,t1);
     return distCard(islColor(i),I.name,spec(I),[{title:"Step time",short:"Step time",vals:R.map(function(r){return r[C("step_s")]}),fmt:dur,slow:fin(slowT)?[slowT,"over "+dur(slowT)]:null,count:"Steps"},
-      {title:"Sync blocking per step (sync_s)",short:"sync_s",vals:R.map(function(r){return r[C("sync_s")]}),fmt:dur,slow:fin(ref)?[ref*0.05,"over 5% of a step"]:null}])});
+      {title:"Sync blocking per step (sync_s)",short:"sync_s",vals:R.map(function(r){return r[C("sync_s")]}),fmt:dur,slow:fin(ref)?[ref*0.05,"over 5% of a step"]:null}],sHistSpecs)});
   var mr=MG.filter(function(m){return inRange(m[0],t0,t1)}),mg=mr.map(function(m){return m[mc("merge_s")]}),ms=mg.filter(fin).sort(function(a,b){return a-b}),mp=pctl(ms,0.5);
   var os=mr.map(function(m){return m[mc("wait_s")]}); // ms - sync_ms: quorum + grace wait (outer step_seconds is the quorum wait only)
   dc.push(distCard(GREY,"syncer",(sy.meta&&sy.meta.learners!=null?"learners "+sy.meta.learners+" · ":"")+"H="+((sy.meta||{}).sync_interval||"n/a"),
-    [{title:"Merge time per round",short:"merge",vals:mg,fmt:dur,slow:fin(mp)?[2*mp,"over 2x p50"]:null,count:"Rounds"},{title:"Wait per round (round \u2212 merge)",short:"wait",vals:os,fmt:dur,slow:null}]));
+    [{title:"Merge time per round",short:"merge",vals:mg,fmt:dur,slow:fin(mp)?[2*mp,"over 2x p50"]:null,count:"Rounds"},{title:"Wait per round (round \u2212 merge)",short:"wait",vals:os,fmt:dur,slow:null}],sHistSpecs));
   $("sDist").innerHTML=dc.join("");
+  rlBalance("sDist",0);
+  fitHistSlots($("sDist"),sHistSpecs);
   // cost / efficiency
   $("sCostH").textContent="Cost / efficiency over "+overLabel();
   function agg(a,b){var o={tok:0,tgt:0,ch:0,sync:0,wall:0,mfuw:0,mfus:0};isls.forEach(function(I){var cards=fin(I.cards)?I.cards:0;rowsIn(I,a,b).forEach(function(r){var w=r[C("step_s")];
@@ -430,32 +451,103 @@ function sft(S){
 }
 function bucketFor(isls){var s=[];isls.forEach(function(I){I.rows.forEach(function(r){if(fin(r[5]))s.push(r[5])})});s.sort(function(a,b){return a-b});var p=pctl(s,0.5);return Math.max(fin(p)?p*1.05:600,RANGE_H*3600/120)}
 
-/* ---------- RL: distribution of round phase durations ---------- */
-function rlDist(V){
-  var box=$("rlDist");if(!box)return;var O=V.overview||{},ids=(O.islands||[]).map(function(c){return c.id}),t0=END-RANGE_H*3600;
-  var cards=ids.map(function(id,i){var c0=(O.islands||[])[i]||{},sp=((V.async||{}).samplers||{})[id];
+/* ---------- RL UI helpers (8 muted island hues, unified status, 40px ChartCard headers, sequential ramp) ---------- */
+var RL_PAL=["#5b8def","#e08245","#2db5a3","#9b7bf0","#d96b9a","#c9a23b","#4bb574","#4da6c9"];
+var RL_SEQ=[[43,76,126],[47,116,156],[46,161,163],[108,196,140],[200,220,112],[243,201,91]];
+function rlColor(idx){return typeof YetoUI!=="undefined"&&YetoUI&&YetoUI.islandColor?YetoUI.islandColor(idx,true):RL_PAL[Math.abs(idx|0)%RL_PAL.length]}
+function rlSeqColor(idx,total){if(typeof YetoUI!=="undefined"&&YetoUI&&YetoUI.seqColor)return YetoUI.seqColor(idx,total);
+  var n=Math.max(1,total||1),t=n<=1?0.5:Math.max(0,Math.min(1,idx/(n-1))),pos=t*(RL_SEQ.length-1),lo=Math.floor(pos),hi=Math.min(RL_SEQ.length-1,lo+1),fr=pos-lo,a=RL_SEQ[lo],b=RL_SEQ[hi];
+  var r=Math.round(a[0]+(b[0]-a[0])*fr),g=Math.round(a[1]+(b[1]-a[1])*fr),bl=Math.round(a[2]+(b[2]-a[2])*fr);return "#"+((1<<24)|(r<<16)|(g<<8)|bl).toString(16).slice(1)}
+function rlInfo(tip,label){if(!tip)return "";if(typeof YetoUI!=="undefined"&&YetoUI&&YetoUI.infoBtn)return YetoUI.infoBtn(tip,label);
+  if(typeof YetoTbl!=="undefined"&&YetoTbl&&YetoTbl.info)return YetoTbl.info(tip);
+  return '<button type="button" class="info-btn" data-info="'+esc(tip)+'" title="'+esc(tip)+'" aria-label="'+esc(label||"Details")+'">&#9432;</button>'}
+function rlDash(why){if(typeof YetoTbl!=="undefined"&&YetoTbl&&YetoTbl.dash)return YetoTbl.dash(why);return '<span class="note"'+(why?' title="'+esc(why)+'"':"")+'>—</span>'}
+function rlStatus(raw){
+  if(typeof YetoUI!=="undefined"&&YetoUI&&typeof YetoUI.status==="function"){var u=YetoUI.status(raw);if(u&&typeof u==="object")return u}
+  var s=String(raw==null?"":raw).toLowerCase(),m={ok:["healthy","ok","g"],healthy:["healthy","ok","g"],running:["healthy","ok","g"],starting:["starting","wn","y"],waiting:["waiting","wn","y"],
+    degraded:["degraded","wn","y"],stale:["stale","bd","r"],lost:["lost","bd","r"],recovery:["lost","bd","r"],stopped:["stopped","mu","m"],left:["stopped","mu","m"],done:["finished","mu","m"],finished:["finished","mu","m"],unknown:["no data","mu","m"]}[s]||[s||"no data","mu","m"];
+  return {key:m[0],label:m[0],cls:m[1],dot:m[2]}}
+function rlBoxW(box,def){var w=box&&box.clientWidth;if(!(w>=240)){var p=box&&box.parentNode;w=p&&p.clientWidth}return w>=240?Math.floor(w):def}
+function rlCard(id,title,tip){return '<div class="cc"><div class="cc-hdr"><span class="ct" title="'+esc(title)+'">'+esc(title)+'</span>'+rlInfo(tip,"About "+title)+'</div><div id="'+id+'"></div></div>'}
+function rlBalance(elOrId,cols){
+  var res=null;
+  if(typeof YetoShell!=="undefined"&&YetoShell&&typeof YetoShell.balanceGrid==="function")res=YetoShell.balanceGrid(elOrId,cols);
+  else{
+    var el0=typeof elOrId==="string"?$(elOrId):elOrId;if(!el0||!el0.children)return res;
+    var kids=[];for(var i=0;i<el0.children.length;i++){var ch=el0.children[i];if(ch&&!ch.hidden){if(ch.style&&ch.style.gridColumn==="1 / -1")ch.style.gridColumn="";kids.push(ch)}}
+    if(cols>=2&&kids.length>=1&&kids.length%cols===1){var last=kids[kids.length-1];if(last&&last.style)last.style.gridColumn="1 / -1";res={total:kids.length,cols:cols,spanned:true}}
+  }
+  var el=typeof elOrId==="string"?$(elOrId):elOrId;
+  if(el&&typeof el.querySelectorAll==="function"){
+    var nodes=el.querySelectorAll("[id]");
+    for(var j=0;j<nodes.length;j++){
+      var nid=nodes[j].id,op=nid&&CH_OPTS[nid],st=nid&&CH[nid];
+      if(op&&st){
+        var nw=rlBoxW(nodes[j],0);
+        if(nw>=240&&Math.abs(nw-st.w)>16)chartTs(nid,op);
+      }
+    }
+  }
+  return res;
+}
+
+/* ---------- RL: single-island distribution (p10/p50/p90/p99 header chips + expandable table) ---------- */
+function rlDistCard(color,title,spec,parts,histSpecs){
+  var lists=parts.map(function(p){var s=p.vals.filter(fin).sort(function(a,b){return a-b});
+    var slow=p.slow&&s.length?(100*s.filter(function(x){return p.slow[2]?x<p.slow[0]:x>p.slow[0]}).length/s.length).toFixed(1)+"% "+p.slow[1]:"";return [p.short||p.title,s,p.fmt,slow,p.count]});
+  var prim=lists[0],qChips="";
+  if(prim&&prim[1].length){
+    qChips='<div class="stat-chips" style="margin:6px 12px 0">'+[["p10",0.1],["p50",0.5],["p90",0.9],["p99",0.99]].map(function(q){
+      return '<span class="stat-chip">'+q[0]+' <b>'+esc(prim[2](rank(prim[1],q[1])))+'</b></span>'}).join("")+'<span class="stat-chip">n <b>'+k(prim[1].length,0)+'</b></span></div>';
+  }
+  return '<div class="dc"><div class="dh"><span><i style="background:'+color+'"></i>'+esc(title)+'</span><span class="cs">'+esc(spec||"")+'</span></div>'+qChips+
+    '<div class="dg">'+parts.map(function(p){var hi=histSpecs?histSpecs.push({vals:p.vals,fmt:p.fmt,color:color})-1:-1;
+      return '<div><div class="dt">'+esc(p.title)+'</div><div class="dhist"'+(hi>=0?' data-hi="'+hi+'"':"")+'>'+hist(p.vals,{fmt:p.fmt,color:color})+'</div></div>'}).join("")+'</div>'+
+    '<details class="qdet"><summary>Quantiles table (p10\u2013p99)</summary>'+qrow(lists)+'</details></div>'}
+function rlDist(V,scope){
+  var box=$("rlDist");if(!box)return;var O=V.overview||{},cs=rlCards(V),t0=END-RANGE_H*3600;
+  var keep=cs;
+  if(scope&&scope.fleetOn&&scope.asyncCtx&&!scope.fleetView){
+    var allow={};if(scope.asyncCtx.tid!=null)allow[String(scope.asyncCtx.tid)]=1;
+    (scope.asyncCtx.sids||[]).forEach(function(id){allow[String(id)]=1});
+    keep=cs.filter(function(c){return allow[String(c.id)]});
+  }else if(scope&&scope.fleetOn&&scope.fleetView){
+    keep=cs.filter(function(c){return c.role!=="sampler"&&c.role!=="unrecognized"});
+  }else if(scope&&!scope.fleetOn&&!V.async&&scope.sel!=null&&cs.length>1){
+    keep=cs.filter(function(c){return String(c.id)===String(scope.sel)});
+  }
+  var histSpecs=[];
+  var cards=keep.map(function(c0){var id=c0.id,sp=((V.async||{}).samplers||{})[id];
     if(c0.role==="sampler"&&sp){var sr=(sp.rounds||[]).filter(function(r){return !fin(r.ts)||r.ts>=t0}),G=sr.map(function(r){return r.generate_s}),pg=G.filter(fin).sort(function(a,b){return a-b});
-      return distCard(PAL[i%PAL.length],"Island "+id+" (sampler)",[c0.cloud,c0.gpu&&c0.gpus!=null?c0.gpu+" × "+c0.gpus:c0.gpu].filter(Boolean).join(" · "),
+      return rlDistCard(c0.color,"Island "+id+" (sampler)",[c0.cloud,c0.gpu&&c0.gpus!=null?c0.gpu+" × "+c0.gpus:c0.gpu].filter(Boolean).join(" · "),
         [{title:"Generate time per round",short:"generate",vals:G,fmt:dur,slow:pg.length?[2*pctl(pg,0.5),"over 2x p50"]:null,count:"Rounds"},
-         {title:"Groups written per round",short:"groups",vals:sr.map(function(r){return r.groups}),fmt:function(v){return fin(v)?v.toFixed(0):"n/a"}}])}
+         {title:"Groups written per round",short:"groups",vals:sr.map(function(r){return r.groups}),fmt:function(v){return fin(v)?v.toFixed(0):"—"}}],histSpecs)}
     var rr=((V.islands||{})[id]||{}).rounds||[],sel=rr.filter(function(r){var p=r.phases&&(r.phases.R||r.phases.T);return !p||!fin(p[1])||p[1]>=t0});
-    var R=sel.map(function(r){return (r.dur||{}).R}),T=sel.map(function(r){return (r.dur||{}).T}),c=(O.islands||[])[i]||{};
+    var R=sel.map(function(r){return (r.dur||{}).R}),T=sel.map(function(r){return (r.dur||{}).T});
     var pr=R.filter(fin).sort(function(a,b){return a-b}),pt=T.filter(fin).sort(function(a,b){return a-b});
-    return distCard(PAL[i%PAL.length],"Island "+id,[c.cloud,c.gpu&&c.gpus!=null?c.gpu+" × "+c.gpus:c.gpu].filter(Boolean).join(" · "),
+    return rlDistCard(c0.color,"Island "+id,[c0.cloud,c0.gpu&&c0.gpus!=null?c0.gpu+" × "+c0.gpus:c0.gpu].filter(Boolean).join(" · "),
       [{title:"Rollout time per round",short:"rollout",vals:R,fmt:dur,slow:pr.length?[2*pctl(pr,0.5),"over 2x p50"]:null,count:"Rounds"},
-       {title:"Train time per round",short:"train",vals:T,fmt:dur,slow:pt.length?[2*pctl(pt,0.5),"over 2x p50"]:null}])});
-  $("rlDistH").textContent="Distribution over "+overLabel();
+       {title:"Train time per round",short:"train",vals:T,fmt:dur,slow:pt.length?[2*pctl(pt,0.5),"over 2x p50"]:null}],histSpecs)});
+  if($("rlDistH"))$("rlDistH").textContent="Distribution over "+overLabel();
+  if($("rlDistWrap"))$("rlDistWrap").hidden=!cards.length;
   box.innerHTML=cards.join("")||'<div class="empty">no data</div>';
+  rlBalance("rlDist",0);
+  fitHistSlots(box,histSpecs);
 }
 
 /* ---------- RL metrics layout (same components as the SFT page) ---------- */
 function rlLive(s){return s==="ok"||s==="waiting"||s==="starting"}
-function rlDot(s){return '<i class="dot '+({ok:"g",waiting:"y",starting:"y",done:"m",left:"m",stopped:"m",stale:"r",lost:"r",recovery:"r"}[s]||"m")+'" title="'+esc(s)+'"></i>'}
+function rlDot(s){var st=rlStatus(s);return '<i class="dot '+st.dot+'" title="'+esc(st.label)+'"></i>'}
 function lastW(rows,key){for(var j=rows.length-1;j>=0;j--)if(fin(rows[j][key]))return rows[j];return null}
 function inR(t,a,b){return fin(t)&&t>a&&t<=b}
-function rlCards(V){var O=V.overview||{},cs=(O.islands||[]).map(function(c,i){var o={};for(var key in c)o[key]=c[key];o.i=i;o.color=PAL[i%PAL.length];
-  o.label=({sampler:"sampler ",trainer:"trainer ",unrecognized:"unrecognized tape "}[o.role]||"island ")+o.id;var sp=((V.async||{}).samplers||{})[o.id],topo=sp&&sp.provenance&&sp.provenance.topology;
-  o.cards=fin(c.gpus)?c.gpus:(topo&&/tp(\d+)/.test(topo)?+/tp(\d+)/.exec(topo)[1]:1);return o});return cs}
+function rlCards(V){var O=V.overview||{},A=V.async||{},islOf={};
+  if(A.islands&&A.islands.length){A.islands.forEach(function(x,j){var k0=x.island!=null?x.island:j;
+    if(x.trainer!=null)islOf[String(x.trainer)]=k0;
+    (x.pools||[]).forEach(function(p){(p.samplers||[]).forEach(function(sid){islOf[String(sid)]=k0})})})}
+  var cs=(O.islands||[]).map(function(c,i){var o={};for(var key in c)o[key]=c[key];o.i=i;
+    var k0=islOf[String(c.id)];o.islandIdx=k0!=null?k0:i;o.color=rlColor(o.islandIdx);
+    o.label=({sampler:"sampler ",trainer:"trainer ",unrecognized:"unrecognized tape "}[o.role]||"island ")+o.id;var sp=(A.samplers||{})[o.id],topo=sp&&sp.provenance&&sp.provenance.topology;
+    o.cards=fin(c.gpus)?c.gpus:(topo&&/tp(\d+)/.test(topo)?+/tp(\d+)/.exec(topo)[1]:1);return o});return cs}
 /* billed hours: fleet ready -> stop wall clock (cost view) when the island is in fleet.jsonl, else
    (a sampler outside the fleet ledger: NC lease, Modal / Daytona sandbox) the union of its
    incarnations' first -> last event, or the island's first -> last event without incarnations.
@@ -548,7 +640,7 @@ function spareCell(c){var sp=c.spares,bad=spEnded(c)?[]:c.node_health||[],td=TD(
 // line cut to the column's width with an ellipsis, the whole on hover
 function spareTd(c){var t=spareCell(c);
   return '<td class="spn">'+(t?'<div class="ns'+(t[2]?" "+t[2]:"")+'" title="'+esc(t[1])+'">'+esc(t[0])+'</div>':"")+'</td>'}
-function rlm(V){
+function rlm(V,scope){
   var O=V.overview||{},A=V.async||{},S=A.samplers||{},TR=A.trainers||{},X=V.islands||{},cs=rlCards(V);
   var t1=END,t0=END-RANGE_H*3600,tp=t0-RANGE_H*3600;
   var trs=cs.filter(function(c){return c.role!=="sampler"&&c.role!=="unrecognized"}),sps=cs.filter(function(c){return c.role==="sampler"});
@@ -562,84 +654,149 @@ function rlm(V){
   // zero-variance groups the trainer saw: rl_local_round.zero_variance_group_ratio × the round's trained groups
   var zvT=function(c){var tg={};((TR[c.id]||{}).rounds||[]).forEach(function(r){tg[r.rollout_id]=r.trained_groups});
     return RR(c).filter(function(r){return fin(r.zero_var_ratio)&&fin(tg[r.round])}).map(function(r){return [r.ts,Math.round(r.zero_var_ratio*tg[r.round])]})};
-  var zvTot=null,zvTr=0;trs.forEach(function(c){zvT(c).forEach(function(p){zvTot=(zvTot||0)+p[1]})});zvTr=tsum("trained_groups")||0;
-  // KPIs
-  var liveTr=trs.filter(function(c){return rlLive(c.status)}),tokS=sum((liveTr.length?liveTr:trs).map(function(c){var r=lastW(RR(c),"tok_s");return r?r.tok_s:null}));
-  var f0=trs[0],fs=f0?RR(f0).filter(function(r){return inR(r.ts,t0,t1)}).map(function(r){return fin(r.step_s)?r.step_s:null}).filter(fin).sort(function(a,b){return a-b}):[];
-  var fr=f0?RR(f0).filter(function(r){return inR(r.ts,t0,t1)}).map(function(r){return r.round_s}).filter(fin).sort(function(a,b){return a-b}):[];
-  var rew=cs.map(function(c){var sp=S[c.id]||{},v=c.role==="sampler"?sp.reward_mean_last:(lastW(RR(c),"reward")||{}).reward;return fin(v)?(c.role==="sampler"?"sampler ":"trainer ")+c.id+" "+v.toFixed(3)+(c.role==="sampler"&&fin(sp.reward_last_ts)?" ("+ago(sp.reward_last_ts)+")":""):null}).filter(Boolean);
-  var trained=tsum("trained_groups")||trs.some(function(c){return RR(c).length>0}); // a trainer round without a reward: not recorded, not "not trained"
-  var lastRew=f0?lastW(RR(f0),"reward"):null,pvs=cs.map(function(c){return c.policy_version}).filter(fin),rel=A.releases||[],lr=rel.length?rel[rel.length-1]:null;
-  var spv=sps.map(function(c){return c.policy_version}).filter(fin); // the versions the samplers generate with
+  var zvTot=null;trs.forEach(function(c){zvT(c).forEach(function(p){zvTot=(zvTot||0)+p[1]})});
+  // Sticky 48px Health Strip (5 concise stats; replaces verbose 10-card #rKpis wall)
+  var liveTr=trs.filter(function(c){return rlLive(c.status)}),liveSp=sps.filter(function(c){return rlLive(c.status)});
+  var liveAct=act.filter(function(c){return rlLive(c.status)}).length;
+  var tokS=sum((liveTr.length?liveTr:trs).map(function(c){var r=lastW(RR(c),"tok_s");return r?r.tok_s:null}));
+  var trained=tsum("trained_groups")||trs.some(function(c){return RR(c).length>0});
+  var trRews=trs.map(function(c){var r=lastW(RR(c),"reward");return r&&fin(r.reward)?r.reward:null}).filter(fin);
+  var latestRew=trRews.length?sum(trRews)/trRews.length:null;
+  var rewPts=[];trs.forEach(function(c){RR(c).forEach(function(r){if(fin(r.reward))rewPts.push([r.ts,r.reward])})});
+  rewPts.sort(function(a,b){return a[0]-b[0]});
+  var rewSpark=rewPts.slice(-24).map(function(p){return p[1]});
+  var pvs=cs.map(function(c){return c.policy_version}).filter(fin),rel=A.releases||[];
   var trel=rel.filter(function(r){return r.trainer!=null||fin(r.released_at)}),ltr=trel.length?trel[trel.length-1]:null;
-  var toks=sum(trs.map(function(c){return sum(RR(c).map(function(r){return r.tokens}))})),bl=A.backlog,blp=bl&&bl.points&&bl.points.length?bl.points[bl.points.length-1]:null;
+  var nRel=fin((V.table_totals||{}).releases_trainer)?V.table_totals.releases_trainer:trel.length;
+  var localAhead=trs.some(function(c){return fin(c.released_version)&&c.released_version!==c.policy_version});
   var caps=sps.map(function(c){return (S[c.id]||{}).max_backlog_groups}).filter(fin);
-  var kp=[["Islands active / total",act.filter(function(c){return rlLive(c.status)}).length+" / "+act.length,["trainers "+liveTr.length+"/"+trs.length,"samplers "+sps.filter(function(c){return rlLive(c.status)}).length+"/"+sps.length].concat(act.map(function(c){return c.label+" "+stWord(c)}),unk.length?[unk.length+" unrecognized tape(s) not counted"]:[]).join(" · ")],
-    ["Groups trained / written",k(tsum("trained_groups")||0,0)+" / "+k(ssum("groups")||0,0),(tsum("trained_groups")?"trainers trained "+k(tsum("trained_groups"),0)+" groups ("+k(toks)+" tokens)":"trainer has trained 0 groups yet")+" · samplers wrote "+k(ssum("groups")||0,0)+" groups, whole run"],
-    ["Fleet tokens / s",k(tokS),(liveTr.length?"live trainers, last round":"last round of each trainer")+" · MFU not on the tapes"],
-    [(f0?f0.label:"Trainer")+" step p50",!fs.length&&!trained&&(A.islands||[]).length?"not trained yet":dur(pctl(fs,0.5)),"round p50 "+dur(pctl(fr,0.5))+" · "+fs.length+" steps in range"],
-    ["Latest reward",lastRew?k(lastRew.reward,3):trained?"not recorded":"not trained yet",(lastRew?(lastRew.reward_src==="trajectories"?"trainer round: mean of its trajectory rewards (no batch summary on the tape)":"trainer batch"):trained?"reward not recorded on this run (trainer batch summary off: --rl-observe-timeline)":"trainer has no trained batch yet")+(rew.length?" · "+rew.join(" · "):lastRew||!trained?(cs.length?" · no reward reported yet (trainers report it per trained batch, samplers per round)":" · no island has reported yet"):"")],
-    // releases = versions a trainer released; a sampler starting on the base weights (v0, no
-    // trainer, no release time) makes a release row for its load but is not a release
-    ["Policy version / releases",(pvs.length?(trs.some(function(c){return fin(c.released_version)&&c.released_version!==c.policy_version})?"local v":"v")+Math.max.apply(null,pvs):"n/a")+" / "+(fin((V.table_totals||{}).releases_trainer)?V.table_totals.releases_trainer:trel.length),ltr?"last release v"+ltr.policy_version+" "+ago(ltr.released_at):"no trainer release yet"+(spv.length?" · samplers on v"+Math.max.apply(null,spv)+(Math.max.apply(null,spv)===0?" (base weights)":""):"")],
-    ["Rejected: stale / zero-var / trunc / infra",[tsum("stale_groups"),fin(ssum("zero_variance_dropped"))?ssum("zero_variance_dropped"):zvTot,ssum("truncated"),ssum("dropped_groups")].map(function(v){return fin(v)?k(v,0):"n/a"}).join(" / "),"groups / groups / samples / groups, whole run"+
-      (!fin(ssum("zero_variance_dropped"))&&fin(zvTot)?" · zero-var: "+k(zvTot,0)+" of "+k(zvTr,0)+" trained groups ("+(zvTr?(100*zvTot/zvTr).toFixed(0):"?")+"%) had all-equal rewards, trained with zero advantage (trainer)":"")+
-      // trials that never formed a group (aborted on infrastructure) are not in the group counts
-      (fin(ssum("trials_aborted"))||fin(ssum("trials_ok"))?" · trials aborted "+k(ssum("trials_aborted")||0,0)+" of "+k((ssum("trials_aborted")||0)+(ssum("trials_ok")||0)+(ssum("trials_policy_limit")||0),0)+" ended":"")],
-    ["Buffer backlog",blp&&fin(blp[3])?k(blp[3],0):"n/a",bl?"written "+k(bl.written,0)+" · read "+k(bl.read,0)+(caps.length?" · cap "+caps.join("+"):""):"no sampler rounds"]];
-  if((V.usage||{}).syncer){var rs=V.rounds_syncer||[];kp.push(["Syncer outer step",rs.length?String(rs[rs.length-1].round):"0","merges on the syncer tape"],["Syncer RSS","n/a","syncer.log not collected for RL runs"])}
-  // a run with a syncer: its own cards instead of the sample-buffer ones (topology_diloco.js)
-  if(typeof YetoTopoD!=="undefined")kp=YetoTopoD.kpis(V,kp);
-  if(A.islands&&A.islands.length)kp=fleetKpis(A,S,sps,kp,ssum,zvTot,caps);
-  // a long value (the four rejected counts) wraps in a smaller font instead of being cut off
-  if(rlMulti(V))kp=kp.map(naKpi);
-  $("rKpis").innerHTML=kp.map(function(x){return '<div class="kc"><div class="kt">'+esc(x[0])+'</div><div class="kv'+(String(x[1]).length>12?" long":"")+'" title="'+esc(x[1])+'">'+esc(x[1])+'</div><div class="ks">'+esc(x[2])+'</div></div>'}).join("");
-  evenGrid($("rKpis"),kp.length);
-  // islands now
+  var bl=A.backlog;
+  var d=(V.topology||{}).diloco||null,costObj=O.cost||{};
+  var costRate=(costObj.islands||[]).reduce(function(a,r){return a+(fin(r.rate_usd_h)?r.rate_usd_h:0)},0);
+  var hsIslands={label:"Islands",value:liveAct+"/"+act.length+" up",
+    sub:trs.length+"T"+(sps.length?" · "+liveSp.length+"/"+sps.length+"P":""),
+    tone:act.length===0?"mu":liveAct===act.length?"ok":liveAct>0?"wn":ENDED?"mu":"bd",
+    title:"trainers "+liveTr.length+"/"+trs.length+(sps.length?" · samplers "+liveSp.length+"/"+sps.length:""),view:"overview"};
+  var dRounds=d&&d.rounds||[],dAllEnd=dRounds.length>0&&dRounds.every(function(r){return r.ended});
+  var hsSync=d?{label:"Syncer",
+    value:"step "+(d.shards&&d.shards.length?d.shards.map(function(s){return s.step}).join("+"):"0"),
+    sub:(d.done?"done":(d.roster!=null&&d.M!=null?d.roster+"/"+d.M:"—"))+(dAllEnd?" · "+dRounds.length+" unmerged at the end":"")+(fin(d.last_merge_ts_any)?" · "+ago(d.last_merge_ts_any):""),
+    tone:d.done?"mu":(d.roster!=null&&d.M!=null&&d.roster<d.M)?"wn":"ok",
+    title:"Syncer global step · roster · last merge"+(dAllEnd?" · "+dRounds.length+" unmerged at the end":""),view:"sync"}:
+    {label:"Policy",
+    value:(pvs.length?(localAhead?"local v":"v")+Math.max.apply(null,pvs):"—")+" / "+nRel,
+    sub:ltr?"last release v"+ltr.policy_version+" "+ago(ltr.released_at):"no release yet",
+    tone:pvs.length?"ok":"mu",title:"Policy version / trainer releases",view:"islands"};
+  var hsTps={label:"Throughput",value:tokS>0?k(tokS)+" tok/s":"—",
+    sub:liveTr.length?"live trainers":"last round",tone:tokS>0?"ok":"mu",title:"Fleet trainer tokens/s (last round)",view:"training"};
+  var hsRew={label:"Reward",value:latestRew!=null?latestRew.toFixed(3):(trained?"—":"not trained"),
+    spark:rewSpark,tone:latestRew!=null?"ok":"mu",
+    title:latestRew!=null?"Latest trainer batch reward mean":(trained?"reward not recorded":"not trained yet"),view:"training"};
+  var hsCost={label:"Cost",
+    value:fin(costObj.total_usd)?"$"+k(costObj.total_usd,0)+(fin(costObj.budget_usd)?" / $"+k(costObj.budget_usd,0):""):"—",
+    sub:costRate>0?"$"+k(costRate,0)+"/h":"",
+    tone:fin(costObj.budget_pct)?(costObj.budget_pct>=100?"bd":costObj.budget_pct>=80?"wn":"ok"):"mu",
+    title:"Estimated run spend"+(fin(costObj.budget_pct)?" ("+costObj.budget_pct.toFixed(0)+"% of budget)":"")+" — estimate, not billing data",view:"cost"};
+  var hsStats=[hsIslands,hsSync,hsTps,hsRew,hsCost];
+  if(typeof YetoShell!=="undefined"&&YetoShell&&typeof YetoShell.setHealth==="function"){
+    YetoShell.setHealth(hsStats,scope&&scope.issues?scope.issues:(O.alerts||[]));
+  }
+  // Hidden #rKpis holds the same 5 concise stats (cuts verbose 10-card wall)
+  var kp5=hsStats.map(function(x){return [x.label,x.value,x.sub||x.title||""]});
+  if(rlMulti(V))kp5=kp5.map(naKpi);
+  if($("rKpis")){
+    $("rKpis").innerHTML=kp5.map(function(x){return '<div class="kc"><div class="kt">'+esc(x[0])+'</div><div class="kv'+(String(x[1]).length>12?" long":"")+'" title="'+esc(x[1])+'">'+esc(x[1])+'</div><div class="ks">'+esc(x[2])+'</div></div>'}).join("");
+  }
+  // Role-split Islands now (#rNodes): separate Trainers table & Pools table (44px rows, <=2 lines/cell, no mixed-entity apology walls)
   var pool=A.pool||[],pl=pool.length?pool[pool.length-1]:null;
   var lts=cs.map(function(c){return (X[c.id]||{}).last_ts}).filter(function(t){return fin(t)&&t>0});
   var st=O.store,stx=!st?"":st.failing?" · run store: read failing ("+st.failing+"×)":!st.polled?" · run store: not read yet":" · run store: "+st.sources+" tape(s)"+(fin(st.last_ok_at)?", read "+ago(st.last_ok_at):"");
   $("rNodesNote").textContent=(lts.length?"last event "+ago(Math.max.apply(null,lts)):"no events yet")+(pl?" · NC pool: "+pl.event.replace("nc_elastic_","")+" "+ago(pl.ts):"")+stx;
   var hbm=function(c){var ns=(X[c.id]||{}).node_series||{},pk=null;Object.keys(ns).forEach(function(n){ns[n].forEach(function(p){if(fin(p[1]))pk=pk==null?p[1]:Math.max(pk,p[1])})});return pk};
-  // a run with a syncer: local step / outer version, last PUSH / BCAST; no HBM column when nothing sampled it
-  var dl=typeof YetoTopoD!=="undefined"?YetoTopoD.table(V):null,noHbm=!!dl&&!cs.some(function(c){return fin(hbm(c))});
-  var head='<tr><th>Island</th><th>'+(dl?'<span title="local step: this island\'s own steps; outer sweep: every fragment merged at least that many times">Local step / outer sweep</span>':"Round / policy")+'</th><th>Reward</th><th>train-rollout KL</th><th>logprob |diff|</th><th>grad_norm</th><th>Step / round time</th><th>Tokens/s</th>'+(noHbm?"":'<th class="bar">HBM peak</th>')+'<th>'+(dl?"Last PUSH / BCAST applied":"Last release / load")+'</th><th>Shard · incarnation</th></tr>';
-  // the Nodes column: only in a table one of whose trainers has something to say there
-  var spc=false,nc=noHbm?9:10,head0=head,headSp=head.replace("<th>Shard · incarnation</th>",'<th class="spn">Nodes</th><th>Shard · incarnation</th>');
-  var cols=function(rows){spc=rows.some(function(c){return c.role!=="sampler"&&!!spareCell(c)});nc=(noHbm?9:10)+(spc?1:0);head=spc?headSp:head0;return head};
+  var dl=typeof YetoTopoD!=="undefined"?YetoTopoD.table(V):null;
   var flNa=rlMulti(V);
-  var rowOf=function(c){var ex=X[c.id]||{},s=S[c.id],rr=RR(c),r=rr[rr.length-1]||{},liv=rlLive(c.status),h=hbm(c),lim=ex.hbm_total_gib,mx=Math.max(64,fin(lim)?lim*1.15:0),pc=fin(h)?Math.min(100,100*h/mx):0;
-      // a resident ssh: island waiting for a spare node or with a lost node: its mark in place of its status; else a
-      // trainer island the syncer has merged no push of for N merge cycles (its record's mark, else its fleet event):
-      // "straggler" in warn colour
+  var never=function(c){return flNa&&!rlLive(c.status)&&c.status!=="stale"&&!RR(c).length&&!SR(c).length};
+  var dashNa=function(h,why){return flNa?String(h).replace(/(<[^>]*>)|\bn\/a\b/g,function(m,tag){return tag||'<span class="note" title="'+esc(why||"not on this island's tapes")+'">—</span>'}):h};
+  var statusLabelOf=function(c){var sw=stWord(c);return sw==="unknown"?"unknown":rlStatus(sw).label};
+  var hbmTd=function(c,liv){var ex=X[c.id]||{},h=hbm(c),lim=ex.hbm_total_gib,mx=Math.max(64,fin(lim)?lim*1.15:0),pc=fin(h)?Math.min(100,100*h/mx):0;
+    if(!fin(h))return '<td class="bar">'+rlDash(ex.gpu_mem_note||"HBM not sampled (enable --rl-resource-sample-interval)")+'</td>';
+    return '<td class="bar"><div class="bl">'+h.toFixed(1)+" GiB"+(fin(lim)?" / "+lim+" G":"")+'</div><div class="bt"><div class="bf'+(liv?"":" idle")+'" style="width:'+pc.toFixed(1)+'%"></div>'+(fin(lim)?'<div class="bm" style="left:'+(100*lim/mx).toFixed(1)+'%"></div>':"")+'</div></td>'};
+  var neverRow=function(c,colspan){var why=c.left&&(c.left.reason||c.left.detail),st0=c.status==="left"?"left":c.status;
+    return '<tr class="off"><td><div class="nn">'+rlDot(c.status)+'<i class="sq" style="background:'+c.color+'"></i>'+esc(c.label)+'</div><div class="ns">'+esc([c.name,c.gpu?c.gpu+" × "+c.cards:null].filter(Boolean).join(" · "))+'</div></td>'+
+      '<td colspan="'+colspan+'" class="ns" title="'+esc((c.left&&c.left.detail)||"")+'">'+esc(st0+(why?": "+why:"")+" · ended before its first round")+'</td></tr>'};
+  var buildTrainerTable=function(rows){
+    if(!rows.length)return "";
+    var hasHbm=rows.some(function(c){return fin(hbm(c))});
+    var hasLp=!dl||rows.some(function(c){return !!lastW(RR(c),"logprob_diff")});
+    var hasRel=!dl; // for DiLoCo syncer runs, frag/PUSH state lives in Topology & Sync Fragment Matrix (1-Fact-1-Home)
+    var spc=rows.some(function(c){return !!spareCell(c)});
+    var nc=6+(hasLp?1:0)+(hasHbm?1:0)+(hasRel?1:0)+(spc?1:0)+1;
+    var head='<tr><th>Island</th><th>'+(dl?'<span title="local step: this island\'s own steps; outer sweep: every fragment merged at least that many times">Local step / outer sweep</span>':"Round / policy")+'</th><th>Reward</th><th>train-rollout KL</th>'+(hasLp?'<th>logprob |diff|</th>':"")+'<th>grad_norm</th><th>Step / round</th><th>Tokens/s</th>'+(hasHbm?'<th class="bar">HBM peak</th>':"")+(hasRel?'<th>Last release</th>':"")+(spc?'<th class="spn">Nodes</th>':"")+'<th>Shard · incarnation</th></tr>';
+    var body=rows.map(function(c){
+      if(never(c))return neverRow(c,nc-1);
+      var rr=RR(c),r=rr[rr.length-1]||{},liv=rlLive(c.status);
       var sg=liv&&!!(c.island_now&&"straggler" in c.island_now?c.island_now.straggler:c.straggler);
-      var sm=c.role!=="sampler"?spareMark(c):null,wr=sm&&c.waiting_reason==="waiting for a spare node"?null:c.waiting_reason;
+      var sm=spareMark(c),wr=sm&&c.waiting_reason==="waiting for a spare node"?null:c.waiting_reason;
       var mk=sm||(sg?["straggler","wn","y"]:null);
-      var row='<tr'+(liv?'':' class="off"')+'><td><div class="nn">'+(mk?'<i class="dot '+mk[2]+'" title="'+esc(mk[0])+'"></i>':rlDot(c.status))+'<i class="sq" style="background:'+c.color+'"></i>'+esc(c.label)+'</div><div class="ns"'+(!sm&&sg?' style="white-space:nowrap"':'')+'>'+esc([c.name,c.gpu?c.gpu+" × "+c.cards:null,c.backend_label].filter(Boolean).join(" · ")||"n/a")+' · '+(mk?'<span class="'+mk[1]+'"'+(sm?' style="white-space:nowrap"':'')+'>'+esc(mk[0])+'</span>':esc(stWord(c)))+esc((wr?": "+wr:"")+(c.left?" ("+(c.left.reason||"")+")":"")+(c.starting&&c.startup_stage?": "+c.startup_stage.label+(fin(c.startup_stage.age_s)?" "+dur(c.startup_stage.age_s):"")+(fin(c.startup_s)?" · start "+dur(c.startup_s):""):"")+((c.launches||[]).length>1?" · launch "+(c.launches.length)+" ("+(c.launches.length-1)+" superseded)":""))+'</div></td>';
-      var hb='<td class="bar"><div class="bl">'+(fin(h)?h.toFixed(1)+" GiB"+(fin(lim)?" of "+lim+" GiB":""):"not sampled")+'</div><div class="bt"><div class="bf'+(liv?"":" idle")+'" style="width:'+pc.toFixed(1)+'%"></div>'+(fin(lim)?'<div class="bm" style="left:'+(100*lim/mx).toFixed(1)+'%"></div>':"")+'</div>'+(fin(h)?"":'<div class="ns" title="'+esc(ex.gpu_mem_note||"")+'">'+(/unavailable/.test(ex.gpu_mem_note||"")?"telemetry library missing":"enable --rl-resource-sample-interval")+'</div>')+'</td>';
-      if(noHbm)hb="";
-      if(c.role==="sampler"&&s){var sr=s.rounds||[],l=s.last_round||sr[sr.length-1]||{},ld=(A.releases||[]).map(function(x){return (x.loads||{})[c.id]?[x.policy_version,x.loads[c.id]]:null}).filter(Boolean).pop();
-        return row+'<td title="'+esc(k(s.n_rounds-(s.empty_rounds||0),0)+" rounds wrote groups"+(s.empty_rounds?", "+k(s.empty_rounds,0)+" wrote none (backlog full, all trials lost or drained)":"")+"; generating with policy "+(s.policy_version==null?"n/a":"v"+s.policy_version))+'">'+
-          k(s.n_rounds-(s.empty_rounds||0),0)+(s.empty_rounds?' <span class="ns">(+'+k(s.empty_rounds,0)+' empty)</span>':'')+' / '+(s.policy_version==null?"n/a":"v"+s.policy_version)+'<div class="ns">'+ago(l.ts)+' · age p50 '+k(s.lag_p50,1)+'</div></td><td>'+(dl&&!fin(s.reward_mean_last)?'—<div class="ns">not on its tape</div>':k(s.reward_mean_last,3))+(fin(s.reward_last_ts)?'<div class="ns">round '+esc(s.reward_last_rollout_id)+' · '+ago(s.reward_last_ts)+'</div>':"")+'</td>'+'<td title="samplers do not train">—</td>'.repeat(3)+'<td>'+dur(l.generate_s)+'<div class="ns">generate, p50 '+dur(s.generate_p50_s)+'</div></td><td>'+(fin(l.response_tokens)&&l.generate_s?k(l.response_tokens/l.generate_s):dl?'—<div class="ns">no tokens on its rounds</div>':"n/a")+'</td>'+hb+
-          '<td>'+(ld?(ld[1].at_start?"at start":dur(ld[1].load_wall_s))+'<div class="ns">load v'+ld[0]+' · '+ago(ld[1].loaded_at)+' · '+(ld[1].at_start?"loaded when the sampler started":dur(ld[1].latency_s)+' after release')+'</div>'+(ld[1].at_start?"":loadParts(ld[1])):"none yet")+'</td>'+(spc?'<td class="spn"></td>':'')+'<td>'+esc(s.shard||c.id)+'<div class="ns">'+esc(s.incarnation||"n/a")+(pl?" · pool "+esc(pl.event.replace("nc_elastic_",""))+(pl.ticket?" "+esc(pl.ticket):""):"")+'</div></td></tr>'}
+      var row='<tr'+(liv?'':' class="off"')+'><td><div class="nn">'+(mk?'<i class="dot '+mk[2]+'" title="'+esc(mk[0])+'"></i>':rlDot(c.status))+'<i class="sq" style="background:'+c.color+'"></i>'+esc(c.label)+'</div><div class="ns"'+(!sm&&sg?' style="white-space:nowrap"':'')+'>'+esc([c.name,c.gpu?c.gpu+" × "+c.cards:null,c.backend_label].filter(Boolean).join(" · ")||(flNa?"—":"n/a"))+' · '+(mk?'<span class="'+mk[1]+'"'+(sm?' style="white-space:nowrap"':'')+'>'+esc(mk[0])+'</span>':esc(statusLabelOf(c)))+esc((wr?": "+wr:"")+(c.left?" ("+(c.left.reason||"")+")":"")+(c.starting&&c.startup_stage?": "+c.startup_stage.label+(fin(c.startup_stage.age_s)?" "+dur(c.startup_stage.age_s):""):"")+((c.launches||[]).length>1?" · launch "+(c.launches.length):""))+'</div></td>';
       var mr=(A.releases||[]).filter(function(x){return String(x.trainer)===String(c.id)}).pop(),kl=lastW(rr,"kl_tr")||lastW(rr,"kl")||{},cw=curWait(V,c),un=c.unreported||{};
       var gn=lastW(rr,"grad_norm")||{},dstep=dl&&dl.step(c);
-      return row+'<td>'+(dstep!=null?esc(dstep):(r.round==null?"n/a":r.round)+' / '+(c.policy_version==null?'<span title="no policy version reported by the current launch yet">—</span>':(fin(c.released_version)&&c.released_version!==c.policy_version?"local v":"v")+c.policy_version))+'<div class="ns">'+(dstep==null&&fin(c.released_version)&&c.released_version!==c.policy_version?"released v"+c.released_version+" · ":"")+ago(r.ts)+'</div></td><td>'+k((lastW(rr,"reward")||{}).reward,3)+'</td><td>'+(fin(kl.kl_tr)?k(kl.kl_tr,4)+(fin(kl.kl)?'<div class="ns">PPO '+k(kl.kl,4)+'</div>':un.ppo_kl?'<div class="ns">PPO '+esc(un.ppo_kl)+'</div>':""):fin(kl.kl)?(un.train_rollout_kl?'<span title="'+esc(un.train_rollout_kl)+'">—</span>':'n/a')+'<div class="ns">PPO '+k(kl.kl,4)+'</div>':un.train_rollout_kl?'—<div class="ns">'+esc(un.train_rollout_kl)+'</div>':"n/a")+'</td><td>'+k((lastW(rr,"logprob_diff")||{}).logprob_diff,4)+'</td><td>'+k(gn.grad_norm,3)+(gn.grad_norm===0&&gn.reward_std===0?'<div class="ns">all rewards equal</div>':"")+'</td>'+
-        '<td>'+dur(r.step_s)+(fin(r.round_s)||!flNa?'<div class="ns">round '+dur(r.round_s)+'</div>':'')+(cw&&cw.s>=60?'<div class="ns wt">current round'+(cw.round!=null?" "+cw.round:"")+' waiting for data '+dur(cw.s)+'</div>':"")+'</td><td>'+k(r.tok_s)+'</td>'+hb+'<td>'+(dl&&dl.trainers[c.id]?dl.push(c,NOW):mr?dur(mr.upload_s)+'<div class="ns">release v'+mr.policy_version+' · '+ago(mr.released_at)+'</div>':"none"+(c.status==="left"?"":" by this trainer"))+'</td>'+(spc?spareTd(c):'')+'<td>trainer '+esc(c.id)+'<div class="ns">'+esc((c.left||{}).reason||"")+'</div></td></tr>'};
-  var unkRow=function(c){var ex=X[c.id]||{};return '<tr class="off"><td><div class="nn">'+rlDot("unknown")+'<i class="sq" style="background:'+c.color+'"></i>'+esc(c.label)+'</div><div class="ns">no trainer or sampler events in this tape; not counted</div></td><td colspan="'+nc+'">'+
+      var klHtml=fin(kl.kl_tr)?k(kl.kl_tr,4)+(fin(kl.kl)?'<div class="ns">PPO '+k(kl.kl,4)+'</div>':un.ppo_kl?'<div class="ns">PPO '+esc(un.ppo_kl)+'</div>':""):
+        fin(kl.kl)?(un.train_rollout_kl?'<span title="'+esc(un.train_rollout_kl)+'">—</span>':'n/a')+'<div class="ns">PPO '+k(kl.kl,4)+'</div>':
+        un.train_rollout_kl?'—<div class="ns">'+esc(un.train_rollout_kl)+'</div>':"n/a";
+      var stepSub=cw&&cw.s>=60?'<div class="ns wt">waiting '+dur(cw.s)+'</div>':(fin(r.round_s)||!flNa?'<div class="ns">round '+dur(r.round_s)+'</div>':'');
+      var fleetUntrained=!!(((V.async||{}).islands||[]).length&&!rr.length&&dstep==="— / sweep —");
+      var h=row+'<td>'+(dstep!=null?(fleetUntrained?'<span title="not trained yet">'+esc(dstep)+'</span>':esc(dstep)):(r.round==null?"n/a":r.round)+' / '+(c.policy_version==null?'<span title="no policy version reported yet">—</span>':(fin(c.released_version)&&c.released_version!==c.policy_version?"local v":"v")+c.policy_version))+'<div class="ns">'+(fleetUntrained?"not trained yet":(dstep==null&&fin(c.released_version)&&c.released_version!==c.policy_version?"released v"+c.released_version+" · ":"")+ago(r.ts))+'</div></td>'+
+        '<td>'+k((lastW(rr,"reward")||{}).reward,3)+'</td><td>'+klHtml+'</td>'+
+        (hasLp?'<td>'+k((lastW(rr,"logprob_diff")||{}).logprob_diff,4)+'</td>':"")+
+        '<td>'+k(gn.grad_norm,3)+(gn.grad_norm===0&&gn.reward_std===0?'<div class="ns">all equal</div>':"")+'</td>'+
+        '<td>'+dur(r.step_s)+stepSub+'</td><td>'+k(r.tok_s)+'</td>'+
+        (hasHbm?hbmTd(c,liv):"")+
+        (hasRel?'<td>'+(mr?dur(mr.upload_s)+'<div class="ns">release v'+mr.policy_version+' · '+ago(mr.released_at)+'</div>':"none")+'</td>':"")+
+        (spc?spareTd(c):"")+
+        '<td>trainer '+esc(c.id)+(c.left&&c.left.reason?'<div class="ns">'+esc(c.left.reason)+'</div>':"")+'</td></tr>';
+      return dashNa(h);
+    }).join("");
+    return '<table class="nt">'+head+body+'</table>';
+  };
+  var buildPoolTable=function(rows){
+    if(!rows.length)return "";
+    var hasTok=rows.some(function(c){var s=S[c.id];if(!s)return false;var sr=s.rounds||[],l=s.last_round||sr[sr.length-1]||{};return fin(l.response_tokens)&&l.generate_s});
+    var hasHbm=rows.some(function(c){return fin(hbm(c))});
+    var nc=6+(hasTok?1:0)+(hasHbm?1:0);
+    var head='<tr><th>Sampler</th><th>Rounds / policy</th><th>Reward</th><th>Generate</th>'+(hasTok?'<th>Tokens/s</th>':"")+(hasHbm?'<th class="bar">HBM peak</th>':"")+'<th>Last load</th><th>Shard · incarnation</th></tr>';
+    var body=rows.map(function(c){
+      if(never(c))return neverRow(c,nc-1);
+      var s=S[c.id]||{},liv=rlLive(c.status),sr=s.rounds||[],l=s.last_round||sr[sr.length-1]||{};
+      var ld=(A.releases||[]).map(function(x){return (x.loads||{})[c.id]?[x.policy_version,x.loads[c.id]]:null}).filter(Boolean).pop();
+      var ldTip=ld?("v"+ld[0]+(ld[1].at_start?" loaded at start":" · "+dur(ld[1].latency_s)+" after release")+(fin(ld[1].resolve_s)?" · resolve "+dur(ld[1].resolve_s):"")+(fin(ld[1].drain_s)?" · drain "+dur(ld[1].drain_s):"")+(fin(ld[1].load_s)?" · load "+dur(ld[1].load_s):"")+(ld[1].drain_cut?" · "+ld[1].drain_cut+" cut":"")):"";
+      var row='<tr'+(liv?'':' class="off"')+'><td><div class="nn">'+rlDot(c.status)+'<i class="sq" style="background:'+c.color+'"></i>'+esc(c.label)+'</div><div class="ns">'+esc([c.name,c.gpu?c.gpu+" × "+c.cards:null].filter(Boolean).join(" · ")||(flNa?"—":"n/a"))+' · '+esc(statusLabelOf(c))+'</div></td>'+
+        '<td title="'+esc(k((s.n_rounds||0)-(s.empty_rounds||0),0)+" rounds wrote groups"+(s.empty_rounds?", "+k(s.empty_rounds,0)+" empty":"")+"; policy "+(s.policy_version==null?"—":"v"+s.policy_version))+'">'+
+          k((s.n_rounds||0)-(s.empty_rounds||0),0)+(s.empty_rounds?' <span class="ns">(+'+k(s.empty_rounds,0)+')</span>':'')+' / '+(s.policy_version==null?rlDash("not reported"):"v"+s.policy_version)+'<div class="ns">'+ago(l.ts)+' · age p50 '+k(s.lag_p50,1)+'</div></td>'+
+        '<td>'+(fin(s.reward_mean_last)?k(s.reward_mean_last,3)+(fin(s.reward_last_ts)?'<div class="ns">r'+esc(s.reward_last_rollout_id)+' · '+ago(s.reward_last_ts)+'</div>':""):rlDash("not recorded on sampler tape"))+'</td>'+
+        '<td>'+dur(l.generate_s)+'<div class="ns">p50 '+dur(s.generate_p50_s)+'</div></td>'+
+        (hasTok?'<td>'+(fin(l.response_tokens)&&l.generate_s?k(l.response_tokens/l.generate_s):rlDash("no tokens on round"))+'</td>':"")+
+        (hasHbm?hbmTd(c,liv):"")+
+        '<td title="'+esc(ldTip)+'">'+(ld?(ld[1].at_start?"at start":dur(ld[1].load_wall_s))+'<div class="ns">v'+ld[0]+' · '+ago(ld[1].loaded_at)+'</div>':rlDash("no load yet"))+'</td>'+
+        '<td>'+esc(s.shard||c.id)+'<div class="ns">'+esc(s.incarnation||(flNa?"—":"n/a"))+'</div></td></tr>';
+      return dashNa(row,"not on this sampler's tape");
+    }).join("");
+    return '<table class="nt">'+head+body+'</table>';
+  };
+  var unkRow=function(c){return '<tr class="off"><td><div class="nn">'+rlDot("unknown")+'<i class="sq" style="background:'+c.color+'"></i>'+esc(c.label)+'</div><div class="ns">unrecognized tape; not counted</div></td><td>'+
     esc(c.source_lost?"tape source lost: "+String(c.source_lost.error||"").slice(0,120):"")+'</td></tr>'};
   var liveC=act.filter(function(c){return rlLive(c.status)||c.status==="stale"}),endC=act.filter(function(c){return liveC.indexOf(c)<0});
-  // a fleet: a value its tapes do not carry is a dash that says so, never a bare n/a (tags and attributes kept)
-  // a fleet / syncer run: an island that ended before its first round is one line saying how it ended
-  var never=function(c){return flNa&&!rlLive(c.status)&&c.status!=="stale"&&!RR(c).length&&!SR(c).length};
-  var neverRow=function(c){var why=c.left&&(c.left.reason||c.left.detail),st=c.status==="left"?"left":c.status;
-    return '<tr class="off"><td><div class="nn">'+rlDot(c.status)+'<i class="sq" style="background:'+c.color+'"></i>'+esc(c.label)+'</div><div class="ns">'+esc([c.name,c.gpu?c.gpu+" × "+c.cards:null].filter(Boolean).join(" · "))+'</div></td>'+
-      '<td colspan="'+nc+'" class="ns" title="'+esc((c.left&&c.left.detail)||"")+'">'+esc(st+(why?": "+why:"")+" · ended before its first round")+'</td></tr>'};
-  var rowNa=function(c){if(never(c))return neverRow(c);var h=rowOf(c);return flNa?h.replace(/(<[^>]*>)|\bn\/a\b/g,function(m,tag){return tag||'<span class="note" title="not on this island\'s tapes">—</span>'}):h};
-  $("rNodes").innerHTML=(liveC.length?'<table class="nt">'+cols(liveC)+liveC.map(rowNa).join("")+'</table>':'<div class="empty">no active island</div>')+
-    (endC.length?'<details class="ended"'+(liveC.length?"":" open")+'><summary class="ns">'+endC.length+' island(s) that ended (left / lost / finished / stopped): '+esc(endC.map(function(c){return c.label+" "+stWord(c)}).join(", "))+'</summary><table class="nt">'+cols(endC)+endC.map(rowNa).join("")+'</table></details>':"")+
-    (unk.length?'<details class="ended"><summary class="ns">'+unk.length+' unrecognized tape(s)</summary><table class="nt">'+(cols([]),"")+unk.map(unkRow).join("")+'</table></details>':"");
-  // fleet charts
+  var liveTrRows=liveC.filter(function(c){return c.role!=="sampler"}),liveSpRows=liveC.filter(function(c){return c.role==="sampler"});
+  var endTrRows=endC.filter(function(c){return c.role!=="sampler"}),endSpRows=endC.filter(function(c){return c.role==="sampler"});
+  var noTrHbm=liveTrRows.length>0&&!liveTrRows.some(function(c){return fin(hbm(c))});
+  var liveHtml="";
+  if(liveTrRows.length)liveHtml+='<div class="subtbl-hdr"><span>Trainers ('+liveTrRows.length+')</span>'+(noTrHbm?rlInfo("HBM peak not sampled; enable --rl-resource-sample-interval to collect GPU memory.","HBM telemetry"):"")+'</div>'+buildTrainerTable(liveTrRows);
+  if(liveSpRows.length)liveHtml+='<div class="subtbl-hdr"><span>Pools &amp; samplers ('+liveSpRows.length+')</span>'+rlInfo("Sampler pool metrics (trainer-only KL and grad columns omitted).","Pools & samplers")+'</div>'+buildPoolTable(liveSpRows);
+  var endHtml=(endTrRows.length?buildTrainerTable(endTrRows):"")+(endSpRows.length?'<div class="subtbl-hdr"><span>Ended pools &amp; samplers ('+endSpRows.length+')</span></div>'+buildPoolTable(endSpRows):"");
+  $("rNodes").innerHTML=(liveHtml||'<div class="empty">no active island</div>')+
+    (endC.length?'<details class="ended"'+(liveC.length?"":" open")+'><summary class="ns">'+endC.length+' island(s) that ended (left / lost / finished / stopped): '+esc(endC.map(function(c){return c.label+" "+stWord(c)}).join(", "))+'</summary>'+endHtml+'</details>':"")+
+    (unk.length?'<details class="ended"><summary class="ns">'+unk.length+' unrecognized tape(s)</summary><table class="nt">'+unk.map(unkRow).join("")+'</table></details>':"");
+  // Training charts (#rFleet): constant config series -> stat chip, 3-col semantic groups, 40px fixed headers + 200px plots + no-orphan spans
   $("rFleetH").textContent="Fleet over "+overLabel();
   // a trainer point carries the launch that trained it (the newest launch started before it): a relaunch breaks the line
   var lOf=function(c,t){var ls=(c.launches||[]).filter(function(x){return fin(x.first_ts)&&x.first_ts<=t}).sort(function(a,b){return a.first_ts-b.first_ts});return ls.length?ls[ls.length-1].launch:"-"};
@@ -659,19 +816,44 @@ function rlm(V){
   var spSeries=function(name,get,o){o=o||{};var each=sps.map(function(c){return {name:c.label+(o.suffix||""),color:c.color,dash:o.dash,pts:get(c)}});
     if(!MANY)return {series:each,extra:[]};var q=pooled(get);
     return {series:[{name:"samplers p50 ("+sps.length+")"+(o.suffix||""),color:SC,dash:o.dash,pts:q.mid}].concat(o.noBand?[]:[{name:"samplers p10–p90",color:SC,band:true,legend:false,pts:q.band}]),extra:each}};
+  // Detect constant config-like series (>= 3 identical values in range; NEVER collapsing rfRew or rfAge)
+  var lrInRange=[];trs.forEach(function(c){RR(c).forEach(function(r){if(fin(r.lr)&&r.ts>=t0&&r.ts<=t1)lrInRange.push(r.lr)})});
+  var lrConst=lrInRange.length>=3&&lrInRange.every(function(v){return v===lrInRange[0]})?lrInRange[0]:null;
+  var chipsBox=$("rFleetChips");
+  if(chipsBox){
+    var chipItems=[];
+    if(lrConst!=null)chipItems.push('<span class="stat-chip" title="rl_round_trained.applied_lrs[0] constant across all '+lrInRange.length+' steps in range">lr <b>'+esc(lrConst.toExponential(1))+'</b> <span class="note">(constant)</span></span>');
+    chipsBox.hidden=!chipItems.length;chipsBox.innerHTML=chipItems.join("");
+  }
   var evs=cs.filter(function(c){return ((X[c.id]||{}).evals||[]).length});
-  var g=[];if(evs.length)g.push(["rfEval","Held-out eval","rl_eval: "+esc(((X[evs[0].id].evals[0])||[])[2]||"")]);
-  g=g.concat([["rfRew","Reward","trainer: batch mean per trained step (solid). Samplers: group-weighted mean of the last "+(sps.length>1?REW_WIN+"×"+sps.length+" groups over all samplers (dashed; each sampler's own line from the legend toggle"+(MANY?")":", open by default)"):REW_WIN+" groups (dashed)")+"; hover shows the round's own mean. Triangles above every fleet chart: restarts and pool events (merged within 2 min), hover for details. Lines break at gaps over 3× the usual spacing and at a new incarnation"],["rfKl","train-rollout KL","trainer vs sampler logprobs (train_metrics.train_rollout_kl) per trainer round"],["rfPkl","PPO KL","trainer policy vs the old logprobs of the batch (train_metrics.ppo_kl); near 0 with one optimizer step per batch"],
-    ["rfLp","logprob |diff|","train vs rollout logprob abs diff per round"],["rfTis","TIS / IS clipped","share of tokens whose IS weight was clipped: mismatch.tis_clipfrac, with score centering train_metrics.sc_is_clipped"],["rfGn","grad_norm","per trainer round"],
-    ["rfLr","Learning rate","rl_round_trained.applied_lrs[0] (applied_lr): the lr the trainer reports per round; the engine's own log line (e.g. Miles lr-pg_0) is not on the tapes"],["rfStep","Trainer step time","train step seconds (solid); round wall time (dashed)"],["rfTps","Tokens / s","stacked by trainer; tok_per_s interpolated onto one time grid, then summed"],
-    ["rfHbm","HBM","mean used GiB over each island's GPUs (NVML / host probe)"+(MANY?"; samplers: p50 and p10–p90 band":"")],["rfHost","Host memory","per node, from the Modal host probe (YETO_MODAL_HOSTMEM_SAMPLE_S)"],
-    ["rfRound","Sampler round time","generate seconds per sampler round"+(MANY?"; p50 and p10–p90 band over samplers":"")],["rfAge","Group policy age","trained groups' mean policy age per trainer round (rl_round_trained.policy_age_groups); sampler version lag per round"],
-    ["rfResp","Response length","mean tokens per sample. Trainer (solid): model-generated tokens only (loss mask); trainer full (dotted, newer tapes) and sampler (dashed): whole response incl. tool / env tokens"],["rfBl","Buffer backlog","groups written − trainers' read position (solid); sampler-reported (dots)"],
-    ["rfRel","Release → load latency","per sampler: load done − trainer release, one point per policy version"],["rfDrop","Rejected groups / samples","counts per time bucket: groups (stale, zero-variance, infra drops) and samples (truncated); hover for each count. Zero-variance from the trainer (rl_local_round ratio × trained groups) is trained with zero advantage, from samplers it is dropped"+(A.islands&&A.islands.length?" when the pool drops it (drop_zero_variance_groups), else kept":"")]]);
-  $("rFleet").innerHTML=g.map(function(x){return card(x[0],x[1],x[2])}).join("");
+  var g=[];if(evs.length)g.push(["rfEval","Held-out eval","rl_eval: "+esc(((X[evs[0].id].evals[0])||[])[2]||""),"opt"]);
+  g=g.concat([["rfRew","Reward","trainer: batch mean per trained step (solid). Samplers: group-weighted mean of the last "+(sps.length>1?REW_WIN+"×"+sps.length+" groups over all samplers (dashed; each sampler's own line from the legend toggle"+(MANY?")":", open by default)"):REW_WIN+" groups (dashed)")+"; hover shows the round's own mean. Triangles above every fleet chart: restarts and pool events (merged within 2 min), hover for details. Lines break at gaps over 3× the usual spacing and at a new incarnation","opt"],
+    ["rfKl","train-rollout KL","trainer vs sampler logprobs (train_metrics.train_rollout_kl) per trainer round","opt"],
+    ["rfPkl","PPO KL","trainer policy vs the old logprobs of the batch (train_metrics.ppo_kl); near 0 with one optimizer step per batch","opt"],
+    ["rfLp","logprob |diff|","train vs rollout logprob abs diff per round","opt"],
+    ["rfTis","TIS / IS clipped","share of tokens whose IS weight was clipped: mismatch.tis_clipfrac, with score centering train_metrics.sc_is_clipped","opt"],
+    ["rfGn","grad_norm","per trainer round","opt"],
+    ["rfLr","Learning rate","rl_round_trained.applied_lrs[0] (applied_lr): the lr the trainer reports per round; the engine's own log line (e.g. Miles lr-pg_0) is not on the tapes","opt"],
+    ["rfStep","Trainer step time","train step seconds (solid); round wall time (dashed)","perf"],
+    ["rfTps","Tokens / s","stacked by trainer; tok_per_s interpolated onto one time grid, then summed","perf"],
+    ["rfRound","Sampler round time","generate seconds per sampler round"+(MANY?"; p50 and p10–p90 band over samplers":""),"perf"],
+    ["rfRel","Release → load latency","per sampler: load done − trainer release, one point per policy version","perf"],
+    ["rfAge","Group policy age","trained groups' mean policy age per trainer round (rl_round_trained.policy_age_groups); sampler version lag per round","data"],
+    ["rfResp","Response length","mean tokens per sample. Trainer (solid): model-generated tokens only (loss mask); trainer full (dotted, newer tapes) and sampler (dashed): whole response incl. tool / env tokens","data"],
+    ["rfBl","Buffer backlog","groups written − trainers' read position (solid); sampler-reported (dots)","data"],
+    ["rfDrop","Rejected groups / samples","counts per time bucket: groups (stale, zero-variance, infra drops) and samples (truncated); hover for each count. Zero-variance from the trainer (rl_local_round ratio × trained groups) is trained with zero advantage, from samplers it is dropped"+(A.islands&&A.islands.length?" when the pool drops it (drop_zero_variance_groups), else kept":""),"data"],
+    ["rfHbm","HBM","mean used GiB over each island's GPUs (NVML / host probe)"+(MANY?"; samplers: p50 and p10–p90 band":""),"data"],
+    ["rfHost","Host memory","per node, from the Modal host probe (YETO_MODAL_HOSTMEM_SAMPLE_S)","data"]]);
+  if(lrConst!=null)g=g.filter(function(x){return x[0]!=="rfLr"});
+  var GROUPS=[["opt","Optimization"],["perf","Throughput & cadence"],["data","Data, lag & memory"]];
+  $("rFleet").innerHTML=GROUPS.map(function(gr){
+    var items=g.filter(function(x){return x[3]===gr[0]});
+    if(!items.length)return "";
+    return '<div class="cg-group" id="rFleetGrp-'+gr[0]+'" style="grid-column:1/-1"><div class="subtbl-hdr"><span>'+esc(gr[1])+'</span></div><div class="cg" id="rFleetG-'+gr[0]+'">'+items.map(function(x){return rlCard(x[0],x[1],x[2])}).join("")+'</div></div>';
+  }).join("");
   var axs=function(o){o.yaxis=true;return o},mag=function(o){o.yaxis=true;o.y0=true;return o}; // magnitudes / fractions: the axis starts at 0
   var f3=function(v){return k(v,3)},f4=function(v){return v.toPrecision(3)};
-  if(evs.length)chart("rfEval",{series:evs.map(function(c){return {name:c.label,color:c.color,pts:X[c.id].evals.map(function(e){return [e[0],e[1]]})}}),yfmt:f3,y0:false,dots:true});
+  if(evs.length)chart("rfEval",{rl:true,series:evs.map(function(c){return {name:c.label,color:c.color,pts:X[c.id].evals.map(function(e){return [e[0],e[1]]})}}),yfmt:f3,y0:false,dots:true});
   var shN=function(x){var m=/-(\d+)$/.exec(String(x==null?"":x));return m?"s"+m[1]:String(x==null?"?":x)};
   var vm=[];sps.forEach(function(c){((S[c.id]||{}).restarts||[]).forEach(function(x){vm.push({t:x.ts,color:c.color,label:"↻ "+c.label+" restarted (incarnation "+x.incarnation+")"})})});
   trs.forEach(function(c){(c.launches||[]).slice(1).forEach(function(x){vm.push({t:x.first_ts,color:c.color,label:"↻ "+c.label+" relaunched ("+x.launch+")"})})});
@@ -680,7 +862,7 @@ function rlm(V){
   (A.pool||[]).forEach(function(p){var e=String(p.event||"").replace("nc_elastic_",""),m=PMK[e];if(!m)return;var why=p.detail||p.why||p.reason||p.error||(p.max_frac!=null?"max "+(100*p.max_frac).toFixed(1)+"% of a GPU":"");
     var sc=sps.filter(function(c){return String(c.id)===String(p.shard)})[0];vm.push({t:p.ts,color:sc?sc.color:null,
       label:m[0]+shN(p.shard)+" NC pool: sampler shard "+(p.shard==null?"?":p.shard)+" "+m[1]+(p.ticket?" · ticket "+p.ticket:"")+(fin(p.restarts)?" · restarts "+p.restarts:"")+(why?" · "+String(why).slice(0,160):"")})});
-  var fc=function(id,o){o.vmarks=vm;return chartTs(id,o)}; // every fleet time chart carries the same marker strip
+  var fc=function(id,o){o.vmarks=vm;o.rl=true;return chartTs(id,o)}; // every RL fleet time chart: 200px plot, full boxW, no (no data) legend noise
   var each=sps.map(function(c){return {name:c.label+" (mean of last "+REW_WIN+" groups)",color:c.color,dash:true,pts:roll(SR(c),REW_WIN,true)}});
   var allR=[];sps.forEach(function(c){allR=allR.concat(SR(c))});allR.sort(function(a,b){return a.ts-b.ts});
   // two or more samplers: the pooled mean is the line to read; each sampler's own line is open by default up to SAMPLER_LINES
@@ -689,7 +871,7 @@ function rlm(V){
     extra:POOL?each:[],extraOpen:!MANY,extraLabel:XL,yfmt:f3,y0:false});
   fc("rfKl",mag({series:ser(trs,"kl_tr"),yfmt:f4}));fc("rfPkl",mag({series:ser(trs,"kl"),yfmt:f4}));
   fc("rfLp",mag({series:ser(trs,"logprob_diff"),yfmt:f4}));fc("rfTis",mag({series:ser(trs,"tis_clip",function(r){return fin(r.tis_clip)?r.tis_clip:r.is_clip}),yfmt:f4}));fc("rfGn",mag({series:ser(trs,"grad_norm"),yfmt:f3}));
-  fc("rfLr",axs({series:ser(trs,"lr"),yfmt:function(v){return v.toExponential(2)}}));
+  if(lrConst==null)fc("rfLr",axs({series:ser(trs,"lr"),yfmt:function(v){return v.toExponential(2)}}));
   fc("rfStep",{series:ser(trs,"step_s").concat(trs.map(function(c){return {name:c.label+" round",color:c.color,dash:true,legend:false,pts:RR(c).map(function(r){return [r.ts,r.round_s,lOf(c,r.ts)]})}})),yfmt:dur});
   fc("rfTps",{kind:"stack",interp:600,series:ser(trs,"tok_s"),yfmt:k});
   var hbmPts=function(c){var ns=(X[c.id]||{}).node_series||{},n=Object.keys(ns)[0];return n?ns[n].map(function(p){return [p[0],p[1]]}):[]};
@@ -712,22 +894,27 @@ function rlm(V){
   // the sum of every lane's cap (no lane can reach it)
   var FLT=!!(A.islands&&A.islands.length);
   var blMain=FLT?A.islands.map(function(x,i){var tc=cs.filter(function(c){return x.trainer!=null&&String(c.id)===String(x.trainer)})[0];
-      return {name:"island "+x.island+" backlog",color:tc?tc.color:PAL[(3+i)%PAL.length],pts:((x.backlog||{}).points||[]).map(function(p){return [p[0],p[3]]})}}):
-    [{name:"backlog",color:PAL[3],pts:bl?bl.points.map(function(p){return [p[0],p[3]]}):[]}];
+      return {name:"island "+x.island+" backlog",color:tc?tc.color:rlColor(x.island!=null?x.island:i),pts:((x.backlog||{}).points||[]).map(function(p){return [p[0],p[3]]})}}):
+    [{name:"backlog",color:rlColor(3),pts:bl?bl.points.map(function(p){return [p[0],p[3]]}):[]}];
   fc("rfBl",{series:blMain.concat(MANY?[]:bls),extra:MANY?bls:[],extraLabel:"each sampler's own count",yfmt:k,
     refs:caps.length&&!FLT?[{y:sum(caps),label:"caps "+sum(caps),legend:"sum of backlog caps",color:"#eab308"}]:[]});
-  var rel=sps.map(function(c){return {name:c.label,color:c.color,pts:(A.releases||[]).map(function(x){var l=(x.loads||{})[c.id];return l&&!l.at_start?[l.loaded_at,l.latency_s]:null}).filter(Boolean)}});
-  fc("rfRel",{dots:true,series:MANY?[{name:"all samplers",color:SC,pts:[].concat.apply([],rel.map(function(x){return x.pts}))}]:rel,extra:MANY?rel:[],extraLabel:XL,yfmt:dur});
+  var relPts=sps.map(function(c){return {name:c.label,color:c.color,pts:(A.releases||[]).map(function(x){var l=(x.loads||{})[c.id];return l&&!l.at_start?[l.loaded_at,l.latency_s]:null}).filter(Boolean)}});
+  fc("rfRel",{dots:true,series:MANY?[{name:"all samplers",color:SC,pts:[].concat.apply([],relPts.map(function(x){return x.pts}))}]:relPts,extra:MANY?relPts:[],extraLabel:XL,yfmt:dur});
   var tb=function(key){var o=[];trs.forEach(function(c){((TR[c.id]||{}).rounds||[]).forEach(function(r){if(fin(r.ts)&&r[key]>0)o.push([r.ts,r[key]])})});return o};
   var sb=function(key){var o=[];sps.forEach(function(c){SR(c).forEach(function(r){if(r[key]>0)o.push([r.ts,r[key]])})});return o};
   // the source reports the count (zeros included) in range: an empty series is "0 so far", not "no data"
   var tz=function(key){return trs.some(function(c){return ((TR[c.id]||{}).rounds||[]).some(function(r){return fin(r[key])&&inR(r.ts,t0,t1)})})?"0 so far":null};
   var sz=function(key){return sps.some(function(c){return SR(c).some(function(r){return fin(r[key])&&inR(r.ts,t0,t1)})})?"0 so far":null};
   var zvs=sb("zero_variance_dropped").length?sb("zero_variance_dropped"):sb("zero_variance_seen"),zvt=[].concat.apply([],trs.map(zvT)).filter(function(p){return p[1]>0});
-  fc("rfDrop",{kind:"bars",series:[{name:"stale groups",color:PAL[3],pts:tb("stale_groups"),empty:tz("stale_groups")},
-    {name:zvs.length?(FLT&&!sb("zero_variance_dropped").length?"zero-variance groups (samplers, kept: zero advantage)":"zero-variance groups (samplers, dropped)"):"zero-variance groups (trainer, zero advantage)",color:PAL[5],pts:zvs.length?zvs:zvt},
-    {name:"truncated samples",color:PAL[1],pts:sb("truncated"),empty:sz("truncated")},{name:"infra-dropped groups",color:PAL[8],pts:sb("dropped_groups"),empty:sz("dropped_groups")}],yfmt:function(v){return +v.toFixed(1)+""},yaxis:true,yint:true});
-  foldEmpty(g,"rFleetNone");balanceGrid("rFleet",340,4);
+  fc("rfDrop",{kind:"bars",series:[{name:"stale groups",color:rlColor(3),pts:tb("stale_groups"),empty:tz("stale_groups")},
+    {name:zvs.length?(FLT&&!sb("zero_variance_dropped").length?"zero-variance groups (samplers, kept: zero advantage)":"zero-variance groups (samplers, dropped)"):"zero-variance groups (trainer, zero advantage)",color:rlColor(5),pts:zvs.length?zvs:zvt},
+    {name:"truncated samples",color:rlColor(1),pts:sb("truncated"),empty:sz("truncated")},{name:"infra-dropped groups",color:rlColor(4),pts:sb("dropped_groups"),empty:sz("dropped_groups")}],yfmt:function(v){return +v.toFixed(1)+""},yaxis:true,yint:true});
+  foldEmpty(g,"rFleetNone");
+  GROUPS.forEach(function(gr){
+    var gw=$("rFleetGrp-"+gr[0]),sub=$("rFleetG-"+gr[0]);
+    if(sub&&sub.children&&!sub.children.length&&gw)gw.hidden=true;
+    else if(sub)rlBalance(sub,3);
+  });
   rlCost(V,cs,trs,sps,RR,SR,GW,t0,t1,tp);
 }
 /* a fleet of async islands: the syncer's total steps (syncer_config.total_steps on its tape) give the finish;
@@ -782,22 +969,38 @@ function rlCost(V,cs,trs,sps,RR,SR,GW,t0,t1,tp){
     ["Projected finish","n/a","the tapes carry no total round count",""]];
   if(((V.async||{}).islands||[]).length)ck=fleetCost(V,ck);
   if(rlMulti(V))ck=ck.map(naKpi);
+  // Cut placeholder "—" / "n/a" MFU and Projected finish cards, demoting their reasons into ⓘ
+  var omittedCost=[];
+  ck=ck.filter(function(x){
+    var isBlank=x[1]==="—"||x[1]==="n/a"||x[1]==="not on the tapes"||x[1]==="no total round count";
+    if((x[0]==="MFU"||x[0]==="Projected finish")&&isBlank){omittedCost.push(x[0]+": "+x[2]);return false}
+    return true;
+  });
   $("rCostK").innerHTML=ck.map(function(x){return '<div class="kc"><div class="kt">'+esc(x[0])+'</div><div class="kv">'+esc(x[1])+'</div><div class="ks">'+esc(x[2])+'</div>'+x[3]+'</div>'}).join("");
-  $("rCost").innerHTML=card("rcG","Groups per hour","stacked by sampler")+card("rcCh","Card-hours per hour","billed card time vs effective (train step / generate)")+
-    card("rcW","Trainer waiting per hour","rollout-phase seconds (waiting on the buffer) per trainer; yellow: the round still waiting now")+card("rcPv","Groups by policy version","per hour, stacked by the version the sampler generated with (no task labels on the tapes)");
-  chart("rcG",{kind:"bars",bucket:3600,series:sps.map(function(c){return {name:c.label,color:c.color,pts:GW(c).map(function(p){return [p[0],p[1]]})}}),yfmt:k});
+  rlBalance("rCostK",Math.min(5,Math.max(1,ck.length)));
+  $("rCost").innerHTML=rlCard("rcG","Groups per hour","stacked by sampler")+rlCard("rcCh","Card-hours per hour","billed card time vs effective (train step / generate); hidden when < 3 time buckets")+
+    rlCard("rcW","Trainer waiting per hour","rollout-phase seconds (waiting on the buffer) per trainer; yellow: the round still waiting now")+rlCard("rcPv","Groups by policy version","per hour, stacked by the version the sampler generated with (continuous sequential ramp)");
+  chart("rcG",{rl:true,kind:"bars",bucket:3600,series:sps.map(function(c){return {name:c.label,color:c.color,pts:GW(c).map(function(p){return [p[0],p[1]]})}}),yfmt:k});
   var HB=RANGE_H<=1?600:3600,hrs=[];for(var h=Math.floor(t0/HB)*HB;h<t1;h+=HB)hrs.push(h);
   var bill=hrs.map(function(h){var a=agg(h,h+HB);return [[h+HB/2,a.bill/3600],[h+HB/2,a.eff/3600]]});
-  chart("rcCh",{series:[{name:"Card-hours",color:PAL[0],pts:bill.map(function(x){return x[0]}).filter(function(p){return p[1]>0})},{name:"Effective",color:PAL[2],pts:bill.map(function(x){return x[1]}).filter(function(p,i){return bill[i][0][1]>0})}],yfmt:function(v){return k(v,2)}});
+  chart("rcCh",{rl:true,minPts:3,series:[{name:"Card-hours",color:rlColor(0),pts:bill.map(function(x){return x[0]}).filter(function(p){return p[1]>0})},{name:"Effective",color:rlColor(2),pts:bill.map(function(x){return x[1]}).filter(function(p,i){return bill[i][0][1]>0})}],yfmt:function(v){return k(v,2)}});
   // the round in progress: its waiting so far, split per hour bucket, in a lighter bar on top
   var cwPts=function(c){var w=CW[c.id],o=[];if(!w)return o;for(var h=Math.floor(w.since/3600)*3600;h<NOW;h+=3600){var v=spanOverlap([[w.since,NOW]],h,h+3600);if(v>0)o.push([Math.min(NOW,Math.max(w.since,h+1)),v])}return o};
-  chart("rcW",{kind:"bars",bucket:3600,series:trs.map(function(c){return {name:c.label,color:c.color,pts:((X[c.id]||{}).rounds||[]).filter(function(r){return r.phases&&r.phases.R}).map(function(r){return [r.phases.R[1],r.dur.R]})}})
+  chart("rcW",{rl:true,kind:"bars",bucket:3600,series:trs.map(function(c){return {name:c.label,color:c.color,pts:((X[c.id]||{}).rounds||[]).filter(function(r){return r.phases&&r.phases.R}).map(function(r){return [r.phases.R[1],r.dur.R]})}})
     .concat(trs.filter(function(c){return CW[c.id]}).map(function(c){return {name:c.label+" current round (in progress)",color:"#eab308",pts:cwPts(c)}})),yfmt:dur});
   var pv={};sps.forEach(function(c){GW(c).forEach(function(p){var v=p[2]==null?"?":"v"+p[2];(pv[v]=pv[v]||[]).push([p[0],p[1]])})});
-  chart("rcPv",{kind:"bars",bucket:3600,series:Object.keys(pv).sort(function(a,b){return (parseInt(a.slice(1),10)||-1)-(parseInt(b.slice(1),10)||-1)}).map(function(v,i){return {name:v,color:PAL[i%PAL.length],pts:pv[v]}}),yfmt:k});
-  foldEmpty([["rcG","Groups per hour","stacked by sampler"],["rcCh","Card-hours per hour",""],["rcW","Trainer waiting per hour",""],["rcPv","Groups by policy version",""]],"rCostNone");balanceGrid("rCost",340,4);
+  var pvk=Object.keys(pv).sort(function(a,b){return (parseInt(a.slice(1),10)||-1)-(parseInt(b.slice(1),10)||-1)});
+  chart("rcPv",{rl:true,kind:"bars",bucket:3600,
+    seqLegend:pvk.length>1?{min:pvk[0],max:pvk[pvk.length-1],count:pvk.length}:null,
+    series:pvk.map(function(v,i){return {name:v,color:rlSeqColor(i,pvk.length),pts:pv[v]}}),yfmt:k});
+  foldEmpty([["rcG","Groups per hour","stacked by sampler"],["rcCh","Card-hours per hour","< 3 time buckets"],["rcW","Trainer waiting per hour",""],["rcPv","Groups by policy version",""]],"rCostNone");
+  if(omittedCost.length&&$("rCostNone")){
+    var rn=$("rCostNone");rn.hidden=false;
+    rn.innerHTML=(rn.innerHTML?rn.innerHTML+" &middot; ":"")+'Omitted placeholders '+rlInfo(omittedCost.join(" · "),"Omitted cost KPIs");
+  }
+  rlBalance("rCost",3);
 }
-function render(view,offline){
+function render(view,offline,scope){
   V=view;OFF=offline;if(!V)return;var S=V.sft;
   NOW=offline?((S&&S.now)||(V.overview||{}).now||Date.now()/1000):Date.now()/1000;
   // until the viewer picks a range, show the whole run in the smallest window that holds it:
@@ -821,10 +1024,10 @@ function render(view,offline){
     document.title="yeto metrics · "+(run||"SFT");
     $("sub").textContent="updated "+clock(offline?NOW:Date.now()/1000,true)+" · times in your local zone"+(offline?" · offline export, data as of "+day(NOW):" · live");
     sft(S)}
-  else{rlDist(V);if(RL){var lay=String((($("title")||{}).innerHTML)||"").replace(/<[^>]*>/g,"").split(" · ")[0],lk=(V.layout||{}).kind,tg=(lk==="island"||lk==="synced_group"?"RL · decoupled DiLoCo ("+lk.replace("_"," ")+")":V.async?"RL · async GRPO":"RL")+(lay?" · "+lay:"");$("title").innerHTML='yeto metrics <span class="tg">'+esc(run||"unnamed run")+'</span><span class="tg">'+tg+'</span>';
+  else{rlDist(V,scope);if(RL){var lay=String((($("title")||{}).innerHTML)||"").replace(/<[^>]*>/g,"").split(" · ")[0],lk=(V.layout||{}).kind,tg=(lk==="island"||lk==="synced_group"?"RL · decoupled DiLoCo ("+lk.replace("_"," ")+")":V.async?"RL · async GRPO":"RL")+(lay?" · "+lay:"");$("title").innerHTML='yeto metrics <span class="tg">'+esc(run||"unnamed run")+'</span><span class="tg">'+tg+'</span>';
     // a run that ended says how: finished on its own (rl_run_end) or stopped by us (reducer.run_end_status)
     var ov=V.overview||{},ended=ov.run_end&&(ov.global_status||{}).text?" · run "+ov.global_status.text:"";
-    document.title="yeto metrics · "+(run||"RL");$("sub").textContent="updated "+clock(offline?NOW:Date.now()/1000,true)+" · times in your local zone"+(offline?" · offline export, data as of "+day(NOW):" · live")+ended;rlm(V)}}
+    document.title="yeto metrics · "+(run||"RL");$("sub").textContent="updated "+clock(offline?NOW:Date.now()/1000,true)+" · times in your local zone"+(offline?" · offline export, data as of "+day(NOW):" · live")+ended;rlm(V,scope)}}
 }
 return {markClusters:markClusters,segments:segments,spanUnion:spanUnion,spanOverlap:spanOverlap,bins:bins,evalTip:evalTip,durAxis:durAxis,durTicks:durTicks,numAxis:numAxis,nice:nice,interpStack:interpStack,render:render,setReload:function(fn){onReload=fn},rangeH:function(){return RANGE_H},
   window:function(){return {t0:END-RANGE_H*3600,t1:END,ended:ENDED,now:NOW}}};
