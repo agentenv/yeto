@@ -1148,8 +1148,9 @@ td.bar, th.bar { text-align: left !important; min-width: 180px; }
 .chips .wn b { color: var(--warn); }
 
 /* Distribution cards (SFT & Per-Island RL) */
-.dgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 540px), 1fr)); gap: var(--sp-3); }
+.dgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: var(--sp-3); }
 .dc { background: var(--surface-1); border: 1px solid var(--line); border-radius: var(--r-lg); padding: var(--sp-3) 0 0; min-width: 0; }
+.dc svg.hs { display: block; width: 100%; height: auto; max-height: 160px; }
 .dh { display: flex; justify-content: space-between; align-items: center; gap: var(--sp-2); padding: 0 var(--sp-3); font-weight: 600; font-size: var(--t-base); }
 .dh .cs { font-weight: 400; margin: 0; }
 .dg { display: grid; grid-template-columns: 1fr 1fr; gap: var(--sp-3); padding: 10px var(--sp-3) 4px; }

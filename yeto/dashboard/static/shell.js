@@ -464,15 +464,23 @@ function balanceGrid(container,cols){
     var ch=raw[i];
     if(ch&&!ch.hidden)kids.push(ch);
   }
-  var c=cols;
-  if(!(c>=1)){
-    var w=el.clientWidth||(typeof window!=="undefined"&&window.innerWidth?window.innerWidth:1280);
-    c=w>=1280?3:w>=760?2:1;
-  }
+  // Clear prior orphan-full first so computed CSS grid tracks reflect natural columns
   kids.forEach(function(ch){
     if(hasClassList(ch))ch.classList.remove("orphan-full");
     if(ch.style&&ch.style.gridColumn==="1 / -1")ch.style.gridColumn="";
   });
+  var c=cols;
+  if(typeof getComputedStyle==="function"&&el&&el.nodeType===1){
+    try{
+      var gtc=String(getComputedStyle(el).gridTemplateColumns||"").trim();
+      var tracks=gtc?gtc.split(/\s+/).filter(function(t){return /^\d+(?:\.\d+)?px$/.test(t)&&parseFloat(t)>0}):[];
+      if(tracks.length>=1)c=tracks.length;
+    }catch(e){}
+  }
+  if(!(c>=1)){
+    var w=el.clientWidth||(typeof window!=="undefined"&&window.innerWidth?window.innerWidth:1280);
+    c=w>=1280?3:w>=760?2:1;
+  }
   var spanned=false;
   if(c>=2&&kids.length>=1&&kids.length%c===1){
     var last=kids[kids.length-1];

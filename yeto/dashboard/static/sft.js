@@ -7,7 +7,7 @@ var YetoExt=(function(){
 var PAL=["#3b82f6","#f97316","#14b8a6","#8b5cf6","#ec4899","#eab308","#22c55e","#06b6d4","#ef4444","#a3e635"];
 var GREY="#9ca3af",RANGES=[["run",0],["1h",1],["6h",6],["24h",24],["7d",168],["30d",720]];
 // "run" (the RL default; SFT keeps 24 h): the window is the run itself, first event -> now, so a one-hour run fills the charts
-var RANGE_H=24,RANGE_RUN=null,CH={},V=null,OFF=false,NOW=0,onReload=null,EXPAND={};
+var RANGE_H=24,RANGE_RUN=null,CH={},CH_OPTS={},V=null,OFF=false,NOW=0,onReload=null,EXPAND={};
 // END: the right edge of every time window. NOW while the run is live; once it ended (runEnded), its last
 // event plus a little room, so a finished run is not squeezed into the left edge of a window that runs to now
 var END=0,ENDED=false,RUN_SPAN=null;
@@ -115,7 +115,7 @@ function segments(P,all){var T=all.map(function(p){return p[0]}),g=[];for(var i=
    bucket (bars, s), vmarks [{t,color,label}] (marker strip above the plot) */
 function chart(id,opts){return chartTs(id,opts)}
 function chartTs(id,opts){
-  var box=$(id);if(!box)return;var t1=END,t0=END-RANGE_H*3600;
+  var box=$(id);if(!box)return;CH_OPTS[id]=opts;var t1=END,t0=END-RANGE_H*3600;
   var cW=opts.rl?rlBoxW(box,420):W,cH=opts.rl?200:H;
   // opts.extra: per-island series behind an aggregate, drawn when the legend toggle is open
   var xs0=opts.extra||[],xon=xs0.length&&(EXPAND[id]!=null?EXPAND[id]:!!opts.extraOpen);
@@ -288,7 +288,7 @@ function bins(vals){
 function hist(vals,o){
   var B=bins(vals);
   if(!B||B.sorted.length<2)return '<div class="empty">'+(B?"one sample: "+esc(o.fmt(B.sorted[0])):"no data")+'</div>';
-  var nb=B.pct.length,w=300,h=118,m={l:30,r:8,t:26,b:18},mx=Math.max.apply(null,B.pct),yt=nice(0,mx,3),ym=yt[yt.length-1];
+  var nb=B.pct.length,w=o&&fin(o.w)&&o.w>=180?Math.round(o.w):300,h=124,m={l:32,r:10,t:26,b:18},mx=Math.max.apply(null,B.pct),yt=nice(0,mx,3),ym=yt[yt.length-1];
   var X=function(x){return m.l+(Math.log(x)-B.L0)/(B.L1-B.L0)*(w-m.l-m.r)},Y=function(f){return m.t+(1-f/ym)*(h-m.t-m.b)};
   var s=['<svg viewBox="0 0 '+w+' '+h+'" class="hs">'];
   yt.forEach(function(f){s.push('<line class="gl" x1="'+m.l+'" x2="'+(w-m.r)+'" y1="'+Y(f).toFixed(1)+'" y2="'+Y(f).toFixed(1)+'"/><text x="'+(m.l-4)+'" y="'+(Y(f)+3).toFixed(1)+'" text-anchor="end">'+(f*100).toFixed(0)+'%</text>')});
@@ -308,11 +308,22 @@ function qrow(lists){ // [[label, sorted vals, fmt, slowText]]
     qs.map(function(q){return '<tr'+(q[0]==="p50"?' class="b"':"")+'><td>'+q[0]+'</td>'+lists.map(function(l){return '<td>'+(l[1].length?esc(l[2](rank(l[1],q[1]))):'<span class="note" title="no samples in the window yet">—</span>')+'</td>'}).join("")+'</tr>'}).join("")+
     '<tr class="m"><td>'+esc(lists[0][4]||"Samples")+'</td>'+lists.map(function(l){return '<td>'+k(l[1].length,0)+'</td>'}).join("")+'</tr>'+
     '<tr class="m"><td>Slow</td>'+lists.map(function(l){return '<td>'+esc(l[3]||"")+'</td>'}).join("")+'</tr></table>'}
-function distCard(color,title,spec,parts){ // parts: [{title, vals, fmt, slow:[thr,text]}]
+function distCard(color,title,spec,parts,histSpecs){ // parts: [{title, vals, fmt, slow:[thr,text]}]
   var lists=parts.map(function(p){var s=p.vals.filter(fin).sort(function(a,b){return a-b});
     var slow=p.slow&&s.length?(100*s.filter(function(x){return p.slow[2]?x<p.slow[0]:x>p.slow[0]}).length/s.length).toFixed(1)+"% "+p.slow[1]:"";return [p.short||p.title,s,p.fmt,slow,p.count]});
   return '<div class="dc"><div class="dh"><span><i style="background:'+color+'"></i>'+esc(title)+'</span><span class="cs">'+esc(spec||"")+'</span></div>'+
-    '<div class="dg">'+parts.map(function(p){return '<div><div class="dt">'+esc(p.title)+'</div>'+hist(p.vals,{fmt:p.fmt,color:color})+'</div>'}).join("")+'</div>'+qrow(lists)+'</div>'}
+    '<div class="dg">'+parts.map(function(p){var hi=histSpecs?histSpecs.push({vals:p.vals,fmt:p.fmt,color:color})-1:-1;
+      return '<div><div class="dt">'+esc(p.title)+'</div><div class="dhist"'+(hi>=0?' data-hi="'+hi+'"':"")+'>'+hist(p.vals,{fmt:p.fmt,color:color})+'</div></div>'}).join("")+'</div>'+qrow(lists)+'</div>'}
+function fitHistSlots(box,histSpecs){
+  if(!box||!histSpecs||!histSpecs.length||typeof box.querySelectorAll!=="function")return;
+  var slots=box.querySelectorAll(".dhist[data-hi]");
+  for(var i=0;i<slots.length;i++){
+    var el=slots[i],idx=+(el.getAttribute("data-hi")),sp=histSpecs[idx];
+    if(!sp)continue;
+    var w=el.clientWidth||0;
+    if(w>=180)el.innerHTML=hist(sp.vals,{fmt:sp.fmt,color:sp.color,w:w});
+  }
+}
 
 /* ---------- SFT page ---------- */
 function col(S,name){return S.cols.indexOf(name)}
@@ -396,14 +407,16 @@ function sft(S){
   chart("fEv",{kind:"bars",series:cats.map(function(c){return {name:c[0].replace("_"," "),color:c[1],pts:ev.filter(function(e){return e[1]===c[0]}).map(function(e){return [e[0],1]})}}),yfmt:function(v){return +v.toFixed(1)+""}});
   // distribution
   $("sDistH").textContent="Distribution over "+overLabel();
-  var slowT=fin(ref)?ref*(refs.sft_slow_factor||1.1):null,dc=isls.map(function(I,i){var R=rowsIn(I,t0,t1);
+  var sHistSpecs=[],slowT=fin(ref)?ref*(refs.sft_slow_factor||1.1):null,dc=isls.map(function(I,i){var R=rowsIn(I,t0,t1);
     return distCard(islColor(i),I.name,spec(I),[{title:"Step time",short:"Step time",vals:R.map(function(r){return r[C("step_s")]}),fmt:dur,slow:fin(slowT)?[slowT,"over "+dur(slowT)]:null,count:"Steps"},
-      {title:"Sync blocking per step (sync_s)",short:"sync_s",vals:R.map(function(r){return r[C("sync_s")]}),fmt:dur,slow:fin(ref)?[ref*0.05,"over 5% of a step"]:null}])});
+      {title:"Sync blocking per step (sync_s)",short:"sync_s",vals:R.map(function(r){return r[C("sync_s")]}),fmt:dur,slow:fin(ref)?[ref*0.05,"over 5% of a step"]:null}],sHistSpecs)});
   var mr=MG.filter(function(m){return inRange(m[0],t0,t1)}),mg=mr.map(function(m){return m[mc("merge_s")]}),ms=mg.filter(fin).sort(function(a,b){return a-b}),mp=pctl(ms,0.5);
   var os=mr.map(function(m){return m[mc("wait_s")]}); // ms - sync_ms: quorum + grace wait (outer step_seconds is the quorum wait only)
   dc.push(distCard(GREY,"syncer",(sy.meta&&sy.meta.learners!=null?"learners "+sy.meta.learners+" · ":"")+"H="+((sy.meta||{}).sync_interval||"n/a"),
-    [{title:"Merge time per round",short:"merge",vals:mg,fmt:dur,slow:fin(mp)?[2*mp,"over 2x p50"]:null,count:"Rounds"},{title:"Wait per round (round \u2212 merge)",short:"wait",vals:os,fmt:dur,slow:null}]));
+    [{title:"Merge time per round",short:"merge",vals:mg,fmt:dur,slow:fin(mp)?[2*mp,"over 2x p50"]:null,count:"Rounds"},{title:"Wait per round (round \u2212 merge)",short:"wait",vals:os,fmt:dur,slow:null}],sHistSpecs));
   $("sDist").innerHTML=dc.join("");
+  rlBalance("sDist",0);
+  fitHistSlots($("sDist"),sHistSpecs);
   // cost / efficiency
   $("sCostH").textContent="Cost / efficiency over "+overLabel();
   function agg(a,b){var o={tok:0,tgt:0,ch:0,sync:0,wall:0,mfuw:0,mfus:0};isls.forEach(function(I){var cards=fin(I.cards)?I.cards:0;rowsIn(I,a,b).forEach(function(r){var w=r[C("step_s")];
@@ -457,13 +470,29 @@ function rlStatus(raw){
 function rlBoxW(box,def){var w=box&&box.clientWidth;if(!(w>=240)){var p=box&&box.parentNode;w=p&&p.clientWidth}return w>=240?Math.floor(w):def}
 function rlCard(id,title,tip){return '<div class="cc"><div class="cc-hdr"><span class="ct" title="'+esc(title)+'">'+esc(title)+'</span>'+rlInfo(tip,"About "+title)+'</div><div id="'+id+'"></div></div>'}
 function rlBalance(elOrId,cols){
-  if(typeof YetoShell!=="undefined"&&YetoShell&&typeof YetoShell.balanceGrid==="function")return YetoShell.balanceGrid(elOrId,cols);
-  var el=typeof elOrId==="string"?$(elOrId):elOrId;if(!el||!el.children)return;
-  var kids=[];for(var i=0;i<el.children.length;i++){var ch=el.children[i];if(ch&&!ch.hidden){if(ch.style&&ch.style.gridColumn==="1 / -1")ch.style.gridColumn="";kids.push(ch)}}
-  if(cols>=2&&kids.length>=1&&kids.length%cols===1){var last=kids[kids.length-1];if(last&&last.style)last.style.gridColumn="1 / -1"}}
+  var res=null;
+  if(typeof YetoShell!=="undefined"&&YetoShell&&typeof YetoShell.balanceGrid==="function")res=YetoShell.balanceGrid(elOrId,cols);
+  else{
+    var el0=typeof elOrId==="string"?$(elOrId):elOrId;if(!el0||!el0.children)return res;
+    var kids=[];for(var i=0;i<el0.children.length;i++){var ch=el0.children[i];if(ch&&!ch.hidden){if(ch.style&&ch.style.gridColumn==="1 / -1")ch.style.gridColumn="";kids.push(ch)}}
+    if(cols>=2&&kids.length>=1&&kids.length%cols===1){var last=kids[kids.length-1];if(last&&last.style)last.style.gridColumn="1 / -1";res={total:kids.length,cols:cols,spanned:true}}
+  }
+  var el=typeof elOrId==="string"?$(elOrId):elOrId;
+  if(el&&typeof el.querySelectorAll==="function"){
+    var nodes=el.querySelectorAll("[id]");
+    for(var j=0;j<nodes.length;j++){
+      var nid=nodes[j].id,op=nid&&CH_OPTS[nid],st=nid&&CH[nid];
+      if(op&&st){
+        var nw=rlBoxW(nodes[j],0);
+        if(nw>=240&&Math.abs(nw-st.w)>16)chartTs(nid,op);
+      }
+    }
+  }
+  return res;
+}
 
 /* ---------- RL: single-island distribution (p10/p50/p90/p99 header chips + expandable table) ---------- */
-function rlDistCard(color,title,spec,parts){
+function rlDistCard(color,title,spec,parts,histSpecs){
   var lists=parts.map(function(p){var s=p.vals.filter(fin).sort(function(a,b){return a-b});
     var slow=p.slow&&s.length?(100*s.filter(function(x){return p.slow[2]?x<p.slow[0]:x>p.slow[0]}).length/s.length).toFixed(1)+"% "+p.slow[1]:"";return [p.short||p.title,s,p.fmt,slow,p.count]});
   var prim=lists[0],qChips="";
@@ -472,7 +501,8 @@ function rlDistCard(color,title,spec,parts){
       return '<span class="stat-chip">'+q[0]+' <b>'+esc(prim[2](rank(prim[1],q[1])))+'</b></span>'}).join("")+'<span class="stat-chip">n <b>'+k(prim[1].length,0)+'</b></span></div>';
   }
   return '<div class="dc"><div class="dh"><span><i style="background:'+color+'"></i>'+esc(title)+'</span><span class="cs">'+esc(spec||"")+'</span></div>'+qChips+
-    '<div class="dg">'+parts.map(function(p){return '<div><div class="dt">'+esc(p.title)+'</div>'+hist(p.vals,{fmt:p.fmt,color:color})+'</div>'}).join("")+'</div>'+
+    '<div class="dg">'+parts.map(function(p){var hi=histSpecs?histSpecs.push({vals:p.vals,fmt:p.fmt,color:color})-1:-1;
+      return '<div><div class="dt">'+esc(p.title)+'</div><div class="dhist"'+(hi>=0?' data-hi="'+hi+'"':"")+'>'+hist(p.vals,{fmt:p.fmt,color:color})+'</div></div>'}).join("")+'</div>'+
     '<details class="qdet"><summary>Quantiles table (p10\u2013p99)</summary>'+qrow(lists)+'</details></div>'}
 function rlDist(V,scope){
   var box=$("rlDist");if(!box)return;var O=V.overview||{},cs=rlCards(V),t0=END-RANGE_H*3600;
@@ -486,21 +516,23 @@ function rlDist(V,scope){
   }else if(scope&&!scope.fleetOn&&!V.async&&scope.sel!=null&&cs.length>1){
     keep=cs.filter(function(c){return String(c.id)===String(scope.sel)});
   }
+  var histSpecs=[];
   var cards=keep.map(function(c0){var id=c0.id,sp=((V.async||{}).samplers||{})[id];
     if(c0.role==="sampler"&&sp){var sr=(sp.rounds||[]).filter(function(r){return !fin(r.ts)||r.ts>=t0}),G=sr.map(function(r){return r.generate_s}),pg=G.filter(fin).sort(function(a,b){return a-b});
       return rlDistCard(c0.color,"Island "+id+" (sampler)",[c0.cloud,c0.gpu&&c0.gpus!=null?c0.gpu+" × "+c0.gpus:c0.gpu].filter(Boolean).join(" · "),
         [{title:"Generate time per round",short:"generate",vals:G,fmt:dur,slow:pg.length?[2*pctl(pg,0.5),"over 2x p50"]:null,count:"Rounds"},
-         {title:"Groups written per round",short:"groups",vals:sr.map(function(r){return r.groups}),fmt:function(v){return fin(v)?v.toFixed(0):"—"}}])}
+         {title:"Groups written per round",short:"groups",vals:sr.map(function(r){return r.groups}),fmt:function(v){return fin(v)?v.toFixed(0):"—"}}],histSpecs)}
     var rr=((V.islands||{})[id]||{}).rounds||[],sel=rr.filter(function(r){var p=r.phases&&(r.phases.R||r.phases.T);return !p||!fin(p[1])||p[1]>=t0});
     var R=sel.map(function(r){return (r.dur||{}).R}),T=sel.map(function(r){return (r.dur||{}).T});
     var pr=R.filter(fin).sort(function(a,b){return a-b}),pt=T.filter(fin).sort(function(a,b){return a-b});
     return rlDistCard(c0.color,"Island "+id,[c0.cloud,c0.gpu&&c0.gpus!=null?c0.gpu+" × "+c0.gpus:c0.gpu].filter(Boolean).join(" · "),
       [{title:"Rollout time per round",short:"rollout",vals:R,fmt:dur,slow:pr.length?[2*pctl(pr,0.5),"over 2x p50"]:null,count:"Rounds"},
-       {title:"Train time per round",short:"train",vals:T,fmt:dur,slow:pt.length?[2*pctl(pt,0.5),"over 2x p50"]:null}])});
+       {title:"Train time per round",short:"train",vals:T,fmt:dur,slow:pt.length?[2*pctl(pt,0.5),"over 2x p50"]:null}],histSpecs)});
   if($("rlDistH"))$("rlDistH").textContent="Distribution over "+overLabel();
   if($("rlDistWrap"))$("rlDistWrap").hidden=!cards.length;
   box.innerHTML=cards.join("")||'<div class="empty">no data</div>';
-  rlBalance("rlDist",2);
+  rlBalance("rlDist",0);
+  fitHistSlots(box,histSpecs);
 }
 
 /* ---------- RL metrics layout (same components as the SFT page) ---------- */

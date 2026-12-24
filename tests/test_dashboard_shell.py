@@ -440,3 +440,30 @@ console.log(JSON.stringify(results));
     for key in ("c3_n2", "c3_n3", "c3_n5", "c3_n6", "c5_n5"):
         assert out[key]["res"]["spanned"] is False, key
         assert out[key]["spannedIdx"] == [], key
+
+
+def test_balance_grid_prefers_live_computed_tracks_and_ignores_zero_px_autofit():
+    """Real browser computed CSS grid tracks override stale col hints and ignore 0px auto-fit tracks."""
+    script = HARNESS + r"""
+global.getComputedStyle = (el) => ({ gridTemplateColumns: el._gtc || "" });
+const g3 = makeEl("div", "rlDist");
+g3.nodeType = 1;
+g3._gtc = "578.6px 578.6px 578.6px 0px";
+for (let i = 0; i < 3; i++) g3.appendChild(makeEl("div", "dc" + i));
+// Even if caller passes 2 or 0, 3 non-zero tracks -> 3 cards fill 1 row without spanning Island 2
+const r3 = SH.balanceGrid(g3, 2);
+const spanned3 = g3.children.filter(c => c.classList.contains("orphan-full")).length;
+
+const g2 = makeEl("div", "rlDist2");
+g2.nodeType = 1;
+g2._gtc = "460px 460px";
+for (let i = 0; i < 3; i++) g2.appendChild(makeEl("div", "dc2_" + i));
+const r2 = SH.balanceGrid(g2, 0);
+const spanned2 = g2.children.map(c => c.classList.contains("orphan-full"));
+console.log(JSON.stringify({ r3, spanned3, r2, spanned2 }));
+"""
+    out = _run_node(script, str(STATIC / "shell.js"), "")
+    assert out["r3"] == {"total": 3, "cols": 3, "spanned": False}
+    assert out["spanned3"] == 0
+    assert out["r2"] == {"total": 3, "cols": 2, "spanned": True}
+    assert out["spanned2"] == [False, False, True]
