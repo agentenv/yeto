@@ -1284,20 +1284,21 @@ def test_a_verda_offer_without_an_image_gets_verda_default_image():
     assert offer_image_lines({"provider": {"kind": "nc"}}) == []
 
 
-def test_nc_pool_prints_the_sky_offer_images(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize(("overrides", "suffix"), [({}, "spot"), ({"use_spot": False}, "od")])
+def test_nc_pool_prints_the_sky_offer_images(tmp_path, monkeypatch, capsys, overrides, suffix):
     """``nc pool --dry-run`` prints each sky offer's VM image before the plan."""
     from yeto.launch.nc import cli as nc_cli
     from yeto.launch.nc import pool_run
 
     cfg = {"target": 1, "slots": [1], "shard_base": "s", "run": "run-v", "spec": str(tmp_path / "spec.json"),
            "provider": {"kind": "sky", "allow_no_autodown": True,
-                        "resources": {"infra": "verda/FIN-01", "accelerators": "A100:1"}}}
+                        "resources": {"infra": "verda/FIN-01", "accelerators": "A100:1", **overrides}}}
     path = tmp_path / "pool.json"
     path.write_text(json.dumps(cfg))
     monkeypatch.setattr(nc_cli, "node_image_lines", lambda cfg: [])
     monkeypatch.setattr(pool_run, "dry_run", lambda cfg, config_path, **kw: 0)
     assert nc_cli.main(["pool", "--config", str(path), "--dry-run"]) == 0
-    assert "sky offer A100:1@verda/FIN-01/od: VM image 24.04.cuda12.9.docker (yeto's verda default" \
+    assert f"sky offer A100:1@verda/FIN-01/{suffix}: VM image 24.04.cuda12.9.docker (yeto's verda default" \
         in capsys.readouterr().out
 
 

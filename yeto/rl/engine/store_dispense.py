@@ -160,7 +160,7 @@ from pathlib import Path
 from typing import Any
 
 from yeto.exact_argparse import ExactArgumentParser
-from .object_store import is_fatal_store_error
+from .object_store import DirectoryObjectStore, ObjectStoreError, is_fatal_store_error
 from .task_dispense import (
     DISPENSE_POSITION_KEY,
     DispenseEnded,
@@ -343,96 +343,40 @@ def drain_answered(objects: Any, namespace: str, holder: str, seq: str) -> bool:
 # ------------------------------------------------------------------ objects
 
 
-class DirObjects:
-    """The ledger's object API on a plain local directory (tests, one host)."""
-
-    def __init__(self, root: str | os.PathLike[str]) -> None:
-        self.root = Path(root).expanduser()
-
-    def _path(self, key: str) -> Path:
-        return self.root / key
-
-    def read(self, key: str) -> bytes | None:
-        try:
-            return self._path(key).read_bytes()
-        except FileNotFoundError:
-            return None
-
-    def write(self, key: str, data: bytes) -> None:
-        path = self._path(key)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        tmp.write_bytes(data)
-        os.replace(tmp, path)
-
-    def create(self, key: str, data: bytes) -> bool:
-        """Exclusive create that a concurrent reader never sees half written: the body
-        is staged, then hard-linked into place (the link fails if the key exists), as
-        an object store's If-None-Match put is atomic. On a file system without hard
-        links (some FUSE and network mounts: EPERM, ENOTSUP, EXDEV, ...) it falls back
-        to an ``O_EXCL`` create, still failing when the key exists, whose body a reader
-        may see before it is written."""
-        path = self._path(key)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        tmp.write_bytes(data)
-        try:
-            os.link(tmp, path)
-        except FileExistsError:
-            return False
-        except OSError:  # no hard links here
-            return self._create_exclusive(path, data)
-        finally:
-            tmp.unlink()
-        return True
-
-    @staticmethod
-    def _create_exclusive(path: Path, data: bytes) -> bool:
-        try:
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-        except FileExistsError:
-            return False
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-        return True
-
-    def exists(self, key: str) -> bool:
-        return self._path(key).exists()
-
-    def list_meta(self, prefix: str, *, start_after: str = "",
-                  end: str = "") -> tuple[list[tuple[str, float]], float]:
-        base = self._path(prefix)
-        out = []
-        if base.exists():
-            for path in base.rglob("*"):
-                if path.is_file() and not path.name.startswith("."):
-                    key = path.relative_to(self.root).as_posix()
-                    if key <= start_after or (end and key >= end):
-                        continue
-                    try:
-                        out.append((key, path.stat().st_mtime))
-                    except FileNotFoundError:
-                        continue
-        return out, time.time()
+# Kept for callers of the original local ledger API.
+DirObjects = DirectoryObjectStore
 
 
 def ledger_objects(store: Any) -> Any:
     """The object API of a store: its ``objects`` (an object store with an
     exclusive create), a bare object API, or a local directory. A bucket mount
     has no atomic exclusive create and is refused."""
-    from .resume import BucketMountStore  # noqa: PLC0415
+    from yeto.cloud.weka_store import check_weka_mount, head_objects
 
+    from .resume import BucketMountStore
+
+    if isinstance(store, str) and store.startswith("weka://"):
+        try:
+            return head_objects(store)
+        except ObjectStoreError as error:
+            raise DispenseError(str(error)) from error
     objects = getattr(store, "objects", None)
-    if objects is not None:
-        if not callable(getattr(objects, "list_meta", None)) or not callable(getattr(objects, "create", None)):
-            raise DispenseError(f"{type(objects).__name__} has no exclusive create / timed listing")
-        return objects
-    if callable(getattr(store, "list_meta", None)) and callable(getattr(store, "create", None)):
-        return store
-    if isinstance(store, BucketMountStore):
-        raise DispenseError("the store dispenser needs the object store itself (S3 If-None-Match), "
-                            "not a bucket mount: its exclusive create is not atomic")
-    return DirObjects(getattr(store, "root", store))
+    # S3Store subclasses BucketMountStore but supplies a separate native API.
+    if isinstance(store, BucketMountStore) and (objects is None or type(store) is BucketMountStore):
+        raise DispenseError("the store dispenser needs atomic exclusive create, unavailable on a bucket mount")
+    backend = store if objects is None else objects
+    if objects is None and not callable(getattr(store, "create", None)):
+        root = store if isinstance(store, (str, os.PathLike)) else getattr(store, "root", None)
+        if root is not None:
+            backend = DirectoryObjectStore(root)
+    if isinstance(backend, DirectoryObjectStore):
+        try:
+            check_weka_mount(backend.root, verify_mount=False)
+        except ObjectStoreError as error:
+            raise DispenseError(str(error)) from error
+    if not callable(getattr(backend, "list_meta", None)) or not callable(getattr(backend, "create", None)):
+        raise DispenseError(f"{type(backend).__name__} has no exclusive create / timed listing")
+    return backend
 
 
 # -------------------------------------------------------------------- slots
@@ -2292,7 +2236,7 @@ def _objects_for(store: str) -> Any:
         from yeto.cloud.s3_store import head_objects  # noqa: PLC0415
 
         return head_objects(store.replace("r2://", "s3://", 1))
-    return DirObjects(store)
+    return ledger_objects(store)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

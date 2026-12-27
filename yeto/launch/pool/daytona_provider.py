@@ -102,6 +102,8 @@ import zlib
 from pathlib import Path
 from typing import Any
 
+from yeto.cloud.eviction import ALIASES, eviction_choice
+
 from .provider import provider_caps
 from .status import LeaseStatus
 from ..nc.client import NodeLease, state_file_lock, write_json_atomic
@@ -603,6 +605,11 @@ def from_config(cfg: dict[str, Any], run_id: str, *, sdk: Any = None, client: An
         # hetero-1114 A22: the pool's engine / platform picks the default image
         section["image"] = _cli.pool_sampler_image(cfg)
     section.pop("factory", None)
+    choice = eviction_choice(section, "daytona provider")
+    for alias in ALIASES:
+        section.pop(alias, None)
+    if choice is not None:
+        section["spot"] = choice
     unknown = set(section) - CONFIG_KEYS
     if unknown:
         raise ValueError(f"daytona provider: unknown keys {sorted(unknown)}")

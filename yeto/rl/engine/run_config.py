@@ -57,9 +57,9 @@ FLASH_ONLY_RECIPES = frozenset({RECIPE_DEEPSEEK_V4_FLASH, RECIPE_QWEN3_8_NEXT})
 RECIPE_KIMI_K31 = "kimi_k31"
 # DeepSeek-V4.1-Flash (deepseek_v41): CSA/DSA MLA + mHC + 384-expert MoE through the
 # Miles plugin spec (adapters/miles/models/deepseek_v41), raw bridge mode, native
-# LoRA on attention (+ shared expert) over a BF16 HF checkpoint; LoRA only.
+# LoRA on attention and optional experts over a BF16 HF checkpoint; LoRA only.
 RECIPE_DEEPSEEK_V41 = "deepseek_v41"
-DEEPSEEK_V41_LORA_TARGETS = ("attention", "auto", "all-linear")
+DEEPSEEK_V41_LORA_TARGETS = ("attention", "auto", "all-linear", "attention-shared-expert")
 TRANSFORMER_IMPLS = ("transformer_engine", "local")
 GATED_DELTA_NET = "gated_delta_net"
 
@@ -990,9 +990,9 @@ def resolve_rl_run_config(
     recipe = getattr(args, "rl_model_recipe", RECIPE_GENERIC)
     # Routed-expert LoRA under EP: the generic recipe exports it through Megatron-Bridge
     # (grouped-expert adapters, one per expert, gathered over EP; state_plugin), the
-    # native Flash-Next plugin and the Kimi-K3.1 plugin (shared-outer expert LoRA)
-    # shard it by EP themselves (deepseek_v41 all-linear = attention + the replicated
-    # shared expert, routed experts excluded). The other recipes keep it replicated;
+    # native Flash-Next, Kimi-K3.1 and DeepSeek-V4.1 plugins shard it by EP themselves.
+    # Kimi and V4.1 export shared-outer expert LoRA through native_slots_state.
+    # The other recipes keep it replicated;
     # full-parameter runs build no LoRA, whatever --lora-targets says
     if (parameter_mode != "full" and fn_variant is None
             and recipe not in (RECIPE_GENERIC, RECIPE_KIMI_K31, RECIPE_DEEPSEEK_V41)
@@ -1025,6 +1025,8 @@ def resolve_rl_run_config(
         raise ValueError("--rl-mxfp4-rounding / --rl-mxfp4-sr-scope belong to --rl-model-recipe kimi_k31")
     if mxfp4_rounding != "sr" and mxfp4_sr_scope is not None:
         raise ValueError("--rl-mxfp4-sr-scope requires --rl-mxfp4-rounding sr")
+    if args.lora_targets == "attention-shared-expert" and recipe != RECIPE_DEEPSEEK_V41:
+        raise ValueError("attention-shared-expert requires the deepseek_v41 recipe")
     if args.lora_targets == "attention-routed-experts" and (
         not is_moe or recipe != RECIPE_DEEPSEEK_V4_FLASH
     ):
@@ -1191,7 +1193,7 @@ def resolve_rl_run_config(
         if args.lora_targets not in DEEPSEEK_V41_LORA_TARGETS:
             raise ValueError(
                 f"the deepseek_v41 recipe takes --lora-targets {'/'.join(DEEPSEEK_V41_LORA_TARGETS)} "
-                "(attention, or attention + shared expert); routed experts stay frozen")
+                "(all-linear includes routed experts with shared-outer LoRA)")
         if not is_moe or not multi_latent_attention:
             raise ValueError("the deepseek_v41 recipe needs the DeepSeek-V4.1 MoE/MLA provider view")
         # Megatron picks the backend (Miles' V4.1 bridge sets AttnBackend.auto)

@@ -975,13 +975,13 @@ class IslandStateStore:
 
 
 def store_objects(uri: str | None, environ: Mapping[str, str] | None = None) -> Any:
-    """The launcher's object API of a run store: ``s3://`` / ``r2://`` / ``oss://`` by
+    """The launcher's object API of a run store: ``s3://``, ``r2://``, ``oss://`` or ``weka://`` by
     object key, a local path as a directory; None for any other store (a Modal Volume)
     or none."""
     if not uri:
         return None
     text = str(uri)
-    if text.startswith(("s3://", "r2://", "oss://")):
+    if text.startswith(("s3://", "r2://", "oss://", "weka://")):
         from .trainer_island import head_store_objects  # noqa: PLC0415
 
         return head_store_objects(text.replace("r2://", "s3://", 1), environ)

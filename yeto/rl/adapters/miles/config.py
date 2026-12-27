@@ -1632,8 +1632,8 @@ def _kimi_k31_lora_values(values: list[str], trainable: Any, recipe: Any) -> lis
 
 def _deepseek_v41_values(values: list[str], config: Any, deepseek_v41: Any) -> list[str]:
     """deepseek_v41 (``models/deepseek_v41/ports_recipe``): the Miles V4.1 model and
-    trainer flags replace the Bridge-geometry ones; LoRA only, on attention (+ the
-    shared expert), routed experts excluded, full recompute. The layer count follows
+    trainer flags replace the Bridge-geometry ones; LoRA on attention and optional
+    shared and routed experts, full recompute. The layer count follows
     the checkpoint; the CSA compress ratios are Miles' (scripts/models/deepseek-v4.1.py:
     the HF config's own encoding of them is not what --csa-compress-ratios takes)."""
     trainable, geometry, parallel = config.trainable, config.geometry, config.parallel
@@ -1644,14 +1644,14 @@ def _deepseek_v41_values(values: list[str], config: Any, deepseek_v41: Any) -> l
         raise MilesConfigError("the deepseek_v41 recipe trains --qkv-format bshd, which has no dynamic "
                                "batch size: drop --rl-max-tokens-per-gpu (micro-batch 1)")
     try:
-        deepseek_v41.target_modules(trainable.lora_targets)
         moe = geometry.moe
         deepseek_v41.check_geometry(
             hidden_size=geometry.hidden_size, num_attention_heads=geometry.num_attention_heads,
             num_experts=getattr(moe, "num_experts", 0), router_topk=getattr(moe, "router_topk", 0),
             vocab_size=geometry.vocab_size)
         return deepseek_v41.apply_recipe(values, deepseek_v41.recipe_argv(
-            num_layers=geometry.num_layers, tensor_parallel=parallel.tensor_parallel))
+            num_layers=geometry.num_layers, tensor_parallel=parallel.tensor_parallel,
+            lora_targets=trainable.lora_targets))
     except deepseek_v41.DeepseekV41RecipeError as error:
         raise MilesConfigError(f"deepseek_v41 recipe: {error}") from None
 

@@ -289,6 +289,10 @@ def read_scale(cfg: dict[str, Any]) -> dict[str, Any] | None:
     return doc
 
 
+def _uses_sampler_spec(cfg: dict[str, Any]) -> bool:
+    return cfg.get("route", "ssh") == "ssh" and (provider_kind(cfg) != "together" or bool(cfg.get("spec")))
+
+
 def check_sampler_spec(cfg: dict[str, Any], pc=None) -> dict[str, Any]:
     """Render the sampler spec of the pool's first member and build, locally, every
     part the sampler builds at start before it touches the engine: the island config
@@ -435,6 +439,8 @@ WORDING = {  # provider kind -> how messages name its machines and their billing
            "billing": "A lease is NOT ended at lease_until: the node stays active and billed until it is deleted."},
     "daytona": {"unit": "sandbox", "units": "sandbox(es)",
                 "billing": "A sandbox stays billed until it is deleted (auto-stop is off)."},
+    "together": {"unit": "Together pod", "units": "Together pod(s)",
+                 "billing": "Together GPU nodes bill until the cluster scales down."},
     "sky": {"unit": "sky cluster", "units": "sky cluster(s)",
             "billing": "A cluster stays billed until it is taken down (sky down)."},
     "modal": {"unit": "Modal island", "units": "Modal island(s)",
@@ -629,7 +635,7 @@ def store_env_problems(cfg: dict[str, Any]) -> list[str]:
     the store layout it names (own SSH nodes may run without one)."""
     problems: list[str] = []
     env_file = Path(str(cfg.get("r2_env_file") or "")).expanduser()
-    if not cfg.get("r2_env_file") and provider_kind(cfg) == "ssh":
+    if not cfg.get("r2_env_file") and provider_kind(cfg) in ("ssh", "together"):
         pass  # own SSH nodes on a node-local store or the syncer path (ssh_sampler_pool.offline_problems)
     elif not env_file.exists():
         problems.append(f"store env file {cfg['r2_env_file']!r} does not exist")
@@ -665,7 +671,7 @@ def dry_run(cfg: dict[str, Any], config_path: str, *, restart: bool = False) -> 
         problems += engine_problems
         notes += engine_notes
         problems += store_env_problems(cfg)
-    elif cfg.get("route", "ssh") == "ssh":
+    elif _uses_sampler_spec(cfg):
         try:
             spec = check_sampler_spec(cfg, pc)
             print(f"sampler spec: {cfg['spec']} passes the sampler's checks (sampler_id {spec.get('sampler_id')}, "
@@ -1012,7 +1018,7 @@ def attach_offer_ledger(cfg: dict[str, Any], pool: IslandPool, store: Any = None
 
 def _run_pool_locked(cfg: dict[str, Any], config_path: str, pc, *, interval: float, pool: IslandPool | None,
                      signals: _Signals | None) -> int:
-    if cfg.get("route", "ssh") == "ssh":
+    if _uses_sampler_spec(cfg):
         try:
             check_sampler_spec(cfg, pc)
         except ValueError as error:
@@ -1100,7 +1106,7 @@ def _retry_in_loop(pool: IslandPool, config_path: str) -> None:
     try:
         cfg = json.loads(Path(config_path).read_text())
         pc = cli.pool_config(cfg, allowed=None, min_target=0)
-        if cfg.get("route", "ssh") == "ssh":
+        if _uses_sampler_spec(cfg):
             check_sampler_spec(cfg, pc)  # checked with that config (a target 0 included)
     except (OSError, ValueError, TypeError) as error:
         pool.events("retry_refused", error=str(error)[:300])
@@ -1125,7 +1131,7 @@ def retry_pool(cfg: dict[str, Any], config_path: str) -> int:
     check_state_file(cfg)
     try:
         pc = cli.pool_config(cfg, allowed=None, min_target=0)
-        if cfg.get("route", "ssh") == "ssh":
+        if _uses_sampler_spec(cfg):
             check_sampler_spec(cfg, pc)  # checked with that config (a target 0 included)
     except (ValueError, TypeError) as error:
         print(f"pool-retry: the config is still wrong, nothing retried: {error}")
@@ -1577,9 +1583,9 @@ def stop_pool(cfg: dict[str, Any], config_path: str, *, wait_s: float = 900.0, p
     try:
         if control_store is not None or objects is not None:
             if objects is None:
-                from yeto.cloud.s3_store import head_objects  # noqa: PLC0415
+                from yeto.launch.trainer_island import head_store_objects  # noqa: PLC0415
 
-                objects = head_objects(control_store, environ=dict(os.environ))
+                objects = head_store_objects(control_store, environ=dict(os.environ))
             return _release_from_store(cfg, config_path, proc, state, sleep=sleep, ops=ops, objects=objects,
                                        name=pool_name or str(cfg["shard_base"]), wait_s=wait_s, poll_s=poll_s)
         return _release_from_state(cfg, config_path, proc, state, sleep=sleep, ops=ops)

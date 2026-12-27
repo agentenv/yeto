@@ -451,20 +451,17 @@ def pool_preemption(cfg: Mapping[str, Any]) -> tuple[str, bool]:
     if section.get("factory"):
         return str(section["factory"]), False
     kind = str(section.get("kind") or "nc")
-    if kind == "daytona":
-        return kind, bool(section.get("spot", True))
+    from yeto.cloud.eviction import eviction_choice
+
+    choice = eviction_choice(section, f"{kind} provider")
+    if kind in ("together", "daytona"):
+        return kind, choice is not False
     if kind == "modal":
         return kind, True
     if kind == "sky":
-        candidates = section.get("candidates")
-        if isinstance(candidates, Mapping) and candidates.get("spot_only"):
-            return kind, True
-        try:
-            from yeto.launch.rollout.offers import offers_from_config  # noqa: PLC0415
+        from yeto.launch.rollout.offers import offers_from_config  # noqa: PLC0415
 
-            return kind, any(o.resources.get("use_spot") for o in offers_from_config(dict(section)))
-        except Exception:  # noqa: BLE001 - the pool's own checks name a bad offer list
-            return kind, False
+        return kind, any(o.resources.get("use_spot") for o in offers_from_config(dict(section)))
     return kind, False
 
 

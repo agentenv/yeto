@@ -687,7 +687,7 @@ def make_miles_island_task(
     if getattr(args, "rl_initial_adapter", None) is not None:
         setup_steps.append(f"chmod -R a-w {RL_INITIAL_ADAPTER_PATH}")
     store_envs = store_object_envs(args, spec.cloud, spec.num_nodes)
-    if store_envs:  # the store's object API (yeto.cloud.s3_store) needs boto3 in the image
+    if store_envs and "YETO_RL_STORE_WEKA_URI" not in store_envs:  # object clients need boto3
         setup_steps.append(STORE_CLIENT_SETUP)
     store_fs = model_store_filesystem(getattr(args, "model_store", None), spec.cloud, spec.region)
     store_env = ""
@@ -842,6 +842,8 @@ def make_miles_island_task(
         workdir=code_workdir(args),
         file_mounts=file_mounts or None,
     )
+    if spec.cloud == "together":  # the pod uses the task scripts and environment directly
+        return task
     resources = island_sky_resources(args, spec, in_vm_docker=in_vm_docker)
     if spec.cloud != "modal":  # Modal islands take only run + envs (see build_modal_island_config)
         task.set_resources(sky.Resources(**resources))
@@ -889,7 +891,7 @@ def island_sky_resources(args, spec, *, in_vm_docker: bool) -> dict:
         "accelerators": spec.accelerators,
         "cpus": rl_island_cpus(args, spec.cloud),
         "instance_type": args.learner_instance_type,
-        "use_spot": args.spot,
+        "use_spot": getattr(args, "spot", True),
         "disk_size": args.disk_size,
     }
     if not in_vm_docker:  # Verda: the VM image stays the cloud default; the container is ours
@@ -928,7 +930,7 @@ def _island_compat_group(args, spec, learner_id: int) -> str:
 
 
 # Clouds whose Ray workers pin their node IP to their SKYPILOT_NODE_IPS line.
-PINNED_WORKER_IP_CLOUDS = frozenset({"modal", "ssh"})
+PINNED_WORKER_IP_CLOUDS = frozenset({"modal", "ssh", "together"})
 
 
 def island_ray_min_cpus(args) -> int | None:

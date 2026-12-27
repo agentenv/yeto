@@ -249,11 +249,12 @@ def _add_launch_args(p: argparse.ArgumentParser) -> None:
         choices=[
             "auto",
             "attention",
+            "attention-shared-expert",
             "attention-routed-experts",
             "all-linear",
         ],
         default="auto",
-        help="adapter placement: attention-only, expanded-V4 "
+        help="adapter placement: attention-only, V4.1 attention + shared expert, expanded-V4 "
         "attention+routed-expert clones, every linear, or auto "
         "(attention for ordinary MoE and Kimi-K3.1 — router and routed experts "
         "stay frozen; all-linear must be named explicitly)",

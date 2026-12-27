@@ -453,7 +453,11 @@ class NcSshOps:
         namespace = str(dispense.get("namespace") or store_dispense.DEFAULT_NAMESPACE)
         shared = pool_dispense_store(self.cfg)  # a ledger outside the run store (a fleet's shared one)
         if shared and "://" not in shared:  # a store path, as the samplers' spec takes one (a local run)
-            return store_dispense.DirObjects(shared), namespace
+            return store_dispense.ledger_objects(shared), namespace
+        if shared and shared.startswith("weka://"):
+            from yeto.cloud.weka_store import head_objects
+
+            return head_objects(shared), namespace
         store = elastic.s3_fence_store(shared, self.cfg["r2_env_file"]) if shared else self._fence_store()
         return store.objects, namespace
 
@@ -623,6 +627,9 @@ def render_spec(cfg: dict[str, Any], m: Member, shards: list[str]) -> dict[str, 
     spec = tasks.apply_sampler_overrides(tasks.sampler_spec(json.loads(text), sampler_id=m.shard, shards=shards),
                                          data_slot=m.data_slot, continues_shard=m.replaces_shard,
                                          **_overrides(cfg.get("sampler") or {}))
+    provider = cfg.get("provider") or {}
+    if provider.get("kind") == "together" and str(provider.get("store", "")).startswith("weka://"):
+        spec["store"] = provider["store"]
     check_spec_engine(cfg, spec)
     if m.replaces_shard and m.predecessor_lost:
         spec["handoff_wait_s"] = float(cfg.get("elastic", {}).get("lost_handoff_wait_s", 60.0))
@@ -1051,6 +1058,8 @@ def pool_config(cfg: dict[str, Any], *, allowed: set[int] | None = None, min_tar
         from ..ssh_sampler_pool import required_pool_keys  # noqa: PLC0415
 
         required = required_pool_keys(cfg)
+    if (cfg.get("provider") or {}).get("kind") == "together":
+        required = ("run_prefix",) if cfg.get("spec") else ()
     missing += [k for k in required if not cfg.get(k)]
     if missing:
         raise ValueError(f"pool config: missing required keys {missing}")

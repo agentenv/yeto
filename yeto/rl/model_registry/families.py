@@ -169,8 +169,9 @@ DEEPSEEK_V41_FLASH = FamilyEntry(
            MILES_K31, VLLM_ROCM, Q_CUDA, "inferred",
            "Miles f61eb35d scripts/run_deepseek_v4_1.py --train-mode lora (native LoRA registry deepseek_v41)",
            sampler_hardware="rocm:gfx950",
-           pitfalls=("LoRA only: attention (+ shared expert with --lora-targets all-linear); routed experts, "
-                     "router, compressor, indexer and engram stay frozen",
+           pitfalls=("LoRA adapts attention by default. --lora-targets all-linear also adapts the shared "
+                     "expert and uses shared-outer LoRA for routed experts. The router, compressor, "
+                     "indexer and engram stay frozen",
                      "the trainer loads a BF16 HF checkpoint (--hf-checkpoint = --ref-load); cast the "
                      "FP8/FP4 release once",
                      "TP8 needs --make-vocab-size-divisible-by 32 (the recipe emits it)",

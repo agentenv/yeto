@@ -83,20 +83,28 @@ def lease_objects(store: Any) -> Any:
     """The object API the lease lives on: a store's ``objects``, a bare object
     API, or a local directory (tests, one host). A bucket mount has no atomic
     exclusive create and is refused."""
-    from .object_store import DirectoryObjectStore  # noqa: PLC0415
-    from .resume import BucketMountStore  # noqa: PLC0415
+    from yeto.cloud.weka_store import check_weka_mount, head_objects
 
-    objects = getattr(store, "objects", None)
-    if objects is not None:
+    from .object_store import DirectoryObjectStore, ObjectStoreError
+    from .resume import BucketMountStore
+
+    try:
+        if isinstance(store, str) and store.startswith("weka://"):
+            return head_objects(store)
+        objects = getattr(store, "objects", None)
+        if objects is None:
+            if isinstance(store, BucketMountStore):
+                raise TrainerLeaseError("the trainer lease needs the object store itself (S3 If-None-Match), "
+                                        "not a bucket mount: its exclusive create is not atomic")
+            if all(callable(getattr(store, name, None)) for name in ("create", "list", "read")):
+                objects = store
+            else:
+                objects = DirectoryObjectStore(store if isinstance(store, (str, os.PathLike)) else store.root)
+        if isinstance(objects, DirectoryObjectStore):
+            check_weka_mount(objects.root, verify_mount=False)
         return objects
-    if all(callable(getattr(store, name, None)) for name in ("create", "list", "read")):
-        return store
-    if isinstance(store, BucketMountStore):
-        raise TrainerLeaseError("the trainer lease needs the object store itself (S3 If-None-Match), "
-                                "not a bucket mount: its exclusive create is not atomic")
-    if isinstance(store, (str, os.PathLike)):  # a path is the directory itself (Path.root is "/")
-        return DirectoryObjectStore(store)
-    return DirectoryObjectStore(store.root)
+    except ObjectStoreError as error:
+        raise TrainerLeaseError(str(error)) from error
 
 
 def _generations(objects: Any) -> list[int]:

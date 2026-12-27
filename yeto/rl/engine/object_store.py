@@ -31,17 +31,20 @@ when the backend has them and fall back to whole-object reads and writes.
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import os
 import shutil
 import socket
 import sys
+import time
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 TMP_SUFFIX = ".tmp"
+LINK_UNSUPPORTED = (errno.EPERM, errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP)
 # a download in progress next to its target (``S3ObjectStore.read_file``,
 # ``DirectoryObjectStore.read_file``): renamed onto the target once whole, so a file
 # at its final name is complete and a resumed release download keeps it
@@ -159,6 +162,19 @@ def check_key(key: str) -> str:
     return key
 
 
+def _fsync_dir(path: Path) -> None:
+    """Persist a directory entry where the filesystem supports it."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as error:
+        if error.errno not in (errno.EINVAL, errno.EBADF, errno.EPERM):
+            raise
+
+
 class DirectoryObjectStore:
     """:class:`ObjectStore` over a directory: one file per key. Writes go to a
     temporary file first, so a reader never sees a partial object; ``create``
@@ -170,14 +186,25 @@ class DirectoryObjectStore:
     def _path(self, key: str) -> Path:
         return self.root / check_key(key)
 
-    def _staged(self, path: Path, data: bytes) -> Path:
+    @contextlib.contextmanager
+    def _staged(self, path: Path, data: bytes = b"", *,
+                source: str | os.PathLike[str] | None = None) -> Iterator[Path]:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}{TMP_SUFFIX}")
-        with open(tmp, "wb") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        return tmp
+        tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}{TMP_SUFFIX}")
+        try:
+            with tmp.open("xb") as fh:
+                if source is None:
+                    fh.write(data)
+                else:
+                    with open(source, "rb") as src:
+                        shutil.copyfileobj(src, fh)
+                fh.flush()
+                os.fsync(fh.fileno())
+            yield tmp
+        finally:
+            # A rename consumes the staging path. A hard link leaves it behind.
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
 
     def read(self, key: str) -> bytes | None:
         path = self._path(key)
@@ -190,29 +217,45 @@ class DirectoryObjectStore:
 
     def write(self, key: str, data: bytes) -> None:
         path = self._path(key)
-        os.replace(self._staged(path, data), path)
+        with self._staged(path, data) as tmp:
+            os.replace(tmp, path)
+            _fsync_dir(path.parent)
 
     def create(self, key: str, data: bytes) -> bool:
         path = self._path(key)
-        tmp = self._staged(path, data)
-        try:
-            os.link(tmp, path)
-        except FileExistsError:
-            return False
-        finally:
-            tmp.unlink()
-        return True
+        with self._staged(path, data) as tmp:
+            try:
+                os.link(tmp, path)
+            except FileExistsError:
+                return False
+            except OSError as error:
+                if error.errno not in LINK_UNSUPPORTED:
+                    raise
+                # Elect the writer under the CAS lock. Readers never need the
+                # lock, since the destination first appears fully written.
+                with self._replace_lock() as lock:
+                    if path.exists():
+                        return False
+                    self._publish_locked(tmp, path, lock)
+                return True
+            _fsync_dir(path.parent)
+            return True
 
     def exists(self, key: str) -> bool:
         return self._path(key).is_file()
 
     @contextlib.contextmanager
-    def _replace_lock(self) -> Iterator[None]:
+    def _replace_lock(self) -> Iterator[object]:
         """The lock of this directory's :meth:`replace_if` and :meth:`write_exclusive` (one file)."""
         self.root.mkdir(parents=True, exist_ok=True)
         with open(self.root / f".replace-if{TMP_SUFFIX}", "a+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             yield
+
+    def _publish_locked(self, tmp: Path, path: Path, lock: object) -> None:
+        """Publish under the directory lock. A leased lock must also fence stale writers."""
+        os.replace(tmp, path)
+        _fsync_dir(path.parent)
 
     def replace_if(self, key: str, data: bytes, expected: bytes) -> bool:
         """Write ``data`` as ``key`` only while it still holds ``expected`` (its bytes): True when
@@ -220,11 +263,12 @@ class DirectoryObjectStore:
         every :meth:`write_exclusive` of this directory (one lock file), not against a plain
         ``write``."""
         path = self._path(key)
-        with self._replace_lock():
+        with self._replace_lock() as lock:
             current = path.read_bytes() if path.is_file() else None
             if current != expected:
                 return False
-            os.replace(self._staged(path, data), path)
+            with self._staged(path, data) as tmp:
+                self._publish_locked(tmp, path, lock)
             return True
 
     def write_exclusive(self, key: str, data: bytes) -> None:
@@ -245,9 +289,9 @@ class DirectoryObjectStore:
 
     def write_file(self, key: str, source: str | os.PathLike[str]) -> None:
         path = self._path(key)
-        tmp = self._staged(path, b"")
-        shutil.copyfile(source, tmp)
-        os.replace(tmp, path)
+        with self._staged(path, source=source) as tmp:
+            os.replace(tmp, path)
+            _fsync_dir(path.parent)
 
     def read_file(self, key: str, target: str | os.PathLike[str]) -> bool:
         path = self._path(key)
@@ -272,6 +316,18 @@ class DirectoryObjectStore:
         keys = (Path(top, name).relative_to(self.root).as_posix() for top, _dirs, files in os.walk(base)
                 for name in files if Path(top, name).is_file() and not name.endswith(TMP_SUFFIX))
         return sorted(k for k in keys if k.startswith(prefix) and k > start_after)
+
+    def list_meta(self, prefix: str, *, start_after: str = "",
+                  end: str = "") -> tuple[list[tuple[str, float]], float]:
+        out = []
+        for key in self.list(prefix, start_after=start_after):
+            if end and key >= end:
+                break
+            try:
+                out.append((key, self._path(key).stat().st_mtime))
+            except FileNotFoundError:
+                continue  # deleted since the listing
+        return out, time.time()
 
     def list_page(self, prefix: str, *, start_after: str = "", limit: int = 1000) -> tuple[list[str], str | None]:
         """One listing request: up to ``limit`` keys after ``start_after`` and the key

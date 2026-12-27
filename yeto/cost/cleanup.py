@@ -254,11 +254,12 @@ def _pool_sky_scope(r: Any):
 
 
 def pool_owned(r: Any) -> bool:
-    """A ledger row of a sampler pool machine. Modal calls and Sky clusters share their
-    kind with the trainer's, so a pool row is the one its provider marked (``pool``),
-    or, for rows written before the mark, a Modal call with a pool ``ticket`` / a Sky
-    cluster with a pool ``slot``."""
+    """Trainer resources are released by run cleanup, including Together pods.
+    For older rows without an explicit role, use provider ownership, the pool
+    mark, or the legacy Modal ticket and Sky slot markers."""
     attrs = getattr(r, "attrs", None) or {}
+    if attrs.get("role") == "trainer":
+        return False
     if r.kind in POOL_OWNED_KINDS or attrs.get("pool"):
         return True
     if r.kind == "modal_app" and attrs.get("role") == "rollout":  # a Modal sampler pool's app

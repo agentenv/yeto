@@ -362,6 +362,10 @@ def store_for(path: str | os.PathLike[str], *, environ: Mapping[str, str] | None
     own settings from ``environ``; ``impl_kwargs`` are passed through, e.g. a test
     double); otherwise a bucket mount or a plain shared directory."""
     env = os.environ if environ is None else environ
+    if str(path).startswith("weka://"):
+        from yeto.cloud.weka_store import store_from_uri
+
+        return store_from_uri(str(path), environ=env, **impl_kwargs)
     if "://" in str(path):
         # a store URI here is a launch bug (a peer snapshot
         # store URI reached the Modal island and its Volume store took it for a
@@ -404,7 +408,7 @@ def store_at(location: str | os.PathLike[str], *, environ: Mapping[str, str] | N
     ledger ``<run store>/fleet/dispense``, ``store_dispense``: the island's own store is
     ``<run store>/trainer<k>``). Without such an implementation a URI is refused as
     :func:`store_for` refuses it."""
-    if "://" not in str(location):
+    if "://" not in str(location) or str(location).startswith("weka://"):
         return store_for(location, environ=environ, **impl_kwargs)
     env = os.environ if environ is None else environ
     spec = env.get(STORE_IMPL_ENV)

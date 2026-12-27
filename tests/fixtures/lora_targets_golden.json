@@ -78,6 +78,10 @@
    "attention": [
     "attn"
    ],
+   "attention-shared-expert": [
+    "attn",
+    "mlp"
+   ],
    "auto": [
     "attn"
    ]

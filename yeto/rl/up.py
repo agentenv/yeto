@@ -551,16 +551,30 @@ def _string_list(section: dict[str, Any], field: str, key: str) -> None:
         raise ValueError(f"run config: {field}.{key} must be a list of strings (got {section[key]!r})")
 
 
+def _trainer_launch_argv(trainer: dict[str, Any]) -> list[str]:
+    from yeto.cloud.eviction import eviction_choice
+
+    argv = [str(a) for a in trainer["argv"]]
+    choice = eviction_choice(trainer, "trainer")
+    if choice is True and "--on-demand" in argv:
+        raise ValueError("trainer eviction settings conflict with --on-demand in trainer.argv")
+    if choice is False:
+        argv = [a for a in argv if a not in ("--spot", "--on-demand")] + ["--on-demand"]
+    return argv
+
+
 def _check_run_sections(cfg: dict[str, Any]) -> None:
     """The ``trainer``, ``sandbox``, ``pool`` and ``preflight`` sections: a misspelled key
     (``trainer.usd_per_hour``: the spend counts the trainer at $0/h and ``budget.usd`` never
     trips; ``sandbox.max_run_container``: the container alert is off) or a wrongly typed
     value is refused at load, not silently read as unset."""
-    tr = _section(cfg, "trainer", {"argv", "usd_per_h", "progress_paths"})
+    tr = _section(cfg, "trainer", {"argv", "usd_per_h", "progress_paths", "evictable", "spot", "use_spot",
+                                  "gpu_pool"})
     if "argv" not in tr:
         raise ValueError("run config: trainer.argv (the yeto launch arguments) is required")
     _string_list(tr, "trainer", "argv")
     _string_list(tr, "trainer", "progress_paths")
+    tr["argv"] = _trainer_launch_argv(tr)
     if tr.get("usd_per_h") is not None:
         _number(tr, "trainer", "usd_per_h")
     sb = _section(cfg, "sandbox", {"envs", "docker_host", "max_run_containers", "max_containers_per_sampler",
@@ -586,7 +600,7 @@ def _check_run_sections(cfg: dict[str, Any]) -> None:
             raise ValueError(f"run config: sandbox.{key} must be a string{' or a list of strings' if key == 'docker_host' else ''} "
                              f"(got {value!r})")
     if "pool" in cfg:
-        pool = _section(cfg, "pool", {"config", "interval_s"})
+        pool = _section(cfg, "pool", {"config", "interval_s", "evictable", "spot", "use_spot", "gpu_pool"})
         _number(pool, "pool", "interval_s", positive=True)
     pf = _section(cfg, "preflight", {"commands"})
     commands = pf.get("commands")
@@ -2632,9 +2646,9 @@ class Run:
                  "adopt them with `yeto run up --config <run.json>` or release them with `yeto run down`")
 
     def _objects(self):
-        from yeto.cloud.s3_store import head_objects  # noqa: PLC0415
+        from yeto.launch.trainer_island import head_store_objects  # noqa: PLC0415
 
-        return head_objects(self.cfg["store"], environ=self.env)
+        return head_store_objects(self.cfg["store"], environ=self.env)
 
     def buffer_objects(self) -> int:
         return len(self.buffer_keys() or ())
@@ -2676,7 +2690,7 @@ class Run:
         ``--rl-ledger-set-aside-before <now>``: a start from the base (no cut / release to
         continue) sets aside the ledger the earlier launch left on the island's volume
         (``ledger.before-<ts>``) instead of failing on it (LedgerError) after the start-up."""
-        argv = [str(a) for a in self.cfg["trainer"]["argv"]]
+        argv = _trainer_launch_argv(self.cfg["trainer"])
         if rollout_section(self.cfg).get("control_plane") == "store":
             from yeto.rl.engine.member_table import MEMBER_LANES_ENV, MEMBER_TABLE_ENV  # noqa: PLC0415
 
@@ -5149,10 +5163,14 @@ class Run:
         """The object API of a store other than the run's (a fleet's shared ledger)."""
         from yeto.cloud.s3_store import head_objects  # noqa: PLC0415
 
-        if not str(store).startswith(("s3://", "r2://")):
-            from yeto.rl.engine.store_dispense import DirObjects  # noqa: PLC0415
+        if str(store).startswith("weka://"):
+            from yeto.cloud import weka_store
 
-            return DirObjects(store)
+            return weka_store.head_objects(store, environ=self.env)
+        if not str(store).startswith(("s3://", "r2://")):
+            from yeto.rl.engine.store_dispense import ledger_objects  # noqa: PLC0415
+
+            return ledger_objects(store)
         return head_objects(str(store).replace("r2://", "s3://", 1), environ=self.env)
 
 
@@ -5344,7 +5362,7 @@ def _alive(pid: Any) -> bool:
     return True
 
 
-POOL_KINDS = ("nc", "daytona", "sky", "modal")
+POOL_KINDS = ("nc", "daytona", "sky", "modal", "together")
 
 
 def add_pool_args(p: Any) -> None:
