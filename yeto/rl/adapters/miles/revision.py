@@ -12,7 +12,7 @@ import importlib
 import subprocess
 from pathlib import Path
 
-from yeto.rl.adapters.miles.pins import MILES_NEXT_PINS, MilesRevisionPins
+from yeto.rl.adapters.miles.pins import MILES_DSV41_PINS, MILES_NEXT_PINS, MilesRevisionPins
 
 _LOWER_HEX = frozenset("0123456789abcdef")
 
@@ -114,7 +114,11 @@ def verify_miles_revision(
         )
     if branch != "HEAD":
         raise RuntimeError("Miles checkout is not detached")
-    if git("status", "--porcelain", "--untracked-files=all"):
+    if expected == MILES_DSV41_PINS:
+        from .models.deepseek_v41.overlays import verify_overlay_tree
+
+        verify_overlay_tree(root)
+    elif git("status", "--porcelain", "--untracked-files=all"):
         raise RuntimeError("Miles checkout is not clean")
 
     return _require_imported_from(root)

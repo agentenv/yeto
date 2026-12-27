@@ -1,0 +1,18 @@
+diff --git a/miles_plugins/models/deepseek_v4_1/deepseek_v4_1.py b/miles_plugins/models/deepseek_v4_1/deepseek_v4_1.py
+index 98a2e36..a7e6e04 100644
+--- a/miles_plugins/models/deepseek_v4_1/deepseek_v4_1.py
++++ b/miles_plugins/models/deepseek_v4_1/deepseek_v4_1.py
+@@ -1,4 +1,5 @@
+ import copy
++import functools
+ import os
+ 
+ import einops
+@@ -657,6 +658,7 @@ def _install_patches(config):
+ 
+     original_forward = GPTModel.forward
+ 
++    @functools.wraps(original_forward)
+     def forward(self, *args, **kwargs):
+         rt = get_runtime(self.config)
+         rt.reset()

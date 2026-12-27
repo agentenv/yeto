@@ -59,14 +59,15 @@ def _write_run_manifest(args) -> dict | None:
 
     from ..rl.engine import backends
 
-    image_miles_commit = backends.module("pins", "miles").image_miles_commit
+    pins = backends.module("pins", "miles")
+    miles_commit = pins.launch_miles_commit(args) or _rl.MILES_NEXT_COMMIT
 
     manifest = {
         "rl_engine": "ports",
         "rl_image": getattr(args, "rl_image", None),
         # the commit the island checks out: the image's own when it ships another (0f6ebd51)
-        "miles_commit": image_miles_commit(getattr(args, "rl_image", None)) or _rl.MILES_NEXT_COMMIT,
-        "sglang_commit": _rl.SGLANG_NEXT_COMMIT,
+        "miles_commit": miles_commit,
+        "sglang_commit": pins.SGLANG_DSV41_COMMIT if miles_commit == pins.MILES_DSV41_COMMIT else _rl.SGLANG_NEXT_COMMIT,
         "source_sha256": getattr(args, "source_sha256", None),
         **_code_identity_manifest(args),
         "cluster_prefix": args.cluster_prefix,

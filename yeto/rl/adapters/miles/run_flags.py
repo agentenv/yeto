@@ -297,9 +297,17 @@ _ROLLOUT_ENGINE = (
         "--rl-max-tokens-per-gpu",
         type=int,
         default=None,
-        help="ports: Miles dynamic batching, packing samples into micro batches of "
-        "at most this many tokens per GPU (must be >= --seq-len). Default: fixed "
-        "micro batches",
+        help="Miles packs dynamic micro-batches up to this many tokens per GPU. "
+        "The budget times context parallelism must cover --seq-len. Defaults to fixed micro-batches.",
+    ),
+    shared_flag(
+        "--rl-qkv-format", "--qkv-format", choices=("bshd", "thd"),
+        help="DeepSeek-V4.1 attention layout. Defaults to bshd for fixed batches and thd with "
+             "--rl-max-tokens-per-gpu.",
+    ),
+    shared_flag(
+        "--rl-enable-indexer-replay", "--enable-indexer-replay", action="store_true",
+        help="Enable DeepSeek-V4.1 indexer replay for fixed micro-batches.",
     ),
     shared_flag(
         "--rl-log-probs-chunk-size",

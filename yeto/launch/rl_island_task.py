@@ -337,6 +337,8 @@ def make_miles_island_task(
     flags = (
         f" --model {shlex.quote(args.model)}"
         f" --rl-model-recipe {shlex.quote(args.rl_model_recipe)}"
+        + (f" --rl-qkv-format {shlex.quote(args.rl_qkv_format)}" if getattr(args, "rl_qkv_format", None) else "")
+        + (" --rl-enable-indexer-replay" if getattr(args, "rl_enable_indexer_replay", False) else "")
         + (
             f" --rl-transformer-impl {args.rl_transformer_impl}"
             if getattr(args, "rl_transformer_impl", "transformer_engine") != "transformer_engine"
@@ -545,15 +547,24 @@ def make_miles_island_task(
     hash_check = getattr(args, "rl_init_from_release_hash_check", None)
     if hash_check not in (None, "refuse"):  # the default is the island's own (the argv stays the same)
         flags += f" --rl-init-from-release-hash-check {shlex.quote(str(hash_check))}"
+    overlay_startup = ""
+    sglang_path = "$HOME/sglang/python"
     if getattr(_rl_backend_module(args, "launch_flags"), "NEEDS_MILES_SOURCE", True):
         from yeto.rl.engine import backends
 
-        image_miles_commit = backends.module("pins", "miles").image_miles_commit
+        pins = backends.module("pins", "miles")
+        miles_commit = pins.launch_miles_commit(args)
 
         trainer_only = trainer_only_replay(args) or external_sampler_trainer(
             _island_role_args(args, learner_id, num_learners), spec.num_nodes * spec.gpus_per_node)
-        miles_setup, sglang_setup = _miles_source_setup(
-            image_miles_commit(getattr(args, "rl_image", None)), trainer_only=trainer_only)
+        miles_setup, sglang_setup = _miles_source_setup(miles_commit, trainer_only=trainer_only)
+        if miles_commit == pins.MILES_DSV41_COMMIT:
+            # Run on every node, including Modal where only the run script is used.
+            sglang_path = f"{pins.MILES_NEXT_IMAGE_SGLANG_ROOT}/python"
+            overlay_startup = (
+                "PYTHONPATH=$HOME/sky_workdir${PYTHONPATH:+:$PYTHONPATH} "
+                + _rl_backend_module(args, "launch_flags").dsv41_overlay_command() + "\n"
+            )
     else:  # rl-verl-backend: the engine image carries its own pinned source
         miles_setup = sglang_setup = ": # no Miles/SGLang checkout for this backend"
     model = resolve(args.model)
@@ -629,6 +640,8 @@ def make_miles_island_task(
     # launch.deterministic_stop on (a fleet; a single trainer only with --rl-deterministic-stop): the
     # island ends a breaker's or a strict check's stop with exit 11, never retried. Off: nothing added.
     envs.update(deterministic_stop_env(args))
+    if overlay_startup:
+        envs["MILES_DUMP_OMIT_REPLAY_TENSORS"] = "1"
     from yeto.rl.profiles import qwen3_8_next as _fn
     if str(args.model or "").rstrip("/").rsplit("/", 1)[-1] in _fn.MODEL_NAMES.values():
         # run_qwen3_8_next.py extra_env_vars, exported before `ray start`
@@ -737,6 +750,7 @@ def make_miles_island_task(
             f"{store_env}"
             "set -e\n"
             "cd ~/sky_workdir\n"
+            f"{overlay_startup}"
             f"{island_pre_run_block(getattr(args, 'rl_island_pre_run_script', None))}"
             f"{init_release_block(args, model, spec)}"
             f"{multinode_env_prelude(spec.cloud, spec.num_nodes, fabric=island_fabric(args, spec))}"
@@ -775,7 +789,7 @@ def make_miles_island_task(
             # first and otherwise sky's /tmp/ray/ray_current_cluster file.
             f"{algorithm_prelude}"
             '  RAY_ADDRESS="$MASTER_ADDR:6379" '
-            f"PYTHONPATH={island_pythonpath}$HOME/sglang/python:$HOME/sky_workdir{island_megatron_path}"
+            f"PYTHONPATH={island_pythonpath}{sglang_path}:$HOME/sky_workdir{island_megatron_path}"
             "${PYTHONPATH:+:$PYTHONPATH} "
             f"{getattr(args, 'rl_learner_launch_prefix', '')}python3 -m {_rl_backend_module(args, 'launch_flags').ISLAND_ENTRY_MODULE}{flags}"
             f"{_island_post_cmd(args)}\n"
@@ -1039,7 +1053,5 @@ def _image_miles_commit_flag(args) -> str:
     """``--miles-commit`` when the run's --rl-image carries a Miles commit other than the pin."""
     from yeto.rl.engine import backends
 
-    image_miles_commit = backends.module("pins", "miles").image_miles_commit
-
-    commit = image_miles_commit(getattr(args, "rl_image", None))
+    commit = backends.module("pins", "miles").launch_miles_commit(args)
     return f" --miles-commit {commit}" if commit else ""

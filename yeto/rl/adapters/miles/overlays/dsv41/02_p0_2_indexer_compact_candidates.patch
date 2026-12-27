@@ -1,0 +1,279 @@
+diff --git a/miles_plugins/models/deepseek_v4_1/deepseek_v4_1.py b/miles_plugins/models/deepseek_v4_1/deepseek_v4_1.py
+index ee1fdaa..98a2e36 100644
+--- a/miles_plugins/models/deepseek_v4_1/deepseek_v4_1.py
++++ b/miles_plugins/models/deepseek_v4_1/deepseek_v4_1.py
+@@ -129,7 +129,7 @@ def v41_pipeline_bounds(config, vp_stage):
+     return offset + 1, offset + get_num_layers_to_build(config, vp_stage)
+ 
+ 
+-_CARRY_PRE, _CARRY_IDS, _CARRY_LATENT, _CARRY_INDEX_K, _CARRY_TOPK, _CARRY_CAND = range(6)
++_CARRY_PRE, _CARRY_IDS, _CARRY_LATENT, _CARRY_INDEX_K, _CARRY_TOPK, _CARRY_CAND, _CARRY_CAND_PACKED = range(7)
+ _CARRY_HEADER_INTS = 48
+ 
+ 
+@@ -198,11 +198,18 @@ def v41_pack_carry(hidden: torch.Tensor, rt, plan: V41CarryPlan) -> torch.Tensor
+     if plan.topk:
+         add(_CARRY_TOPK, 0, rt.topk.shape, _bits_to_bf16(rt.topk))
+     if plan.candidates:
+-        bs = plan.candidate_block_size
+-        blocks = rt.candidates[..., ::bs]
+-        add(_CARRY_CAND, bs, (*rt.candidates.shape[:-1], rt.candidates.shape[-1]), _bits_to_bf16(blocks))
++        if rt.candidates.dtype == torch.uint8:
++            # Already bit-packed [B, S_local, ceil(num_blocks / 8)] uint8: carry verbatim without expansion.
++            add(_CARRY_CAND_PACKED, 0, rt.candidates.shape, _bits_to_bf16(rt.candidates))
++        else:
++            bs = plan.candidate_block_size
++            blocks = rt.candidates[..., ::bs]
++            add(_CARRY_CAND, bs, (*rt.candidates.shape[:-1], rt.candidates.shape[-1]), _bits_to_bf16(blocks))
+     header = torch.zeros(_CARRY_HEADER_INTS, dtype=torch.int32, device=hidden.device)
+     header[0] = len(meta)
++    assert 1 + 5 * len(meta) <= _CARRY_HEADER_INTS, (
++        f"V4.1 carry header overflow: {len(meta)} entries need {1 + 5 * len(meta)} > {_CARRY_HEADER_INTS} ints"
++    )
+     flat_meta = [v for m in meta for v in m]
+     header[1 : 1 + len(flat_meta)] = torch.tensor(flat_meta, dtype=torch.int32, device=hidden.device)
+     parts.insert(0, header.view(torch.bfloat16))
+@@ -221,31 +228,45 @@ def v41_unpack_carry(hidden: torch.Tensor, rt, base_cols: int) -> torch.Tensor:
+     carry = hidden[..., base_cols:].contiguous().flatten()
+     hidden = hidden[..., :base_cols].contiguous()
+     header = carry[: 2 * _CARRY_HEADER_INTS].detach().view(torch.int32).tolist()
++    assert 1 + 5 * header[0] <= _CARRY_HEADER_INTS, (
++        f"V4.1 carry header count {header[0]} overflows {_CARRY_HEADER_INTS} ints"
++    )
+     off = 2 * _CARRY_HEADER_INTS
+     for i in range(header[0]):
+         kind, key, d0, d1, d2 = header[1 + 5 * i : 6 + 5 * i]
+         if kind == _CARRY_PRE:
+             n = 2 * d0 * d1 * d2
++            assert off + n <= carry.numel(), f"V4.1 carry payload out of bounds: {off + n} > {carry.numel()}"
+             rt.pre = v41_unpack_pre(carry[off : off + n].view(d0, d1, 2 * d2), d2)
+         elif kind == _CARRY_IDS:
+             n = 2 * d0 * d1
++            assert off + n <= carry.numel(), f"V4.1 carry payload out of bounds: {off + n} > {carry.numel()}"
+             rt.input_ids = carry[off : off + n].detach().view(torch.int32).view(d0, d1).to(torch.int64)
+         elif kind == _CARRY_LATENT:
+             n = d0 * d1 * d2
++            assert off + n <= carry.numel(), f"V4.1 carry payload out of bounds: {off + n} > {carry.numel()}"
+             rt.latent[key] = carry[off : off + n].view(d0, d1, d2)
+         elif kind == _CARRY_INDEX_K:
+             n = d0 * d1 * d2
++            assert off + n <= carry.numel(), f"V4.1 carry payload out of bounds: {off + n} > {carry.numel()}"
+             rt.index_k[key] = carry[off : off + n].view(d0, d1, d2)
+         elif kind == _CARRY_TOPK:
+             n = 2 * d0 * d1 * d2
++            assert off + n <= carry.numel(), f"V4.1 carry payload out of bounds: {off + n} > {carry.numel()}"
+             rt.topk = carry[off : off + n].detach().view(torch.int32).view(d0, d1, d2).to(torch.int64)
+         elif kind == _CARRY_CAND:
+             bs = key
+             nb = -(-d2 // bs)
+             n = (d0 * d1 * nb + 1) // 2
++            assert off + n <= carry.numel(), f"V4.1 carry payload out of bounds: {off + n} > {carry.numel()}"
+             raw = carry[off : off + n].detach().view(torch.uint8)
+             blocks = raw[: d0 * d1 * nb].view(d0, d1, nb).bool()
+             rt.candidates = blocks.repeat_interleave(bs, dim=-1)[..., :d2]
++        elif kind == _CARRY_CAND_PACKED:
++            n = (d0 * d1 * d2 + 1) // 2
++            assert off + n <= carry.numel(), f"V4.1 carry payload out of bounds: {off + n} > {carry.numel()}"
++            raw = carry[off : off + n].detach().view(torch.uint8)
++            rt.candidates = raw[: d0 * d1 * d2].view(d0, d1, d2)
+         else:
+             raise ValueError(f"unknown carry section {kind}")
+         off += n
+diff --git a/miles_plugins/models/deepseek_v4_1/ops/indexer.py b/miles_plugins/models/deepseek_v4_1/ops/indexer.py
+index c795564..2b9472b 100644
+--- a/miles_plugins/models/deepseek_v4_1/ops/indexer.py
++++ b/miles_plugins/models/deepseek_v4_1/ops/indexer.py
+@@ -18,21 +18,68 @@ from miles_plugins.models.deepseek_v4.ops.norm import RMSNorm
+ from miles_plugins.models.deepseek_v4.ops.thd_utils import ThdLayout
+ 
+ 
+-def select_candidate_blocks(
++def select_candidate_block_mask(
+     logits: torch.Tensor, compress_lens: torch.Tensor, topk_blocks: int, block_size: int, topk_fn=torch_dsa_topk
+ ) -> torch.Tensor:
++    """Return block-level candidate mask ``[..., ceil(width / block_size)]`` bool without O(S^2) expansion."""
+     width = logits.size(-1)
+-    scores = F.pad(logits, (0, -width % block_size), value=-torch.inf)
++    pad = (-width) % block_size
++    scores = F.pad(logits, (0, pad), value=-torch.inf) if pad > 0 else logits
+     scores = scores.unflatten(-1, (-1, block_size)).amax(dim=-1)
+     num_blocks = scores.size(-1)
+     last = (compress_lens - 1) // block_size
+     scores = scores.masked_fill(torch.arange(num_blocks, device=logits.device) == last, torch.inf)
+     top = topk_fn(scores, min(topk_blocks, num_blocks))
+-    keep = torch.zeros_like(scores, dtype=torch.bool).scatter_add_(-1, top.clamp_min(0), top >= 0)
+-    return keep.repeat_interleave(block_size, dim=-1)[..., :width]
++    return torch.zeros_like(scores, dtype=torch.bool).scatter_add_(-1, top.clamp_min(0), top >= 0)
++
++
++def select_candidate_blocks(
++    logits: torch.Tensor, compress_lens: torch.Tensor, topk_blocks: int, block_size: int, topk_fn=torch_dsa_topk
++) -> torch.Tensor:
++    keep = select_candidate_block_mask(logits, compress_lens, topk_blocks, block_size, topk_fn=topk_fn)
++    return keep.repeat_interleave(block_size, dim=-1)[..., : logits.size(-1)]
++
++
++def _packed_candidate_bytes(n_kv: int, block_size: int) -> int:
++    num_blocks = -(-n_kv // block_size)
++    return (num_blocks + 7) // 8
++
++
++def _pack_block_mask(keep_blocks: torch.Tensor) -> torch.Tensor:
++    """Bit-pack ``[..., num_blocks]`` bool into ``[..., ceil(num_blocks / 8)]`` uint8 (64x smaller than expanded)."""
++    num_blocks = keep_blocks.size(-1)
++    pad = (-num_blocks) % 8
++    if pad:
++        keep_blocks = F.pad(keep_blocks, (0, pad), value=False)
++    bits = keep_blocks.unflatten(-1, (-1, 8)).to(torch.uint8)
++    weights = torch.tensor((1, 2, 4, 8, 16, 32, 64, 128), dtype=torch.uint8, device=keep_blocks.device)
++    return (bits * weights).sum(dim=-1, dtype=torch.uint8)
+ 
+ 
+-INDEXER_QUERY_CHUNK = int(os.environ.get("MILES_DSV41_INDEXER_QUERY_CHUNK", "8192"))
++def _unpack_block_mask(packed: torch.Tensor, num_blocks: int) -> torch.Tensor:
++    """Unpack ``[..., ceil(num_blocks / 8)]`` uint8 bit-packed mask into ``[..., num_blocks]`` bool."""
++    shifts = torch.arange(8, dtype=torch.uint8, device=packed.device)
++    return ((packed.unsqueeze(-1) >> shifts) & 1).ne(0).flatten(-2)[..., :num_blocks]
++
++
++def _apply_compact_candidate_mask_(scores_kv: torch.Tensor, packed_chunk: torch.Tensor, block_size: int) -> None:
++    """Mask ``scores_kv`` [B, Q_chunk, n_kv] in-place from bit-packed block mask without expanding to [B, Q, n_kv]."""
++    n_kv = scores_kv.size(-1)
++    num_blocks = -(-n_kv // block_size)
++    keep_blocks = _unpack_block_mask(packed_chunk, num_blocks)
++    full_blocks = n_kv // block_size
++    full_width = full_blocks * block_size
++    if full_blocks:
++        # unflatten(-1, ...) only splits the contiguous last dimension, so padded outer strides stay zero-copy
++        scores_kv[..., :full_width].unflatten(-1, (full_blocks, block_size)).masked_fill_(
++            ~keep_blocks[..., :full_blocks].unsqueeze(-1), -torch.inf
++        )
++    if full_width < n_kv:
++        scores_kv[..., full_width:].masked_fill_(~keep_blocks[..., -1:], -torch.inf)
++
++
++INDEXER_QUERY_CHUNK = int(os.environ.get("MILES_DSV41_INDEXER_QUERY_CHUNK", "2048"))
++COMPACT_CANDIDATES = os.environ.get("MILES_DSV41_COMPACT_CANDIDATES", "1") == "1"
+ 
+ try:
+     import deep_select
+@@ -64,9 +111,11 @@ def indexer_select(
+     canonical_topk: bool,
+     allow_deep_select: bool,
+     query_chunk: int | None,
++    compact_candidates: bool | None = None,
+ ) -> tuple[torch.Tensor, torch.Tensor | None]:
+     bsz, seqlen = q.shape[:2]
+     n_kv = index_k.size(1)
++    use_compact = COMPACT_CANDIDATES if compact_candidates is None else compact_candidates
+     k_t = index_k.transpose(0, 1).contiguous()
+     deep_selecting = allow_deep_select and use_deep_select()
+     clean_logits = not canonical_topk or deep_selecting or is_candidate_source
+@@ -81,7 +130,16 @@ def indexer_select(
+     replay_idx = indexer_replay_manager.get_replay_indices(bsz * seqlen, topk)
+     needs_topk = replay_idx is None or indexer_replay_manager.enable_check_replay_result
+     idx_parts: list[torch.Tensor] = []
+-    cand_parts: list[torch.Tensor] = []
++    out_candidates: torch.Tensor | None = None
++    if is_candidate_source:
++        if use_compact:
++            out_candidates = torch.empty(
++                (bsz, seqlen, _packed_candidate_bytes(n_kv, candidate_block_size)),
++                dtype=torch.uint8,
++                device=q.device,
++            )
++        else:
++            out_candidates = torch.empty((bsz, seqlen, n_kv), dtype=torch.bool, device=q.device)
+     for s in range(0, seqlen, chunk):
+         e = min(s + chunk, seqlen)
+         lens = compress_lens[s:e].to(torch.int32)
+@@ -96,18 +154,30 @@ def indexer_select(
+         )
+         # with clean_logits, indexer_logits_sbhd wrote -inf outside [0, lens) for every query
+         if is_candidate_source:
+-            cand = select_candidate_blocks(
+-                scores[..., :n_kv],
+-                lens.unsqueeze(-1),
+-                candidate_topk_blocks,
+-                candidate_block_size,
+-                # Canonical final selection needs aligned score rows and explicit row bounds.
+-                topk_fn=torch_dsa_topk if canonical_topk else topk_fn,
+-            )
+-            cand_parts.append(cand)
++            if use_compact:
++                keep_blocks = select_candidate_block_mask(
++                    scores[..., :n_kv],
++                    lens.unsqueeze(-1),
++                    candidate_topk_blocks,
++                    candidate_block_size,
++                    # Canonical final selection needs aligned score rows and explicit row bounds.
++                    topk_fn=torch_dsa_topk if canonical_topk else topk_fn,
++                )
++                out_candidates[:, s:e] = _pack_block_mask(keep_blocks)
++            else:
++                out_candidates[:, s:e] = select_candidate_blocks(
++                    scores[..., :n_kv],
++                    lens.unsqueeze(-1),
++                    candidate_topk_blocks,
++                    candidate_block_size,
++                    topk_fn=torch_dsa_topk if canonical_topk else topk_fn,
++                )
+         elif uses_candidates:
+             assert candidates is not None
+-            scores[..., :n_kv].masked_fill_(~candidates[:, s:e], -torch.inf)
++            if candidates.dtype == torch.uint8:
++                _apply_compact_candidate_mask_(scores[..., :n_kv], candidates[:, s:e], candidate_block_size)
++            else:
++                scores[..., :n_kv].masked_fill_(~candidates[:, s:e], -torch.inf)
+         if not needs_topk:
+             continue
+         if deep_selecting:
+@@ -145,7 +215,7 @@ def indexer_select(
+         idx = idx.sort(dim=-1).values
+     idx = idx.to(torch.int64)
+     if is_candidate_source:
+-        candidates = cand_parts[0] if len(cand_parts) == 1 else torch.cat(cand_parts, dim=1)
++        candidates = out_candidates
+     return idx, candidates
+ 
+ 
+@@ -195,26 +265,36 @@ def indexer_select_segments(
+     bsz, seqlen = q.shape[:2]
+     is_candidate_source = select_kwargs["is_candidate_source"]
+     uses_candidates = select_kwargs["uses_candidates"]
++    block_size = select_kwargs["candidate_block_size"]
++    use_compact = select_kwargs.get("compact_candidates")
++    if use_compact is None:
++        use_compact = COMPACT_CANDIDATES
+     idx = torch.full((bsz, seqlen, select_kwargs["topk"]), -1, dtype=torch.int64, device=q.device)
+     if is_candidate_source:
+         width = max(span.key_end - span.key_start for span in spans)
+-        candidates = torch.zeros(bsz, seqlen, width, dtype=torch.bool, device=q.device)
++        if use_compact:
++            candidates = torch.zeros(
++                bsz, seqlen, _packed_candidate_bytes(width, block_size), dtype=torch.uint8, device=q.device
++            )
++        else:
++            candidates = torch.zeros(bsz, seqlen, width, dtype=torch.bool, device=q.device)
+     for span in spans:
+         n_kv = span.key_end - span.key_start
+         if n_kv == 0:
+             continue  # shorter than the ratio: these rows keep the window alone
+         rows = slice(span.row_start, span.row_end)
++        seg_width = _packed_candidate_bytes(n_kv, block_size) if (candidates is not None and candidates.dtype == torch.uint8) else n_kv
+         seg_idx, seg_candidates = indexer_select(
+             q[:, rows],
+             index_k[:, span.key_start : span.key_end],
+             weights[:, rows],
+             compress_lens[rows],
+-            candidates[:, rows, :n_kv] if uses_candidates else None,
++            candidates[:, rows, :seg_width] if uses_candidates else None,
+             **select_kwargs,
+         )
+         idx[:, rows] = torch.where(seg_idx >= 0, seg_idx + span.key_start, -1)
+         if is_candidate_source:
+-            candidates[:, rows, :n_kv] = seg_candidates
++            candidates[:, rows, :seg_width] = seg_candidates
+     return idx, candidates
+ 
+ 

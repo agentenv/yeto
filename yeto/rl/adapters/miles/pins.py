@@ -31,8 +31,8 @@ MILES_PEFT_VERSION = "0.20.0"
 
 # Ports engine (the only Miles engine): upstream Miles plus the yeto fork
 # commits (the k31/* branches and the frozen ports-v1 yeto/* branches) on
-# agentenv/miles; fetched directly, no bundle. Every commit this file registers
-# is reachable from an agentenv/miles branch.
+# agentenv/miles; fetched directly, no bundle. DeepSeek-V4.1 uses radixark's
+# upstream checkout with the separately verified overlay below.
 MILES_NEXT_REPOSITORY = "https://github.com/agentenv/miles"
 # Earlier homes of the fork that pinned images may still carry as their
 # /root/miles origin. The fork moved from michaellchung/miles (kept, with the
@@ -256,6 +256,18 @@ SGLANG_PORTS_V1_COMMIT = "2fa880182eefdb31e64d8ea70317be27f9f32121"
 SGLANG_K31_REPOSITORY = "https://github.com/sgl-project/sglang"
 SGLANG_K31_BRANCH = "sglang-miles-kimi-k31"
 SGLANG_K31_COMMIT = "35708f76dfb720f831f7028ddb68250b6caa8f12"
+
+# radixark/miles:dev-202612251116. The overlay leaves HEAD at the base commit.
+MILES_DSV41_REPOSITORY = "https://github.com/radixark/miles"
+MILES_DSV41_UPSTREAM_COMMIT = "693d7cb74c022d1805981407df33bc5cef7fc663"
+MILES_DSV41_COMMIT = MILES_DSV41_UPSTREAM_COMMIT
+SGLANG_DSV41_COMMIT = "9ac3a64545c4061822c68b4c6fd29dd35c3f8c6a"
+MILES_DSV41_PINS = MilesRevisionPins(MILES_DSV41_REPOSITORY, MILES_DSV41_COMMIT)
+MILES_DSV41_BASE_IMAGE = (
+    "docker:docker.io/radixark/miles@sha256:"
+    "faa43ca538e4bb2fcfb45c6d07498d8e3051dcd08eee03656f019028084f3877"
+)
+MILES_DSV41_IMAGE = MILES_DSV41_BASE_IMAGE
 
 # The sampler-side SGLang / vLLM pins (engine sampler, apart from the Miles image) live in
 # ``yeto/rl/sampler_pins.py``: the sampler adapters read them without importing this adapter.
@@ -599,6 +611,23 @@ K31_FEATURES: Mapping[str, str] = {
 MXFP4_SR_FEATURE = "mxfp4_sr"
 K31_FEATURES = {**K31_FEATURES, MXFP4_SR_FEATURE: MILES_K31_SR_COMMIT}
 
+# This upstream base is not a descendant of the k31 fork. Register the
+# common capabilities and the trainer hooks carried by the overlay explicitly.
+# In particular, the k31-only critic, loss variants and MXFP4 SR are absent.
+DSV41_FEATURES: Mapping[str, str] = {
+    "run_plugin": MILES_DSV41_COMMIT,
+    "worker_dynamic_port_start": MILES_DSV41_COMMIT,
+    "light_actor_imports": MILES_DSV41_COMMIT,
+    "yeto_ext": MILES_DSV41_COMMIT,
+    "kimi_k31": MILES_DSV41_COMMIT,
+    "dsv41_thd_dynamic_batch": MILES_DSV41_COMMIT,
+    "dsv41_indexer_compact_candidates": MILES_DSV41_COMMIT,
+    "dsv41_preserve_engram": MILES_DSV41_COMMIT,
+    "dsv41_offload_pool_drain": MILES_DSV41_COMMIT,
+    "dsv41_rollout_entropy": MILES_DSV41_COMMIT,
+    "dsv41_shared_outer_loras": MILES_DSV41_COMMIT,
+}
+
 MILES_LINEAGES: Mapping[str, MilesLineage] = {
     "ports-v1": MilesLineage("ports-v1", MILES_PORTS_V1_UPSTREAM_COMMIT, MILES_FORK_LINEAGE, PORTS_V1_FEATURES),
     "k31": MilesLineage("k31", MILES_K31_UPSTREAM_COMMIT,
@@ -609,6 +638,7 @@ MILES_LINEAGES: Mapping[str, MilesLineage] = {
                          MILES_K31_FULL_D_COMMIT, MILES_K31_FULL_E_COMMIT,
                          MILES_K31_NEXT9_COMMIT, MILES_K31_SR_COMMIT),
                         K31_FEATURES),
+    "dsv41": MilesLineage("dsv41", MILES_DSV41_UPSTREAM_COMMIT, (MILES_DSV41_COMMIT,), DSV41_FEATURES),
 }
 CURRENT_LINEAGE = "k31"
 # MILES_K31_IMAGE (028e505d) carries FULL_D; the full-form image names its own commit
@@ -797,6 +827,7 @@ MILES_NEXT_IMAGE = MILES_K31_IMAGE
 # image digest -> the Miles commit inside it, when it is not MILES_NEXT_COMMIT: the island
 # checks its checkout against this commit (--miles-commit) instead of the default pin
 IMAGE_MILES_COMMITS: dict[str, str] = {
+    "faa43ca538e4bb2fcfb45c6d07498d8e3051dcd08eee03656f019028084f3877": MILES_DSV41_COMMIT,
     "fa70fe28c05d0c0933f740d0ba712b8e08e9ed9062acb44a1b5a9266200ba325": MILES_K31_FULL_E_COMMIT,
     # the former full image and its overlay-safe repack carry the pre-rewrite FULL_E
     # 1f29e430 at /root/miles: the fork's author-metadata normalization did not move the
@@ -878,6 +909,16 @@ def image_miles_commit(image_ref: str | None) -> str | None:
     another commit than MILES_NEXT_COMMIT; None otherwise."""
     digest = str(image_ref or "").rpartition("@sha256:")[2]
     return IMAGE_MILES_COMMITS.get(digest)
+
+
+def launch_miles_commit(args: object) -> str | None:
+    """Also pin a locally built dsv41 child image, whose digest differs from its base."""
+    commit = image_miles_commit(getattr(args, "rl_image", None))
+    if commit is None and getattr(args, "rl_model_recipe", None) == "deepseek_v41":
+        return MILES_DSV41_COMMIT
+    return commit
+
+
 MILES_NEXT_IMAGE_MANIFEST = "/opt/yeto/image-manifest.json"
 # Nebius VM images whose /var/lib/docker already holds a docker image's
 # layers (scripts/bake_nebius_image.sh; COLDSTART-PLAN.md #3), keyed by that
@@ -913,11 +954,14 @@ def default_rl_image(
     are private until they are opened: pass credentials as docs/CLOUDS.md
     ("Default container images") describes. ``recipe="kimi_k31"`` with
     ``tuning="full"`` selects :data:`MILES_K31_SR_IMAGE` when
-    ``mxfp4_rounding="sr"``, else :data:`MILES_K31_NEXT9_IMAGE`.
+    ``mxfp4_rounding="sr"``, else :data:`MILES_K31_NEXT9_IMAGE`. DeepSeek-V4.1
+    uses the public upstream digest, independent of the Yeto registry.
     """
 
     from yeto.rl.image_registry import current_registry  # noqa: PLC0415
 
+    if recipe == "deepseek_v41":
+        return MILES_DSV41_IMAGE
     # the registry named when the default is taken (unchanged since import in a launch process)
     if recipe == "kimi_k31" and tuning == "full":
         if mxfp4_rounding == "sr":

@@ -36,6 +36,7 @@ VLLM_ROCM = _generic("rocm", "sampler", "vllm")
 # carry no pinned ref; the registry names it with an "unverified" pitfall).
 MILES_K31_FULL = f"{MILES_PINS}:MILES_K31_NEXT9_IMAGE"
 MILES_K31 = f"{MILES_PINS}:MILES_K31_IMAGE"
+MILES_DSV41 = f"{MILES_PINS}:MILES_DSV41_IMAGE"
 VERL_MEGATRON = f"{VERL_PINS}:VERL_MEGATRON_IMAGE"
 VERL_NPU = f"{VERL_PINS}:VERL_NPU_BASE_IMAGE"
 
@@ -166,8 +167,9 @@ DEEPSEEK_V41_FLASH = FamilyEntry(
     "deepseek_v41", ("DeepseekV41ForCausalLM",), ("deepseek_v41",),
     (
         _r("deepseek_v41/cuda-trainer/miles", ["cuda"], "miles", "vllm", "deepseek_v41", ["lora"], (0, INF),
-           MILES_K31, VLLM_ROCM, Q_CUDA, "inferred",
-           "Miles f61eb35d scripts/run_deepseek_v4_1.py --train-mode lora (native LoRA registry deepseek_v41)",
+           MILES_DSV41, VLLM_ROCM, Q_CUDA, "inferred",
+           "radixark/miles:dev-202612251116 (693d7cb74c) with the dsv41 overlay supports native LoRA "
+           "and thd dynamic batching for 262k contexts. Fixed micro-batches default to bshd.",
            sampler_hardware="rocm:gfx950",
            pitfalls=("LoRA adapts attention by default. --lora-targets all-linear also adapts the shared "
                      "expert and uses shared-outer LoRA for routed experts. The router, compressor, "

@@ -27,8 +27,8 @@ from typing import Any
 
 from yeto.rl.engine.ext_attrs import ATTR_PREFIX, EXT_FIELD, WIRE_KEYS, build_ext, ext_key, install_ext
 
-# yeto-owned names without the ``yeto_`` prefix (W&B of the island's own run)
-YETO_PLAIN_NAMES: frozenset[str] = frozenset({"wandb", "wandb_entity"})
+# Driver-owned names without the ``yeto_`` prefix (image pin and the island's W&B run).
+YETO_PLAIN_NAMES: frozenset[str] = frozenset({"miles_commit", "wandb", "wandb_entity"})
 
 # Driver-only values (B0 class D): read by the island driver process only.
 DRIVER_KEYS: frozenset[str] = frozenset({

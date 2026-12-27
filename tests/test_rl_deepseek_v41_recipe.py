@@ -205,8 +205,14 @@ def test_trainer_argv_of_the_b300_layout(tmp_path):
 def test_trainer_refuses_dynamic_batch_for_bshd(tmp_path):
     from yeto.rl.adapters.miles.config import MilesConfigError
 
+    dynamic = ("--rl-max-tokens-per-gpu", "65536")
+    (tmp_path / "auto").mkdir()
+    argv, _ = _translate(tmp_path / "auto", *dynamic)
+    assert _value(argv, "--qkv-format") == "thd"
+    assert "--use-dynamic-batch-size" in argv
+    assert _value(argv, "--max-tokens-per-gpu") == "65536"
     with pytest.raises(MilesConfigError, match="bshd"):
-        _translate(tmp_path, "--rl-max-tokens-per-gpu", "65536")
+        _translate(tmp_path, *dynamic, "--qkv-format", "bshd")
 
 
 def test_run_config_refuses_full_parameter_and_routed_targets(tmp_path):

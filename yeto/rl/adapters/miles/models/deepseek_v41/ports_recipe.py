@@ -1,9 +1,9 @@
 """Ports Miles argv of the DeepSeek-V4.1-Flash LoRA recipe.
 
 Model arguments: Miles ``scripts/models/deepseek-v4.1.py`` (trainer image Miles
-f61eb35d); trainer flags: ``scripts/run_deepseek_v4_1.py`` (``--train-mode lora``).
+693d7cb74c); trainer flags: ``scripts/run_deepseek_v4_1.py`` (``--train-mode lora``).
 The trainer runs Miles' own V4.1 implementation (``--dsv4-impl miles``, the
-``get_dsv41_spec`` plugin spec, bshd), reads the BF16 HF checkpoint through the
+``get_dsv41_spec`` plugin spec, bshd or packed thd), reads the BF16 HF checkpoint through the
 ``deepseekv41`` mbridge converter (``--megatron-to-hf-mode raw``) and trains a
 native LoRA adapter (``canonical_lora``; Miles
 ``lora/native/registry.py`` ``deepseek_v41``) on the attention projections
@@ -178,7 +178,6 @@ RECIPE_ARGV: tuple[str, ...] = (
     "--megatron-to-hf-mode", MEGATRON_TO_HF_MODE,
     "--model-name", MODEL_NAME,
     "--dsv4-impl", "miles",
-    "--qkv-format", "bshd",
     "--moe-router-freeze-gate",
     "--freeze-e-score-correction-bias",
     "--transformer-impl", "transformer_engine",
@@ -197,22 +196,85 @@ _RECOMPUTE = frozenset({"--recompute-granularity", "--recompute-method", "--reco
                         "--recompute-modules"})
 
 
+class _AutoLayoutArgv(list[str]):
+    """A recipe whose default layout can change when merged with the trainer's batching flags."""
+
+
+def _layout(qkv_format: str | None, dynamic: bool, replay: bool) -> str:
+    if qkv_format not in (None, "bshd", "thd"):
+        raise DeepseekV41RecipeError(f"--qkv-format must be bshd or thd, got {qkv_format!r}")
+    if dynamic and qkv_format == "bshd":
+        raise DeepseekV41RecipeError("--use-dynamic-batch-size requires thd and conflicts with --qkv-format bshd")
+    if dynamic and replay:
+        raise DeepseekV41RecipeError(
+            "--use-dynamic-batch-size is incompatible with indexer replay (--enable-indexer-replay)")
+    return qkv_format or ("thd" if dynamic else "bshd")
+
+
 def recipe_argv(*, num_layers: int = NUM_LAYERS, compress_ratios: Sequence[int] | None = None,
-                tensor_parallel: int = 1, lora_targets: str | None = None) -> list[str]:
+                tensor_parallel: int = 1, context_parallel: int = 1, lora_targets: str | None = None,
+                qkv_format: str | None = None, observe_entropy: bool = True,
+                use_dynamic_batch_size: bool = False, enable_indexer_replay: bool = False) -> list[str]:
+    """Unspecified layout means bshd for fixed batches and thd for packed batches."""
     if lora_targets is not None:
         target_modules(lora_targets)
-    return [*model_argv(num_layers=num_layers, compress_ratios=compress_ratios,
-                        tensor_parallel=tensor_parallel), *RECIPE_ARGV, *extra_lora_argv(lora_targets)]
+    layout = _layout(qkv_format, use_dynamic_batch_size, enable_indexer_replay)
+    result = [*model_argv(num_layers=num_layers, compress_ratios=compress_ratios,
+                         tensor_parallel=tensor_parallel), *RECIPE_ARGV, *extra_lora_argv(lora_targets),
+              "--qkv-format", layout]
+    if context_parallel > 1:
+        # Miles rejects zigzag CP for the DeepSeek V4 family.
+        result.append("--allgather-cp")
+    if use_dynamic_batch_size:
+        result.append("--use-dynamic-batch-size")
+    if enable_indexer_replay:
+        result.append("--use-indexer-replay")
+    if observe_entropy:
+        # Miles gates actor forward scoring and train/entropy_loss separately.
+        result.extend(("--use-rollout-entropy", "--observe-training-entropy"))
+    return _AutoLayoutArgv(result) if qkv_format is None else result
 
 
 def apply_recipe(argv: Sequence[str], recipe: Sequence[str]) -> list[str]:
     """``argv`` (``argv[0]`` the script) without every flag the recipe sets, the
     flags it drops and any other recompute setting, then the recipe."""
     groups = list(_flag_groups(argv[1:]))
+    explicit = None
     for group in groups:
-        if group[0] == "--recompute-granularity" and len(group) > 1 and group[1] != "full":
+        name, sep, value = group[0].partition("=")
+        if sep and (name in _RECOMPUTE or name in ("--qkv-format", "--micro-batch-size")):
+            group[:1] = [name, value]
+        if group[0] == "--qkv-format":
+            if len(group) != 2 or explicit is not None:
+                raise DeepseekV41RecipeError("expected a single --qkv-format bshd or thd")
+            explicit = group[1]
+        if group[0] == "--enable-indexer-replay":
+            group[0] = "--use-indexer-replay"
+        if group[0] == "--recompute-granularity" and group[1:] != ["full"]:
             raise DeepseekV41RecipeError(
-                f"--recompute-granularity {group[1]}: the deepseek_v41 recipe runs full recompute")
+                "the deepseek_v41 recipe runs full recompute and requires --recompute-granularity full")
+    flags = {group[0] for group in groups} | set(recipe)
+    if "--use-rollout-indexer-replay" in flags and "--allgather-cp" in flags:
+        raise DeepseekV41RecipeError(
+            "--use-rollout-indexer-replay is incompatible with --allgather-cp (context parallelism > 1)")
+    dynamic = "--use-dynamic-batch-size" in flags
+    replay = bool(flags & {"--use-indexer-replay", "--use-rollout-indexer-replay"})
+    auto_layout = isinstance(recipe, _AutoLayoutArgv)
+    recipe = list(recipe)
+    # Let the recipe override all copies, including the rewritten --enable alias.
+    if "--use-indexer-replay" in flags and "--use-indexer-replay" not in recipe:
+        recipe.append("--use-indexer-replay")
+    if "--qkv-format" in recipe:
+        pos = recipe.index("--qkv-format") + 1
+        if not auto_layout:
+            if explicit is not None and explicit != recipe[pos]:
+                raise DeepseekV41RecipeError(f"conflicting --qkv-format values: {explicit} and {recipe[pos]}")
+            explicit = recipe[pos]
+        recipe[pos] = _layout(explicit, dynamic, replay)
+        if recipe[pos] == "thd" and replay:
+            for group in groups:
+                if group[0] == "--micro-batch-size" and group[1:] != ["1"]:
+                    raise DeepseekV41RecipeError("thd indexer replay requires --micro-batch-size 1")
     override = {group[0] for group in _flag_groups(recipe)} | DROPPED_FLAGS | _RECOMPUTE
     if SHARED_OUTER_FLAG in recipe and any(
             g[0] == "--exclude-modules" and EXCLUDE_MODULES in g[1:]

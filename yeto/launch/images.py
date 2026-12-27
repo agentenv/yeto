@@ -228,15 +228,24 @@ def _miles_source_setup(miles_commit: str | None = None, *,
     Every other island: the steps are unchanged."""
 
     from ..rl import (
+        MILES_DSV41_COMMIT,
         MILES_NEXT_COMMIT,
         MILES_NEXT_IMAGE_MANIFEST,
         MILES_NEXT_IMAGE_SGLANG_ROOT,
         MILES_NEXT_REPOSITORY,
         MILES_PEFT_VERSION,
+        SGLANG_DSV41_COMMIT,
         SGLANG_NEXT_COMMIT,
         SGLANG_NEXT_REPOSITORY,
     )
 
+    if miles_commit == MILES_DSV41_COMMIT:
+        # The public image already installs both upstream checkouts editable.
+        # Avoid rewriting their origins or replacing either with a k31 fork.
+        return (
+            f'set -e\ntest "$(git -C ~/miles rev-parse HEAD)" = {MILES_DSV41_COMMIT}',
+            f'test "$(git -C {MILES_NEXT_IMAGE_SGLANG_ROOT} rev-parse HEAD)" = {SGLANG_DSV41_COMMIT}',
+        )
     MILES_NEXT_COMMIT = miles_commit or MILES_NEXT_COMMIT  # noqa: N806
 
     def checkout(
