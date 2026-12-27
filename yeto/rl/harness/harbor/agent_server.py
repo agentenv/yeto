@@ -37,6 +37,16 @@ def resolve_agent_server_url(value: Any, environ: Mapping[str, str] | None = Non
     raise HarnessConfigError("agentic.agent_server_url must be an HTTP(S) base URL or from_env")
 
 
+def _finite_number(value: Any) -> float | None:
+    if type(value) not in (int, float):
+        return None
+    try:
+        score = float(value)
+    except OverflowError:
+        return None
+    return score if math.isfinite(score) else None
+
+
 def verdict_from_response(data: Any) -> TrialVerdict:
     """Translate the server protocol. Only the verifier can supply a score."""
     if not isinstance(data, dict):
@@ -46,24 +56,42 @@ def verdict_from_response(data: Any) -> TrialVerdict:
     metrics = data.get("agent_metrics")
     metrics = metrics if isinstance(metrics, dict) else {}
     report = data.get("eval_report")
+    reward_valid = data.get("reward_valid")
     invalid = data.get("_invalid_reward_reason")
     if isinstance(report, dict):
         invalid = invalid or report.get("_invalid_reward_reason")
     elif report is not None:
         invalid = "Malformed verifier report"
+    if reward_valid is False:
+        invalid = invalid or "Server marked reward invalid"
     if not invalid:
-        if report:
-            return TrialVerdict(dict(report), agent_metrics=metrics)
-        reward = data.get("reward")
-        if data.get("reward_valid") is True and type(reward) in (float, int):
-            try:
-                score = float(reward)
-            except OverflowError:
-                score = math.inf
-            if math.isfinite(score):
-                return TrialVerdict({"reward": score}, agent_metrics=metrics)
-        if status in _POLICY_LIMITS:
+        if isinstance(report, dict) and report:
+            if "reward" in report or len(report) == 1:
+                key = "reward" if "reward" in report else next(iter(report))
+                score = _finite_number(report[key])
+                if score is None:
+                    return TrialVerdict(dict(report), agent_metrics=metrics)
+                if score > -1.5:
+                    return TrialVerdict({**report, key: max(0.0, score)}, agent_metrics=metrics)
+                invalid = f"Verifier infra sentinel reward {score}"
+            else:
+                scores = [_finite_number(v) for v in report.values()]
+                if all(s is not None and s > -1.5 for s in scores):
+                    top = _finite_number(data.get("reward"))
+                    agg = (min(1.0, max(0.0, top)) if top is not None and top > -1.5
+                           else (1.0 if all(s >= 1.0 for s in scores if s is not None) else 0.0))
+                    return TrialVerdict({**report, "reward": agg}, agent_metrics=metrics)
+                invalid = "Invalid multi-check verifier report"
+        elif status == "SequenceLengthLimitExceeded":
             return TrialVerdict(None, _POLICY_LIMITS[status], status, agent_metrics=metrics)
+        else:
+            score = _finite_number(data.get("reward"))
+            if reward_valid is True and score is not None:
+                if score > -1.5:
+                    return TrialVerdict({"reward": max(0.0, score)}, agent_metrics=metrics)
+                invalid = f"Verifier infra sentinel reward {score}"
+            elif status in _POLICY_LIMITS:
+                return TrialVerdict(None, _POLICY_LIMITS[status], status, agent_metrics=metrics)
     # A raw status must never impersonate a local policy exception.
     failure = status or "AgentServerInfraError"
     if failure in POLICY_LIMIT_EXCEPTIONS or failure in AGENT_EXIT_EXCEPTIONS:
