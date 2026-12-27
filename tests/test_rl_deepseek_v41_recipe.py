@@ -88,11 +88,30 @@ def test_cut_down_checkpoint_takes_its_layer_count():
     assert _value(argv, "--csa-compress-ratios") == "[0,0,2,2]"
 
 
-def test_target_presets_never_adapt_routed_experts():
-    assert ports_recipe.target_modules("attention") == ("attn",)
-    assert ports_recipe.target_modules("auto") == ("attn",)
-    assert ports_recipe.target_modules("all-linear") == ("attn", "mlp")
-    assert _value(ports_recipe.RECIPE_ARGV, "--exclude-modules") == "*.ffn.experts.*"
+@pytest.mark.parametrize(("mode", "modules", "extra"), [
+    ("auto", "attn", ()), ("attention", "attn", ()),
+    ("all-linear", "attn,mlp", ("--experts-shared-outer-loras",)),
+    ("attention-shared-expert", "attn,mlp", ("--exclude-modules", "*.ffn.experts.*")),
+])
+def test_target_presets(tmp_path, mode, modules, extra):
+    argv, _ = _translate(tmp_path, "--lora-targets", mode)
+    assert _value(argv, "--target-modules") == modules
+    assert ports_recipe.extra_lora_argv(mode) == extra
+    assert ports_recipe.adapts_routed_experts(mode) == (mode == "all-linear")
+    stale = ["train.py", "--exclude-modules", "*.ffn.experts.*", ports_recipe.SHARED_OUTER_FLAG]
+    cleaned = ports_recipe.apply_recipe(stale, ports_recipe.recipe_argv(lora_targets=mode))
+    for result in (argv, cleaned):
+        for flag in ("--exclude-modules", ports_recipe.SHARED_OUTER_FLAG):
+            assert result.count(flag) == extra.count(flag)
+        if "--exclude-modules" in extra:
+            assert _value(result, "--exclude-modules") == "*.ffn.experts.*"
+
+
+def test_no_implicit_exclusion_or_conflicting_recipe():
+    assert "--exclude-modules" not in ports_recipe.recipe_argv()
+    recipe = ports_recipe.recipe_argv(lora_targets="all-linear")
+    with pytest.raises(ports_recipe.DeepseekV41RecipeError, match="conflicts"):
+        ports_recipe.apply_recipe(["train.py"], [*recipe, "--exclude-modules", "*.ffn.experts.*"])
     with pytest.raises(ports_recipe.DeepseekV41RecipeError):
         ports_recipe.target_modules("attention-routed-experts")
 
@@ -169,7 +188,7 @@ def test_trainer_argv_of_the_b300_layout(tmp_path):
                         ("--expert-model-parallel-size", "8"), ("--megatron-to-hf-mode", "raw"),
                         ("--model-name", "deepseekv41"), ("--dsv4-impl", "miles"), ("--qkv-format", "bshd"),
                         ("--lora-type", "canonical_lora"), ("--target-modules", "attn"),
-                        ("--exclude-modules", "*.ffn.experts.*"), ("--recompute-granularity", "full"),
+                        ("--recompute-granularity", "full"),
                         ("--transformer-impl", "transformer_engine"), ("--seq-length", "65536")):
         assert _value(argv, flag) == value, flag
     for flag in ("--sequence-parallel", "--debug-train-only", "--moe-router-freeze-gate",
@@ -209,3 +228,13 @@ def test_registry_has_the_family():
     assert "DeepseekV41ForCausalLM" in entry.match_architectures and "deepseek_v41" in entry.match_model_types
     recipe = entry.recipes[0]
     assert recipe.rl_model_recipe == "deepseek_v41" and tuple(recipe.tunings) == ("lora",)
+
+
+def test_registry_describes_routed_expert_lora_for_all_linear():
+    from yeto.rl.model_registry.families import DEEPSEEK_V41_FLASH
+
+    recipe = next(r for r in DEEPSEEK_V41_FLASH.recipes if r.trainer == "miles")
+    guidance = " ".join(recipe.pitfalls)
+    assert "all-linear" in guidance and "shared-outer LoRA for routed experts" in guidance
+    assert ports_recipe.adapts_routed_experts("all-linear")
+    assert not ports_recipe.adapts_routed_experts("attention-shared-expert")

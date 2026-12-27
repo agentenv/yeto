@@ -76,6 +76,10 @@ def default_binding(args, island: TrainerIsland | None) -> CloudTrainerBinding:
         from .ssh_trainer_island import ssh_binding
 
         return ssh_binding(args, island, journal_dir=journal_dir(args))
+    if island.cloud == "together":
+        from .trainer_island import together_binding
+
+        return together_binding(args, island, journal_dir=journal_dir(args))
     binding = modal_binding if island.cloud == "modal" else sky_binding
     return binding(args, island, journal_dir=journal_dir(args))
 
@@ -96,8 +100,11 @@ def add_arguments(group) -> None:
         "--rl-trainer-island", type=int, default=None, metavar="M",
         help="with --rl-trainer-scheduler: the island (index into --gpu) the scheduler starts "
         "and stops; the fleet does not start it. Every island must reach the "
-        "--rl-checkpoint-store: modal-volume:// or s3:// on Modal islands, s3:// or oss:// on "
-        "sky islands (not Verda)")
+        "--rl-checkpoint-store: modal-volume:// or s3:// on Modal islands, s3://, weka:// or oss:// "
+        "on sky islands (except Verda) and Together")
+    group.add_argument(
+        "--rl-together-config", metavar="PATH",
+        help="JSON Together provider options for a together: trainer island (cluster_id, image, WekaFS paths)")
     group.add_argument(
         "--rl-ssh-trainer-workdir", default=None, metavar="PATH",
         help="with an ssh: trainer island: the yeto checkout on the inventory's trainer nodes "
@@ -148,7 +155,7 @@ def add_arguments(group) -> None:
 
 def node_specs(args) -> list[NodeSpec]:
     """``--rl-node-class`` entries; a node is spot if it says so or the run is spot."""
-    run_spot = bool(getattr(args, "spot", False))
+    run_spot = bool(getattr(args, "spot", True))
     specs = []
     for text in getattr(args, "rl_node_class", None) or ():
         spec = parse_node_spec(text)
@@ -247,6 +254,16 @@ def _check_trainer_island(args) -> None:
     if not 0 <= m < len(specs):
         raise SystemExit(f"--rl-trainer-island {m}: --gpu has {len(specs)} island(s)")
     cloud = specs[m].cloud
+    if cloud == "together":
+        from .trainer_island import together_options
+
+        try:
+            options = together_options(args)
+            for key in ("cluster_id", "image"):
+                if not isinstance(options[key], str) or not options[key].strip():
+                    raise ValueError(f"Together trainer requires {key}")
+        except (OSError, TypeError, ValueError) as error:
+            raise SystemExit(f"--rl-trainer-island {m}: --rl-together-config: {error}") from None
     if cloud == "ssh":
         from .sky_ops import learner_cluster_names
         from .ssh_trainer_island import SshIslandError, inventory_trainer_nodes, trainer_leases

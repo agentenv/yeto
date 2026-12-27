@@ -509,9 +509,9 @@ class Onsite:
     @property
     def objects(self) -> Any:
         if self._objects is None:
-            from yeto.cloud.s3_store import head_objects  # noqa: PLC0415
+            from yeto.launch.trainer_island import head_store_objects  # noqa: PLC0415
 
-            self._objects = head_objects(self.cfg["store"], environ=self.store_env)
+            self._objects = head_store_objects(self.cfg["store"], environ=self.store_env)
             self._built = True
         return self._objects
 

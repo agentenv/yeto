@@ -275,6 +275,47 @@ as a sky task secret. The dry run and the launch print one line per such island
   pushes its own shards and pulls every subtree it does not have) and the
   store throughput from Modal to R2.
 
+## Together Cloud trainers and rollout pools
+
+Use a Together Kubernetes cluster with GPU workers and a head that can run
+`kubectl`, inspect pods across namespaces and annotate and cordon nodes. Set
+`TOGETHER_API_KEY` on the head. Keep credentials out of the config. For a
+rollout pool, put these options in its `provider` section alongside the usual
+pool-level `spec`, `slots`, `shard_base`, `run_prefix` and `target` settings.
+
+```json
+{
+  "kind": "together",
+  "cluster_id": "<cluster-id>",
+  "image": "<image-with-yeto-and-runtime>",
+  "weka_host_path": "/mnt/weka",
+  "weka_mount_path": "/mnt/weka",
+  "gpus_per_node": 8,
+  "max_gpus": 64
+}
+```
+
+For a scheduler-managed trainer, save the same options as JSON and use
+`--gpu together:2x8xB200 --rl-trainer-scheduler s1 --rl-trainer-island 0
+--rl-together-config /path/options.json`. The trainer takes its node count
+from `--gpu`. Use `--rl-checkpoint-store weka:///mnt/weka/runs/example` with
+[shared WekaFS](FLEET_CONTROL_PLANE.md#shared-wekafs), or an S3 store. The
+image needs Bash, `setsid`, the run code and its dependencies. A rollout member
+uses one pod per node (`nodes_per_member`, default 1). Set `price_usd_h` to
+the hourly cost of the whole member.
+
+Both roles default to the preemptible GPU pool, with 300 seconds of notice
+and a 270-second termination grace period. Use `--on-demand` for the trainer
+or `"evictable": false` or `"gpu_pool": "on_demand"` in provider options to
+opt out. Sky rollout resources also default to spot unless `use_spot` is
+false. Dedicated session hosts still require non-preemptible capacity.
+
+Together resizes only the selected pool. After deleting the member's pods it
+checks for other workloads and waits for Together to confirm the exact workers
+marked for removal. Failed checks cancel the resize and can leave idle GPUs
+billing. Use `min_gpus` to keep a floor or `scale_down_cluster: false` to
+manage capacity separately.
+
 ## National Compute sampler nodes (MI355X, ROCm)
 
 An account holds one 8-card node at a time. A lease is granted for up to 4

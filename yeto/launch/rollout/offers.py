@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from yeto.cloud.eviction import ALIASES, eviction_choice
 from yeto.cost import prices as _prices
 
 # Default 8-GPU hourly prices (USD), (gpu, region) -> (on-demand, spot): the Nebius rows of the
@@ -108,6 +109,14 @@ def offers_from_config(section: dict[str, Any]) -> list[Offer]:
     else ``candidates`` (the watchdog's Nebius list), else one offer of ``resources``
     (with ``price_usd_h``). An offer without ``price_usd_h`` takes the unified price
     table's price of its node (:func:`yeto.cost.prices.offer_usd_h`) when the table has one."""
+    spot = eviction_choice(section, "sky provider")
+
+    def resources(config: dict[str, Any]) -> dict[str, Any]:
+        local = eviction_choice(config, "sky resources")
+        res = {k: v for k, v in config.items() if k not in ALIASES}
+        res["use_spot"] = local is not False if spot is None else spot
+        return res
+
     if section.get("offers") is not None and section.get("candidates") is not None:
         raise ValueError("sky provider: set 'offers' or 'candidates', not both")
     if section.get("offers") is not None:
@@ -118,7 +127,7 @@ def offers_from_config(section: dict[str, Any]) -> list[Offer]:
             unknown = set(doc) - OFFER_KEYS
             if unknown:
                 raise ValueError(f"sky provider: offers[{i}]: unknown keys {sorted(unknown)}")
-            res = dict(doc["resources"])
+            res = resources(doc["resources"])
             out.append(Offer(key=str(doc.get("key") or _key(res)), resources=res,
                              price_usd_h=_stated_or_table(doc.get("price_usd_h"), res, f"offers[{i}]")))
         if not out:
@@ -126,18 +135,27 @@ def offers_from_config(section: dict[str, Any]) -> list[Offer]:
         return out
     if section.get("candidates") is not None:
         doc = dict(section["candidates"])
+        local = eviction_choice(doc, "sky candidates")
+        for alias in ALIASES:
+            doc.pop(alias, None)
+        if spot is None:
+            spot = local
+        if spot is False and doc.get("spot_only"):
+            raise ValueError("sky candidates spot_only conflicts with on-demand capacity")
         unknown = set(doc) - CANDIDATE_KEYS
         if unknown:
             raise ValueError(f"sky provider: candidates: unknown keys {sorted(unknown)}")
         infra = str(doc.pop("infra", "nebius"))
         prices = doc.pop("prices", None)
         cands = candidates(prices=load_prices(prices) if isinstance(prices, str) else None, **doc)
+        if spot is not None:
+            cands = [c for c in cands if c.spot == spot]
         if not cands:
             raise ValueError("sky provider: candidates selects no offer (gpus / regions / prices)")
         return [c.offer(infra) for c in cands]
     if not isinstance(section.get("resources"), dict):
         raise ValueError("sky provider: resources (or offers / candidates) is required")
-    res = dict(section["resources"])
+    res = resources(section["resources"])
     price = _stated_or_table(section.get("price_usd_h"), res, "resources")
     return [Offer(key=_key(res), resources=res, price_usd_h=price)]
 

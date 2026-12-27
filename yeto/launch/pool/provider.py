@@ -511,6 +511,12 @@ register(ProviderKind(
     resource_cost="yeto.launch.pool.daytona_provider:ledger_cost",
     offline_problems="yeto.launch.nc.pool_run:daytona_problems"))
 register(ProviderKind(
+    "together", "yeto.launch.pool.together_provider:registry_factory", ledger_kind="together_pod",
+    release_resource="yeto.launch.pool.together_provider:cleanup_release",
+    resource_cost="yeto.launch.pool.together_provider:ledger_cost",
+    pool_ops="yeto.launch.pool.together_provider:pool_ops",
+    offline_problems="yeto.launch.pool.together_provider:offline_problems"))
+register(ProviderKind(
     "sky", "yeto.launch.pool.sky_provider:registry_factory",
     offline_problems="yeto.launch.pool.sky_provider:offline_problems"))
 register(ProviderKind(

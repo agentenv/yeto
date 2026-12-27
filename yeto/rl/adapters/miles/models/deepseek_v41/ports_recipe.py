@@ -7,9 +7,8 @@ The trainer runs Miles' own V4.1 implementation (``--dsv4-impl miles``, the
 ``deepseekv41`` mbridge converter (``--megatron-to-hf-mode raw``) and trains a
 native LoRA adapter (``canonical_lora``; Miles
 ``lora/native/registry.py`` ``deepseek_v41``) on the attention projections
-(``wq_a/wq_b/wkv/wo_a/wo_b``) and optionally the shared expert (``w1/w2/w3``).
-Routed experts (``--exclude-modules "*.ffn.experts.*"``), the router
-(``--moe-router-freeze-gate``, ``--freeze-e-score-correction-bias``), the
+(``wq_a/wq_b/wkv/wo_a/wo_b``) and optionally the shared and routed experts.
+The router (``--moe-router-freeze-gate``, ``--freeze-e-score-correction-bias``), the
 compressor, the indexer and engram stay frozen. Full uniform recompute is always
 on (the recipe's validated memory layout).
 
@@ -43,10 +42,10 @@ COMPRESS_RATIOS: tuple[int, ...] = (0, 0) + (2,) * 18 + (1,) * 20
 TARGET_MODULES: dict[str, tuple[str, ...]] = {
     "attention": ("attn",),
     "auto": ("attn",),
-    # attn + mlp: the mlp group names the routed experts too; --exclude-modules drops them,
-    # leaving the shared expert (Miles run_deepseek_v4_1.py default target set)
+    "attention-shared-expert": ("attn", "mlp"),
     "all-linear": ("attn", "mlp"),
 }
+SHARED_OUTER_FLAG = "--experts-shared-outer-loras"
 EXCLUDE_MODULES = "*.ffn.experts.*"
 
 
@@ -60,8 +59,20 @@ def target_modules(lora_targets: str | None) -> tuple[str, ...]:
     except KeyError:
         raise DeepseekV41RecipeError(
             f"--lora-targets {lora_targets}: the deepseek_v41 recipe adapts attention "
-            "(attention/auto) or attention + the shared expert (all-linear); routed experts "
-            "stay frozen") from None
+            "(attention/auto), also the shared expert (attention-shared-expert), or both "
+            "shared and routed experts (all-linear)") from None
+
+
+def adapts_routed_experts(lora_targets: str | None) -> bool:
+    return lora_targets == "all-linear"
+
+
+def extra_lora_argv(lora_targets: str | None) -> tuple[str, ...]:
+    if adapts_routed_experts(lora_targets):
+        return (SHARED_OUTER_FLAG,)
+    if lora_targets == "attention-shared-expert":
+        return ("--exclude-modules", EXCLUDE_MODULES)
+    return ()
 
 
 def check_geometry(*, hidden_size: int, num_attention_heads: int, num_experts: int,
@@ -171,7 +182,6 @@ RECIPE_ARGV: tuple[str, ...] = (
     "--moe-router-freeze-gate",
     "--freeze-e-score-correction-bias",
     "--transformer-impl", "transformer_engine",
-    "--exclude-modules", EXCLUDE_MODULES,
     "--no-gradient-accumulation-fusion",
     "--recompute-granularity", "full",
     "--recompute-method", "uniform",
@@ -188,9 +198,11 @@ _RECOMPUTE = frozenset({"--recompute-granularity", "--recompute-method", "--reco
 
 
 def recipe_argv(*, num_layers: int = NUM_LAYERS, compress_ratios: Sequence[int] | None = None,
-                tensor_parallel: int = 1) -> list[str]:
+                tensor_parallel: int = 1, lora_targets: str | None = None) -> list[str]:
+    if lora_targets is not None:
+        target_modules(lora_targets)
     return [*model_argv(num_layers=num_layers, compress_ratios=compress_ratios,
-                        tensor_parallel=tensor_parallel), *RECIPE_ARGV]
+                        tensor_parallel=tensor_parallel), *RECIPE_ARGV, *extra_lora_argv(lora_targets)]
 
 
 def apply_recipe(argv: Sequence[str], recipe: Sequence[str]) -> list[str]:
@@ -202,11 +214,17 @@ def apply_recipe(argv: Sequence[str], recipe: Sequence[str]) -> list[str]:
             raise DeepseekV41RecipeError(
                 f"--recompute-granularity {group[1]}: the deepseek_v41 recipe runs full recompute")
     override = {group[0] for group in _flag_groups(recipe)} | DROPPED_FLAGS | _RECOMPUTE
-    kept = [token for group in groups if group[0] not in override for token in group]
+    if SHARED_OUTER_FLAG in recipe and any(
+            g[0] == "--exclude-modules" and EXCLUDE_MODULES in g[1:]
+            or g[0] == f"--exclude-modules={EXCLUDE_MODULES}" for g in _flag_groups(recipe)):
+        raise DeepseekV41RecipeError(f"{SHARED_OUTER_FLAG} conflicts with --exclude-modules {EXCLUDE_MODULES}")
+    override |= {"--exclude-modules", SHARED_OUTER_FLAG}
+    kept = [token for group in groups if group[0].partition("=")[0] not in override for token in group]
     return [*argv[:1], *kept, *recipe]
 
 
 __all__ = ["COMPRESS_RATIOS", "DROPPED_FLAGS", "EXCLUDE_MODULES", "MEGATRON_TO_HF_MODE", "MODEL_NAME",
            "MODEL_TYPE", "RECIPE_ARGV", "SPEC", "TARGET_MODULES", "DeepseekV41RecipeError",
+           "SHARED_OUTER_FLAG", "adapts_routed_experts", "extra_lora_argv",
            "apply_recipe", "check_geometry", "compress_ratios_for", "make_vocab_size_divisible_by",
            "model_argv", "recipe_argv", "target_modules"]

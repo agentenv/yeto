@@ -86,7 +86,7 @@ def check_store_secret_islands(args, specs) -> None:
 MODAL_OBJECT_STORE_SCHEMES = ("s3",)
 # Sky islands without a bucket mount of an s3:// store (the SSH trainer island
 # starts the run script over SSH, not through sky Storage).
-NO_BUCKET_MOUNT_CLOUDS = frozenset({"ssh"})
+NO_BUCKET_MOUNT_CLOUDS = frozenset({"ssh", "together"})
 # Hosts of an S3 endpoint sky Storage mounts (an explicit AWS S3 endpoint); any other
 # endpoint (Cloudflare R2, MinIO) is an S3-compatible store sky Storage cannot mount.
 AWS_S3_ENDPOINT_HOST_SUFFIX = ".amazonaws.com"
@@ -126,7 +126,9 @@ def bucket_unmountable_reason(args, cloud: str) -> str | None:
 
 def mounts_store_bucket(args, cloud: str) -> bool:
     """True when a sky island on ``cloud`` mounts the run's bucket store with sky Storage."""
-    return cloud != "modal" and cloud not in NO_BUCKET_MOUNT_CLOUDS and bucket_unmountable_reason(args, cloud) is None
+    return (cloud != "modal" and cloud not in NO_BUCKET_MOUNT_CLOUDS
+            and not str(getattr(args, "rl_checkpoint_store", "")).startswith("weka://")
+            and bucket_unmountable_reason(args, cloud) is None)
 
 
 def store_access_notes(args, specs) -> list[str]:
@@ -151,7 +153,7 @@ def resumes_in_new_container(args) -> bool:
     container starts from the newest complete cut. A store of
     ``--rl-checkpoint-store-export-only`` holds no resume state: a re-run is a failure."""
     store = str(getattr(args, "rl_checkpoint_store", None) or "")
-    return ((store.startswith("modal-volume://") or is_object_store_uri(store))
+    return ((store.startswith(("modal-volume://", "weka://")) or is_object_store_uri(store))
             and not getattr(args, "rl_elastic", False)
             and bool(getattr(args, "rl_single_island_no_sync", False))
             and not getattr(args, "rl_checkpoint_store_export_only", False))
@@ -183,6 +185,10 @@ def rl_checkpoint_store_plan(args) -> tuple[str, str | None] | None:
 
         _name, prefix = parse_modal_volume_uri(value)
         return MODAL_CHECKPOINT_STORE_MOUNT + (f"/{prefix}" if prefix else ""), None
+    if value.startswith("weka://"):
+        from ..cloud.weka_store import parse_weka_uri
+
+        return parse_weka_uri(value), None
     if value.startswith("oss://"):  # no mount: a local stage mirrored by object (yeto.cloud.oss_store)
         from ..cloud.oss_store import DEFAULT_STAGE, parse_oss_uri
 
@@ -222,6 +228,10 @@ def island_store_path(args, value: str, *, flag: str) -> str:
     it must lie under the Volume mount (any other container path is local)."""
     value = str(value)
     store = str(getattr(args, "rl_checkpoint_store", None) or "")
+    if value.startswith("weka://") and not store.startswith("modal-volume://"):
+        from ..cloud.weka_store import parse_weka_uri
+
+        return parse_weka_uri(value)
     if "://" in value:
         if not store or "://" not in store or _store_root(value) != _store_root(store):
             raise ValueError(
@@ -255,6 +265,10 @@ def store_object_envs(args, cloud: str, num_nodes: int = 1) -> dict[str, str]:
     from ..rl.engine import sample_roles
 
     store = str(getattr(args, "rl_checkpoint_store", None) or "")
+    if store.startswith("weka://"):
+        from ..cloud.weka_store import island_envs
+
+        return island_envs(store)
     if cloud == "modal":
         if not is_object_store_uri(store):
             return {}  # a Modal Volume (or no store): nothing goes by object API
@@ -342,7 +356,7 @@ def apply_object_store_endpoint(args) -> None:
 
 # --rl-checkpoint-store schemes the head reads and writes by object or volume API
 # (cuts, sample buffer, trainer commands): what a trainer scheduler needs
-HEAD_READABLE_STORE_SCHEMES = ("modal-volume", "s3", "oss")
+HEAD_READABLE_STORE_SCHEMES = ("modal-volume", "s3", "oss", "weka")
 
 
 def store_unreachable_reason(store: str, cloud: str) -> str | None:
@@ -358,7 +372,7 @@ def store_unreachable_reason(store: str, cloud: str) -> str | None:
             return None  # reached by object API from a local stage (store_object_envs)
         return ("Modal mounts neither buckets nor host paths here; use modal-volume://NAME[/PREFIX] "
                 "or s3://BUCKET[/PREFIX]")
-    if scheme in ("s3", "oss"):
+    if scheme in ("s3", "oss", "weka"):
         return None
     if not scheme:
         return "a host path is shared only by the hosts that mount it"

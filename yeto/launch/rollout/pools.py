@@ -17,7 +17,7 @@ An entry names a pool config file (``config``) and/or carries pool config keys
 inline (``target``, ``spec``, ``slots``, ``shard_base``, ``elastic``, ...: the
 ``pool.json`` format of docs/NC_POOL.md, unchanged); inline keys override the
 file's. ``provider`` is a registered kind (``nc`` | ``daytona`` | ``sky`` | ``modal`` |
-``ssh``, :func:`provider_kinds`: the provider registry of :mod:`yeto.launch.pool.provider`)
+``ssh`` | ``together``, :func:`provider_kinds`: the provider registry of :mod:`yeto.launch.pool.provider`)
 or a full provider section. Entry-only keys: ``name`` (default: the provider kind),
 ``interval_s`` (the pool loop's tick, default 30), ``usd_per_h`` (one node's price
 for the run's spend estimate; default ``budget.nc_usd_per_h``), ``data_path``
@@ -42,6 +42,8 @@ import os
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
+
+from yeto.cloud.eviction import ALIASES, eviction_choice
 
 DATA_PATHS = ("r2", "syncer")
 ENTRY_KEYS = frozenset({"name", "provider", "config", "interval_s", "usd_per_h", "data_path", "required"})
@@ -111,6 +113,9 @@ def resolve(cfg: dict[str, Any], state_dir: Path) -> list[PoolRef]:
         if "config" not in pool:
             raise ValueError("run config: pool.config (the pool config file) is required")
         ref = PoolRef("pool", os.path.expanduser(str(pool["config"])), _number(pool, "pool", "interval_s", 30))
+        if any(key in pool for key in EVICTION_KEYS) or (
+                str(cfg.get("store", "")).startswith("weka://") and ref.kind() == "together"):
+            ref = _entry(cfg, {**pool, "name": "pool"}, 0, state_dir)
         _refuse_engine_role(ref, "pool")
         return with_boat_shares(cfg, [with_breakers(cfg, ref, state_dir)], state_dir)
     entries = cfg.get("samplers")
@@ -156,6 +161,9 @@ def _refuse_engine_role(ref: PoolRef, where: str) -> None:
                          "pools until run up supports them (python -m yeto.launch.nc.cli pool --config <pool.json>)")
 
 
+EVICTION_KEYS = (*ALIASES, "gpu_pool")
+
+
 def entry_doc(entry: dict[str, Any], where: str) -> tuple[dict[str, Any], dict[str, Any], str | None]:
     """``(doc, base, path)`` of one pool entry: the pool config the entry declares (its
     file's keys, the provider section, the inline keys over them), the file's own keys
@@ -169,6 +177,20 @@ def entry_doc(entry: dict[str, Any], where: str) -> tuple[dict[str, Any], dict[s
         if doc["provider"] == {} and "provider" not in base:
             doc.pop("provider")
     doc.update(inline)
+    # Each layer chooses one eviction policy. An inline opt-out replaces
+    # every spelling inherited from the file, including a Together GPU pool.
+    inherited = {k: doc.pop(k) for k in EVICTION_KEYS if k in doc}
+    overrides = {k: entry[k] for k in EVICTION_KEYS if k in entry}
+    options = overrides or inherited
+    if options:
+        eviction_choice(options, where)
+        section = dict(doc.get("provider") or {})
+        if overrides and not isinstance(entry.get("provider"), dict):
+            for key in EVICTION_KEYS:
+                section.pop(key, None)
+        else:
+            eviction_choice({**section, **options}, where)
+        doc["provider"] = {**section, **options}
     if not doc:
         raise ValueError(f"{where}: no pool config (set 'config' or the pool keys inline)")
     return doc, base, path
@@ -190,6 +212,10 @@ def _entry(cfg: dict[str, Any], entry: dict[str, Any], i: int, state_dir: Path) 
             doc["syncer"] = dict(cfg["syncer"])  # the run's syncer (address, key_env) for every pool
         if not (doc.get("syncer") or {}).get("address"):
             raise ValueError(f"samplers[{i}]: data_path syncer needs syncer.address (on the pool or the run)")
+    if kind == "together" and str(cfg.get("store", "")).startswith("weka://"):
+        section = dict(doc["provider"])
+        section.setdefault("store", cfg["store"])
+        doc["provider"] = section
     if doc == base and path:
         target = path
     else:

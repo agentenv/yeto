@@ -83,15 +83,20 @@ def store_environ(environ: Mapping[str, str] | None = None,
 
 def open_objects(store: str, *, env_file: str | os.PathLike[str] | None = None,
                  environ: Mapping[str, str] | None = None) -> Any:
-    """The object API of the run store ``store``: an ``s3://`` / ``r2://`` URI, or a
-    local directory (one host, tests)."""
+    """Open the run's S3, R2, WekaFS or local directory object store."""
+    if str(store).startswith("weka://"):
+        from yeto.cloud.weka_store import head_objects
+
+        return head_objects(str(store), environ=environ)
     if "://" in str(store):
         from yeto.cloud import s3_store  # noqa: PLC0415
 
         return s3_store.head_objects(s3_store.s3_uri(store), environ=store_environ(environ, env_file))
+    from yeto.cloud.weka_store import check_weka_mount
     from yeto.rl.engine.object_store import DirectoryObjectStore  # noqa: PLC0415
 
-    return DirectoryObjectStore(Path(store).expanduser())
+    check_weka_mount(store, verify_mount=False)
+    return DirectoryObjectStore(store)
 
 
 def pool_fence_store(cfg: Mapping[str, Any], *, error: type[Exception] = StoreConfigError) -> Any:

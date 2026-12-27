@@ -385,7 +385,7 @@ def _spot_sampler_cloud_env(iargs, cloud: str | None) -> dict[str, str]:
     host unit of ``yeto.cloud.nebius_reclaim`` (Modal signals the container itself)."""
     from .rl.engine import sample_roles
 
-    if cloud != "nebius" or not getattr(iargs, "spot", False) or not sample_roles.island_env(iargs):
+    if cloud != "nebius" or not getattr(iargs, "spot", True) or not sample_roles.island_env(iargs):
         return {}
     from .cloud import nebius_reclaim
 

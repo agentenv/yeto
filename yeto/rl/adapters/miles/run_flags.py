@@ -53,7 +53,7 @@ _MODE = (
         default="generic",
         help="model-specific Miles memory/kernel contract (kimi_k31: Kimi-K3.1 partial "
         "experts, needs --rl-expert-selection; deepseek_v41: DeepSeek-V4.1-Flash LoRA on "
-        "attention / shared expert over a BF16 HF checkpoint)",
+        "attention and optional shared and routed experts over a BF16 HF checkpoint)",
     ),
     shared_flag(
         "--rl-transformer-impl",
@@ -732,6 +732,7 @@ _ISLAND = (
         choices=[
             "auto",
             "attention",
+            "attention-shared-expert",
             "attention-routed-experts",
             "all-linear",
         ],

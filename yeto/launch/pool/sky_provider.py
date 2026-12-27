@@ -120,7 +120,7 @@ from ..nc.tunnel import state_dir
 
 UP, INIT, STOPPED = "UP", "INIT", "STOPPED"
 KIND, LEDGER_KIND = "sky", "sky_cluster"
-CONFIG_KEYS = frozenset({"kind", "factory", "resources", "price_usd_h", "offers", "candidates", "cluster_prefix",
+CONFIG_KEYS = frozenset({"evictable", "spot", "use_spot", "kind", "factory", "resources", "price_usd_h", "offers", "candidates", "cluster_prefix",
                          "ssh_key", "host_setup", "start_timeout_s", "task_yaml", "envs", "secrets",
                          "hard_cap_minutes", "aws_profile", "allow_no_autodown"})
 # A cluster with no sky job is autodowned this long after its launch (wait_for=none).
@@ -479,7 +479,8 @@ class SkyProvider:
         if not offers:
             raise ValueError("sky provider: no offer")
         self.run_id, self.slots = run_id, list(slots)
-        self.offers = [with_default_image(o) for o in offers]
+        self.offers = [with_default_image(dataclasses.replace(o, resources={"use_spot": True, **o.resources}))
+                       for o in offers]
         self.resources = dict(self.offers[0].resources)
         # {offer key: its key before instance types were part of it} (offers.legacy_aliases): a
         # record written by an older yeto (a cluster's offer, a cooling breaker) is read as its offer's
@@ -1161,7 +1162,7 @@ def from_config(cfg: dict[str, Any], run_id: str, *, sky: Any = None) -> SkyProv
     if unknown:
         raise ValueError(f"sky provider: unknown keys {sorted(unknown)}")
     offers = offers_from_config(section)
-    for key in ("kind", "factory", "resources", "price_usd_h", "offers", "candidates"):
+    for key in ("kind", "factory", "evictable", "spot", "use_spot", "resources", "price_usd_h", "offers", "candidates"):
         section.pop(key, None)
     from ..nc import cli  # noqa: PLC0415
 

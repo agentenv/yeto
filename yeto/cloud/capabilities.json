@@ -1,6 +1,13 @@
 {
   "_doc": "rl-spot-cost-saving. Each field: value + status (checked|unchecked) + source + checked_on. An unchecked field MUST have value null. Do not fill estimates.",
   "clouds": {
+    "together": {
+      "notice_s": {"value": 300, "source": "Together managed Kubernetes cluster protocol", "checked_on": "2026-12-27", "status": "checked", "kind": "advance_k8s_condition"},
+      "notice_method": {"value": "TogetherPreemptionNotified", "source": "Together managed Kubernetes cluster protocol", "checked_on": "2026-12-27", "status": "checked"},
+      "durable_store": {"value": "wekafs", "source": "Together managed Kubernetes cluster protocol", "checked_on": "2026-12-27", "status": "checked"},
+      "spot": {"value": "yes", "source": "Together managed Kubernetes cluster protocol", "checked_on": "2026-12-27", "status": "checked"},
+      "price_source": {"value": "provider.price_usd_h", "source": "Together managed Kubernetes cluster protocol", "checked_on": "2026-12-27", "status": "checked"}
+    },
     "modal": {
       "notice_s": {"value": 30, "status": "checked", "kind": "grace_after_signal",
                    "note": "no advance notice; SIGINT then 30 s exit-handler grace, then kill",
@@ -47,6 +54,16 @@
   },
   "providers": {
     "_doc": "What the pool may assume of each provider kind's machines (yeto.launch.pool.provider.provider_caps reads this; nothing else keeps a copy). Each field: value + source + as_of. notice_s with from_cloud: the notice of the cloud the offer runs on (clouds.<cloud>.notice_s). hard_end: what bounds a machine's life (lease: the lease end; function_timeout: the Modal function timeout; null: nothing).",
+    "together": {
+      "lease_bounded": {"value": false, "source": "Together managed Kubernetes cluster protocol", "as_of": "2026-12-27"},
+      "lease_s": {"value": null, "source": "Together managed Kubernetes cluster protocol", "as_of": "2026-12-27"},
+      "renewable": {"value": false, "source": "Together managed Kubernetes cluster protocol", "as_of": "2026-12-27"},
+      "notice_s": {"value": 300, "source": "Together managed Kubernetes cluster protocol", "as_of": "2026-12-27"},
+      "cold_start_s": {"value": 1200, "source": "Together managed Kubernetes cluster protocol", "as_of": "2026-12-27"},
+      "hard_end": {"value": null, "source": "Together managed Kubernetes cluster protocol", "as_of": "2026-12-27"},
+      "currency": {"value": "usd", "source": "Together managed Kubernetes cluster protocol", "as_of": "2026-12-27"},
+      "balance": {"value": false, "source": "Together managed Kubernetes cluster protocol", "as_of": "2026-12-27"}
+    },
     "nc": {
       "lease_bounded": {"value": true, "source": "National Compute order terms: a node lease runs up to 4 h and is not renewable (yeto.launch.nc.client.LEASE_HOURS)", "as_of": "2026-11-24"},
       "lease_s": {"value": 14400, "source": "National Compute order terms: a node lease runs up to 4 h and is not renewable (yeto.launch.nc.client.LEASE_HOURS)", "as_of": "2026-11-24"},

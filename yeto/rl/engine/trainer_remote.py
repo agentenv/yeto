@@ -571,6 +571,12 @@ class RemoteTrainerLifecycle:
                   if e.get("event") == EVENT and int(e.get("incarnation", -1)) == handle.incarnation]
         for event in events:
             self._apply(handle, event)
+        # A provider with advance notice can still run a final cut. Use the
+        # existing command writer so the stop follows any outstanding run.
+        if (not handle.island_ended and getattr(handle.job, "preempt_at", None) is not None
+                and handle.requested_reason is None):
+            handle.commands.send(STOP, reason=LeaveReason.PREEMPTED)
+            handle.requested_reason = LeaveReason.PREEMPTED
         if not handle.island_ended and not events and not self.islands.alive(handle.job):
             if handle.exited_at is None:
                 handle.exited_at = self.clock()

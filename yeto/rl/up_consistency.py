@@ -109,12 +109,19 @@ def _sha256(value: Any) -> str | None:
 
 def _norm_store(uri: str) -> str:
     uri = str(uri).strip().rstrip("/")
+    if uri.startswith("weka://"):
+        from yeto.cloud.weka_store import parse_weka_uri
+
+        return "weka://" + parse_weka_uri(uri)
     return "s3://" + uri[len("r2://"):] if uri.startswith("r2://") else uri
 
 
 def pool_store(pool_cfg: dict[str, Any]) -> str | None:
     """``s3://<bucket>/runs/<run_prefix>``: where the pool's samplers write (the
     bucket from the store env file, as the pool reads it); None when unknown."""
+    section = pool_cfg.get("provider") or {}
+    if section.get("kind") == "together" and section.get("store"):
+        return _norm_store(section["store"])
     prefix, env_file = pool_cfg.get("run_prefix"), pool_cfg.get("r2_env_file")
     if not prefix or not env_file:
         return None
@@ -823,6 +830,7 @@ def problems(run_store: str, trainer_argv: list[str], pool_cfg: dict[str, Any], 
 # where an hourly price comes from, per USD-priced provider kind (the preflight hint)
 PRICE_SOURCES = {
     "modal": "the Modal pricing page (modal.com/pricing): GPU price per second x 3600 x gpus, plus CPU / memory",
+    "together": "your Together GPU node rate per member (preemptible or on-demand)",
     "daytona": "your Daytona contract / dashboard rate for the sandbox class (spot or on-demand)",
     "sky": "the cloud's price for the instance type (`sky show-gpus --all` lists them)",
 }

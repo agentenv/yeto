@@ -25,6 +25,19 @@ customer path (`examples/k31/`) does not use it.
 | `rollout.lock_ttl_s` | Lease of each pool's store lock, in seconds (default 600, at least 60). Keep it well above the clock skew between control hosts. |
 | `rollout.drain_on_exit` | `false` is recommended: a process exit detaches (the samplers keep running) instead of draining every pool. |
 
+### Shared WekaFS
+
+Set the run's `store` and the trainer's `--rl-checkpoint-store` to the same URI,
+for example `weka:///mnt/weka/runs/example`. Mount the same filesystem at that
+path on every head and island. The controller, trainers and samplers share files
+directly, including the sample buffer, leases, shard assignments and releases.
+
+Set `YETO_RL_STORE_WEKA_VERIFY_MOUNT=1` to require a visible `wekafs` mount in
+`/proc/mounts`. By default, bind mounts with an unknown filesystem type are
+accepted. Known FUSE bucket mounts are always refused. Keep node clocks in sync.
+`YETO_RL_STORE_WEKA_LOCK_TTL_S` sets the stale timeout for conditional file
+updates (default 120 seconds), separate from the pool lease above.
+
 ## What lives in the store
 
 | Key | Written by | Content |
@@ -39,7 +52,7 @@ customer path (`examples/k31/`) does not use it.
 ### The lock
 
 Each pool has one writer. The controller claims `fleet/pools/<pool>/lock` with an
-exclusive create (`If-None-Match: *`) and renews the lease every tick.
+exclusive create (`If-None-Match: *` on S3, a hard link on WekaFS) and renews the lease every tick.
 
 - **A second controller** is refused while the lease runs. Once the lease has run out,
   the next claimer gets a higher token.

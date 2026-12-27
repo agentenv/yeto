@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import os
 import threading
 import time
@@ -607,6 +608,194 @@ def modal_binding(args: Any, island: TrainerIsland, *, journal_dir: Path,
     return _binding(args, files, islands, journal_dir=journal_dir)
 
 
+@dataclass
+class _TogetherJob:
+    incarnation: int
+    ticket: str
+    events: IslandEvents
+    started: bool = False
+    ended: bool = False
+    preempt_at: float | None = None
+    poll_errors: int = 0
+
+
+class TogetherTrainerIslands:
+    """One managed pod per rank, held from launch to the trainer's STOPPED event."""
+
+    MAX_POLL_ERRORS = 3
+
+    def __init__(self, task, provider, *, name: str, jobs_path: Path, poll_s=None, events_dir=None):
+        self.task, self.provider = task, provider
+        self.name, self.jobs_path = name, Path(jobs_path)
+        self.poll_s, self.events_dir = poll_s, events_dir
+        self.jobs: list[_TogetherJob] = []
+
+    def launch(self, incarnation, resume_from):
+        env = {**dict(getattr(self.task, "envs", None) or {}),
+               **island_env(incarnation, resume_from, poll_s=self.poll_s), SUBMITTED_ENV: str(time.time())}
+        ticket = self.provider.order(incarnation, env=env,
+                                     on_ticket=lambda t: save_job(self.jobs_path, incarnation, t))
+        job = _TogetherJob(incarnation, ticket, IslandEvents(incarnation_tape(self.events_dir, self.name, incarnation)))
+        self.jobs.append(job)
+        return job
+
+    def _script(self):
+        import base64
+        import shlex
+
+        # Ship task secrets only on exec stdin, never in pod manifests or command lines.
+        lines = ["set -e", "mkdir -p ~/sky_workdir", "cd ~/sky_workdir"]
+        for name, value in (getattr(self.task, "secrets", None) or {}).items():
+            if name not in (self.provider.api_key_env, "TOGETHER_API_KEY"):
+                if not name.isascii() or not name.isidentifier():
+                    raise ValueError("invalid trainer secret environment variable name")
+                lines.append(f"export {name}={shlex.quote(str(value))}")
+
+        def shell_path(dest):
+            return "~/" + shlex.quote(dest[2:]) if dest.startswith("~/") else shlex.quote(dest)
+
+        keys = [os.environ.get(name) for name in {self.provider.api_key_env, "TOGETHER_API_KEY"}]
+        for dest, source in (getattr(self.task, "file_mounts", None) or {}).items():
+            root = Path(source).expanduser()
+            paths = [root, *sorted(root.rglob("*"))] if root.is_dir() else [root]
+            for path in paths:
+                if path != root and path.is_symlink():
+                    raise ValueError(f"unsupported symlink in Together directory mount: {path}")
+                target = shell_path(str(Path(dest) / path.relative_to(root)))
+                if path.is_dir():
+                    lines.append(f"mkdir -p -- {target}")
+                    continue
+                data = path.read_bytes()
+                if any(key and key.encode() in data for key in keys):
+                    raise ValueError("Together API credentials must stay on the head")
+                lines += [f'mkdir -p -- "$(dirname -- {target})"',
+                          f"(umask 077; base64 -d > {target} <<< {shlex.quote(base64.b64encode(data).decode())})"]
+                if path.stat().st_mode & 0o111:
+                    lines.append(f"chmod u+x -- {target}")
+        lines.append(getattr(self.task, "setup", None) or "")
+        if self.provider.command:
+            lines.append("exec " + shlex.join([*self.provider.command, *self.provider.args]))
+        else:
+            lines.append(self.task.run)
+        return "\n".join(lines)
+
+    def _poll(self, job):
+        from .pool.together_provider import TogetherError
+
+        try:
+            self._poll_once(job)
+        except TogetherError as error:
+            job.poll_errors += 1
+            logging.getLogger(__name__).warning("Together trainer %s poll failed (%d): %s",
+                                                job.ticket, job.poll_errors, error)
+            if job.preempt_at is not None:
+                job.ended = self.provider.clock() >= job.preempt_at
+            elif job.poll_errors >= self.MAX_POLL_ERRORS:
+                job.ended = True
+        else:
+            job.poll_errors = 0
+
+    def _poll_once(self, job):
+        from .pool.together_provider import MARKER, _STATE, TogetherError, start_pods
+
+        status = self.provider.status(job.incarnation, job.ticket)
+        if status.state == "ended":
+            # pods() may already have lost one or more ranks. The ticket
+            # still identifies rank zero, whose final log carries the cut.
+            job.events.feed(self.provider.kubectl.logs(f"{job.ticket}-0"))
+            job.ended = True
+            return
+        if status.state != "active":
+            return
+        pods = self.provider.node(job.incarnation, job.ticket)
+        if len(pods) != self.provider.nodes_per_member:
+            raise TogetherError("Together trainer pod set changed during poll")
+        if status.preempt_at is not None and job.preempt_at is None:
+            job.preempt_at = status.preempt_at
+            for pod in pods:
+                if pod["status"]["phase"] == "Running":
+                    try:
+                        self.provider.kubectl.exec(pod["metadata"]["name"],
+                                                   f"echo '{{\"signal\":15,\"time\":{time.time()}}}' > {MARKER}")
+                    except TogetherError:
+                        pass  # the shared-store STOP still reaches the other ranks
+        if not job.started:
+            if job.preempt_at is not None:
+                job.ended = True
+                return
+            start_pods(self.provider, pods, self._script())
+            job.started = True
+        states = [self.provider.kubectl.exec(pod["metadata"]["name"], _STATE) for pod in pods]
+        job.events.feed(self.provider.kubectl.logs(pods[0]["metadata"]["name"]))
+        job.ended = any(state.startswith(("exited", "failed", "absent")) for state in states)
+
+    def events(self, job):
+        self._poll(job)
+        return job.events.take()
+
+    def alive(self, job):
+        return not job.ended
+
+    def release(self, job):
+        return self._release(job.incarnation, job.ticket)
+
+    def _release(self, incarnation, ticket):
+        result = self.provider.release(incarnation, ticket)
+        return result["state"] == "ended"
+
+    def release_incarnation(self, incarnation):
+        ticket = read_jobs(self.jobs_path).get(str(incarnation))
+        return bool(ticket and self._release(incarnation, ticket))
+
+    def start_events(self):
+        return [event for job in self.jobs for event in job.events.all]
+
+
+def together_options(args) -> dict[str, Any]:
+    from .pool.together_provider import provider_options
+
+    config = getattr(args, "rl_together_config", None)
+    if config is None:
+        config = os.environ.get("YETO_TOGETHER_CONFIG") or {}
+    if not isinstance(config, Mapping):
+        config = json.loads(Path(config).expanduser().read_text())
+        if not isinstance(config, Mapping):
+            raise ValueError("Together config must be a JSON object")
+    options = provider_options(config)
+    for key in ("role", "pool", "store"):
+        options.pop(key, None)
+    options.setdefault("cluster_id", os.environ.get("TOGETHER_CLUSTER_ID"))
+    options.setdefault("image", str(getattr(args, "rl_image", "") or "").removeprefix("docker:"))
+    if not getattr(args, "spot", True):
+        options.update(evictable=False, gpu_pool="on_demand")
+    else:
+        options.setdefault("evictable", options.get("gpu_pool") != "on_demand")
+        options.setdefault("gpu_pool", "preemptible" if options["evictable"] else "on_demand")
+    return options
+
+
+def together_binding(args, island: TrainerIsland, *, journal_dir: Path, files=None, islands=None,
+                     provider=None) -> CloudTrainerBinding:
+    """Bind a held Together task to the same command, cut and backlog ports as Sky."""
+    from .pool.together_provider import TogetherProvider
+    from .store_env import store_client_environ
+
+    if files is None:
+        files = head_store_objects(str(args.rl_checkpoint_store), store_client_environ(args))
+    if islands is None:
+        if provider is None:
+            options = together_options(args)
+            options.setdefault("gpus_per_node", island.spec.gpus_per_node)
+            options["nodes_per_member"] = island.spec.num_nodes
+            if getattr(args, "trainer_usd_per_hour", None) is not None:
+                options.setdefault("price_usd_h", float(args.trainer_usd_per_hour) * island.spec.num_nodes)
+            provider = TogetherProvider(island.name, role="trainer", pool="trainer", ledger=island.ledger, **options)
+        islands = TogetherTrainerIslands(island.sky_task, provider, name=island.name,
+                                          jobs_path=Path(journal_dir) / JOBS_FILE, events_dir=island.events_dir,
+                                          poll_s=getattr(args, "rl_trainer_command_poll_seconds", None))
+    return object_store_binding(args, files, islands, journal_dir=journal_dir)
+
+
 def sky_binding(args: Any, island: TrainerIsland, *, journal_dir: Path,
                 files: ObjectStore | None = None, islands: Any = None) -> CloudTrainerBinding:
     """The :class:`CloudTrainerBinding` of a sky trainer island with an ``s3://``
@@ -637,11 +826,15 @@ def object_store_binding(args: Any, files: ObjectStore, islands: Any, *,
 
 
 def head_store_objects(uri: str, environ: Mapping[str, str] | None = None) -> ObjectStore:
-    """The head's object API of an ``s3://`` or ``oss://`` checkpoint store. An
+    """The head's object API of an ``s3://``, ``weka://`` or ``oss://`` checkpoint store. An
     ``oss://`` store goes through the relay node of ``oss_relay.RELAY_ENV`` when
     it is set (a bucket the head cannot reach directly), else directly."""
     from yeto.cloud import oss_relay, oss_store
 
+    if uri.startswith("weka://"):
+        from yeto.cloud.weka_store import head_objects
+
+        return head_objects(uri, environ=environ)
     if oss_store.is_oss_uri(uri):
         relay = oss_relay.relay_from_env(os.environ if environ is None else environ)
         if relay is not None:

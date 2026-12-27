@@ -48,7 +48,7 @@ def conf(**section):
 
 
 def test_kind_ssh_is_registered_and_other_kinds_keep_their_defaults():
-    assert providers.kinds() == ["daytona", "modal", "nc", "sky", "ssh"]
+    assert providers.kinds() == ["daytona", "modal", "nc", "sky", "ssh", "together"]
     assert providers.registered("ssh").pool_ops == "yeto.launch.ssh_sampler_pool:pool_ops"
     assert providers.kind_of({}) == "nc"  # the default provider is unchanged
     assert cli.REQUIRED_SSH_KEYS == ("spec", "run_prefix", "r2_env_file")

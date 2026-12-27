@@ -1050,6 +1050,9 @@ def _pool(entry: Any, k: int, j: int, island_where: str, dispense_store: str | N
         knobs["sandbox_store"] = sandbox_store  # the manifest yeto sandbox prepare writes in the run store
     out = dict(entry)  # its entry keys and inline pool keys, with the island's overrides
     out.update({"name": f"i{k}-{source}", "run_prefix": prefix, "shard_base": f"{base}-i{k}", "sampler": knobs})
+    if provider_kind(doc) == "together" and str(sandbox_store).startswith("weka://"):
+        out["provider"] = {**doc["provider"], "store": substore_uri(sandbox_store, substore(k))}
+        doc["provider"] = out["provider"]
     compiled = dict(doc, run_prefix=prefix, shard_base=f"{base}-i{k}", sampler=knobs)
     try:
         limit = nc_cli.pool_shard_limit(compiled)

@@ -6,7 +6,7 @@
 * :mod:`.ports_recipe` -- the Miles argv of the recipe (Miles
   ``scripts/models/deepseek-v4.1.py`` model arguments and the
   ``scripts/run_deepseek_v4_1.py`` trainer flags), raw bridge mode, native LoRA on
-  attention and the shared expert, routed experts / router / engram frozen.
+  attention and optional shared and routed experts. The router and engram stay frozen.
 
 The trainer loads a BF16 HF checkpoint directly (``--hf-checkpoint`` and
 ``--ref-load`` name the same directory, Miles ``--load-from-hf``).

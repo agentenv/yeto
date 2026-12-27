@@ -75,7 +75,7 @@ def verda_launch_candidates(spec, args, availability, demoted) -> list[dict]:
     cands = verda_candidates(
         spec.gpu, per_node, types, availability,
         regions=[spec.region] if spec.region else None,
-        use_spot=bool(getattr(args, "spot", False)), demoted=demoted,
+        use_spot=bool(getattr(args, "spot", True)), demoted=demoted,
     )
     return verda_any_of(cands, spec.gpu, per_node)
 
@@ -99,7 +99,7 @@ def launch_verda_island(sky, task, name: str, spec, args, *, sleep=None):
     """Launch one Verda island over live-stock candidates."""
     from ..shape.providers import VerdaSignals, launch_with_verda_candidates
 
-    sig = VerdaSignals(cache=None, use_spot=bool(getattr(args, "spot", False)))
+    sig = VerdaSignals(cache=None, use_spot=bool(getattr(args, "spot", True)))
     base = next(iter(task.resources))
 
     def launch(cands):

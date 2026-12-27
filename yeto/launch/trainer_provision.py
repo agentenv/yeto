@@ -164,6 +164,28 @@ class Source:
         return {}
 
 
+class TogetherSource(Source):
+    """A Kubernetes trainer held by the trainer scheduler, one ticket per incarnation."""
+
+    kind = "together"
+
+    def render(self, prov, island):
+        from .trainer_loop import held_island
+
+        if held_island(prov.args) != island.m:
+            raise ValueError("a together: trainer needs --rl-trainer-scheduler s1 and --rl-trainer-island "
+                             f"{island.m}")
+        return island.task
+
+    def ledger_attrs(self, prov, island):
+        from .trainer_island import together_options
+
+        options = together_options(prov.args)
+        return {"role": "trainer", "cloud": self.kind, "use_spot": options["evictable"],
+                "gpu_pool": options["gpu_pool"],
+                "gpus": island.spec.gpus_per_node * island.spec.num_nodes, "num_nodes": island.spec.num_nodes}
+
+
 class SkySource(Source):
     """Every sky cloud: one cluster per island, submitted during the walk."""
 
@@ -219,7 +241,7 @@ class SkySource(Source):
             attrs["region"] = spec.region
         spot = _task_spot(island.task)
         if spot is None:
-            spot = getattr(prov.args, "spot", None)
+            spot = getattr(prov.args, "spot", True)
         if spot is not None:
             attrs["use_spot"] = bool(spot)
         stated = getattr(prov.args, "trainer_usd_per_hour", None)
@@ -382,7 +404,7 @@ class SshSource(Source):
                                   num_islands=len(prov.specs))
 
 
-_SOURCES: list[Source] = [SshSource(), ModalSource(), VerdaSource(), SkySource()]
+_SOURCES: list[Source] = [SshSource(), ModalSource(), TogetherSource(), VerdaSource(), SkySource()]
 
 
 def register(adapter: Source) -> None:
@@ -505,7 +527,7 @@ def sky_price_problems(args, specs: list[ClusterSpec], names: list[str] | None =
             continue
         if next(a for a in _SOURCES if a.claims(_Probe(ssh), names[m], spec)).kind != SkySource.kind:
             continue
-        spot = bool(getattr(rl_island_args(args, m) if rl else args, "spot", False))
+        spot = bool(getattr(rl_island_args(args, m) if rl else args, "spot", True))
         if prices.node_usd_h(spec.cloud, spec.gpu, spec.gpus_per_node, spot=spot, region=spec.region) is None:
             out.append(f"--gpu island {m} ({spec}, {'spot' if spot else 'on-demand'}): no unified price table row "
                        f"for {spec.cloud} {spec.gpu}" + (f" in {spec.region}" if spec.region else ""))

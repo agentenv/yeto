@@ -2238,7 +2238,7 @@ def run_miles(
             kimi_k31_runtime.install()
     elif getattr(args, "rl_model_recipe", "generic") == "deepseek_v41":
         # AutoBridge cannot read deepseek_v41; Miles trains it through its plugin spec in
-        # raw bridge mode with native LoRA (attention + shared expert), so the island reads
+        # raw bridge mode with native LoRA (attention and optional experts), so the island reads
         # the geometry from config.json (models/deepseek_v41/provider.py) and the state
         # plugin exports through Miles' native adapter slots (layout learned at first export).
         from yeto.rl.adapters.miles.models.deepseek_v41 import ports_recipe as deepseek_v41_recipe
