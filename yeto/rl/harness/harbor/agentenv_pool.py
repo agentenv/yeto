@@ -142,7 +142,7 @@ class AgentenvSandboxPool:
             forked = await self._acquire_by_fork(spec, name, sandbox_kwargs)
             if forked is not None:
                 return forked
-        while (idle := self._take(spec.template)) is not None:
+        while (idle := self._take(spec)) is not None:
             try:
                 await idle.set_ttl(idle.ttl_s)  # back to the task TTL before the task runs
                 await idle.reuse(spec, name=name)  # deletes the microVM itself on failure
@@ -174,7 +174,7 @@ class AgentenvSandboxPool:
         The seed stays idle (fork leaves it unchanged), so one warm microVM per
         template serves every later task as a fast, clean clone.
         """
-        seed = self._peek(spec.template)
+        seed = self._peek(spec)
         if seed is None or seed.sandbox_id is None:
             return None
         clone = self._factory(self._client, self._quota, name=name, template=spec.template,
@@ -194,16 +194,18 @@ class AgentenvSandboxPool:
         self._leased.add(clone)
         return clone
 
-    def _peek(self, template: str) -> AgentenvSandbox | None:
+    def _peek(self, spec: SandboxSpec) -> AgentenvSandbox | None:
         for index in reversed(range(len(self._idle))):
-            if self._idle[index].sandbox.template == template:
+            box = self._idle[index].sandbox
+            if box.template == spec.template and box.prebaked == spec.prebaked:
                 return self._idle[index].sandbox
         return None
 
-    def _take(self, template: str) -> AgentenvSandbox | None:
+    def _take(self, spec: SandboxSpec) -> AgentenvSandbox | None:
         # Most recently released first: its rootfs cache and microVM are warmest.
         for index in reversed(range(len(self._idle))):
-            if self._idle[index].sandbox.template == template:
+            box = self._idle[index].sandbox
+            if box.template == spec.template and box.prebaked == spec.prebaked:
                 return self._idle.pop(index).sandbox
         return None
 

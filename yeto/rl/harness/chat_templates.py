@@ -400,7 +400,7 @@ register_template(TemplateSpec(
     # DeepSeek-V4.1-Flash: the checkpoint's encoding/encoding.py (as vLLM's deepseek_v41
     # tokenizer mode); reasoning_effort high is the encoder's default
     name="deepseek_v41", tokenizer="deepseek-ai/DeepSeek-V4.1-Flash-1017", parser=parse_deepseek_v41,
-    stop_tokens=(_DS_EOS,), template_kwargs={"thinking": True, "reasoning_effort": "high"},
+    stop_tokens=(_DS_EOS,), template_kwargs={"thinking": True, "reasoning_effort": "high", "drop_thinking": False},
     thinking_kwarg="thinking", checkpoint_encoder="encoding/encoding.py",
     reasoning_markers=("<think>", "</think>"),
     verified="DeepSeek-V4.1-Flash-1017 tokenizer + encoding.py vs vLLM 0.32.1rc1.dev36 /tokenize (MI355X)",
@@ -567,7 +567,7 @@ class ChatTemplate:
         thinking = bool(kwargs.pop("thinking", True))
         try:
             text = self._encoder().encode_messages(conversation, thinking_mode="thinking" if thinking else "chat",
-                                                   drop_thinking=bool(kwargs.pop("drop_thinking", True)),
+                                                   drop_thinking=bool(kwargs.pop("drop_thinking", False)),
                                                    reasoning_effort=kwargs.pop("reasoning_effort", None))
         except (ValueError, TypeError, KeyError, AssertionError, NotImplementedError) as exc:
             raise TemplateError(f"{self.spec.name} encoder refused the conversation: {exc}") from exc

@@ -1319,7 +1319,10 @@ def island_config(spec: Mapping[str, Any]) -> EngineSamplerConfig:
     resolved = spec_breakers(spec)
     sampling = dict(_require(spec, "sampling"))
     sampling["stop"] = tuple(sampling.get("stop") or ())
+    from .policy_release import PolicyRelease  # noqa: PLC0415
+
     base_dir = spec.get("base_dir")
+    initial = spec.get("initial_lora_release")
     num_rollouts = spec.get("num_rollouts")
     if until_trainers_end(spec) and num_rollouts is None:  # a bad value fails here, before any engine starts
         num_rollouts = NO_LIMIT_ROUNDS  # the trainers' end stops it
@@ -1331,6 +1334,9 @@ def island_config(spec: Mapping[str, Any]) -> EngineSamplerConfig:
         max_backlog_groups=backlog_cap(spec)[0],
         sampling=SamplingParams(**sampling), max_prompt_tokens=int(_require(spec, "max_prompt_tokens")),
         base_version=int(spec.get("base_version", 0)), base_dir=None if base_dir is None else Path(base_dir),
+        require_release=spec.get("require_release", ((spec.get("engine") or {}).get("options") or {}).get("enable_lora")),
+        initial_lora_release=PolicyRelease.from_record(initial) if initial else None,
+        initial_lora_dir=Path(spec["initial_lora_dir"]) if initial and spec.get("initial_lora_dir") else None,
         min_round_s=spec.get("min_round_s"), poll_s=float(spec.get("poll_s", 5.0)),
         live_poll_s=None if spec.get("live_poll_s") is None else float(spec["live_poll_s"]),
         reload_max_defer_s=resolved.get("sampler.drain.reload_max_defer_s"),
@@ -1341,6 +1347,34 @@ def island_config(spec: Mapping[str, Any]) -> EngineSamplerConfig:
                                  else str(spec["expert_trainable_sha256"])),
         drop_zero_variance_groups=bool(spec.get("drop_zero_variance_groups", False)),
         island=sampler_island(spec), store=None if spec.get("store") is None else str(spec["store"]))
+
+
+def member_spec(spec: Mapping[str, Any], env: Mapping[str, str]) -> tuple[Mapping[str, Any], int]:
+    """Resolve the server rank before opening any sampler state."""
+    engine = spec.get("engine") or {}
+    if engine.get("adapter") != "sglang-server":
+        return spec, 0
+    options = dict(engine.get("options") or {})
+
+    def value(key: str, default: Any) -> Any:
+        return env.get("YETO_MEMBER_" + key) or env.get("SKYPILOT_" + key) or default
+
+    count = int(value("NUM_NODES", options.get("nnodes", 1)))
+    rank = int(value("NODE_RANK", options.get("node_rank", 0)))
+    if not 0 <= rank < count:
+        raise SamplerSpecError(f"node rank {rank} is outside a member of {count} nodes")
+    if count == 1:
+        if options.get("nnodes", 1) != 1 or options.get("node_rank", 0) != 0:
+            raise SamplerSpecError("single-node allocation conflicts with the distributed engine options")
+        return spec, 0
+    ips = value("NODE_IPS", "").replace(",", " ").split()
+    port = int(env.get("YETO_MEMBER_DIST_PORT") or spec.get("dist_port", 29500))
+    if not options.get("dist_init_addr"):
+        if not ips or not 0 < port < 65536:
+            raise SamplerSpecError("distributed serving needs a head node IP and a valid dist_port")
+        options["dist_init_addr"] = f"{ips[0]}:{port}"
+    options.update(nnodes=count, node_rank=rank)
+    return {**spec, "engine": {**engine, "options": options}}, rank
 
 
 def run(spec: Mapping[str, Any], *, environ: Mapping[str, str] | None = None,
@@ -1369,10 +1403,29 @@ def run(spec: Mapping[str, Any], *, environ: Mapping[str, str] | None = None,
 
     from .sampler_resume import new_incarnation  # noqa: PLC0415
 
-    from .rollout_data_path import normalize_spec  # noqa: PLC0415
+    from .rollout_data_path import R2, normalize_spec, open_r2, resolve_data_path  # noqa: PLC0415
 
     env = os.environ if environ is None else environ
     from .sampler_breakers import apply_harness_env  # noqa: PLC0415
+
+    spec, rank = member_spec(spec, env)
+    startup_path = None
+    options = (spec.get("engine") or {}).get("options") or {}
+    if (spec.get("start_on_latest") and spec.get("store") is not None and stores is None
+            and spec.get("session_host") is None and int(options.get("nnodes") or 1) > 1
+            and resolve_data_path(spec) == R2):
+        # Workers need the manifest-derived adapter options before building their CLI.
+        # Keep this snapshot on the head even if LATEST advances during startup.
+        from .role_switch import sampler_spec_on_release  # noqa: PLC0415
+
+        startup_path = open_r2(spec, environ)
+        spec = sampler_spec_on_release(spec, startup_path.weights)
+    if rank:
+        if startup_path is not None:
+            startup_path.close()
+        worker = build_engine(apply_rollout_quant(spec))
+        worker.run_worker(Path(spec["base_dir"]) if spec.get("base_dir") else None, stop=stop)
+        return 0
 
     for change in apply_harness_env(spec):  # the run's breakers.harness values (yeto run up)
         print(f"[engine-sampler] breakers: {change}", flush=True)
@@ -1425,7 +1478,7 @@ def run(spec: Mapping[str, Any], *, environ: Mapping[str, str] | None = None,
             result = _run(spec, env, config, incarnation, environ=environ, resource_sampler=resource_sampler,
                           stop=stop, on_event=on_event, stores=stores, stop_reason=stop_reason,
                           reclaim_deadline=reclaim_deadline, on_data_path=on_data_path,
-                          durable_phase1=durable_phase1)
+                          durable_phase1=durable_phase1, startup_path=startup_path)
         if durable_phase1 is not None:
             durable_phase1.wal.mark_clean_stop()
         return result
@@ -1739,7 +1792,7 @@ def _run(spec: Mapping[str, Any], env: Any, config: Any, incarnation: str, *,
          stop_reason: Callable[[], tuple[Any, Mapping[str, Any]] | None] | None = None,
          reclaim_deadline: "ReclaimDeadline | None" = None,
          on_data_path: Callable[[Any], Any] | None = None,
-         durable_phase1: Any = None) -> int:
+         durable_phase1: Any = None, startup_path: Any = None) -> int:
     tape = incarnation_tape(_require(spec, "event_tape"), incarnation)
     write = tape_writer(tape, config.sampler_id, spec.get("island_id"))
     status: list[Any] = [None]  # the breaker status thread (started by the sampler's start event)
@@ -1757,7 +1810,9 @@ def _run(spec: Mapping[str, Any], env: Any, config: Any, incarnation: str, *,
 
     from .rollout_data_path import LegacyDataPath, member_store_of, open_data_path  # noqa: PLC0415
 
-    if stores is None:
+    if startup_path is not None:
+        data_path = startup_path
+    elif stores is None:
         data_path = open_data_path(spec, environ=environ, incarnation=incarnation, emit=emit)
     else:  # an older caller's (release store, sample buffer) hook
         data_path = LegacyDataPath(*stores(incarnation, emit), member_store_of(spec, environ))
@@ -1780,7 +1835,7 @@ def _run(spec: Mapping[str, Any], env: Any, config: Any, incarnation: str, *,
         return _run_on(data_path, spec, env, config, incarnation, emit=emit, tape=tape, environ=environ,
                        resource_sampler=resource_sampler, stop=stop, stop_reason=stop_reason,
                        reclaim_deadline=reclaim_deadline, host_signals=host_signals,
-                       durable_phase1=durable_phase1)
+                       durable_phase1=durable_phase1, latest_resolved=startup_path is not None)
     finally:
         if host_signals is not None:
             host_signals.restore()
@@ -1794,7 +1849,7 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
             resource_sampler: Callable[[Callable[..., None]], Any] | None, stop: Callable[[], bool] | None,
             stop_reason: Callable[[], tuple[Any, Mapping[str, Any]] | None] | None,
             reclaim_deadline: "ReclaimDeadline | None", host_signals: HostStopSignals | None = None,
-            durable_phase1: Any = None) -> int:
+            durable_phase1: Any = None, latest_resolved: bool = False) -> int:
     from yeto.rl.pool_client import LeaveReason  # noqa: PLC0415
 
     from .incarnation_lease import FENCED_EVENT, LEASE_EVENT  # noqa: PLC0415
@@ -1823,10 +1878,13 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
         # on the base weights; the follower then never reloads it)
         from .role_switch import sampler_spec_on_release  # noqa: PLC0415
 
-        spec = sampler_spec_on_release(spec, releases)
-        config = island_config(spec)
+        if not latest_resolved:
+            spec = sampler_spec_on_release(spec, releases)
+            config = island_config(spec)
+        initial = config.initial_lora_release
         emit("rl_sampler_start_on_latest", base_version=config.base_version,
-             base_dir=None if config.base_dir is None else str(config.base_dir))
+             base_dir=None if config.base_dir is None else str(config.base_dir),
+             **({"lora_version": initial.version} if initial else {}))
     prompts, reward = build_prompts(spec, env), build_reward(spec)
     checks = PostLoadChecks(**dict(spec.get("checks") or {}))
     reclaim_marker(env).unlink(missing_ok=True)  # a restarted machine keeps its /tmp

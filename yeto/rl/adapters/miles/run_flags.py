@@ -92,6 +92,10 @@ _MODEL = (
         "yeto.rl.adapters.miles.models.partial_experts.selection); Miles "
         "--partial-experts-selection, and its sha256 goes into every release manifest",
     ),
+    shared_flag("--rl-initial-lora-path", default=None, metavar="DIR",
+                help="Miles adapter directory visible on every trainer node (local path or weka:///...)"),
+    shared_flag("--rl-resume-lora-optimizer", action="store_true",
+                help="restore Adam and scheduler state from --rl-initial-lora-path when saved"),
     cli_flag(
         "--rl-init-from-release",
         default=None,
@@ -735,6 +739,7 @@ _ISLAND = (
     # session; None (default): the island's own limit is bound
     island_flag("--rl-contract-max-policy-age", type=int, default=None, metavar="N"),
     island_flag("--lora-r", type=int, default=None),
+    island_flag("--lora-alpha", type=int, default=None),
     island_flag(
         "--lora-targets",
         choices=[

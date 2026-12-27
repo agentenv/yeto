@@ -50,6 +50,14 @@ from yeto.rl.engine.sampler_engine import (
 GIB = 1024 ** 3
 
 
+class ServerHTTPError(SamplerEngineError):
+    """Server response with a status code that callers can use for retry decisions."""
+
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+
+
 class Process(Protocol):
     pid: int
 
@@ -484,7 +492,7 @@ class ServerEngine:
         status, data = self._http(method, f"{self.config.url}{path}", body,
                                   float(timeout_s or self.config.request_timeout_s))
         if status != 200:
-            raise SamplerEngineError(f"{self.ENGINE} {method} {path}: HTTP {status}: {str(data)[:300]}")
+            raise ServerHTTPError(status, f"{self.ENGINE} {method} {path}: HTTP {status}: {str(data)[:300]}")
         return data
 
     def call_stream(self, method: str, path: str, body: Any,
@@ -510,8 +518,16 @@ class ServerEngine:
     # ------------------------------------------------------------------ lifecycle
     def start(self, release_dir: Path | None, version: int) -> LoadReport:
         model_dir = Path(release_dir) if release_dir is not None else Path(self.config.base_dir)
-        self.preflight(model_dir)
         began = self._clock()
+        self._start_process(model_dir)
+        self._wait_ready()
+        detail = self.after_ready()
+        self._version = int(version)
+        return LoadReport(reload_mode=RELOAD_RESTART, pause_s=self._clock() - began,
+                          detail={"model_dir": str(model_dir), **detail})
+
+    def _start_process(self, model_dir: Path) -> None:
+        self.preflight(model_dir)
         self.stop()
         if self._spawn is popen_spawn:
             # before the host memory check: a server an earlier island left holds host memory too
@@ -525,11 +541,32 @@ class ServerEngine:
         self._process = self._spawn(self.argv(model_dir), self.env())
         if self._spawn is popen_spawn:
             server_group_file(self.ENGINE, self.config.port).write_text(str(self._process.pid))
-        self._wait_ready()
-        detail = self.after_ready()
-        self._version = int(version)
-        return LoadReport(reload_mode=RELOAD_RESTART, pause_s=self._clock() - began,
-                          detail={"model_dir": str(model_dir), **detail})
+
+    def run_worker(self, model_dir: Path | None = None, *, stop: Callable[[], bool] | None = None) -> None:
+        """Non-head ranks have no HTTP server. Forward termination to the whole process group."""
+        def terminate(signum: int, frame: Any) -> None:
+            raise SystemExit(128 + signum)
+
+        import threading
+
+        handle_term = threading.current_thread() is threading.main_thread()
+        if handle_term:
+            old = signal.signal(signal.SIGTERM, terminate)
+        try:
+            self._start_process(model_dir or self.config.base_dir)
+            assert self._process is not None
+            while stop is None or not stop():
+                try:
+                    code = self._process.wait(timeout=None if stop is None else 1.0)
+                except subprocess.TimeoutExpired:
+                    continue
+                if code:
+                    raise SamplerEngineError(f"{self.ENGINE} distributed worker exited with code {code}")
+                return
+        finally:
+            if handle_term:
+                signal.signal(signal.SIGTERM, old)
+            self.stop()
 
     def load(self, release_dir: Path, version: int) -> LoadReport:
         if not self.config.in_place_reload or self._process is None:

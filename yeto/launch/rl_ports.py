@@ -811,6 +811,13 @@ def _ports_infra_flags(args) -> tuple[str, str]:
         for name, flag in (("rl_cut_keep", "--rl-cut-keep"), ("rl_stop_after_rounds", "--rl-stop-after-rounds")):
             if getattr(args, name, None) is not None:
                 flags += f" {flag} {int(getattr(args, name))}"
+    if getattr(args, "lora_alpha", None) is not None and (
+            getattr(args, "rl_model_recipe", None) == "deepseek_v41" or getattr(args, "rl_initial_lora_path", None)):
+        flags += f" --lora-alpha {int(args.lora_alpha)}"
+    if getattr(args, "rl_initial_lora_path", None):
+        flags += f" --rl-initial-lora-path {shlex.quote(str(args.rl_initial_lora_path))}"
+        if getattr(args, "rl_resume_lora_optimizer", False):
+            flags += " --rl-resume-lora-optimizer"
     flags += hf_export_flags(args)
     if round_cuts_off(args):
         flags += " --rl-round-cuts off"  # the island wires no cut (no write, no read)

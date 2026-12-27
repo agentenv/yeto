@@ -26,7 +26,7 @@ ep, etp_size, edp, edp_size) must match on restore, and a range-tagged
 (DistributedOptimizer) shard is written back only onto identical per-parameter
 ranges of the rebuilt optimizer -- no peer shard is read (TP/PP>1 and EP>1
 included). Refused like fork-M5: fp16 (loss-scaler state not saved),
-precision-aware optimizer (except as the FP32 CPU-offload path), partial DistOpt instances, CP>1, and a trainer
+precision-aware optimizer (except as the FP32 CPU-offload path), partial DistOpt instances, CP>1 outside same-shape LoRA, and a trainer
 whose trainable parameters mix LoRA adapters with others; the DP-resharding
 restore also refuses EP>1 and TP/PP>1 with DistOpt. A full-parameter shard
 holds the whole model copy on every DP rank plus this rank's optimizer range
@@ -74,15 +74,8 @@ class CutPluginError(StatePluginError):
 
 
 def is_adapter_param_name(name: str) -> bool:
-    """Whether a Megatron parameter name belongs to a LoRA adapter.
-
-    The fork's ``lora.utils._is_adapter_param_name`` (removed upstream, where
-    only torchtitan's ``is_adapter_key`` is left), kept here verbatim: LoRA
-    parameters are ``lora_A`` / ``lora_B`` or the bridge adapter's
-    ``.adapter.linear_in`` / ``.adapter.linear_out``. Upstream's native and
-    bridge LoRA keep these names; a GPU smoke dumps ``named_parameters`` once
-    to confirm against the new pin."""
-    return "lora_" in name or (".adapter." in name and ("linear_in" in name or "linear_out" in name))
+    """Native LoRA, shared outer expert projections and Megatron Bridge adapters."""
+    return any(part in name for part in ("lora_", "shared_outer", ".adapter.linear_in", ".adapter.linear_out"))
 
 
 class MilesCutBackend:
@@ -96,6 +89,7 @@ class MilesCutBackend:
             "tp": ps.tp.rank, "pp": ps.pp.rank, "dp": ps.intra_dp.rank, "dp_size": ps.intra_dp.size,
             "tp_size": ps.tp.size, "pp_size": ps.pp.size,
             "cp_size": ps.cp.size, "ep_size": ps.ep.size,
+            **({"cp": ps.cp.rank} if ps.cp.size > 1 else {}),
             **_expert_coord(ps),
         }
 
@@ -369,8 +363,9 @@ def config_problems(args: Any, coord: Mapping[str, int] | None = None, *, reshar
     if reshard and (tp > 1 or pp > 1) and megatron_field(args, "use_distributed_optimizer", False):
         out.append("DP resharding with TP/PP>1 and DistributedOptimizer-sharded masters is not supported "
                    "(same-shape cuts are)")
-    if cp > 1:
-        out.append("CP>1 is not supported")
+    if cp > 1 and (reshard or not (megatron_field(args, "lora_rank", 0)
+                                  or getattr(args, "parameter_mode", None) == "lora")):
+        out.append("CP>1 requires a same-shape LoRA cut")
     if reshard and ep > 1:
         out.append("DP resharding with EP>1 is not supported (same-shape cuts are)")
     return out
@@ -398,6 +393,9 @@ def _precision_aware_problems(args: Any) -> list[str]:
 def _require(actor: Any, backend: Any, *, reshard: bool = False) -> dict[str, int]:
     coord = backend.coord()
     problems = config_problems(actor.args, coord, reshard=reshard)
+    if coord.get("cp_size", 1) > 1 and not problems:
+        if _tuning(backend, _adapters(actor, backend)) != "lora":
+            problems.append("CP>1 requires adapter-only trainable parameters")
     if getattr(actor, "optimizer", None) is None:
         problems.append("the trainer has no optimizer")
     if getattr(actor, "opt_param_scheduler", None) is None:
@@ -815,7 +813,11 @@ def _sleeps_after_cut(actor: Any) -> bool:
 
 
 def shard_name(coord: Mapping[str, int]) -> str:
-    return f"trainer_tp{coord['tp']}_pp{coord['pp']}_dp{coord['dp']}.pt"
+    # intra_dp excludes CP, so different CP ranks otherwise overwrite each other.
+    suffix = ""
+    if coord.get("cp_size", 1) > 1:
+        suffix = f"_cp{coord['cp'] if 'cp' in coord else coord['global_rank']}"
+    return f"trainer_tp{coord['tp']}_pp{coord['pp']}_dp{coord['dp']}{suffix}.pt"
 
 
 REFUSED = "refused"  # key of a "nothing written" result (reason text)
@@ -1442,13 +1444,14 @@ def local_states(state: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def _peer_entries(files: list[Mapping[str, Any]], coord: Mapping[str, int]) -> list[Mapping[str, Any]]:
-    """Other DP ranks' shards of this rank's (tp, pp)."""
+    """Other DP ranks' shards for the same tensor, pipeline and context ranks."""
     own = shard_name(coord)
     return [
         f for f in files
         if f["path"] != own
         and (f.get("coord") or {}).get("tp") == coord["tp"]
         and (f.get("coord") or {}).get("pp") == coord["pp"]
+        and (f.get("coord") or {}).get("cp", 0) == coord.get("cp", 0)
     ]
 
 

@@ -65,6 +65,10 @@ class _DefaultLR(float):
     from an explicit 3e-4 (yeto.launch.rl_args refuses it for full-parameter RL)."""
 
 
+class _DefaultLoraAlpha(int):
+    """Distinguish the SFT default from an explicit alpha when resuming Miles LoRA."""
+
+
 DEFAULT_INNER_LR = _DefaultLR(3e-4)
 
 def _add_launch_args(p: argparse.ArgumentParser) -> None:
@@ -243,7 +247,7 @@ def _add_launch_args(p: argparse.ArgumentParser) -> None:
         "then deterministically separated by learner and rank for training",
     )
     tune.add_argument("--lora-r", type=int, default=16)
-    tune.add_argument("--lora-alpha", type=int, default=32)
+    tune.add_argument("--lora-alpha", type=int, default=_DefaultLoraAlpha(32))
     tune.add_argument(
         "--lora-targets",
         choices=[

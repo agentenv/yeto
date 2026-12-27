@@ -822,7 +822,7 @@ def critic_load_argv(config: Any, algorithm: AlgorithmSpec) -> list[str]:
     return []
 
 
-def _lora_argv(trainable: Any, *, colocated: bool) -> list[str]:
+def _lora_argv(trainable: Any, *, colocated: bool, alpha: float | None) -> list[str]:
     """Upstream LoRA flags (miles/utils/lora/arguments.py); none in full-parameter mode.
 
     Expert-full trains base parameters too, so a restored base CPU backup would
@@ -833,7 +833,7 @@ def _lora_argv(trainable: Any, *, colocated: bool) -> list[str]:
         return []
     return [
         "--lora-rank", str(trainable.lora_rank),
-        "--lora-alpha", str(trainable.lora_rank),
+        *(["--lora-alpha", str(alpha)] if alpha is not None else []),
         # "0" (default argv unchanged) unless --rl-lora-dropout
         "--lora-dropout", (format(trainable.lora_dropout, "g")
                            if getattr(trainable, "lora_dropout", 0.0) else "0"),
@@ -873,6 +873,8 @@ def translate_run_config(
     async_buffer_rounds: int | None = None,
     full_parameter_sync: bool = True,
     rollout_ahead: int = 0,
+    resume_lora_optimizer: bool = False,
+    lora_alpha: float | None = None,
     miles_commit: str | None = None,
 ) -> MilesLaunchArgs:
     """Pure translation of an ``RLRunConfig`` into upstream Miles argv.
@@ -986,6 +988,20 @@ def translate_run_config(
     trainable = config.trainable
     batch = config.batch
     recipe = config.model_recipe
+    train_extra = train_extra_argv(recipe.name, os.environ.get(TRAIN_EXTRA_ENV, ""))
+    extra_flags = tuple(_flags((*extra_argv, *train_extra)))
+    if extra_flags.count("--lora-adapter-path") > 1:
+        raise MilesConfigError("multiple --lora-adapter-path values")
+    if resume_lora_optimizer and "--lora-adapter-path" not in extra_flags:
+        raise MilesConfigError("LoRA optimizer resume needs --lora-adapter-path")
+    if lora_alpha is not None and not (math.isfinite(lora_alpha) and lora_alpha > 0):
+        raise MilesConfigError("--lora-alpha must be positive and finite")
+    if "--lora-alpha" in extra_flags:
+        if lora_alpha is not None or extra_flags.count("--lora-alpha") > 1:
+            raise MilesConfigError("multiple --lora-alpha values")
+    elif lora_alpha is None and "--lora-adapter-path" not in extra_flags:
+        # Fresh runs use rank scaling. For a checkpoint Miles reads its source alpha.
+        lora_alpha = trainable.lora_rank
     effective_commit = miles_commit or (
         MILES_DSV41_COMMIT if recipe.name == RECIPE_DEEPSEEK_V41 else MILES_NEXT_COMMIT
     )
@@ -1105,7 +1121,7 @@ def translate_run_config(
         "--rotary-base", str(geometry.rotary_base),
         "--rotary-percent", str(geometry.rotary_percent),
         "--vocab-size", str(geometry.vocab_size),
-        *_lora_argv(trainable, colocated=request.kind == "colocated"),
+        *_lora_argv(trainable, colocated=request.kind == "colocated", alpha=lora_alpha),
         # placement
         "--actor-num-nodes", str(parallel.actor_num_nodes),
         "--actor-num-gpus-per-node", str(parallel.actor_num_gpus_per_node),
@@ -1162,11 +1178,10 @@ def translate_run_config(
         "--attention-backend", recipe.training_attention_backend,
         *(() if config.train_memory.gradient_accumulation_fusion else ("--no-gradient-accumulation-fusion",)),
         "--bf16",
-        "--no-load-optim",
-        "--no-load-rng",
+        *(() if resume_lora_optimizer else ("--no-load-optim", "--no-load-rng")),
         "--no-save-optim",
         "--no-save-rng",
-        "--finetune",
+        *(() if resume_lora_optimizer else ("--finetune",)),
         "--seed", str(config.algorithm.seed),
         "--pin-rollout-manager-to-head",
     ]
@@ -1268,7 +1283,7 @@ def translate_run_config(
         )
     if config.data.apply_chat_template:
         values.append("--apply-chat-template")
-    if parallel.tensor_parallel > 1:
+    if parallel.tensor_parallel > 1 or (recipe.name == RECIPE_DEEPSEEK_V41 and parallel.context_parallel > 1):
         values.append("--sequence-parallel")
     values.extend(("--distributed-timeout-minutes", str(config.distributed_timeout_minutes)))
     if getattr(config, "use_miles_router", False):
@@ -1455,7 +1470,6 @@ def translate_run_config(
             raise MilesConfigError(f"kimi_k31 recipe: {error}") from None
         values = _full_recompute_for_mxfp4_experts(values)
     values.extend(extra_argv)
-    train_extra = train_extra_argv(recipe.name, os.environ.get(TRAIN_EXTRA_ENV, ""))
     if LOG_PROBS_CHUNK_FLAG in train_extra:
         # the island environment's explicit value replaces --rl-log-probs-chunk-size
         values = drop_flag_value(values, LOG_PROBS_CHUNK_FLAG)
@@ -1558,6 +1572,8 @@ def megatron_moe_layer_freq(layer_freq: Any) -> str:
 # none of them changes the parallel layout (TP/EP/PP/CP/DP).
 TRAIN_EXTRA_ENV = "YETO_MILES_TRAIN_EXTRA_ARGV"
 TRAIN_EXTRA_FLAGS = frozenset({
+    "--log-probs-backend", "--data-pad-size-multiplier", "--train-gc-freeze", "--manual-gc",
+    "--train-memory-margin-bytes", "--no-skip-actor-forward-only", "--lora-adapter-path",
     "--recompute-granularity", "--recompute-modules", "--recompute-method",
     "--recompute-num-layers", "--moe-token-dispatcher-type", "--moe-permute-fusion",
     "--cross-entropy-loss-fusion", "--timing-log-level", "--timing-log-option",
@@ -1585,7 +1601,7 @@ TRAIN_EXTRA_FLAGS = frozenset({
     *PIPELINE_SPLIT_FLAGS,
 })
 # Recipes that take TRAIN_EXTRA_ENV.
-TRAIN_EXTRA_RECIPES = ("nemotron_h", "kimi_k31")
+TRAIN_EXTRA_RECIPES = ("nemotron_h", "kimi_k31", "deepseek_v41")
 
 
 def _nemotron_h_train_flags(recipe_module: Any, config: Any) -> tuple[str, ...]:
@@ -1619,7 +1635,8 @@ def train_extra_argv(recipe_name: str, raw: str) -> tuple[str, ...]:
         return ()
     if recipe_name not in TRAIN_EXTRA_RECIPES:
         raise MilesConfigError(f"{TRAIN_EXTRA_ENV} is only for the {', '.join(TRAIN_EXTRA_RECIPES)} recipes")
-    bad = [t for t in tokens if t.startswith("--") and t not in TRAIN_EXTRA_FLAGS]
+    bad = [t for t in tokens if t.startswith("--") and t not in TRAIN_EXTRA_FLAGS
+           and not t.startswith("--lora-adapter-path=")]
     if bad or not tokens[0].startswith("--"):
         raise MilesConfigError(f"{TRAIN_EXTRA_ENV}: flags not allowed: {bad or tokens[:1]}")
     return tuple(tokens)

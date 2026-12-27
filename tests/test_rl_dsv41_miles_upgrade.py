@@ -50,6 +50,7 @@ def test_dsv41_pin_and_lineage(monkeypatch):
     assert pins.lineage_of(MILES) is lineage
     assert lineage.commits == (MILES,) and lineage.upstream_base == MILES
     assert lineage.features == pins.DSV41_FEATURES
+    assert pins.pin_has("rollout_runtime_stats", MILES)
     assert {"run_plugin", "yeto_ext", "worker_dynamic_port_start", "dsv41_thd_dynamic_batch",
             "dsv41_indexer_compact_candidates", "dsv41_preserve_engram", "dsv41_offload_pool_drain",
             "dsv41_rollout_entropy", "dsv41_shared_outer_loras"} <= pins.DSV41_FEATURES.keys()
@@ -215,8 +216,8 @@ def test_build_lock_and_patch_bundle():
     subprocess.run([str(BUILD / "build.sh"), "--check"], cwd=ROOT, check=True)
     overlays.verify_patch_bundle()
     paths = overlays.patch_paths()
-    assert len(paths) == 6 and paths == tuple(sorted(paths[0].parent.glob("*.patch")))
-    assert [path.name[:2] for path in paths] == ["02", "03", "04", "05", "06", "07"]
+    assert len(paths) == 7 and paths == tuple(sorted(paths[0].parent.glob("*.patch")))
+    assert [path.name[:2] for path in paths] == ["02", "03", "04", "05", "06", "07", "08"]
     hunks = set()
     for patch, path in zip(overlays.DSV41_OVERLAY_PATCHES, paths, strict=True):
         assert patch.base_commit == MILES and patch.description
@@ -229,17 +230,17 @@ def test_build_lock_and_patch_bundle():
                              text, re.I)
         for section in text.split("diff --git ")[1:]:
             header, *bodies = re.split(r"^@@ .+? @@.*\n", section, flags=re.M)
-            assert re.search(r"^--- a/(.+)\n\+\+\+ b/\1\n$", header, re.M) and bodies
+            assert re.search(r"^--- (?:a/(.+)|/dev/null)\n\+\+\+ b/(?(1)\1|.+)\n$", header, re.M) and bodies
             for body in bodies:
                 assert body.strip() and body not in hunks
                 hunks.add(body)
     assert sum(p.read_text().count("or self.args.use_rollout_entropy") for p in paths) == 1
     assert "use_rollout_entropy" in paths[2].read_text()
-    assert "max_allocated_GB" in paths[-1].read_text() and "max_reserved_GB" in paths[-1].read_text()
+    assert "max_allocated_GB" in paths[-2].read_text() and "max_reserved_GB" in paths[-2].read_text()
 
 
 def _offload_additions(path):
-    patch = overlays.patch_paths()[-1].read_text()
+    patch = overlays.patch_paths()[-2].read_text()
     section = patch.split(f"+++ b/{path}\n", 1)[1].split("diff --git ", 1)[0]
     return "\n".join(line[1:] for line in section.splitlines() if line.startswith("+"))
 
@@ -251,7 +252,7 @@ def test_actor_only_drains_an_already_loaded_plugin(monkeypatch):
     assert "from miles_plugins" not in source and "import miles_plugins" not in source
     calls = Mock()
     namespace = {"clear_memory": calls.clear}
-    exec(source.split("    def run_plugin", 1)[0], namespace)
+    exec(source.split("            # Reset peak", 1)[0], namespace)
     drain = namespace["_drain_dsv41_host_offload_and_clear_memory"]
     monkeypatch.delitem(sys.modules, module, raising=False)
     drain()
@@ -458,3 +459,193 @@ def test_verl_refuses_deepseek_layout_and_replay(extra):
         _prepare_rl_args(args)
     with pytest.raises(ValueError, match=extra[0]):
         refuse_unmapped_argv(extra, full=True)
+
+
+def test_plugin_dispatch_and_statistics_channel():
+    import textwrap
+
+    offload, surface = [p.read_text() for p in overlays.patch_paths()[-2:]]
+    assert "run_plugin" not in offload and "yeto_ext" not in offload
+
+    def additions(target):
+        section = surface.split(f"+++ b/miles/{target}.py\n")[1].split("diff --git ", 1)[0]
+        return "\n".join(line[1:] for line in section.splitlines() if line.startswith("+"))
+
+    assert "class ClusterConfig(YetoExtensionConfig)" in additions("utils/args/configs/cluster")
+    assert "worker_dynamic_port_start: A[int | None, Arg()] = None" in surface
+    assert "yeto_ext: SerializableConfigDict = Field(default_factory=dict)" in additions("utils/args/configs/yeto_extension")
+    namespace = {}
+    exec(additions("rollout/rollout_runtime_stats"), namespace)
+    for kind in ("over_sampling", "suspend"):
+        namespace["publish"](kind, {"kind": kind})
+    for kind in ("suspend", "over_sampling"):
+        assert namespace["take"](kind) == {"kind": kind}
+        assert namespace["take"](kind) is None
+    actor = additions("ray/train_actor")
+    imports, body = actor.split("    def run_plugin", 1)
+    exec(imports + "\ndef run_plugin" + textwrap.dedent(body), namespace)
+    assert namespace["run_plugin"]([1, 2], "builtins.sorted", {"reverse": True}) == [2, 1]
+    namespace["_first_exception"] = lambda results: next((r for r in results if isinstance(r, Exception)), None)
+    exec(textwrap.dedent(additions("ray/train/group")), namespace)
+    execute = AsyncMock(return_value=([1, 2], [[0, 1], [2, 3]]))
+    controller = SimpleNamespace(_execute_all_alive_and_catch=execute)
+    assert asyncio.run(namespace["run_plugin"](controller, "hooks.save")) == [0, 1, 2, 3]
+    execute.assert_awaited_once_with("run_plugin", fn_path="hooks.save", kwargs={})
+    execute.return_value = ([1, 2], [[0], RuntimeError("rank failed")])
+    with pytest.raises(RuntimeError, match="rank failed"):
+        asyncio.run(namespace["run_plugin"](controller, "hooks.save"))
+
+
+@pytest.mark.parametrize("resume", [True, False])
+def test_native_adapter_translation_and_production_defaults(tmp_path, resume):
+    adapter = tmp_path / "adapter"
+    adapter.mkdir()
+    (adapter / "adapter_parametrization.json").write_text('{"lora_rank": 16, "lora_alpha": 32}')
+    (adapter / "adapter_state").mkdir()
+    (adapter / "adapter_state" / ".metadata").touch()
+    argv, base = _translate(tmp_path, "--rl-initial-lora-path", f"weka://{adapter}",
+                            "--rl-allow-cross-node-tp", "--tensor-parallel", "2", "--context-parallel", "8",
+                            "--pipeline-parallel", "1", "--expert-parallel", "16",
+                            "--lora-targets", "all-linear", "--seq-len", "262144",
+                            *(["--rl-resume-lora-optimizer"] if resume else []))
+    assert _value(argv, "--lora-adapter-path") == str(adapter)
+    assert _value(argv, "--lora-rank") == "16" and "--lora-alpha" not in argv
+    assert _value(argv, "--hf-checkpoint") == base
+    for flag in ("--no-load-optim", "--no-load-rng", "--finetune"):
+        assert argv.count(flag) == int(not resume)
+    for flag in ("--train-gc-freeze", "--manual-gc", "--no-skip-actor-forward-only",
+                 "--experts-shared-outer-loras", "--allgather-cp"):
+        assert argv.count(flag) == 1
+    assert _value(argv, "--data-pad-size-multiplier") == "128"
+    assert _value(argv, "--log-probs-backend") == "fused_lm_head"
+    assert _value(argv, "--context-parallel-size") == "8"
+    assert _value(argv, "--expert-model-parallel-size") == "16"
+
+
+def test_native_lora_launch_handoff_and_validation(tmp_path, monkeypatch):
+    from test_rl_engine_selection import _cli, _island_task
+
+    from yeto.rl.adapters.miles.run_config_rules import initial_lora_path
+
+    path = tmp_path / "initial adapter"
+    args = _cli(("--inner-lr", "1e-5", "--rl-model-recipe", "deepseek_v41", "--rl-single-island-no-sync",
+                 "--rl-initial-lora-path", str(path), "--gpu", "aws:1xa100@us-east-1"))
+    with pytest.raises(MilesConfigError, match="checkpoint directory"):
+        _prepare_rl_args(args)
+    path.mkdir()
+    with pytest.raises(MilesConfigError, match="checkpoint directory"):
+        initial_lora_path(args)
+    for marker in ("adapter_config.json", ".metadata", "adapter_model.safetensors", "adapter_parametrization.json"):
+        (path / marker).touch()
+        with pytest.raises(MilesConfigError, match="checkpoint directory"):
+            initial_lora_path(args)
+        (path / marker).unlink()
+    (path / "adapter_config.json").write_text('{"r": 16, "lora_alpha": 48}')
+    (path / "adapter_model.safetensors").touch()
+    _prepare_rl_args(args)
+    script = _island_task(args, monkeypatch).run
+    assert f"--rl-initial-lora-path {shlex.quote(str(path))}" in script
+    assert "--lora-alpha" not in script
+    args.rl_single_island_no_sync = False
+    with pytest.raises(MilesConfigError, match="single-island"):
+        initial_lora_path(args)
+    args.rl_single_island_no_sync = True
+    args.tuning = "full"
+    with pytest.raises(MilesConfigError, match="LoRA"):
+        initial_lora_path(args)
+
+
+def test_training_environment_and_release_metadata(tmp_path, monkeypatch):
+    raw = ("--data-pad-size-multiplier 256 --log-probs-backend fused_lm_head --manual-gc "
+           "--train-memory-margin-bytes 1024 --train-gc-freeze --no-skip-actor-forward-only")
+    assert config.train_extra_argv("deepseek_v41", raw + " --lora-adapter-path /adapter")[-1] == "/adapter"
+    monkeypatch.setenv(config.TRAIN_EXTRA_ENV, raw)
+    argv, _ = _translate(tmp_path, "--rl-enable-indexer-replay")
+    assert argv.count("--data-pad-size-multiplier") == argv.count("--manual-gc") == 1
+    assert _value(argv, "--data-pad-size-multiplier") == "256"
+    assert "--use-indexer-replay" in argv and "--use-rollout-indexer-replay" not in argv
+    for targets, routed in (("all-linear", True), ("attention", False)):
+        args = SimpleNamespace(rl_model_recipe="deepseek_v41", parameter_mode="lora", lora_r=32,
+                               lora_targets=targets, rl_release_tag=["test=ok"])
+        manifest = island_entry.release_manifest(args, None)
+        assert manifest["tags"] == {"test": "ok"}
+        lora = manifest["lora"]
+        assert lora["rank"] == lora["alpha"] == 32 and lora["targets"] == targets
+        assert lora["routed_experts"] is lora["experts_shared_outer"] is routed
+
+
+@pytest.mark.parametrize("alpha", [None, 32, 48])
+def test_explicit_alpha_reaches_the_island_and_sampler_export(tmp_path, monkeypatch, alpha):
+    from test_rl_engine_selection import _cli, _island_task
+
+    path = tmp_path / "sampler"
+    path.mkdir()
+    (path / "adapter_config.json").write_text(json.dumps({"r": 16, "lora_alpha": alpha or 48}))
+    (path / "adapter_model.safetensors").touch()
+    flags = ("--rl-initial-lora-path", str(path))
+    if alpha is not None:
+        flags += ("--lora-alpha", str(alpha))
+    args = _cli(("--inner-lr", "1e-5", "--rl-model-recipe", "deepseek_v41", "--rl-single-island-no-sync",
+                 "--gpu", "aws:1xa100@us-east-1", *flags))
+    _prepare_rl_args(args)
+    script = _island_task(args, monkeypatch).run
+    argv, _ = _translate(tmp_path, *flags)
+    assert _value(argv, "--lora-adapter-path") == str(path)
+    if alpha is None:
+        assert "--lora-alpha" not in script and "--lora-alpha" not in argv
+    else:
+        assert f"--lora-alpha {alpha}" in script
+        assert argv.count("--lora-alpha") == 1 and _value(argv, "--lora-alpha") == str(alpha)
+
+
+def test_manifest_uses_resolved_miles_alpha():
+    args = SimpleNamespace(rl_model_recipe="deepseek_v41", parameter_mode="lora", lora_r=16,
+                           lora_targets="attention", lora_alpha=None)
+    manifest = island_entry.release_manifest(args, None, lora_alpha=32.5)
+    assert manifest["lora"]["rank"] == 16 and manifest["lora"]["alpha"] == 32.5
+    args.lora_alpha = 32
+    assert island_entry.release_manifest(args, None)["lora"]["alpha"] == 32
+
+
+def test_native_checkpoint_parent_and_state_have_actionable_errors(tmp_path):
+    from yeto.rl.adapters.miles.run_config_rules import initial_lora_path
+
+    root = tmp_path / "iter_0001000"
+    adapter = root / "adapter"
+    state = adapter / "adapter_state"
+    state.mkdir(parents=True)
+    (state / ".metadata").touch()
+    (adapter / "adapter_parametrization.json").write_text('{"lora_alpha": 32}')
+    args = SimpleNamespace(rl_single_island_no_sync=True, rl_initial_lora_path=adapter)
+    assert initial_lora_path(args) == str(adapter)
+    for invalid in (root, state):
+        args.rl_initial_lora_path = invalid
+        with pytest.raises(MilesConfigError, match=f"Pass {re.escape(str(adapter))}"):
+            initial_lora_path(args)
+
+
+@pytest.mark.parametrize("second", [("--lora-adapter-path", "/b"), ("--lora-adapter-path=/b",)])
+def test_adapter_path_duplicates_include_equals_and_environment(monkeypatch, second):
+    cfg = _dsv41_config()
+    args = ("--lora-adapter-path=/a",)
+    launch = translate_run_config(cfg, AlgorithmSpec(), extra_argv=args, resume_lora_optimizer=True)
+    assert "--lora-alpha" not in launch.argv and "--no-load-optim" not in launch.argv
+    with pytest.raises(MilesConfigError, match="multiple --lora-adapter-path"):
+        translate_run_config(cfg, AlgorithmSpec(), extra_argv=(*args, *second))
+    monkeypatch.setenv(config.TRAIN_EXTRA_ENV, " ".join(second))
+    with pytest.raises(MilesConfigError, match="multiple --lora-adapter-path"):
+        translate_run_config(cfg, AlgorithmSpec(), extra_argv=args)
+
+
+@pytest.mark.parametrize("tp", [1, 2])
+def test_context_parallel_recipe_and_final_argv_are_consistent(tmp_path, tp):
+    recipe = ports_recipe.recipe_argv(tensor_parallel=tp, context_parallel=4)
+    merged = ports_recipe.apply_recipe(
+        ["train.py", "--model-name=wrong", "--dsv4-impl", "megatron", "--rollout-external",
+         "--sequence-parallel", "--allgather-cp"], recipe)
+    argv, _ = _translate(tmp_path, "--tensor-parallel", str(tp), "--context-parallel", "4")
+    for flags in (recipe, merged, argv):
+        assert flags.count("--sequence-parallel") == flags.count("--allgather-cp") == 1
+        assert flags.count("--model-name") == 1 and _value(flags, "--model-name") == "deepseekv41"
+        assert flags.count("--dsv4-impl") == 1 and _value(flags, "--dsv4-impl") == "miles"
+        assert "--rollout-external" not in flags

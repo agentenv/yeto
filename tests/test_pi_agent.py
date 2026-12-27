@@ -26,7 +26,7 @@ def test_setup_command_writes_both_files(tmp_path):
     assert provider["compat"]["maxTokensField"] == "max_tokens"
     assert provider["compat"]["supportsDeveloperRole"] is False
     (model,) = provider["models"]
-    assert (model["id"], model["maxTokens"], model["reasoning"]) == ("Qwen3-4B", 4096, False)
+    assert (model["id"], model["maxTokens"], model["reasoning"]) == ("Qwen3-4B", 4096, True)
     assert model["contextWindow"] == pc.UNBOUNDED_CONTEXT_WINDOW
     settings = json.loads((agent_dir / "settings.json").read_text())
     assert settings["compaction"] == {"enabled": False}
@@ -98,7 +98,7 @@ def test_yeto_pi_class(tmp_path):
         YetoPi(logs_dir=tmp_path, model_name="Qwen3-4B", max_tokens=512).config_command()
 
 
-def test_install_is_skipped_when_the_image_has_the_pinned_pi(tmp_path):
+def test_install_is_skipped_when_the_image_has_the_pinned_pi(tmp_path, monkeypatch):
     pytest.importorskip("harbor.agents.installed.pi")
     import asyncio
 
@@ -113,7 +113,10 @@ def test_install_is_skipped_when_the_image_has_the_pinned_pi(tmp_path):
             code = self.code if "pi --version 2>/dev/null" in command else 0  # only the check fails
             return SimpleNamespace(return_code=code, stdout="", stderr="")
 
-    agent = YetoPi(logs_dir=tmp_path, model_name="yeto/m", max_tokens=8, version="1.5.1")
+    for key in ("HARBOR_PI_TARBALL", "PI_OFFLINE", "HARBOR_PI_OFFLINE"):
+        monkeypatch.delenv(key, raising=False)
+    agent = YetoPi(logs_dir=tmp_path, model_name="yeto/m", max_tokens=8, version="1.5.1",
+                   offline=False, no_network=False, extra_env=agent_env("pi", "http://relay/v1"))
     assert '= "1.5.1" ]' in agent.preinstalled_command()
     ready = Env(0)
     asyncio.run(agent.install(ready))
@@ -121,4 +124,41 @@ def test_install_is_skipped_when_the_image_has_the_pinned_pi(tmp_path):
     bare = Env(0)
     bare.code = 1
     asyncio.run(agent.install(bare))
+    assert any("apt-get update" in c for c in bare.commands)
     assert any("npm install -g @earendil-works/pi-coding-agent@1.5.1" in c for c in bare.commands)
+
+
+@pytest.mark.parametrize(("probe", "expected"), [("EXITED 23 42", 23), ("LOST 42", 1), ("MISSING", 1)])
+def test_detached_failure_raises_harbor_error(tmp_path, probe, expected):
+    pytest.importorskip("harbor.agents.installed.pi")
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from harbor.agents.installed.base import NonZeroAgentExitCodeError
+    from yeto.rl.harness.harbor.pi_agent import YetoPi
+
+    agent = YetoPi(logs_dir=tmp_path, model_name="yeto/m", max_tokens=8, durable=True, sentinel_poll_s=0)
+    sandbox = SimpleNamespace(exec=AsyncMock(return_value=SimpleNamespace(stdout=probe, stderr="", return_code=0)))
+    with pytest.raises(NonZeroAgentExitCodeError, match=f"exit {expected}"):
+        asyncio.run(agent.exec_as_agent(sandbox, ". ~/.nvm/nvm.sh; pi"))
+
+
+def test_detached_probe_can_retry_nonzero_exit(tmp_path):
+    pytest.importorskip("harbor.agents.installed.pi")
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from yeto.rl.harness.harbor.pi_agent import YetoPi
+    from yeto.sandbox.handle import DURABLE_AGENT_MODE
+
+    agent = YetoPi(logs_dir=tmp_path, model_name="yeto/m", max_tokens=8, sentinel_poll_s=0)
+    sandbox = SimpleNamespace(exec=AsyncMock(side_effect=[
+        SimpleNamespace(stdout=stdout, stderr="", return_code=code)
+        for stdout, code in [("42", 0), ("", 1), ("EXITED 0 42", 0)]
+    ]))
+    token = DURABLE_AGENT_MODE.set(True)
+    try:
+        result = asyncio.run(agent.exec_as_agent(sandbox, ". ~/.nvm/nvm.sh; pi"))
+    finally:
+        DURABLE_AGENT_MODE.reset(token)
+    assert result.return_code == 0 and sandbox.exec.await_count == 3

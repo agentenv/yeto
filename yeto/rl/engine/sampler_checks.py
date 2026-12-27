@@ -362,7 +362,8 @@ class PortReleaseLoader:
                  max_consecutive_failures: int = 3,
                  clock: Callable[[], float] = time.monotonic,
                  expected_selection_sha256: str | None = None,
-                 expected_trainable_sha256: str | None = None) -> None:
+                 expected_trainable_sha256: str | None = None,
+                 base_dir: Path | None = None) -> None:
         """``expected_selection_sha256``: the partial-experts selection this sampler
         is bound to (a Kimi-K3.1 run); a release whose record's ``manifest`` names
         no selection or another one is refused before the engine is touched.
@@ -383,6 +384,7 @@ class PortReleaseLoader:
         self.clock = clock
         self.ready = False  # True after a load whose checks all passed
         self.failures = 0
+        self._base_dir = base_dir
         self._restart = False  # a failed load or check left the engine in an unknown state
         self.unchecked_loads = 0  # loads or checks that failed after touching the engine (lifetime)
         self.last_load: dict[str, Any] | None = None  # reload_mode, pause_s, checks
@@ -399,6 +401,12 @@ class PortReleaseLoader:
 
     def start(self, directory: Path | None, version: int, release: PolicyRelease | None = None) -> None:
         """Start the engine (base weights when ``directory`` is None) and check it."""
+        if getattr(release, "weights", None) == LORA:
+            if directory is None:
+                raise ValueError("LoRA startup needs the resolved adapter directory")
+            self._restart = True
+            self(release, directory)
+            return
         self._serve(release, directory, int(version), first=True)
 
     def __call__(self, release: PolicyRelease, directory: Path) -> None:
@@ -423,7 +431,8 @@ class PortReleaseLoader:
                              {"release": None if declared is None else str(declared),
                               "expected": self.expected_selection_sha256})
         if release.weights == LORA:
-            directory = self._merged_lora(release, directory, base)
+            if not getattr(self.engine, "supports_lora_hotload", False):
+                directory = self._merged_lora(release, directory, base)
         elif is_partial_release(release.manifest) and base is not None:
             # a release of the trained experts only: lay it over the engine's base checkpoint,
             # as the role switch does for the release a sampler starts on (GPU-A it11b: the
@@ -482,13 +491,15 @@ class PortReleaseLoader:
 
     def _serve(self, release: PolicyRelease | None, directory: Path | None, version: int,
                *, first: bool) -> None:
+        native = (getattr(release, "weights", None) == LORA
+                  and getattr(self.engine, "supports_lora_hotload", False))
         expected = self._expected(release)
-        if directory is not None and expected is not None:
+        if not native and directory is not None and expected is not None:
             in_release = count_release_experts(directory)
             if in_release is not None and in_release != expected:
                 self._refuse(version, "release_expert_count",
                              {"in_release": in_release, "expected": expected})
-        if directory is not None and self.scheme == FP8_FFN_CHANNEL:
+        if not native and directory is not None and self.scheme == FP8_FFN_CHANNEL:
             # only in-scope linears may be FP8 (yeto.rl.quant.scope)
             from yeto.rl.quant.scope import QuantScopeError
             from yeto.rl.quant.tiers import check_release_scope
@@ -498,14 +509,25 @@ class PortReleaseLoader:
             except QuantScopeError as error:
                 self._refuse(version, "quant_scope", str(error))
         restart = first or self._restart  # after a failed load or check: restart, never patch in place
+        was_ready = self.ready
+        previous = self.engine.served_version() if was_ready and native else None
         self.ready = False  # the engine holds unchecked weights from here until the checks pass
         started = self.clock()
         resume_failure = getattr(self.engine, "last_resume_failure", None)
         try:
-            report = (self.engine.start(directory, version) if restart
-                      else self.engine.load(directory, version))
+            if native:
+                if restart:
+                    self.engine.start(self._base_dir, 0)
+                report = self.engine.load_lora_adapter(directory, version)
+            else:
+                report = (self.engine.start(directory, version) if restart
+                          else self.engine.load(directory, version))
         except SamplerEngineError as error:
-            self._fail(version, "load", _load_error_detail(error, self.engine, resume_failure))
+            detail = _load_error_detail(error, self.engine, resume_failure)
+            if native and was_ready and not restart and self.engine.served_version() == previous:
+                self.ready = True
+                self._refuse(version, "lora_load", detail)
+            self._fail(version, "load", detail)
         try:
             results = self.checks.run(self.engine, expected_experts=expected)
         except SamplerEngineError as error:  # an engine call of a check failed: a failed check

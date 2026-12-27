@@ -42,10 +42,13 @@ class AgentBudget:
     agent_timeout_s: float | None = None
     wall_clock_s: float = 7200.0
     max_seq_len: int | None = None
+    verifier_timeout_s: float | None = None
 
     def __post_init__(self) -> None:
         if self.agent_timeout_s is not None and not self.agent_timeout_s > 0:
             raise ValueError("agent_timeout_s must be positive")
+        if self.verifier_timeout_s is not None and not self.verifier_timeout_s > 0:
+            raise ValueError("verifier_timeout_s must be positive")
         if not self.wall_clock_s > 0:
             raise ValueError("wall_clock_s must be positive")
         if self.agent_timeout_s is not None and self.agent_timeout_s >= self.wall_clock_s:
@@ -71,8 +74,12 @@ class AgentTask:
     model_name: str = "model"
     budget: AgentBudget = field(default_factory=AgentBudget)
     trajectory_id: str | None = None
+    abort_timeout_without_verifier: bool = False
+    agent_template: str | None = None
 
     def __post_init__(self) -> None:
+        if not isinstance(self.abort_timeout_without_verifier, bool):
+            raise ValueError("abort_timeout_without_verifier must be a boolean")
         for name in ("task_id", "agent", "provider"):
             value = getattr(self, name)
             if not isinstance(value, str) or _SAFE_ID.fullmatch(value) is None:
@@ -81,11 +88,33 @@ class AgentTask:
     @classmethod
     def from_mapping(cls, row: Mapping[str, Any], *, defaults: Mapping[str, Any] | None = None) -> "AgentTask":
         """Build from a data row (``instance_id`` is accepted as Miles' name for ``task_id``)."""
-        merged = {**(defaults or {}), **{k: v for k, v in row.items() if v is not None}}
+        def normalized(values: Mapping[str, Any]) -> dict[str, Any]:
+            result = {k: v for k, v in values.items() if v is not None}
+            for alias, key in (("backend", "provider"), ("agent_timeout_sec", "agent_timeout_s"),
+                               ("verifier_timeout_sec", "verifier_timeout_s")):
+                if alias in result:
+                    result.setdefault(key, result[alias])
+            metadata = result.get("metadata")
+            if isinstance(metadata, Mapping) and metadata.get("agent_template") is not None:
+                result.setdefault("agent_template", metadata["agent_template"])
+            return result
+
+        base, overrides = normalized(defaults or {}), normalized(row)
+        merged = {**base, **overrides}
         task_id = merged.get("task_id", merged.get("instance_id"))
+        agent = _optional_float(merged.get("agent_timeout_s"))
+        verifier = _optional_float(merged.get("verifier_timeout_s"))
+        wall = float(merged.get("wall_clock_s", AgentBudget.wall_clock_s))
+        raised_timeout = any(
+            key in overrides and float(overrides[key]) > float(base.get(key, 0))
+            for key in ("agent_timeout_s", "verifier_timeout_s")
+        )
+        if "wall_clock_s" not in overrides and ("wall_clock_s" not in base or raised_timeout):
+            wall = max(wall, (agent or 0) + (verifier or 0) + 600)
         budget = AgentBudget(
-            agent_timeout_s=_optional_float(merged.get("agent_timeout_s")),
-            wall_clock_s=float(merged.get("wall_clock_s", AgentBudget.wall_clock_s)),
+            agent_timeout_s=agent,
+            verifier_timeout_s=verifier,
+            wall_clock_s=wall,
             max_seq_len=_optional_int(merged.get("max_seq_len")),
         )
         return cls(
@@ -96,6 +125,8 @@ class AgentTask:
             model_name=str(merged.get("model_name", "model")),
             budget=budget,
             trajectory_id=merged.get("trajectory_id"),
+            agent_template=merged.get("agent_template"),
+            abort_timeout_without_verifier=merged.get("abort_timeout_without_verifier", False),
         )
 
 

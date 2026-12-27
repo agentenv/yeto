@@ -68,7 +68,7 @@ async def run_agent_task(task: AgentTask, harness: AgentHarness, endpoint: str,
     if verdict is None:
         trajectory = _aborted(task, cap_reason, policy_version=admission.policy_version, detail=detail)
     else:
-        outcome, reward, reason = classify(verdict)
+        outcome, reward, reason = classify(verdict, abort_timeout_without_verifier=task.abort_timeout_without_verifier)
         trajectory = AgentTrajectory(task=task, outcome=outcome, reward=reward, reason=reason,
                                      verdict=verdict, policy_version=admission.policy_version)
     gate.metrics.record_outcome(trajectory.outcome)

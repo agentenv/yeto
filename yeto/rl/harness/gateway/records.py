@@ -492,6 +492,8 @@ class RecordingBackend:
                 context = segment.head + list(messages[segment.base:])
                 pending = await self._run_render(self._prompt, session, segment, context)
                 self._check_alive(session)
+            elif segment.last_finish == FINISH_LENGTH:
+                raise RecordsMismatch("cannot continue a stream after a length-truncated turn without compaction")
             completion = await self._sample(session, segment, pending, params, kind=KIND_ACTION,
                                             stream_sink=stream_sink)
             segment.n_context = len(context) + 1
@@ -888,7 +890,10 @@ class RecordingBackend:
                 # the trajectory ran out of context (as a compacted one that no compaction can help)
                 self._context_full(session, segment, f"the stream has {len(segment.token_ids)} tokens after a "
                                                      f"turn cut at max_model_len {self.engine.max_model_len}")
-            raise RecordsMismatch("cannot continue a stream after a length-truncated turn")
+            if self.compaction is None:
+                raise RecordsMismatch("cannot continue a stream after a length-truncated turn")
+            # Reconstruct the missing stop as masked prompt tokens for a possible summary.
+            # chat() still refuses to append another action to this truncated segment.
         if len(context) < segment.n_context:
             raise RecordsMismatch("history is shorter than the recorded stream")
         if memo is not None and len(memo.context) == segment.n_context - 1:

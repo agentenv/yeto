@@ -63,7 +63,7 @@ class FakeAgentenv:
         self.created = 0
         self.networks: list[dict] = []
 
-    def create(self, *, template: str, ttl_seconds: int, metadata, env, idempotency_key: str) -> str:
+    def create(self, *, template: str, ttl_seconds: int, metadata, env, idempotency_key: str, prebaked=None) -> str:
         if self.create_raises:
             raise AgentenvError("agentenv create failed: SandboxException")
         self.created += 1
@@ -459,7 +459,7 @@ def _reach_env(tmp_path: Path, fake: FakeAgentenv, **reach_kwargs):
 
 
 def test_agentenv_network_check_raises_when_judge_unreachable(tmp_path: Path, monkeypatch):
-    """P0-1: an unreachable required endpoint fails the start loud, not silently."""
+    """An unreachable required endpoint fails startup."""
     pytest.importorskip("harbor")
     from yeto.rl.harness.harbor.agentenv_network import NetworkError
 
@@ -617,15 +617,17 @@ def test_create_body_without_drives_keeps_the_old_shape(record_client, monkeypat
     assert "attachedDrives" not in call["body"]
 
 
-def test_drives_force_the_cold_route_when_cold_start_is_off(record_client):
+@pytest.mark.parametrize("metadata", [None, {"agent_template": "saved-alias"}])
+def test_drives_force_the_cold_route_when_cold_start_is_off(record_client, metadata):
     """A compose create carries drives. The template route drops them, so it must go cold."""
     warm = type(record_client)()
     warm._cold = False
-    warm.create(template="aenv/aenv-compose:abc", ttl_seconds=60, metadata=None, env=None,
+    warm.create(template="aenv/aenv-compose:abc", ttl_seconds=60, metadata=metadata, env=None,
                 idempotency_key="i", cpus=4, memory_mb=8192, drives=[DRIVE])
     (call,) = warm.posted
     assert call["path"] == "/sandboxes-cold"
     assert call["body"]["attachedDrives"] == [DRIVE]
+    assert call["body"]["image"] == "aenv/aenv-compose:abc"
     assert call["body"]["cpuCount"] == 4 and call["body"]["memoryMB"] == 8192
     warm.posted.clear()
     warm.create(template="img-1", ttl_seconds=60, metadata=None, env=None, idempotency_key="i")

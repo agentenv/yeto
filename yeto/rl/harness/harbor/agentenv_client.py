@@ -351,7 +351,7 @@ class AgentenvClient(Protocol):
                env: dict[str, str] | None, idempotency_key: str,
                cpus: int | None = None, memory_mb: int | None = None,
                disk_size_mb: int | None = None,
-               drives: Sequence[dict[str, Any]] | None = None) -> str: ...
+               drives: Sequence[dict[str, Any]] | None = None, prebaked: bool | None = None) -> str: ...
     def set_network(self, sandbox_id: str, *, allow_internet_access: bool,
                     allow_out: Sequence[str] = (), deny_out: Sequence[str] = ()) -> None: ...
     def fork(self, sandbox_id: str, count: int, *, ttl_seconds: int) -> list[str]: ...
@@ -537,7 +537,7 @@ class SdkAgentenvClient:
                env: dict[str, str] | None, idempotency_key: str,
                cpus: int | None = None, memory_mb: int | None = None,
                disk_size_mb: int | None = None,
-               drives: Sequence[dict[str, Any]] | None = None) -> str:
+               drives: Sequence[dict[str, Any]] | None = None, prebaked: bool | None = None) -> str:
         _check_sizes(cpus, memory_mb)
         if drives and len(drives) > MAX_EXTRA_DRIVES:
             raise AgentenvError(f"agentenv create takes at most {MAX_EXTRA_DRIVES} drives, got {len(drives)}")
@@ -545,7 +545,9 @@ class SdkAgentenvClient:
         # booted with its service drives), so a create with drives always goes cold;
         # so does an image reference (``aenv/name:tag``, ``sha256:...``), which
         # ``/sandboxes`` refuses as a template alias.
-        if self._cold or drives or not TEMPLATE_ALIAS_RE.fullmatch(template):
+        if not drives and metadata and metadata.get("agent_template"):
+            template, prebaked = metadata["agent_template"], True
+        if drives or prebaked is False or (prebaked is None and (self._cold or not TEMPLATE_ALIAS_RE.fullmatch(template))):
             return self._create_cold(template, ttl_seconds, metadata, env,
                                      cpus=cpus, memory_mb=memory_mb, disk_size_mb=disk_size_mb, drives=drives)
         body: dict[str, object] = {"templateID": template, "timeout": ttl_seconds}
@@ -1009,6 +1011,11 @@ def _now_like(reference):
 
 def _cap(param: str) -> float | None:
     """``harness.sandbox_caps.agentenv_<param>`` (:mod:`.breaker_settings`)."""
+    if param == "max_active_n" and (value := os.environ.get("AGENTENV_MAX_ACTIVE_SANDBOXES", "").strip()):
+        active = int(value)
+        if active <= 0:
+            raise ValueError("AGENTENV_MAX_ACTIVE_SANDBOXES must be positive")
+        return active
     return breaker_settings.setting(f"harness.sandbox_caps.agentenv_{param}")
 
 

@@ -66,12 +66,13 @@ def test_parse_reasoning_content_and_dsml_calls():
 
 def test_render_through_the_checkpoint_encoder(tmp_path):
     template = _template(tmp_path)
+    assert template.spec.keeps_history_reasoning
     tools = [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}]
     text = template.render([{"role": "user", "content": "hi"}], tools=tools, add_generation_prompt=True)
     assert text == "<bos><system>[tools]<user>hi<\uff5cAssistant\uff5c><think>"  # a system message carries the tools
     module = template._encoder()
     call = module.CALLS[-1]
-    assert call["thinking_mode"] == "thinking" and call["reasoning_effort"] == "high" and call["drop_thinking"]
+    assert call["thinking_mode"] == "thinking" and call["reasoning_effort"] == "high" and not call["drop_thinking"]
     assert call["messages"][0] == {"role": "system", "content": "", "tools": tools}
     template.render([{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}], tools=tools,
                     add_generation_prompt=True)

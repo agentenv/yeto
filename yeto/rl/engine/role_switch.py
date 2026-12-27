@@ -49,6 +49,7 @@ from typing import Any
 
 from yeto.exact_argparse import ExactArgumentParser
 from .convertible_remote import CONVERTIBLE_DIR, write_retrying
+from .policy_release import LORA
 from .release_overlay import is_partial_release, overlay_release
 from .trainer_remote import StoreCutLog, StoreFiles
 
@@ -354,6 +355,21 @@ def sampler_spec_on_release(spec: Mapping[str, Any], releases: Any) -> dict[str,
                               f"{manifest.get('expert_selection_sha256')}, the spec expects {expected}")
     directory = Path(releases.resolve(latest))
     base = ((spec.get("engine") or {}).get("server") or {}).get("base_dir")
+    if getattr(latest, "weights", None) == LORA:
+        # Bind the exact record we resolved, even if a newer release appears during startup.
+        engine = dict(spec.get("engine") or {})
+        if engine.get("adapter") == "sglang-server":
+            options = dict(engine.get("options") or {})
+            options["enable_lora"] = True
+            lora = manifest.get("lora") or {}
+            if lora.get("rank") and options.get("max_lora_rank") is None:
+                options["max_lora_rank"] = lora["rank"]
+            if lora.get("experts_shared_outer"):
+                options.update(experts_shared_outer_loras=True, lora_use_virtual_experts=True)
+                options.setdefault("lora_backend", "triton")
+            engine["options"] = options
+        return {**spec, "engine": engine, "require_release": True,
+                "initial_lora_dir": str(directory), "initial_lora_release": asdict(latest)}
     if is_partial_release(manifest) and base:
         # the release holds the trained experts only: a server engine starts on the spec's
         # base checkpoint with them laid over it (an engine without a checkpoint directory,

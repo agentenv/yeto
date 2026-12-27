@@ -181,6 +181,11 @@ RECIPE_ARGV: tuple[str, ...] = (
     "--moe-router-freeze-gate",
     "--freeze-e-score-correction-bias",
     "--transformer-impl", "transformer_engine",
+    "--no-skip-actor-forward-only",
+    "--log-probs-backend", "fused_lm_head",
+    "--data-pad-size-multiplier", "128",
+    "--train-gc-freeze",
+    "--manual-gc",
     "--no-gradient-accumulation-fusion",
     "--recompute-granularity", "full",
     "--recompute-method", "uniform",
@@ -190,7 +195,7 @@ RECIPE_ARGV: tuple[str, ...] = (
 # generic-argv flags the Miles model arguments do not carry (Megatron derives them)
 DROPPED_FLAGS = frozenset({"--num-query-groups", "--kv-channels", "--max-position-embeddings",
                            "--rotary-percent", "--add-qkv-bias", "--group-query-attention",
-                           "--rope-type", "--lora-base-cpu-backup"})
+                           "--rope-type", "--lora-base-cpu-backup", "--rollout-external"})
 # recompute granularities the recipe replaces (it always runs full uniform recompute)
 _RECOMPUTE = frozenset({"--recompute-granularity", "--recompute-method", "--recompute-num-layers",
                         "--recompute-modules"})
@@ -224,7 +229,7 @@ def recipe_argv(*, num_layers: int = NUM_LAYERS, compress_ratios: Sequence[int] 
               "--qkv-format", layout]
     if context_parallel > 1:
         # Miles rejects zigzag CP for the DeepSeek V4 family.
-        result.append("--allgather-cp")
+        result.extend(("--allgather-cp", "--sequence-parallel"))
     if use_dynamic_batch_size:
         result.append("--use-dynamic-batch-size")
     if enable_indexer_replay:
@@ -260,7 +265,10 @@ def apply_recipe(argv: Sequence[str], recipe: Sequence[str]) -> list[str]:
     dynamic = "--use-dynamic-batch-size" in flags
     replay = bool(flags & {"--use-indexer-replay", "--use-rollout-indexer-replay"})
     auto_layout = isinstance(recipe, _AutoLayoutArgv)
-    recipe = list(recipe)
+    # An explicit trainer override takes precedence over these performance defaults.
+    defaults = {"--log-probs-backend", "--data-pad-size-multiplier"}
+    provided = {group[0].partition("=")[0] for group in groups}
+    recipe = [token for group in _flag_groups(recipe) if group[0] not in defaults & provided for token in group]
     # Let the recipe override all copies, including the rewritten --enable alias.
     if "--use-indexer-replay" in flags and "--use-indexer-replay" not in recipe:
         recipe.append("--use-indexer-replay")
