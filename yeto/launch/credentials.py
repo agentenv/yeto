@@ -165,7 +165,7 @@ def registry_login_for(args, environ=None) -> dict[str, str] | None:
 
     environ = os.environ if environ is None else environ
     # before prepare_launch_args (the head CLI) --rl-image may still be unset
-    image = getattr(args, "rl_image", None) or default_rl_image()
+    image = getattr(args, "rl_image", None) or default_rl_image(recipe=getattr(args, "rl_model_recipe", None))
     explicit = bool(getattr(args, "rl_image_private", False))
     login = registry_credentials(image, environ)
     if login is None and explicit:

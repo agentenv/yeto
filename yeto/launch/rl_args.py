@@ -996,6 +996,24 @@ def _check_trainer_tp_cp_node(args, iargs, gpus_per_node: int, cross_tp: bool) -
           f"spans nodes: {note}; journaled as topology.layout.cross_node_tp=1", file=sys.stderr)
 
 
+def check_deepseek_v41_options(args) -> None:
+    """Check the requested layout and replay mode before provisioning the trainer."""
+    layout = getattr(args, "rl_qkv_format", None)
+    replay = getattr(args, "rl_enable_indexer_replay", False)
+    if layout is None and not replay:
+        return
+    backend = getattr(args, "rl_backend", None) or "miles"
+    if backend != "miles":
+        raise ValueError(f"--rl-backend {backend} does not support --rl-qkv-format or --rl-enable-indexer-replay")
+    if getattr(args, "rl_model_recipe", None) != "deepseek_v41":
+        raise ValueError("--rl-qkv-format and --rl-enable-indexer-replay require --rl-model-recipe deepseek_v41")
+    if getattr(args, "rl_max_tokens_per_gpu", None) is not None:
+        if layout == "bshd":
+            raise ValueError("--rl-max-tokens-per-gpu requires thd and conflicts with --rl-qkv-format bshd")
+        if replay:
+            raise ValueError("--rl-max-tokens-per-gpu is incompatible with --rl-enable-indexer-replay")
+
+
 def check_mxfp4_rounding(args) -> None:
     """Validate ``--rl-mxfp4-rounding`` / ``--rl-mxfp4-sr-scope`` and Miles pin support before launch."""
     mxfp4_rounding = getattr(args, "rl_mxfp4_rounding", None)
@@ -1209,11 +1227,11 @@ def _prepare_rl_args(
         _rl_backend_module(args, "run_config_rules"), "check_over_sampling", None)
     if callable(over_sampling_check):
         over_sampling_check(args.rollout_batch_size, args.over_sampling_batch_size)
-    # Miles k31/b3-b7: --no-rl-host-sync-free needs the typed switch in the pin
-    host_sync_free_check = getattr(
-        _rl_backend_module(args, "run_config_rules"), "check_host_sync_free", None)
-    if callable(host_sync_free_check):
-        host_sync_free_check(bool(getattr(args, "rl_host_sync_free", True)))
+    for iargs in rl_island_placement_args(args):
+        check_deepseek_v41_options(iargs)
+        pin_check = getattr(_rl_backend_module(iargs, "run_config_rules"), "check_launch_pin", None)
+        if callable(pin_check):
+            pin_check(iargs)
     # Island environment options an offloaded trainer cannot run
     env_check = getattr(_rl_backend_module(args, "run_config_rules"), "check_island_env", None)
     if callable(env_check):

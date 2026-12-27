@@ -35,6 +35,7 @@ from typing import Any
 from yeto.config_errors import ConfigError
 from yeto.rl.adapters.miles.pins import (
     MILES_DISTOPT_FULL_PARAMETER_COMMIT,
+    MILES_DSV41_COMMIT,
     MILES_NEXT_COMMIT,
 )
 from yeto.rl.engine.algorithm import (
@@ -163,17 +164,18 @@ class MilesConfigError(ConfigError):
     :class:`~yeto.config_errors.ConfigError`: the island exits without a retry)."""
 
 
-def _require_elastic_pin(k31_feature: str, what: str) -> None:
+def _require_elastic_pin(k31_feature: str, what: str, commit: str | None = None) -> None:
     """Refuse ``what`` on a pin without the elastic verbs it needs: the k31
     lineage from k31/b4 on (``k31_feature``), or the ports-v1 fork (M1-M6 since
     0af62f4d)."""
     from yeto.rl.adapters.miles import pins
 
-    if pins.pin_has(k31_feature, MILES_NEXT_COMMIT) or pins.pin_has("elastic_m1_m6", MILES_NEXT_COMMIT):
+    commit = commit or MILES_NEXT_COMMIT
+    if pins.pin_has(k31_feature, commit) or pins.pin_has("elastic_m1_m6", commit):
         return
     raise MilesConfigError(
         f"{what} needs Miles k31/b4 {pins.MILES_K31_B4_COMMIT[:9]} or later ({k31_feature}); "
-        f"the pinned image ships {MILES_NEXT_COMMIT[:9]}")
+        f"the pinned image ships {commit[:9]}")
 
 
 class UnmappedConfigError(MilesConfigError):
@@ -205,6 +207,7 @@ class MilesLaunchArgs:
     # Overlap: generation keeps running while the trainer trains (Miles
     # fully_async, bounded by --max-weight-staleness = the policy-age limit).
     rollout_overlap: bool = False
+    miles_commit: str | None = None
 
 
 # --------------------------------------------------------------------------
@@ -610,6 +613,27 @@ def _flags(tokens: Sequence[str]) -> Iterator[str]:
             yield flag
 
 
+def _check_pin_flags(tokens: Sequence[str], commit: str) -> None:
+    """Gate generated flags and extra Miles argv against the same image."""
+    from . import pins
+
+    for i, token in enumerate(tokens):
+        flag, eq, value = token.partition("=")
+        if flag == "--router" and not eq and i + 1 < len(tokens):
+            value = tokens[i + 1]
+        if flag == "--use-miles-router" or (flag == "--router" and value == "miles"):
+            _require_elastic_pin("router_cordon", "--rl-elastic (--router miles)", commit)
+        elif flag.startswith("--agentic-suspend-") and not pins.pin_has("agentic_suspend", commit):
+            raise MilesConfigError(
+                f"{flag} for agentic --rl-max-policy-age needs Miles k31/b3-b7 "
+                f"{pins.MILES_K31_B3B7_COMMIT[:9]} or later; the pinned image ships {commit[:9]}")
+        elif flag == "--no-host-sync-free" and not pins.pin_has("host_sync_free_flag", commit):
+            raise MilesConfigError(
+                "--no-host-sync-free needs Miles k31/b3-b7 "
+                f"{pins.MILES_K31_B3B7_COMMIT[:9]} or later (DebugConfig.host_sync_free); "
+                f"the pinned image ships {commit[:9]}")
+
+
 PIPELINE_SPLIT_FLAGS = ("--decoder-first-pipeline-num-layers", "--decoder-last-pipeline-num-layers")
 ADAM_EPS_FLAG = "--adam-eps"
 
@@ -962,6 +986,9 @@ def translate_run_config(
     trainable = config.trainable
     batch = config.batch
     recipe = config.model_recipe
+    effective_commit = miles_commit or (
+        MILES_DSV41_COMMIT if recipe.name == RECIPE_DEEPSEEK_V41 else MILES_NEXT_COMMIT
+    )
     serving = config.serving
     agent = config.agent
     columns = config.data.columns
@@ -1014,7 +1041,7 @@ def translate_run_config(
         if request.placement_map_arg is not None:
             # fork-M1 (--yeto-placement-map): explicit role -> bundle map
             # (ClusterConfig.yeto_placement_map on k31/b4+).
-            _require_elastic_pin("placement_map", "an explicit bundle map (--yeto-placement-map)")
+            _require_elastic_pin("placement_map", "an explicit bundle map (--yeto-placement-map)", effective_commit)
             placement_values += [
                 "--yeto-placement-map",
                 json.dumps(request.placement_map_arg, sort_keys=True, separators=(",", ":")),
@@ -1175,16 +1202,6 @@ def translate_run_config(
                 f"the run's spec tolerates {tolerated}")
         if not rollout_ahead:
             agentic = bool(getattr(config.agent, "custom_agent_function_path", None))
-            if agentic and not rollout_overlap:
-                # B5 (k31/b3-b7, ports-v1 ddce20992): --agentic-suspend-between-turns /
-                # --agentic-suspend-max-rounds (RolloutConfig); older pins reject the flags.
-                from yeto.rl.adapters.miles import pins
-
-                if not pins.pin_has("agentic_suspend", MILES_NEXT_COMMIT):
-                    raise MilesConfigError(
-                        f"--rl-max-policy-age {max_policy_age} on an agentic task needs Miles with "
-                        f"--agentic-suspend-between-turns (k31/b3-b7 {pins.MILES_K31_B3B7_COMMIT[:9]} or "
-                        f"later); the pinned image ships {MILES_NEXT_COMMIT[:9]}")
             values.extend(policy_age_argv(max_policy_age, agentic=agentic, overlap=rollout_overlap))
     if async_buffer_rounds is None and rollout_overlap:
         async_buffer_rounds = max_policy_age  # default: buffer depth = A_hard
@@ -1257,7 +1274,6 @@ def translate_run_config(
     if getattr(config, "use_miles_router", False):
         # --rl-elastic: cordon/drain/admit_cordoned need the Miles router (and its
         # cordon endpoints: k31/b4 router_cordon, ports-v1 M3)
-        _require_elastic_pin("router_cordon", "--rl-elastic (cordon / drain / admit on the Miles router)")
         values.extend(("--router", "miles"))  # upstream #4322: --use-miles-router is this alias
     timeout_s = getattr(config, "update_weight_group_timeout_s", None)
     if timeout_s is not None:
@@ -1271,13 +1287,6 @@ def translate_run_config(
         # B7: the fork's MILES_HOST_SYNC_FREE=0 escape hatch is the typed
         # --no-host-sync-free (DebugConfig.host_sync_free); the environment
         # variable is not read any more. The default (on) emits nothing.
-        from yeto.rl.adapters.miles import pins
-
-        if not pins.pin_has("host_sync_free_flag", MILES_NEXT_COMMIT):
-            raise MilesConfigError(
-                "--no-host-sync-free needs Miles k31/b3-b7 "
-                f"{pins.MILES_K31_B3B7_COMMIT[:9]} or later (DebugConfig.host_sync_free); "
-                f"the pinned image ships {MILES_NEXT_COMMIT[:9]}")
         values.append("--no-host-sync-free")
     if config.train_memory.max_tokens_per_gpu is not None and recipe.gdn.gated_delta_net:
         # Miles miles_validate_args: dynamic batch size is not supported for bshd
@@ -1428,7 +1437,7 @@ def translate_run_config(
         if mxfp4_rounding == "sr":
             from yeto.rl.adapters.miles import pins
 
-            if error := pins.mxfp4_sr_pin_error(miles_commit or MILES_NEXT_COMMIT):
+            if error := pins.mxfp4_sr_pin_error(effective_commit):
                 raise MilesConfigError(error)
         try:
             values = kimi_k31_recipe.apply_recipe(values, kimi_k31_recipe.recipe_argv(
@@ -1445,8 +1454,6 @@ def translate_run_config(
         except kimi_k31_recipe.KimiK31RecipeError as error:
             raise MilesConfigError(f"kimi_k31 recipe: {error}") from None
         values = _full_recompute_for_mxfp4_experts(values)
-    if recipe.name == RECIPE_DEEPSEEK_V41:
-        values = _deepseek_v41_values(values, config, deepseek_v41)
     values.extend(extra_argv)
     train_extra = train_extra_argv(recipe.name, os.environ.get(TRAIN_EXTRA_ENV, ""))
     if LOG_PROBS_CHUNK_FLAG in train_extra:
@@ -1456,6 +1463,10 @@ def translate_run_config(
         check_pipeline_split(geometry.num_layers, parallel.pipeline_parallel,
                              parallel.uneven_pipeline_layers, (*extra_argv, *train_extra))
     values.extend(train_extra)
+    _check_pin_flags(values, effective_commit)
+    if recipe.name == RECIPE_DEEPSEEK_V41:
+        # Validate the complete argv so a late layout or replay flag cannot bypass packing rules.
+        values = _deepseek_v41_values(values, config, deepseek_v41)
     reject_fault_tolerance_flags(values[1:])  # generated argv never carries FT flags
     _refuse_decoupled_ppo_breakers(values)  # also when the spec emitted the flag
     # IR-1: the final argv never pairs the session server with partial rollout
@@ -1464,6 +1475,10 @@ def translate_run_config(
 
     return MilesLaunchArgs(
         argv=tuple(values),
+        # Preserve the existing ports/k31 attestation fingerprints.
+        miles_commit=(
+            effective_commit if recipe.name == RECIPE_DEEPSEEK_V41 or miles_commit == MILES_DSV41_COMMIT else None
+        ),
         placement=request,
         algorithm_sha256=algorithm.sha256(),
         rollout_overlap=rollout_overlap,
@@ -1639,10 +1654,6 @@ def _deepseek_v41_values(values: list[str], config: Any, deepseek_v41: Any) -> l
     trainable, geometry, parallel = config.trainable, config.geometry, config.parallel
     if trainable.parameter_mode != "lora":
         raise MilesConfigError("the deepseek_v41 recipe is LoRA-only")
-    if "--use-dynamic-batch-size" in values:
-        # Miles miles_validate_args: bshd (the V4.1 plugin's layout) has no dynamic batch size
-        raise MilesConfigError("the deepseek_v41 recipe trains --qkv-format bshd, which has no dynamic "
-                               "batch size: drop --rl-max-tokens-per-gpu (micro-batch 1)")
     try:
         moe = geometry.moe
         deepseek_v41.check_geometry(
@@ -1651,7 +1662,7 @@ def _deepseek_v41_values(values: list[str], config: Any, deepseek_v41: Any) -> l
             vocab_size=geometry.vocab_size)
         return deepseek_v41.apply_recipe(values, deepseek_v41.recipe_argv(
             num_layers=geometry.num_layers, tensor_parallel=parallel.tensor_parallel,
-            lora_targets=trainable.lora_targets))
+            context_parallel=parallel.context_parallel, lora_targets=trainable.lora_targets))
     except deepseek_v41.DeepseekV41RecipeError as error:
         raise MilesConfigError(f"deepseek_v41 recipe: {error}") from None
 
@@ -2088,6 +2099,8 @@ def parse_miles_args(launch: MilesLaunchArgs) -> Any:
     finally:
         sys.argv = previous
     island = IslandArgs(args)
+    if getattr(launch, "miles_commit", None):
+        island.miles_commit = launch.miles_commit
     for name, value in split_runtime_attrs(launch)[1].items():
         setattr(island, name, value)
     validate_parsed_args(island, launch)

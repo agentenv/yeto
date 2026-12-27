@@ -242,8 +242,8 @@ def test_generic_images_are_read_from_engine_images():
     assert families.VLLM_ROCM is row("rocm", "sampler", "vllm").ref
     assert not hasattr(families, "GENERIC_IMAGES")
     table = {r.ref for r in engine_images.DEFAULT_IMAGES if r.ref}
-    registry_only = {families.MILES_K31_FULL, families.MILES_K31, families.VERL_MEGATRON,
-                     families.VERL_NPU}
+    registry_only = {families.MILES_K31_FULL, families.MILES_K31, families.MILES_DSV41,
+                     families.VERL_MEGATRON, families.VERL_NPU}
     assert not registry_only & table
     for entry in ALL_ENTRIES:
         for r in entry.recipes:

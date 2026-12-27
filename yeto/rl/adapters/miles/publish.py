@@ -302,12 +302,6 @@ def _default_commit_weight_version() -> Callable[..., Any]:
     return commit_weight_version
 
 
-def _pin_has_member_publish() -> bool:
-    from .pins import pin_has
-
-    return pin_has("member_publish")
-
-
 def _failed_member_cells(error: BaseException) -> tuple[str, ...]:
     """The cells a k31/b4 ``MemberPublishFailedError`` names (they left service
     through ``end_update_weights``); empty for any other error."""
@@ -755,7 +749,10 @@ class MilesPublisher:
             return True
         if self._update_weights is not None:
             return False  # an injected fork-era surface
-        return _pin_has_member_publish()
+        from .pins import pin_has
+
+        commit = getattr(self._args, "miles_commit", None) or getattr(self._orch, "miles_commit", None)
+        return pin_has("member_publish", commit)
 
     async def _commit_version(self, version: int, epoch: int) -> None:
         if self._uses_member_publish_api():

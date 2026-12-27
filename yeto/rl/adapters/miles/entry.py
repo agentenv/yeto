@@ -39,7 +39,7 @@ from yeto.rl.engine.events import append_tape_event
 from .traits import MILES_TRAITS
 from . import LoopRunner
 from .config import MilesConfigError, check_harness_reward_scope
-from .pins import miles_fork_lineage_from
+from .pins import MILES_DSV41_COMMIT, current_miles_commit, miles_fork_lineage_from
 from .remote_code_prewarm import prewarm_remote_code
 
 ENGINE_NAME = "miles-upstream"
@@ -58,9 +58,7 @@ def ports_runtime_fingerprint(launch: Any) -> str:
     ``rl_driver_start``): pinned Miles commit + the full Miles argv. The ONE
     function both ``run_ports_island`` and ``--rl-print-attestation-fingerprint``
     call, so the printed value is the value the island will check."""
-    from yeto.rl import MILES_NEXT_COMMIT
-
-    return runtime_fingerprint(launch, MILES_NEXT_COMMIT)
+    return runtime_fingerprint(launch, current_miles_commit(launch))
 
 
 # Declared beyond R0: "dimension:name" -> why the mechanism is declared, i.e. the
@@ -259,7 +257,7 @@ def needs_k31_reverification(miles_commit: str | None = None) -> dict[str, str]:
     """The :data:`K31_REVERIFY` mechanisms still undeclared on ``miles_commit``
     (default :func:`pins.current_miles_commit`): empty off the k31 lineage, and
     for a mechanism a k31 EvidenceRef already covers."""
-    from .pins import current_miles_commit, lineage_of
+    from .pins import lineage_of
 
     commit = current_miles_commit() if miles_commit is None else miles_commit
     lineage = lineage_of(commit)
@@ -315,8 +313,6 @@ def declared_by_dimension(miles_commit: str | None = None) -> dict[str, set[str]
 
     from yeto.rl.engine.capabilities import R0_MECHANISMS
 
-    from .pins import current_miles_commit
-
     if miles_commit is None:
         miles_commit = current_miles_commit()
     out = {dim: set(names) for dim, names in R0_MECHANISMS.items()}
@@ -331,7 +327,7 @@ def declared_by_dimension(miles_commit: str | None = None) -> dict[str, set[str]
 
 
 def miles_capabilities(
-    fingerprint: str, *, unverified_mechanisms=()
+    fingerprint: str, *, unverified_mechanisms=(), miles_commit: str | None = None
 ) -> EngineCapabilities:
     """R0 ports capabilities (spec rl-engine-selection support matrix).
 
@@ -357,12 +353,12 @@ def miles_capabilities(
             critic=False, max_policy_staleness=0, rollout_logprobs=True
         ),
         traits=MILES_TRAITS,
-        **declared_by_dimension(),
+        **declared_by_dimension(miles_commit),
     )
     if unverified_mechanisms:
         # an unknown name is refused (with_unverified); a declared one is a no-op
         capabilities.with_unverified(unverified_mechanisms)
-        capabilities = capabilities.with_unverified(undeclared_allowance(unverified_mechanisms))
+        capabilities = capabilities.with_unverified(undeclared_allowance(unverified_mechanisms, miles_commit))
     return capabilities
 
 
@@ -634,6 +630,7 @@ def preflight_stage(
         miles_capabilities(
             fingerprint,
             unverified_mechanisms=getattr(miles_args, "yeto_rl_unverified_mechanisms", ()),
+            **({"miles_commit": launch.miles_commit} if getattr(launch, "miles_commit", None) else {}),
         )
     )
     profile = execution_profile_for(
@@ -2271,6 +2268,21 @@ def _init_watching_ray(runner: Any, init: Callable[[], Any], *, emit: Callable[[
         watch.stop()
 
 
+async def _init_training_models(launch: Any, orch: Any, executor: Any, handles: Any) -> tuple[Any, Any]:
+    """Use the trainer API shipped by the image, independently of the model recipe."""
+    if current_miles_commit(launch) == MILES_DSV41_COMMIT:
+        from miles.ray.placement_group import attach_trainers_to_rollout, init_training_models
+
+        actor, critic = await init_training_models(orch, handles=handles)
+        await executor.wait_teachers_ready()
+        await attach_trainers_to_rollout(orch, executor, actor)
+        return actor, critic
+
+    from miles.ray.placement_group import create_training_models
+
+    return await create_training_models(orch, executor, handles=handles)
+
+
 def run_ports_island(
     miles_args: Any,
     launch: Any,
@@ -2288,8 +2300,6 @@ def run_ports_island(
     ``harness_preflight``: injectable hook run by :func:`preflight_stage`
     before Ray is connected and before any placement/model allocation.
     """
-
-    from yeto.rl import MILES_NEXT_COMMIT
 
     from .state import require_run_plugin
 
@@ -2354,11 +2364,7 @@ def run_ports_island(
     # before the rollout executor reads them; a no-op otherwise
     write_test_synth_dumps(miles_args)
 
-    from miles.ray.placement_group import (
-        create_rollout_components,
-        create_trainer_handles,
-        create_training_models,
-    )
+    from miles.ray.placement_group import create_rollout_components, create_trainer_handles
     from miles.ray.rollout.eval_dispatch import EvalDispatcher
     from miles.ray.specs.train import compute_trainer_configs
     from miles.utils.async_utils import Disposer
@@ -2372,7 +2378,7 @@ def run_ports_island(
         selection_event(
             launch=launch,
             algorithm=algorithm,
-            miles_commit=MILES_NEXT_COMMIT,
+            miles_commit=current_miles_commit(launch),
             unverified_mechanisms=getattr(miles_args, "yeto_rl_unverified_mechanisms", ()),
             outer_sync=getattr(miles_args, "yeto_rl_outer_sync", None),
         ),
@@ -2397,7 +2403,7 @@ def run_ports_island(
             orch, capability=capability, trainer_handles=handles)
         disposer.add(controller, executor)
         startup.step("engine_ready")
-        actor, critic = await create_training_models(orch, executor, handles=handles)
+        actor, critic = await _init_training_models(launch, orch, executor, handles)
         startup.step("weights_loaded")
         imported = trainer_actor_import_done_unix()
         if imported is None:

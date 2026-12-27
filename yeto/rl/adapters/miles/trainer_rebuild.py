@@ -128,7 +128,12 @@ def confirm_resumed_cursor(trainer: Any, cursor: Mapping[str, int]) -> None:
 
 
 def rebuild_preconditions(args: Any) -> list[str]:
+    from .pins import current_miles_commit, pin_has
+
     out = []
+    commit = current_miles_commit(args)
+    if not (pin_has("trainer_rebuild", commit) or pin_has("elastic_m1_m6", commit)):
+        out.append(f"Miles {commit[:9]} does not support trainer rebuild")
     if getattr(args, "requested_load", None) is not None:
         out.append("--load was requested: create_training_models would resume trainer/data state from it")
     for flag in ("use_fault_tolerance", "indep_dp"):
@@ -153,15 +158,15 @@ class RebuildResult:
     attempts: list[dict[str, Any]] = field(default_factory=list)
 
 
-def rebuild_module() -> Any:
+def rebuild_module(args: Any = None) -> Any:
     """The Miles module holding ``rebuild_training_models`` (and the
     ``create_training_models`` it calls by its module-global name):
     ``miles.ray.trainer_rebuild`` on a pin with the ``trainer_rebuild`` feature
     (k31/b4+; placement_group does not re-export it, that would be an import
     cycle), else the ports-v1 fork's ``miles.ray.placement_group``."""
-    from .pins import pin_has
+    from .pins import current_miles_commit, pin_has
 
-    if pin_has("trainer_rebuild"):
+    if pin_has("trainer_rebuild", current_miles_commit(args)):
         from miles.ray import trainer_rebuild
 
         return trainer_rebuild
@@ -170,10 +175,10 @@ def rebuild_module() -> Any:
     return placement_group
 
 
-def _default_rebuild() -> Callable[..., Awaitable[tuple[Any, Any]]]:
+def _default_rebuild(args: Any = None) -> Callable[..., Awaitable[tuple[Any, Any]]]:
     from . import cut_injection
 
-    module = rebuild_module()
+    module = rebuild_module(args)
     failures = cut_injection.rebuild_fail_count()
     if not failures:
         return module.rebuild_training_models
@@ -264,7 +269,7 @@ def rebuild_same_shape(
         raise RuntimeError("same-shape trainer rebuild refused: " + "; ".join(problems))
     layout = trainer.actual_layout()
     cursor = live_cursor(rollout, 'before the rebuild')
-    rebuild = rebuild or _default_rebuild()
+    rebuild = rebuild or _default_rebuild(args)
     manager = worker_manager if worker_manager is not None else _default_worker_manager()
     attempts: list[dict[str, Any]] = []
     shifted = _inject_cursor_shift(args, cursor, rollout)
@@ -395,7 +400,7 @@ def rebuild_resharded(
         if problems:
             raise RuntimeError("trainer rebuild refused: " + "; ".join(problems))
     cursor = live_cursor(rollout, 'before the rebuild')
-    rebuild = rebuild or _default_rebuild()
+    rebuild = rebuild or _default_rebuild(new_args)
     manager = worker_manager if worker_manager is not None else _default_worker_manager()
     attempts: list[dict[str, Any]] = []
 

@@ -123,15 +123,16 @@ def check_train_memory(island_args) -> None:
             _train_memory(iargs)
 
 
-def _miles_pin_gap(first: str, feature: str, *, feature_name: str) -> str | None:
+def _miles_pin_gap(first: str, feature: str, *, feature_name: str, commit: str | None = None) -> str | None:
     """Why the pinned Miles lacks ``feature`` (registered as ``feature_name`` in
     the lineage tables, first carried by fork commit ``first`` on ports-v1);
     None when the pin carries it."""
     from yeto.rl.adapters.miles import pins
 
-    if pins.pin_has(feature_name, pins.MILES_NEXT_COMMIT):
+    commit = commit or pins.MILES_NEXT_COMMIT
+    if pins.pin_has(feature_name, commit):
         return None
-    return f"Miles {first[:9]} or later ({feature}); the pinned image ships {pins.MILES_NEXT_COMMIT[:9]}"
+    return f"Miles {first[:9]} or later ({feature}); the pinned image ships {commit[:9]}"
 
 
 def full_parameter_dp_replica_gap() -> str | None:
@@ -209,7 +210,7 @@ def full_parameter_offload_replica_gap(*, data_parallel: int, context_parallel: 
             + " (a buffer trainer, --rl-single-island-no-sync, has no such limit)")
 
 
-def host_sync_free_gap() -> str | None:
+def host_sync_free_gap(commit: str | None = None) -> str | None:
     """Why the pinned Miles cannot take ``--no-host-sync-free``; None when it can.
 
     The switch is the typed ``DebugConfig.host_sync_free`` of Miles k31/b3-b7
@@ -219,13 +220,38 @@ def host_sync_free_gap() -> str | None:
     from yeto.rl.adapters.miles import pins
 
     return _miles_pin_gap(pins.MILES_K31_B3B7_COMMIT, "the typed --host-sync-free switch",
-                          feature_name="host_sync_free_flag")
+                          feature_name="host_sync_free_flag", commit=commit)
 
 
-def check_host_sync_free(enabled: bool) -> None:
+def check_host_sync_free(enabled: bool, commit: str | None = None) -> None:
     """``--no-rl-host-sync-free`` on a pin without the switch: refused before launch."""
     if enabled:
         return
-    gap = host_sync_free_gap()
+    gap = host_sync_free_gap(commit)
     if gap is not None:
         raise ValueError(f"--no-rl-host-sync-free needs {gap}")
+
+
+def check_launch_pin(args) -> None:
+    """Check the island image before provisioning, including explicit image overrides."""
+    from . import pins
+
+    commit = getattr(args, "miles_commit", None) or pins.launch_miles_commit(args) or pins.MILES_NEXT_COMMIT
+    check_host_sync_free(getattr(args, "rl_host_sync_free", True), commit)
+    elastic = getattr(args, "rl_elastic", False)
+    needs_map = getattr(args, "rl_standby_gpus", 0) or getattr(args, "rl_elastic_declare_cells", False)
+    if elastic or needs_map:
+        from .config import _require_elastic_pin
+
+        if elastic:
+            _require_elastic_pin("router_cordon", "--rl-elastic", commit)
+        if needs_map:
+            _require_elastic_pin("placement_map", "an explicit bundle map (--yeto-placement-map)", commit)
+    # Non-buffer fixed partitions use fully_async instead of suspending between turns.
+    if (getattr(args, "rl_max_policy_age", 0) and getattr(args, "custom_agent_function_path", None)
+            and not getattr(args, "rl_rollout_ahead", 0)
+            and (getattr(args, "rl_placement", "colocated") == "colocated"
+                 or getattr(args, "rl_sample_role", None) not in (None, "both"))
+            and not pins.pin_has("agentic_suspend", commit)):
+        raise ValueError("Agentic --rl-max-policy-age needs --agentic-suspend-between-turns, "
+                         f"unavailable on Miles {commit[:9]}")

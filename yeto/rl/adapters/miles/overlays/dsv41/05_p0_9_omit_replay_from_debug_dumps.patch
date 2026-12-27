@@ -1,0 +1,135 @@
+diff --git a/miles/backends/training_utils/metrics/debug_dump.py b/miles/backends/training_utils/metrics/debug_dump.py
+index ae7814d..3eea099 100644
+--- a/miles/backends/training_utils/metrics/debug_dump.py
++++ b/miles/backends/training_utils/metrics/debug_dump.py
+@@ -1,3 +1,4 @@
++import os
+ from argparse import Namespace
+ from pathlib import Path
+ 
+@@ -29,6 +30,20 @@ def maybe_dump_policy_loss_debug(
+     if get_parallel_state().tp.rank != 0:
+         return
+ 
++    finite = {
++        "ppo_kl": torch.isfinite(ppo_kl).all().item(),
++        "pg_loss": torch.isfinite(pg_loss).all().item(),
++        "train_log_probs": all(torch.isfinite(t).all().item() for t in train_log_probs),
++        "old_log_probs": all(torch.isfinite(t).all().item() for t in old_log_probs),
++        "advantages": all(torch.isfinite(t).all().item() for t in advantages),
++    }
++    if (
++        os.environ.get("MILES_DUMP_OMIT_REPLAY_TENSORS", "0") == "1"
++        and os.environ.get("MILES_DUMP_POLICY_LOSS_DEBUG", "0") != "1"
++        and all(finite.values())
++    ):
++        return
++
+     global _POLICY_LOSS_DUMP_COUNTER
+     counter = _POLICY_LOSS_DUMP_COUNTER
+     _POLICY_LOSS_DUMP_COUNTER += 1
+@@ -64,13 +79,7 @@ def maybe_dump_policy_loss_debug(
+             "samples": samples,
+             "ppo_kl": to_cpu(ppo_kl),
+             "pg_loss": to_cpu(pg_loss),
+-            "finite": {
+-                "ppo_kl": torch.isfinite(ppo_kl).all().item(),
+-                "pg_loss": torch.isfinite(pg_loss).all().item(),
+-                "train_log_probs": all(torch.isfinite(t).all().item() for t in train_log_probs),
+-                "old_log_probs": all(torch.isfinite(t).all().item() for t in old_log_probs),
+-                "advantages": all(torch.isfinite(t).all().item() for t in advantages),
+-            },
++            "finite": finite,
+         },
+         path,
+     )
+diff --git a/miles/backends/training_utils/metrics/train_dump.py b/miles/backends/training_utils/metrics/train_dump.py
+index 20392c4..8b9f834 100644
+--- a/miles/backends/training_utils/metrics/train_dump.py
++++ b/miles/backends/training_utils/metrics/train_dump.py
+@@ -1,4 +1,5 @@
+ import logging
++import os
+ from pathlib import Path
+ 
+ import torch
+@@ -38,8 +39,10 @@ def save_debug_train_data_for_rank(args, *, rollout_id, rollout_data, rank, cp_r
+             dict(
+                 rollout_id=rollout_id,
+                 rank=rank,
+-                rollout_data=(
+-                    _dumpable_fields(rollout_data) if args.multimodal_token_space_processing else rollout_data
++                rollout_data=_dumpable_fields(
++                    rollout_data,
++                    omit_multimodal=bool(getattr(args, "multimodal_token_space_processing", False)),
++                    omit_replay=os.environ.get("MILES_DUMP_OMIT_REPLAY_TENSORS", "0") == "1",
+                 ),
+                 cp_rank=cp_rank,
+                 cp_size=cp_size,
+@@ -53,7 +56,13 @@ def save_debug_train_data_for_rank(args, *, rollout_id, rollout_data, rank, cp_r
+ # keep per step;
+ # `multimodal_inputs` in the rollout dump is what they are rebuilt from.
+ _UNDUMPABLE_KEYS = ("multimodal_train_inputs", "mrope_position_ids")
++_OMITTED_REPLAY_KEYS = ("rollout_routed_experts", "rollout_indexer_topk")
+ 
+ 
+-def _dumpable_fields(rollout_data):
+-    return {key: value for key, value in rollout_data.items() if key not in _UNDUMPABLE_KEYS}
++def _dumpable_fields(rollout_data, *, omit_multimodal: bool = True, omit_replay: bool = False):
++    excluded = set(_UNDUMPABLE_KEYS) if omit_multimodal else set()
++    if omit_replay:
++        excluded.update(_OMITTED_REPLAY_KEYS)
++    if not excluded:
++        return rollout_data
++    return {key: value for key, value in rollout_data.items() if key not in excluded}
+diff --git a/miles/backends/training_utils/replay/data.py b/miles/backends/training_utils/replay/data.py
+index 26bbe1e..1b91aa2 100644
+--- a/miles/backends/training_utils/replay/data.py
++++ b/miles/backends/training_utils/replay/data.py
+@@ -1,4 +1,5 @@
+ import math
++import os
+ from collections.abc import Sequence
+ from typing import TYPE_CHECKING, NamedTuple
+ 
+@@ -114,7 +115,11 @@ def attach_replay_data(
+     # (after CP padding, before packing) of every block in turn, what replay consumed on this rank;
+     # None for a sample no micro batch holds, which a fixed schedule leaves when the batch does not
+     # divide evenly, and for every sample on a rank that registers no stream.
+-    keep_column = manager.kept_in_train_dump and args.save_debug_train_data is not None
++    keep_column = (
++        manager.kept_in_train_dump
++        and args.save_debug_train_data is not None
++        and os.environ.get("MILES_DUMP_OMIT_REPLAY_TENSORS", "0") != "1"
++    )
+     kept_rows = {}
+ 
+     parallel_state = get_parallel_state()
+diff --git a/miles/ray/rollout/debug_data.py b/miles/ray/rollout/debug_data.py
+index c11ec6a..8f8e29a 100644
+--- a/miles/ray/rollout/debug_data.py
++++ b/miles/ray/rollout/debug_data.py
+@@ -1,5 +1,6 @@
+ import json
+ import logging
++import os
+ from collections import defaultdict
+ from pathlib import Path
+ from string import Formatter
+@@ -109,7 +110,15 @@ def save_debug_rollout_data(
+         save_debug_trajectory_data(args, samples, rollout_id, evaluation, trainer_model_id=trainer_model_id)
+ 
+         # TODO may improve the format
+-        dump_data = dict(samples=[sample.to_dict() for sample in samples])
++        omit_replay = os.environ.get("MILES_DUMP_OMIT_REPLAY_TENSORS", "0") == "1"
++        if omit_replay:
++            omitted_keys = ("rollout_routed_experts", "rollout_indexer_topk")
++            dumped_samples = [
++                {k: v for k, v in sample.to_dict().items() if k not in omitted_keys} for sample in samples
++            ]
++        else:
++            dumped_samples = [sample.to_dict() for sample in samples]
++        dump_data = dict(samples=dumped_samples)
+         torch.save(dict(rollout_id=rollout_id, metadata=metadata or {}, **dump_data), path)
+ 
+ 

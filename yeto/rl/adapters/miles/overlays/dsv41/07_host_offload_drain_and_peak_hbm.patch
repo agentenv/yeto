@@ -1,0 +1,450 @@
+diff --git a/miles/backends/megatron_utils/actor.py b/miles/backends/megatron_utils/actor.py
+index 546ff83..3048aea 100644
+--- a/miles/backends/megatron_utils/actor.py
++++ b/miles/backends/megatron_utils/actor.py
+@@ -3,6 +3,7 @@ import gc
+ import logging
+ import os
+ import shutil
++import sys
+ from contextlib import ExitStack, contextmanager, nullcontext
+ 
+ import torch
+@@ -117,6 +118,14 @@ logger = logging.getLogger(__name__)
+ CRITIC_VALUES_VALUE_SPEC: dict[str, ValueSpec] = {"values": ValueSpec(codec="typed_ragged")}
+ 
+ 
++def _drain_dsv41_host_offload_and_clear_memory() -> None:
++    mod = sys.modules.get("miles_plugins.models.deepseek_v4_1.deepseek_v4_1")
++    drain = getattr(mod, "drain_cpu_offload_pool", None) if mod is not None else None
++    if callable(drain):
++        drain()
++    clear_memory(clear_host_memory=True)
++
++
+ def _setup_disk_offload_reclaim(disk_dir: str) -> None:
+     """Wipe this rank's train disk-offload dir on startup and re-arm the atexit wipe.
+ 
+@@ -133,6 +142,11 @@ def _setup_disk_offload_reclaim(disk_dir: str) -> None:
+ 
+ 
+ class MegatronTrainRayActor(TrainRayActor):
++    def run_plugin(self, fn_path: str, kwargs: dict | None = None):
++        from miles.utils.function_registry import load_function
++
++        return load_function(fn_path, sync_required=True)(self, **(kwargs or {}))
++
+     @property
+     def _trains_indexers(self) -> bool:
+         # Megatron leaves --dsa-indexer-loss-coeff None unless set, which like 0 means no indexer loss
+@@ -948,20 +962,29 @@ class MegatronTrainRayActor(TrainRayActor):
+             # Train
+             num_rollouts = get_num_rollouts(self.args, rollout_data, num_optimizer_steps)
+             self._set_replay_stage("replay_backward")
++            # Reset peak HBM counters immediately before actor_train and log per-rank peak
++            # after backward+optimizer completion (and on OOM/exception).
++            print_memory("before actor_train", reset_peak=True)
+             with timer("actor_train"):
+                 self._log_first_train_config()
+-                train_step_outcome = train(
+-                    self.args,
+-                    rollout_id,
+-                    self.model,
+-                    self.optimizer,
+-                    self.opt_param_scheduler,
+-                    data_iterator,
+-                    num_microbatches,
+-                    num_rollouts,
+-                    witness_info=witness_info,
+-                    attempt=attempt,
+-                )
++                try:
++                    train_step_outcome = train(
++                        self.args,
++                        rollout_id,
++                        self.model,
++                        self.optimizer,
++                        self.opt_param_scheduler,
++                        data_iterator,
++                        num_microbatches,
++                        num_rollouts,
++                        witness_info=witness_info,
++                        attempt=attempt,
++                    )
++                except BaseException:
++                    print_memory("on actor_train exception", reset_peak=True)
++                    raise
++            print_memory("after actor_train", reset_peak=True)
++            _drain_dsv41_host_offload_and_clear_memory()
+ 
+             self.prof.step(rollout_id=rollout_id)
+ 
+@@ -1026,6 +1049,7 @@ class MegatronTrainRayActor(TrainRayActor):
+             return
+ 
+         self._finalize_pending_async_save()
++        _drain_dsv41_host_offload_and_clear_memory()
+ 
+         save_root = self._async_save_root = self._save_root(save_subdir)
+         with _megatron_saving_into(self.args.backend, save_root):
+@@ -1071,6 +1095,7 @@ class MegatronTrainRayActor(TrainRayActor):
+             post_save_hook = load_function(x)
+             fn_args = compute_custom_function_config(self.args, x)
+             post_save_hook(fn_args, rollout_id, checkpoint_dir, hf_checkpoint_dir)
++        _drain_dsv41_host_offload_and_clear_memory()
+ 
+     @with_logs
+     @timer
+diff --git a/miles/ray/train/group.py b/miles/ray/train/group.py
+index 0705416..f612f6b 100644
+--- a/miles/ray/train/group.py
++++ b/miles/ray/train/group.py
+@@ -645,6 +645,13 @@ class TrainerController:
+         # Catch *without* retry: cells w/ exceptions are auto marked errored, and will not be used
+         await self._execute_all_alive_and_catch("clear_memory")
+ 
++    async def run_plugin(self, fn_path: str, kwargs: dict | None = None) -> list[Any]:
++        """Run a Yeto state or metrics hook on every Megatron rank of the single trainer cell."""
++        (cell,) = self._cells
++        if not cell.is_alive:
++            raise RuntimeError("Trainer cell is unavailable")
++        return await cell.execute("run_plugin", fn_path=fn_path, kwargs=kwargs)
++
+     async def offload_grad_buffer(self) -> None:
+         # Catch *without* retry: cells w/ exceptions are auto marked errored, and will not be used
+         await self._execute_all_alive_and_catch("offload_grad_buffer")
+diff --git a/miles/utils/args/configs/cluster.py b/miles/utils/args/configs/cluster.py
+index 33f3e4a..b5b2d92 100644
+--- a/miles/utils/args/configs/cluster.py
++++ b/miles/utils/args/configs/cluster.py
+@@ -1,11 +1,17 @@
+ import argparse
+ 
++from pydantic import Field
++
++from miles.utils.args.enhanced_argparse_namespace import SerializableConfigDict
+ from miles.utils.args.schema import A, Arg, BaseConfig
+ from miles.utils.workers.types import ClusterBackend, DeployComponent, KubernetesColocateMode, WorkerCommBackend
+ 
+ 
+ # Ray
+ class ClusterConfig(BaseConfig):
++    # Keep the adapter context when AllConfig is sliced for the Ray workers.
++    yeto_ext: SerializableConfigDict = Field(default_factory=dict)
++    worker_dynamic_port_start: A[int | None, Arg()] = None
+     starts_inference_engines: bool
+     rollout_external: bool
+ 
+diff --git a/miles/utils/memory_utils.py b/miles/utils/memory_utils.py
+index 0fafd0d..fbef443 100644
+--- a/miles/utils/memory_utils.py
++++ b/miles/utils/memory_utils.py
+@@ -15,9 +15,34 @@ def clear_memory(clear_host_memory: bool = False):
+         torch._C._host_emptyCache()
+ 
+ 
++def _safe_byte_to_gb(n) -> float | None:
++    if isinstance(n, (int, float)) and not isinstance(n, bool):
++        return _byte_to_gb(n)
++    return None
++
++
+ def available_memory():
+     device = torch.accelerator.current_device_index()
+     free, total = torch.accelerator.get_memory_info(device)
++    max_alloc_bytes = None
++    max_res_bytes = None
++    # Capture peak backward/step HBM via torch.cuda.max_memory_allocated / max_memory_reserved
++    # (with safe fallback to torch.accelerator peak APIs when available).
++    cuda_mod = getattr(torch, "cuda", None)
++    if cuda_mod is not None and callable(getattr(cuda_mod, "max_memory_allocated", None)):
++        try:
++            max_alloc_bytes = cuda_mod.max_memory_allocated(device)
++            max_res_bytes = cuda_mod.max_memory_reserved(device)
++        except Exception:
++            max_alloc_bytes = None
++            max_res_bytes = None
++    if max_alloc_bytes is None and callable(getattr(torch.accelerator, "max_memory_allocated", None)):
++        try:
++            max_alloc_bytes = torch.accelerator.max_memory_allocated(device)
++            max_res_bytes = torch.accelerator.max_memory_reserved(device)
++        except Exception:
++            max_alloc_bytes = None
++            max_res_bytes = None
+     return {
+         "gpu": str(device),
+         "total_GB": _byte_to_gb(total),
+@@ -25,6 +50,8 @@ def available_memory():
+         "used_GB": _byte_to_gb(total - free),
+         "allocated_GB": _byte_to_gb(torch.accelerator.memory_allocated(device)),
+         "reserved_GB": _byte_to_gb(torch.accelerator.memory_reserved(device)),
++        "max_allocated_GB": _safe_byte_to_gb(max_alloc_bytes),
++        "max_reserved_GB": _safe_byte_to_gb(max_res_bytes),
+     }
+ 
+ 
+@@ -32,7 +59,7 @@ def _byte_to_gb(n: int):
+     return round(n / (1024**3), 2)
+ 
+ 
+-def print_memory(msg, clear_before_print: bool = False):
++def print_memory(msg, clear_before_print: bool = False, reset_peak: bool = False):
+     if clear_before_print:
+         clear_memory()
+ 
+@@ -41,4 +68,19 @@ def print_memory(msg, clear_before_print: bool = False):
+     logger.info(
+         f"[Rank {dist.get_rank()}] Memory-Usage {msg}{' (cleared before print)' if clear_before_print else ''}: {memory_info}"
+     )
++    if reset_peak:
++        device = torch.accelerator.current_device_index()
++        reset_done = False
++        cuda_mod = getattr(torch, "cuda", None)
++        if cuda_mod is not None and callable(getattr(cuda_mod, "reset_peak_memory_stats", None)):
++            try:
++                cuda_mod.reset_peak_memory_stats(device)
++                reset_done = True
++            except Exception:
++                pass
++        if not reset_done and callable(getattr(torch.accelerator, "reset_peak_memory_stats", None)):
++            try:
++                torch.accelerator.reset_peak_memory_stats(device)
++            except Exception:
++                pass
+     return memory_info
+diff --git a/miles/utils/workers/addr_allocator.py b/miles/utils/workers/addr_allocator.py
+index b63f407..fa6d0c4 100644
+--- a/miles/utils/workers/addr_allocator.py
++++ b/miles/utils/workers/addr_allocator.py
+@@ -9,6 +9,7 @@ logger = logging.getLogger(__name__)
+ @dataclass
+ class PortAllocator:
+     _next_port_of_ip: dict[str, int] = field(default_factory=dict)
++    start_port: int | None = None
+     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+ 
+     # probe_free_port_block(start_port=..., count=...) runs on the node and answers the first free block from there
+@@ -18,6 +19,6 @@ class PortAllocator:
+         async with self._lock:
+             # The node scans from this cursor within its own service port range and wraps
+             # back to the range's start; a node without a cursor yet starts there.
+-            port: int = await probe_free_port_block(start_port=self._next_port_of_ip.get(node_ip), count=consecutive)
++            port: int = await probe_free_port_block(start_port=self._next_port_of_ip.get(node_ip, self.start_port), count=consecutive)
+             self._next_port_of_ip[node_ip] = port + consecutive
+             return port
+diff --git a/miles/utils/workers/worker_manager/core.py b/miles/utils/workers/worker_manager/core.py
+index 3074947..fc12c19 100644
+--- a/miles/utils/workers/worker_manager/core.py
++++ b/miles/utils/workers/worker_manager/core.py
+@@ -67,6 +67,7 @@ class WorkerManager:
+     ) -> None:
+         configure_logger(args, source=SimpleProcessIdentity(component="worker_manager"))
+ 
++        self.port_allocator.start_port = args.worker_dynamic_port_start
+         self.scaling = ScalingConfig.slice_from(args)
+         self.comm_backend = comm_backend
+         self.runtime = runtime
+diff --git a/miles_plugins/models/deepseek_v4_1/deepseek_v4_1.py b/miles_plugins/models/deepseek_v4_1/deepseek_v4_1.py
+index a7e6e04..cb61a0d 100644
+--- a/miles_plugins/models/deepseek_v4_1/deepseek_v4_1.py
++++ b/miles_plugins/models/deepseek_v4_1/deepseek_v4_1.py
+@@ -691,6 +691,188 @@ def _install_patches(config):
+ 
+     TransformerBlock.__init__ = block_init
+ 
++    if getattr(TransformerBlock._checkpointed_forward, "_dsv41_cpu_offload_wrapped", False):
++        return
++    original_checkpointed_forward = TransformerBlock._checkpointed_forward
++
++    import ctypes as _ctypes
++    import gc as _gc
++    import threading as _threading
++
++    class _ReusableCpuOffloadPool:
++        """Per-rank reusable power-of-2 pinned CPU slab pool with generation-safe drain."""
++
++        _MIN_BUCKET_BYTES = 16 * 1024 * 1024  # 16 MiB minimum pow2 slab
++
++        def __init__(self):
++            self._lock = _threading.Lock()
++            self._free: dict[int, list[tuple[torch.Tensor, object]]] = {}
++            self._total_bytes = 0
++            self._generation = 0
++
++        @classmethod
++        def _pow2_bucket(cls, nbytes: int) -> int:
++            n = max(int(nbytes), cls._MIN_BUCKET_BYTES)
++            return 1 << (n - 1).bit_length()
++
++        def acquire(self, nbytes: int, pin_mem: bool, max_pool_bytes: int) -> tuple[torch.Tensor, int, bool, int]:
++            bucket = self._pow2_bucket(nbytes)
++            ev = None
++            buf = None
++            pooled = False
++            gen = 0
++            with self._lock:
++                gen = self._generation
++                lst = self._free.get(bucket)
++                if lst:
++                    buf, ev = lst.pop()
++                    pooled = True
++                elif pin_mem and (self._total_bytes + bucket) <= max_pool_bytes:
++                    self._total_bytes += bucket
++                    pooled = True
++            if buf is not None:
++                if ev is not None:
++                    ev.synchronize()
++                return buf, bucket, True, gen
++            if pooled:
++                try:
++                    buf = torch.empty(bucket, dtype=torch.uint8, device="cpu", pin_memory=True)
++                    return buf, bucket, True, gen
++                except Exception:
++                    with self._lock:
++                        if gen == self._generation:
++                            self._total_bytes = max(0, self._total_bytes - bucket)
++                    pooled = False
++            # Overflow or unpinned: allocate exact nbytes (NOT pow2) so non-pinned RAM never bloats 2x
++            buf = torch.empty(nbytes, dtype=torch.uint8, device="cpu", pin_memory=False)
++            return buf, nbytes, False, gen
++
++        def release(self, buf: torch.Tensor, bucket: int, ev: object, gen: int) -> None:
++            stale = False
++            with self._lock:
++                if gen != self._generation:
++                    stale = True
++                else:
++                    self._free.setdefault(bucket, []).append((buf, ev))
++            if stale and ev is not None:
++                try:
++                    ev.synchronize()
++                except Exception:
++                    pass
++
++        def drain(self) -> int:
++            with self._lock:
++                drained_bytes = self._total_bytes
++                entries = [item for lst in self._free.values() for item in lst]
++                self._free.clear()
++                self._total_bytes = 0
++                self._generation += 1
++            for _buf, ev in entries:
++                if ev is not None:
++                    try:
++                        ev.synchronize()
++                    except Exception:
++                        pass
++            entries.clear()
++            if torch.cuda.is_available():
++                try:
++                    torch.cuda.synchronize()
++                except Exception:
++                    pass
++            _gc.collect()
++            if hasattr(torch._C, "_host_emptyCache"):
++                try:
++                    torch._C._host_emptyCache()
++                except Exception:
++                    pass
++            try:
++                _ctypes.CDLL("libc.so.6").malloc_trim(0)
++            except Exception:
++                pass
++            return drained_bytes
++
++    _cpu_offload_pool = _ReusableCpuOffloadPool()
++    globals()["_DSV41_CPU_OFFLOAD_POOL"] = _cpu_offload_pool
++
++    class _OffloadedSavedTensor:
++        __slots__ = ("buf", "bucket", "pooled", "gen", "nbytes", "shape", "dtype", "device", "pinned", "last_ev")
++
++        def __init__(self, t: torch.Tensor, pin_mem: bool, max_pool_bytes: int):
++            self.nbytes = t.numel() * t.element_size()
++            self.shape = t.shape
++            self.dtype = t.dtype
++            self.device = t.device
++            self.buf, self.bucket, self.pooled, self.gen = _cpu_offload_pool.acquire(
++                self.nbytes, pin_mem, max_pool_bytes
++            )
++            self.pinned = self.buf.is_pinned()
++            cpu_view = self.buf[: self.nbytes].view(self.dtype).view(self.shape)
++            cpu_view.copy_(t, non_blocking=self.pinned)
++            if self.pinned:
++                ev = torch.cuda.Event()
++                ev.record(torch.cuda.current_stream(self.device))
++                self.last_ev = ev
++            else:
++                self.last_ev = None
++
++        def restore(self) -> torch.Tensor:
++            stream = torch.cuda.current_stream(self.device)
++            if self.last_ev is not None:
++                stream.wait_event(self.last_ev)
++            cpu_view = self.buf[: self.nbytes].view(self.dtype).view(self.shape)
++            gpu_t = torch.empty(self.shape, dtype=self.dtype, device=self.device)
++            gpu_t.copy_(cpu_view, non_blocking=self.pinned)
++            if self.pinned:
++                ev = torch.cuda.Event()
++                ev.record(stream)
++                self.last_ev = ev
++            return gpu_t
++
++        def __del__(self):
++            if self.buf is not None:
++                if self.pooled:
++                    try:
++                        _cpu_offload_pool.release(self.buf, self.bucket, self.last_ev, self.gen)
++                    except Exception:
++                        pass
++                elif self.pinned and self.last_ev is not None:
++                    try:
++                        self.last_ev.synchronize()
++                    except Exception:
++                        pass
++                self.buf = None
++
++    @functools.wraps(original_checkpointed_forward)
++    def _checkpointed_forward_with_cpu_offload(self, *args, **kwargs):
++        if os.environ.get("MILES_DSV41_CPU_OFFLOAD_CHECKPOINTS", "0") != "1":
++            return original_checkpointed_forward(self, *args, **kwargs)
++        min_bytes = int(os.environ.get("MILES_DSV41_CPU_OFFLOAD_MIN_BYTES", str(4 * 1024 * 1024)))
++        pin_mem = os.environ.get("MILES_DSV41_CPU_OFFLOAD_PIN_MEMORY", "1") == "1"
++        trigger_bytes = int(float(os.environ.get("MILES_DSV41_CPU_OFFLOAD_TRIGGER_GB", "76.0")) * (1024**3))
++        max_pool_bytes = int(float(os.environ.get("MILES_DSV41_CPU_OFFLOAD_MAX_POOL_GB", "24.0")) * (1024**3))
++
++        def _pack(t):
++            if (
++                isinstance(t, torch.Tensor)
++                and not isinstance(t, nn.Parameter)
++                and t.is_cuda
++                and t.numel() * t.element_size() >= min_bytes
++                and (trigger_bytes <= 0 or torch.cuda.memory_allocated(t.device) >= trigger_bytes)
++            ):
++                return _OffloadedSavedTensor(t, pin_mem, max_pool_bytes)
++            return t
++
++        def _unpack(packed):
++            if isinstance(packed, _OffloadedSavedTensor):
++                return packed.restore()
++            return packed
++
++        with torch.autograd.graph.saved_tensors_hooks(_pack, _unpack):
++            return original_checkpointed_forward(self, *args, **kwargs)
++
++    _checkpointed_forward_with_cpu_offload._dsv41_cpu_offload_wrapped = True
++    TransformerBlock._checkpointed_forward = _checkpointed_forward_with_cpu_offload
++
+ 
+ def get_dsv41_spec(args, config, vp_stage):
+     assert args.dsv4_impl == "miles", "DeepSeek-V4.1 is only supported with --dsv4-impl miles"
+@@ -721,3 +903,10 @@ def get_dsv41_spec(args, config, vp_stage):
+         layer_spec.submodules.self_attention_hyper_connection = V41HyperConnection
+         layer_spec.submodules.mlp_hyper_connection = V41HyperConnection
+     return block_spec
++
++
++def drain_cpu_offload_pool() -> int:
++    pool = globals().get("_DSV41_CPU_OFFLOAD_POOL")
++    if pool is not None:
++        return pool.drain()
++    return 0

@@ -171,6 +171,15 @@ def build_ports_launch(args, run_config, extra_argv=()):
     from yeto.rl.adapters.miles.algorithm_flags import absorb_extra_argv
     from yeto.rl.adapters.miles.config import translate_run_config
 
+    layout = getattr(args, "rl_qkv_format", None)
+    replay = getattr(args, "rl_enable_indexer_replay", False)
+    if layout or replay:
+        if args.rl_model_recipe != "deepseek_v41":
+            raise ValueError("--rl-qkv-format and --rl-enable-indexer-replay require --rl-model-recipe deepseek_v41")
+        if layout:
+            extra_argv = (*extra_argv, "--qkv-format", layout)
+        if replay:
+            extra_argv = (*extra_argv, "--use-indexer-replay")
     base_algorithm = resolve_algorithm_with_loss(args)
     absorbed, _, _ = absorb_extra_argv(base_algorithm, tuple(extra_argv))
     run_config = dataclasses.replace(
@@ -1511,10 +1520,10 @@ def _dense_full_training_contract_sha256(
 
 
 def miles_revision_pins(args: Any) -> Any:
-    """The Miles commit the island checks for ``--miles-commit`` (full SHA); None
-    without it (``verify_miles_revision`` then checks the pinned MILES_NEXT_PINS)."""
+    """Resolve the island's explicit SHA or the recipe's default revision pins."""
     from yeto.provenance import is_immutable_commit
     from yeto.rl.adapters.miles.pins import (
+        MILES_DSV41_PINS,
         MILES_NEXT_FORMER_REPOSITORIES,
         MILES_NEXT_REPOSITORY,
         MilesRevisionPins,
@@ -1522,9 +1531,13 @@ def miles_revision_pins(args: Any) -> Any:
 
     commit = getattr(args, "miles_commit", None)
     if not commit:
+        if getattr(args, "rl_model_recipe", None) == "deepseek_v41":
+            return MILES_DSV41_PINS
         return None
     if not is_immutable_commit(commit) or len(str(commit)) != 40:
         raise ValueError(f"--miles-commit must be a full 40-hex commit, got {commit!r}")
+    if str(commit).lower() == MILES_DSV41_PINS.commit:
+        return MILES_DSV41_PINS
     return MilesRevisionPins(
         MILES_NEXT_REPOSITORY, str(commit).lower(), MILES_NEXT_FORMER_REPOSITORIES
     )

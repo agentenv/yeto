@@ -29,6 +29,13 @@ ISLAND_ENTRY_MODULE = "yeto.rl.adapters.miles.island_entry"
 NEEDS_MILES_SOURCE = True
 
 
+def dsv41_overlay_command() -> str:
+    """Apply the verified bundle from the island's own copy of Yeto."""
+    from .models.deepseek_v41.overlays import apply_command
+
+    return shlex.join(apply_command("~/miles"))
+
+
 def _split_override_flags() -> tuple[str, ...]:
     from .models.dense_gpt_layout import SPLIT_OVERRIDE_FLAGS
 

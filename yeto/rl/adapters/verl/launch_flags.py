@@ -267,6 +267,8 @@ IGNORED_ON_VERL_FULL_PARAMETER = (
     ("rl_profile_trainer", False, "--rl-profile-trainer"),
     ("rl_log_probs_chunk_size", "auto", "--rl-log-probs-chunk-size"),
     ("rl_adam_eps", None, "--rl-adam-eps"),
+    ("rl_qkv_format", None, "--rl-qkv-format"),
+    ("rl_enable_indexer_replay", False, "--rl-enable-indexer-replay"),
 )
 # Why each option above has no verl mapping yet (the launcher's refusal says it).
 NOT_MAPPED_REASONS = {
@@ -284,6 +286,8 @@ NOT_MAPPED_REASONS = {
                                  "workers and no chunk option is mapped there",
     "--rl-adam-eps": "Miles/Megatron AdamW epsilon; verl's actor optimizer uses its own config and "
                      "does not read --rl-adam-eps",
+    "--rl-qkv-format": "the attention layout is specific to the Miles deepseek_v41 recipe",
+    "--rl-enable-indexer-replay": "the verl trainer does not support Miles DeepSeek-V4.1 indexer replay",
 }
 # The options above that do not apply to a full-parameter
 # FSDP2 island at all (the rest wait for a mapping)
