@@ -26,7 +26,7 @@ VERIFY_MOUNT_ENV = "YETO_RL_STORE_WEKA_VERIFY_MOUNT"
 LOCK_TTL_ENV = "YETO_RL_STORE_WEKA_LOCK_TTL_S"
 UNSAFE_FUSE_FSTYPES = frozenset({"s3fs", "fuse.s3fs", "goofys", "fuse.goofys", "gcsfuse", "fuse.gcsfuse",
                                 "mountpoint-s3", "fuse.mountpoint-s3", "rclone", "fuse.rclone", "ossfs", "fuse.ossfs"})
-WEKA_FSTYPES = frozenset({"wekafs"})
+WEKA_FSTYPES = frozenset({"wekafs", "fuse.wekafs"})
 
 
 def parse_weka_uri(uri: str) -> str:
@@ -105,6 +105,7 @@ def _read_lock(path: Path) -> _Lock:
 
 class WekaObjectStore(DirectoryObjectStore):
     kind = WEKA_SCHEME
+    buffer_shards = True
     atomic_create = True
     conditional_writes = True
 
@@ -120,6 +121,10 @@ class WekaObjectStore(DirectoryObjectStore):
         if not (0 < self.stale_lock_s < math.inf and 0 <= self.lock_timeout_s < math.inf):
             raise ValueError("WekaFS lock TTL must be positive and timeout non-negative")
         self.lock_path = self.root / ".weka-replace-if.tmp"
+
+    def local_path_for(self, key: str) -> Path:
+        """The object and the mounted file share the same namespace."""
+        return self._path(key)
 
     def _link(self, tmp: Path, path: Path) -> None:
         try:

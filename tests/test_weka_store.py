@@ -448,3 +448,98 @@ def test_two_stale_reapers_cannot_retire_a_fresh_successor(tmp_path, monkeypatch
             assert not late.result()
             store._verify_lock_held(current)
     assert not list(tmp_path.iterdir())
+
+
+def test_fuse_mount_and_dashboard_dispatch(tmp_path):
+    from yeto.dashboard import cli
+    from yeto.dashboard.store_tapes import open_objects
+
+    mounts = tmp_path / "mounts"
+    mounts.write_text(f"weka {tmp_path} fuse.wekafs rw 0 0\n")
+    assert weka.check_weka_mount(tmp_path, mounts_path=mounts, verify_mount=True) == "fuse.wekafs"
+    uri = f"weka://{tmp_path}/runs/test"
+    objects = open_objects(uri)
+    assert isinstance(objects, weka.WekaObjectStore)
+    objects.write("tapes/check", b"visible")
+    assert cli._store(SimpleNamespace(store=uri)).objects.read("tapes/check") == b"visible"
+
+
+def test_unmerged_weka_shards_drive_the_held_trainer(tmp_path):
+    from yeto.rl.engine.rollout_data_path import open_r2
+    from yeto.rl.engine.sample_buffer import UnmergedShards, needs_shards, open_trainer_buffer
+    from yeto.rl.engine.trainer_lifecycle import SampleIndexEntry
+
+    uri = f"weka://{tmp_path}/run"
+    store = resume.store_for(uri)
+    assert store.objects.buffer_shards and needs_shards(store) and needs_shards(store.objects)
+    args = SimpleNamespace(rl_checkpoint_store=uri, rollout_batch_size=1, tuning="full")
+    islands = SimpleNamespace(release_incarnation=lambda *_: True, start_events=list)
+    head = trainer_island.object_store_binding(args, store.objects, islands, journal_dir=tmp_path)
+    assert isinstance(head.buffer.unmerged, UnmergedShards)
+    assert head.buffer.backlog(0).samples == 0
+    path = open_r2({"store": uri, "sampler_id": "roll-1"}, environ={})
+    assert path.samples.shard == "roll-1"
+    ref = path.samples.write_payload("test", b"committed")
+    path.samples.append(SampleIndexEntry("test", 0, ref, 3, 1.0))
+    assert head.buffer.backlog(0).batches == 1 and not store.objects.list("sample-buffer/index/")
+    consumer = open_trainer_buffer(store, batch_size=1)
+    assert consumer.entries()[0].sample_id == "test"
+    assert head.buffer.backlog(0).batches == 1
+    assert not head.buffer.unmerged.pending(consumer.shard_positions(1))[0]
+
+
+def test_unmerged_shards_normalize_active_and_retired_member_names(tmp_path):
+    from yeto.rl.engine.member_table import MemberTableWriter
+    from yeto.rl.engine.sample_buffer import FileSampleBuffer, UnmergedShards, shard_index
+    from yeto.rl.engine.trainer_lifecycle import SampleIndexEntry
+
+    objects = weka.WekaObjectStore(tmp_path)
+    table = MemberTableWriter(objects, "pool", "roll")
+    table.publish(["roll-a/1", "roll-b/2"])
+    view = UnmergedShards(objects, environ={"YETO_RL_MEMBER_TABLE": "1"})
+    writer = FileSampleBuffer(objects, batch_size=1, index=shard_index("roll-a/1"))
+    writer.append(SampleIndexEntry("g", 0, writer.write_payload("g", b"group"), 1, 1.0))
+    writer.mark_data_end()
+    pending, ended = view.pending({})
+    assert [entry.sample_id for entry in pending] == ["g"] and not ended
+    table.publish(["roll-a/1"], retired=["roll-b/2"])
+    assert view.pending({"roll-a_1": 1}) == ([], True)
+
+
+@pytest.mark.parametrize("config", [{"rl_buffer_shards": ["one"]}, {"island_env": ["YETO_RL_MEMBER_TABLE=1"]},
+                                    {"island_env": ["YETO_SAMPLE_BUFFER_SHARDS=one"]}])
+def test_scheduler_also_counts_explicit_shards_on_other_object_stores(tmp_path, config):
+    from yeto.rl.engine.sample_buffer import FileSampleBuffer, shard_index
+    from yeto.rl.engine.trainer_lifecycle import SampleIndexEntry
+
+    objects = DirectoryObjectStore(tmp_path)
+    args = SimpleNamespace(rollout_batch_size=1, **config)
+    islands = SimpleNamespace(release_incarnation=lambda *_: True, start_events=list)
+    head = trainer_island.object_store_binding(args, objects, islands, journal_dir=tmp_path)
+    writer = FileSampleBuffer(objects, batch_size=1, index=shard_index("one"))
+    writer.append(SampleIndexEntry("g", 0, writer.write_payload("g", b"group"), 1, 1.0))
+    assert head.buffer.backlog(0).samples == 1
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_held_trainer_waits_for_each_member_to_end(tmp_path, dynamic):
+    from yeto.rl.engine.member_table import MemberTableWriter
+    from yeto.rl.engine.sample_buffer import FileSampleBuffer, shard_index
+
+    objects = weka.WekaObjectStore(tmp_path)
+    args = SimpleNamespace(rollout_batch_size=1, rl_buffer_shards=["roll-0"], island_env=[])
+    if dynamic:
+        args.island_env = ["YETO_RL_MEMBER_TABLE=1"]
+        table = MemberTableWriter(objects, "pool", "roll")
+        table.publish(["roll-0", "roll-1"])
+    else:
+        args.rl_buffer_shards.append("roll-1")
+    islands = SimpleNamespace(release_incarnation=lambda *_: True, start_events=list)
+    head = trainer_island.object_store_binding(args, objects, islands, journal_dir=tmp_path)
+    FileSampleBuffer(objects, batch_size=1, index=shard_index("roll-0")).mark_data_end()
+    assert not head.buffer.backlog(0).data_ended
+    if dynamic:
+        table.publish(["roll-0"], retired=["roll-1"])
+    else:
+        FileSampleBuffer(objects, batch_size=1, index=shard_index("roll-1")).mark_data_end()
+    assert head.buffer.backlog(0).data_ended

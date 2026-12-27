@@ -285,3 +285,23 @@ def test_light_hash_dry_run_passes_drift(launch):
         launcher.dry_run_plan(args)
     args.rl_light_hash = True
     assert launcher.dry_run_plan(args)
+
+
+def test_auto_pack_publishes_and_restores_from_weka(tmp_path, monkeypatch):
+    repo = _repo(tmp_path / "repo")
+    uri = f"weka://{tmp_path}/store"
+    args = types.SimpleNamespace(training_mode="rl", rl_code_pack="auto", rl_checkpoint_store=uri,
+                                 cluster_prefix="test")
+    monkeypatch.setattr(code_pack, "_previous_manifest", lambda _: None)
+    code_pack.prepare_run_code_pack(args, repo=repo, cache_root=tmp_path / "cache")
+    pack = args.code_pack
+    assert pack.pack_uri == f"{uri}/code_packs/{pack.digest}.tar"
+    store = codepack.pack_store_for(uri)
+    assert isinstance(store, codepack.WekaCodePackStore)
+    tree = codepack.fetch_tree(pack, store, tmp_path / "second")
+    assert (tree / "yeto" / "a.py").read_text() == "A = 1\n"
+    with pytest.raises(CodePackError, match="missing"):
+        store.get(uri + "/code_packs/gone.tar")
+    for name in ("..", "../secret", "nested/../secret"):
+        with pytest.raises(CodePackError, match="not a code pack"):
+            store.get(f"{uri}/code_packs/{name}")

@@ -627,9 +627,9 @@ def main(argv: list[str] | None = None, environ: Mapping[str, str] | None = None
         args.layers, pipeline_parallel=args.pipeline_parallel, cards_per_node=args.cards_per_node, environ=env)
     from .resume import store_for
 
-    store_path = args.store or env.get("YETO_RL_STORE_S3_STAGE")
+    store_path = args.store or env.get("YETO_RL_STORE_WEKA_URI") or env.get("YETO_RL_STORE_S3_STAGE")
     if not store_path:
-        raise InitFromReleaseError("no store path: pass --store or set YETO_RL_STORE_S3_STAGE")
+        raise InitFromReleaseError("no store path: pass --store or set YETO_RL_STORE_WEKA_URI or YETO_RL_STORE_S3_STAGE")
     selection = selection_sha256(args.expert_selection)
     out = Path(args.out).expanduser()
     from .release_delta import DeltaMirror

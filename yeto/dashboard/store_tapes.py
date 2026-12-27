@@ -98,7 +98,11 @@ def _launch_ordered(keys: list[str], prefix: str) -> list[str]:
 
 def open_objects(store: str, environ: Any = None) -> Any:
     """The object API for ``store``: an ``s3://`` URI (credentials from the
-    environment, as for the launcher) or a directory path."""
+    environment, as for the launcher), a WekaFS URI or a directory path."""
+    if store.startswith("weka://"):
+        from yeto.cloud.weka_store import head_objects
+
+        return head_objects(store, environ=environ)
     if "://" in store:
         from yeto.cloud.s3_store import head_objects  # noqa: PLC0415
 

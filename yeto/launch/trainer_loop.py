@@ -259,6 +259,8 @@ def _check_trainer_island(args) -> None:
 
         try:
             options = together_options(args)
+            if options.get("gpus_per_node", specs[m].gpus_per_node) != specs[m].gpus_per_node:
+                raise ValueError("Together gpus_per_node must match the trainer GPU spec")
             for key in ("cluster_id", "image"):
                 if not isinstance(options[key], str) or not options[key].strip():
                     raise ValueError(f"Together trainer requires {key}")
@@ -318,6 +320,18 @@ def _loop_classifier(args):
     return functools.partial(island_lifecycle.loop_classifier, deterministic=deterministic_stop(args)[0])
 
 
+class _LaunchTrainerLoop(TrainerLoop):
+    target_version: int | None = None
+
+    def backlog(self):
+        # Check on the scheduler thread at a round boundary, including after restore.
+        if self.target_version is not None and self.current_version() >= self.target_version:
+            from yeto.rl.engine.trainer_lifecycle import BacklogStats
+
+            return BacklogStats(samples=0, batches=0, data_ended=True)
+        return super().backlog()
+
+
 def build(args, binding: CloudTrainerBinding, journal: Journal, *,
           record: Callable[..., Any] | None = None) -> TrainerLoop:
     """Backlog scheduler + lifecycle + loop over ``journal``; restored from its records.
@@ -333,14 +347,14 @@ def build(args, binding: CloudTrainerBinding, journal: Journal, *,
         start_events=binding.start_events, record=append)
     if binding.wrap_scheduler is not None:
         scheduler = binding.wrap_scheduler(scheduler, append)
-    loop = TrainerLoop(scheduler=scheduler, lifecycle=binding.lifecycle(next_incarnation(records)),
-                       buffer=binding.buffer, cuts=binding.cuts, record=append,
-                       classify_stop=None if record is None else _loop_classifier(args),
-                       data_ended=binding.data_ended, release_orphan=binding.release_orphan,
-                       spec=binding.spec, needs_first_policy=binding.needs_first_policy,
-                       ready_timeout_s=float(getattr(
-                           args, "rl_trainer_ready_seconds", DEFAULT_READY_SECONDS)),
-                       max_consecutive_failures=max_failures(args))
+    loop = _LaunchTrainerLoop(
+        scheduler=scheduler, lifecycle=binding.lifecycle(next_incarnation(records)),
+        buffer=binding.buffer, cuts=binding.cuts, record=append,
+        classify_stop=None if record is None else _loop_classifier(args),
+        data_ended=binding.data_ended, release_orphan=binding.release_orphan,
+        spec=binding.spec, needs_first_policy=binding.needs_first_policy,
+        ready_timeout_s=float(getattr(args, "rl_trainer_ready_seconds", DEFAULT_READY_SECONDS)),
+        max_consecutive_failures=max_failures(args))
     if loop.restore(records):
         print(f"[launcher] trainer scheduler continues from {journal.dir}", flush=True)
     if binding.after_restore is not None:
@@ -376,12 +390,13 @@ def island_recorder(args, journal: Journal, island: TrainerIsland | None, *,
     return recorder
 
 
-def run_with_trainer_loop(args, run: Callable[[], T], *, island: TrainerIsland | None = None,
+def run_with_trainer_loop(args, run: Callable[[], T] | None, *, island: TrainerIsland | None = None,
                           factory: Callable[[Any, TrainerIsland | None], CloudTrainerBinding]
                           | None = None,
                           abort: Callable[[BaseException], None] | None = None,
-                          states: Any = None) -> T:
-    """``run()`` (the fleet controller); with the switch on, the trainer loop ticks
+                          states: Any = None, rollout: Any = None) -> T | None:
+    """With no fleet callback the scheduler owns the run until its terminal condition.
+    Otherwise call ``run()`` (the fleet controller); with the switch on, the trainer loop ticks
     on its own thread meanwhile. ``island``: the held-back trainer island
     (:func:`held_island`). ``states``: the launcher's island records (fenced; the
     launcher closes them), for :func:`island_recorder`.
@@ -391,11 +406,21 @@ def run_with_trainer_loop(args, run: Callable[[], T], *, island: TrainerIsland |
     the rest of the buffer and the loop finishes (backlog under one batch); then
     the trainer is stopped. When ``run`` raises, the trainer is stopped at once.
 
-    ``abort(error)``: called once from the loop thread when the loop gives up
-    (:class:`TrainerLoopGaveUp`); the fleet controller then ends ``run`` with that
-    error so the samplers stop too. Without it the error is raised after ``run``."""
+    ``abort(error)`` forwards any terminal scheduler failure to the fleet."""
     if not enabled(args):
+        if run is None:
+            raise ValueError("a scheduler-owned run needs a trainer scheduler")
         return run()
+
+    def check_owner():
+        handed_off = getattr(states, "_handed_off", None)
+        if (handed_off and handed_off()) or getattr(states, "fenced", None) is not None:
+            raise island_lifecycle.IslandRecordsFenced(str(getattr(states, "fenced", None) or "trainer handed off"))
+        guard = getattr(states, "guard_order", None)
+        if guard is not None:
+            guard("trainer scheduler")
+
+    check_owner()
     if factory is None and convertible_pool(args):
         from . import convertible_pool as pool
 
@@ -410,30 +435,72 @@ def run_with_trainer_loop(args, run: Callable[[], T], *, island: TrainerIsland |
     cloud_data_ended = binding.data_ended
     binding = dataclasses.replace(
         binding, data_ended=lambda: fleet_ended.is_set() or bool(cloud_data_ended()))
-    with Journal(journal_dir(args)) as journal:
-        def on_error(error: BaseException) -> None:
-            if abort is not None and isinstance(error, TrainerLoopGaveUp):
-                abort(error)
+    from .fleet import OWNERSHIP_ERRORS, RunStopRequested, managed_rollout
+    from yeto import runs
 
+    stop_flag = runs.stop_flag_path(args.cluster_prefix) if run is None else None
+    if stop_flag is not None and stop_flag.exists():
+        raise RunStopRequested(f"STOP flag {stop_flag}")
+    runner = handoff = None
+
+    def ownership_lost():
+        # A STOP or rollout failure can race a handoff. Keep its exception in flight
+        # while both the trainer and the rollout context detach from the new owner.
+        nonlocal handoff
+        if handoff is None:
+            if runner is not None and isinstance(runner.error, OWNERSHIP_ERRORS):
+                handoff = runner.error
+            else:
+                try:
+                    check_owner()
+                except OWNERSHIP_ERRORS as error:
+                    handoff = error
+        return handoff is not None
+
+    check_owner()
+    with Journal(journal_dir(args)) as journal, managed_rollout(rollout, ownership_lost=ownership_lost):
         recorder = island_recorder(args, journal, island, states=states)
         loop = build(args, binding, journal) if recorder is None else build(args, binding, journal, record=recorder)
-        runner = TrainerLoopThread(loop,
-                                   args.rl_trainer_scheduler_interval, on_error=on_error,
+        check_owner()
+        if run is None:
+            loop.target_version = getattr(args, "total_steps", None)
+        runner = TrainerLoopThread(loop, args.rl_trainer_scheduler_interval, on_error=abort,
                                    on_finished=binding.on_finished).start()
         try:
-            result = run()
-            if isinstance(runner.error, TrainerLoopGaveUp):
-                raise runner.error
-            fleet_ended.set()
-            drain_s = float(getattr(args, "rl_trainer_drain_seconds", DEFAULT_DRAIN_SECONDS))
-            if not runner.join(drain_s):
-                print(f"[launcher] trainer scheduler: buffer not drained after {drain_s:.0f} s "
-                      "since the fleet ended; stopping the trainer", file=sys.stderr, flush=True)
-            return result
-        finally:
-            runner.stop()
-            if binding.on_finished is not None and not runner.loop.finished:
-                binding.on_finished()  # the run ended early: end the nodes too
+            if run is None:
+                while not runner.join(1.0):
+                    check_owner()
+                    if stop_flag.exists():
+                        raise RunStopRequested(f"STOP flag {stop_flag}")
+                    if rollout is not None and (problem := rollout.check()):
+                        raise RuntimeError(problem)
+                check_owner()
+                result = None
+            else:
+                result = run()
+                fleet_ended.set()
+                drain_s = float(getattr(args, "rl_trainer_drain_seconds", DEFAULT_DRAIN_SECONDS))
+                if not runner.join(drain_s):
+                    print(f"[launcher] trainer scheduler: buffer not drained after {drain_s:.0f} s "
+                          "since the fleet ended; stopping the trainer", file=sys.stderr, flush=True)
             if runner.error is not None:
-                print(f"[launcher] trainer scheduler stopped on error: {runner.error!r}",
-                      file=sys.stderr, flush=True)
+                raise runner.error
+            return result
+        except OWNERSHIP_ERRORS as error:
+            handoff = error
+            raise
+        finally:
+            if ownership_lost():
+                transfer = getattr(loop.lifecycle, "handoff", None)
+                if transfer is not None:
+                    transfer(handoff)
+                runner.stop(close_reason=None, timeout=0 if transfer is None else None)
+            else:
+                runner.stop()
+                if binding.on_finished is not None and not runner.loop.finished and not ownership_lost():
+                    binding.on_finished()  # the run ended early: end the nodes too
+            if sys.exc_info()[1] is None:
+                if handoff is not None:
+                    raise handoff
+                if runner.error is not None:
+                    raise runner.error

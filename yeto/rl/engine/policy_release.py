@@ -719,7 +719,8 @@ class PolicyReleaseStore:
         ``only``: download just these files of a full release (a trainer node's
         pipeline stage, ``init_from_release``), into a directory of their own; a
         mount (all files are there) and a delta release (rebuilt whole) ignore it."""
-        if from_store and self.store.objects is not None:
+        downloads = self.store.objects is not None and not callable(getattr(self.store.objects, "local_path_for", None))
+        if from_store and downloads:
             self._prune_cache(keep=())
         if release.delta is None:
             return self._stored(release, only=only)
@@ -728,7 +729,7 @@ class PolicyReleaseStore:
                                      "release: this reader has no mirror to rebuild it in")
         directory = self.mirror.materialize(release, record_of=self._record_at, from_store=from_store,
                                             weights_dir=lambda r: self._stored(r, prune_cache=False))
-        if self.store.objects is not None:
+        if downloads:
             self._prune_cache(keep=())
         return directory
 
@@ -736,8 +737,12 @@ class PolicyReleaseStore:
                 only: Iterable[str] | None = None) -> Path:
         """The release directory as stored (for a delta release: the deltas)."""
         objects = self.store.objects
-        if objects is None:
-            directory = self.root / release.path
+        local_path = getattr(objects, "local_path_for", None)
+        if objects is None or callable(local_path):
+            directory = (self.root / release.path if objects is None else
+                         Path(local_path(f"{self.release_dir}/{release.path}")))
+            if not directory.is_dir():
+                raise ReleaseIncomplete(f"release {release.path}: missing directory {directory}")
             check_complete(release, directory)
             return directory
         return self._download(objects, release, prune_cache=prune_cache, only=only)

@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from ..config_errors import CONFIG_ERROR_EXIT, CONFIG_ERROR_MARKER  # noqa: F401 - registered exit code
@@ -214,6 +215,40 @@ class IslandConfigError(RuntimeError):
     """An island refused its launch options (``[yeto-config-error]``, island exit
     :data:`CONFIG_ERROR_EXIT`): deterministic, so it is not relaunched; the run ends
     with :data:`CONFIG_ERROR_EXIT`."""
+
+
+OWNERSHIP_ERRORS = (lifecycle.IslandRecordsFenced, lifecycle.IslandRecordsUnconfirmed, lifecycle.IslandRecordsHandedOff)
+
+
+@contextmanager
+def managed_rollout(rollout, *, ownership_lost=None):
+    """Start and drain local rollout pools for either kind of trainer supervision."""
+    if rollout is None:
+        yield
+        return
+    rollout.start()
+    why = "trainer fleet finished"
+    handoff = False
+    try:
+        yield
+    except OWNERSHIP_ERRORS:
+        handoff = True
+        raise
+    except RunStopRequested:
+        why = "STOP flag"
+        raise
+    except BaseException as e:
+        why = f"run ended: {type(e).__name__}"
+        raise
+    finally:
+        if handoff or (ownership_lost is not None and ownership_lost()):
+            rollout.detach("trainer records handed off")
+        else:
+            left = rollout.stop(why)
+            billed = {name: [m.ticket for m in members] for name, members in left.items() if members}
+            if billed:
+                print(f"[launcher] ERROR: rollout machines still billed after the drain: {billed}",
+                      file=sys.stderr)
 
 
 class FleetController:
@@ -467,24 +502,8 @@ class FleetController:
     def run(self) -> dict:
         """Poll until every learner is done or abandoned (:meth:`_run_fleet`); with a
         ``rollout`` controller its pools run meanwhile and are drained at the end."""
-        if getattr(self, "rollout", None) is None:
+        with managed_rollout(getattr(self, "rollout", None)):
             return self._run_fleet()
-        self.rollout.start()
-        why = "trainer fleet finished"
-        try:
-            return self._run_fleet()
-        except RunStopRequested:
-            why = "STOP flag"
-            raise
-        except BaseException as e:
-            why = f"run ended: {type(e).__name__}"
-            raise
-        finally:
-            left = self.rollout.stop(why)
-            billed = {name: [m.ticket for m in members] for name, members in left.items() if members}
-            if billed:
-                print(f"[launcher] ERROR: rollout machines still billed after the drain: {billed}",
-                      file=sys.stderr)
 
     def _poll_rollout(self) -> None:
         if getattr(self, "rollout", None) is None:

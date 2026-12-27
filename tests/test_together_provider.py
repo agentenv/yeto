@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import subprocess
 from types import SimpleNamespace
 
@@ -89,7 +90,8 @@ class Cluster:
         self.log = ""
 
     def add(self, name, plane="gpu-preemptible"):
-        self.inventory[name] = {"metadata": {"name": name, "labels": {tp.DATA_PLANE: plane}},
+        self.inventory[name] = {"metadata": {"name": name, "labels": {tp.DATA_PLANE: plane,
+                                                          "feature.node.kubernetes.io/rdma.capable": "true"}},
                                 "spec": {}, "status": {"allocatable": {tp.GPU: "8"},
                                                       "conditions": [{"type": "Ready", "status": "True"}]}}
         pool = "preemptible" if plane == "gpu-preemptible" else "on_demand"
@@ -155,6 +157,10 @@ class Cluster:
 def make(tmp_path, monkeypatch):
     monkeypatch.setenv("YETO_NC_STATE_DIR", str(tmp_path))
     monkeypatch.setenv("TOGETHER_API_KEY", "never-echo")
+    source = tmp_path / "checkout"
+    (source / "yeto").mkdir(parents=True)
+    (source / "yeto" / "__init__.py").write_text("origin = 'checkout'")
+    monkeypatch.setattr("yeto.launch.code_pack.REPO_ROOT", source)
 
     def provider(**kwargs):
         cluster = Cluster(tmp_path / "tickets.json")
@@ -239,6 +245,7 @@ def test_no_shrink_on_unsafe_release(make, case):
 @pytest.mark.parametrize("options", [{"gpu_pool": "on_demand"}, {"evictable": False}])
 def test_explicit_on_demand_and_bounds(make, options):
     p, c = make(nodes_per_member=2, max_gpus=40, min_gpus=32, **options)
+    c.add("gpu-base-0", "gpu")  # one existing node is idle and schedulable
     t = p.order(0)
     assert p.gpu_pool == "on_demand" and not p.evictable
     assert c.writes == [("on_demand", 40)]
@@ -340,9 +347,56 @@ def test_trainer_lifecycle_drains_on_notice(make, tmp_path):
     assert sum(tp.MARKER in script for _, script, _ in c.scripts) == 2
     commands = trainer_remote.CommandReader(lifecycle.files, 3).poll()
     assert len(commands) == 1 and commands[0].reason == "PREEMPTED"
-    c.inventory["n1"]["status"]["conditions"].pop()
     assert binding.release_orphan(3)
-    assert not c.live and c.writes[-1] == ("preemptible", 0)
+    assert not c.live and c.writes[-1] == ("preemptible", 8)
+    assert ("cordon", "n0", True) in c.calls and ("cordon", "n1", True) not in c.calls
+
+
+@pytest.mark.parametrize("handoff", [False, True])
+def test_stop_or_handoff_while_waiting_for_a_scheduled_trainer(make, tmp_path, handoff):
+    from yeto.launch.island_lifecycle import IslandRecordsFenced
+
+    p, c = make(role="trainer")
+    args = SimpleNamespace(rl_checkpoint_store=f"weka://{tmp_path}/store", rollout_batch_size=2)
+    island = trainer_island.TrainerIsland("held", "together", sky_task=SimpleNamespace(run="trainer"))
+    binding = trainer_island.together_binding(args, island, provider=p, journal_dir=tmp_path)
+    lifecycle = binding.lifecycle(0)
+    handle = lifecycle.start(lifecycle.plan_start({}), resume_from=None)
+    c.schedule()
+    if handoff:
+        lifecycle.handoff(IslandRecordsFenced("taken over"))
+        with pytest.raises(IslandRecordsFenced):
+            lifecycle.ready(handle, float("inf"))
+        assert c.live and not p.released_by_us(handle.job.ticket)
+    else:
+        lifecycle.interrupt()
+        assert not lifecycle.ready(handle, float("inf"))
+        assert not c.live and p.released_by_us(handle.job.ticket)
+    assert not c.scripts
+
+
+def test_stop_bounds_an_existing_drain_even_without_a_final_event(make, tmp_path):
+    from yeto.rl.leave_code import LeaveReason
+
+    p, c = make(role="trainer")
+    args = SimpleNamespace(rl_checkpoint_store=f"weka://{tmp_path}/store", rollout_batch_size=2)
+    island = trainer_island.TrainerIsland("held", "together", sky_task=SimpleNamespace(run="trainer"))
+    binding = trainer_island.together_binding(args, island, provider=p, journal_dir=tmp_path)
+    lifecycle = binding.lifecycle(0)
+    lifecycle.clock, lifecycle.sleep = p.clock, c.sleep
+    lifecycle.poll_s, lifecycle.interrupted_drain_s = 1, 3
+    handle = lifecycle.start(lifecycle.plan_start({}), resume_from=None)
+    c.schedule()
+    handle.ready_seen = True
+    start = c.now
+
+    def pump(_handle):
+        assert c.now - start <= 3
+        lifecycle.interrupt()
+
+    lifecycle._pump = pump
+    lifecycle.stop(handle, LeaveReason.STOPPED)
+    assert c.now - start == 3 and not c.live and handle.released
 
 
 def test_pending_orders_reserve_idle_nodes_and_share_the_limit(make):
@@ -355,9 +409,48 @@ def test_pending_orders_reserve_idle_nodes_and_share_the_limit(make):
     assert c.writes == [("preemptible", 16)]
     c.sleep(1800)
     assert p.status(1, second).end_reason == "start_timeout"
-    p.release(1, second)
+    with pytest.raises(tp.TogetherError, match="live worker GPUs"):
+        p.release(1, second)
     assert not p.pods(second)
     assert len(c.live) == 1 and len(c.writes) == 1
+    assert not p.released_by_us(second)
+    c.add("late")
+    p.release(1, second)
+    assert c.writes[-1] == ("preemptible", 8)
+    assert ("cordon", "late", True) in c.calls and ("cordon", "ready", True) not in c.calls
+
+
+@pytest.mark.parametrize("second_running", [True, False])
+def test_cancel_overlapping_growth_only_removes_unallocated_capacity(make, second_running):
+    p, c = make(scale_down_confirm_timeout_s=0)
+    first = p.order(0)
+    second = p.order(1)
+    assert c.writes == [("preemptible", 8), ("preemptible", 16)]
+    c.add("free")
+    c.add("reserved")
+    if second_running:
+        c.live[1]["spec"]["nodeName"] = "reserved"
+        c.live[1]["status"] = {"phase": "Running"}
+    p.release(0, first)
+    assert c.writes[-1] == ("preemptible", 8)
+    assert [x for x in c.calls if isinstance(x, tuple)] == [("cordon", "free", True), ("annotate", "free", True)]
+    assert p.account_free(0) and p.run_tickets() == [(1, second)]
+    assert p.status(1, second).state == ("active" if second_running else "waiting")
+
+
+@pytest.mark.parametrize("occupied", ["running", "pending"])
+def test_cancel_unscheduled_growth_after_other_tickets_consume_all_capacity(make, occupied):
+    p, c = make(scale_down_confirm_timeout_s=0)
+    first = p.order(0)
+    second = p.order(1)
+    c.add("reserved")
+    c.desired["num_preemptible_gpus"] = 8  # another resize already reclaimed the excess
+    if occupied == "running":
+        c.live[1]["spec"]["nodeName"] = "reserved"
+        c.live[1]["status"] = {"phase": "Running"}
+    p.release(0, first)
+    assert p.account_free(0) and p.run_tickets() == [(1, second)]
+    assert len(c.writes) == 2 and not any(isinstance(x, tuple) for x in c.calls)
 
 
 def test_roll_back_every_node_even_when_one_fails(make):
@@ -520,14 +613,60 @@ def test_floor_before_cordon_and_exact_target_count(make, floor, count):
     assert c.writes[-1] == ("preemptible", 16 - 8 * count)
 
 
-def test_preempting_sibling_is_skipped(make):
-    p, c = make(nodes_per_member=2, min_gpus=8)
+@pytest.mark.parametrize("reason", ["notice", "draining", "marked", "gone", "terminated"])
+def test_preempted_sampler_drain_frees_the_slot_without_shrinking(make, reason):
+    p, c = make()
+    ticket = p.order(0)
+    c.schedule()
+    assert p.status(0, ticket).state == "active"
+    if reason == "notice":
+        c.inventory["n0"]["status"]["conditions"].append({"type": "TogetherPreemptionNotified", "status": "True"})
+    elif reason == "draining":
+        c.workers["n0"]["status"] = "Draining"
+    elif reason == "marked":
+        c.workers["n0"]["marked_for_deletion"] = True
+    else:
+        c.live.clear()
+        del c.inventory["n0"]
+        if reason == "terminated":
+            c.workers["n0"]["status"] = "Terminated"
+        else:
+            del c.workers["n0"]
+    ops = registry.ProviderPoolOps(p)
+    ops.drain(SimpleNamespace(ticket=ticket, account=0))
+    assert ops.released_by_us(ticket) and p.account_free(0) and not p.sweep()
+    assert not c.live and not p.ledger.open_resources()
+    assert c.writes == [("preemptible", 8)] and not any(isinstance(x, tuple) for x in c.calls)
+
+
+@pytest.mark.parametrize("floor,reason", [(8, "notice"), (0, "notice"), (0, "draining"), (0, "marked"), (0, "gone")])
+def test_preempting_sibling_is_skipped(make, floor, reason):
+    p, c = make(nodes_per_member=2, min_gpus=floor)
     t = p.order(0)
     c.schedule()
-    c.inventory["n0"]["status"]["conditions"].append({"type": "TogetherPreemptionNotified", "status": "True"})
-    p.release(0, t)
+    if reason == "notice":
+        c.inventory["n0"]["status"]["conditions"].append({"type": "TogetherPreemptionNotified", "status": "True"})
+    elif reason == "draining":
+        c.workers["n0"]["status"] = "Draining"
+    elif reason == "marked":
+        c.workers["n0"]["marked_for_deletion"] = True
+    else:
+        del c.inventory["n0"], c.workers["n0"]
+    assert p.sweep() == [t] and p.account_free(0)
     assert c.writes[-1] == ("preemptible", 8)
     assert [x for x in c.calls if isinstance(x, tuple)] == [("cordon", "n1", True), ("annotate", "n1", True)]
+
+
+def test_healthy_unmapped_rank_keeps_release_retryable(make):
+    p, c = make(nodes_per_member=2)
+    ticket = p.order(0)
+    c.schedule()
+    c.workers["n1"]["node_id"] = "opaque"
+    with pytest.raises(tp.TogetherError, match="n1"):
+        p.release(0, ticket)
+    assert not p.account_free(0) and c.writes == [("preemptible", 16)]
+    c.workers["n1"]["host_name"] = "n1"
+    assert p.sweep() == [ticket] and c.writes[-1] == ("preemptible", 0)
 
 
 @pytest.mark.parametrize("reason", ["preemption", "not_ready", "marked", "worker_missing", "k8s_error", "api_error"])
@@ -539,7 +678,7 @@ def test_rollback_requires_live_healthy_unmarked_worker(make, reason):
     def unavailable():
         raise tp.TogetherError("unavailable")
 
-    def abort(names):
+    def abort(names, **kwargs):
         node = c.inventory["n0"]
         if reason == "preemption":
             node["status"]["conditions"].append({"type": "TogetherPreemptionNotified", "status": "True"})
@@ -832,3 +971,563 @@ def test_cluster_schema_handles_json_null_fields_and_mixed_pool_allocated():
     assert sorted(tp._workers(cluster)) == ["node-a", "node-b", "node-c"]
     assert tp._allocated_gpus(cluster, "on_demand") == 16
     assert tp._allocated_gpus(cluster, "preemptible") == 8
+
+
+def test_b200_csi_resources_and_selectors(make):
+    selectors = {"zone": "west"}
+    p, c = make(weka_pvc_name="shared", nodes_per_member=2, node_selector=selectors,
+                gpu_product="NVIDIA-B200", cpu_request="96", memory_request="1Ti", memory_limit="2Ti",
+                rdma_quantity=8)
+    p.order(0)
+    assert selectors == {"zone": "west"}
+    for rank, pod in enumerate(c.live):
+        spec = pod["spec"]
+        assert spec["hostIPC"] is True
+        assert spec["nodeSelector"] == {
+            "zone": "west", tp.DATA_PLANE: "gpu-preemptible", "nvidia.com/gpu.product": "NVIDIA-B200",
+            "feature.node.kubernetes.io/rdma.capable": "true", "topology.csi.weka.io/accessible": "true",
+        }
+        volumes = {v["name"]: v for v in spec["volumes"]}
+        assert volumes["weka"] == {"name": "weka", "persistentVolumeClaim": {"claimName": "shared"}}
+        assert volumes["shm"]["emptyDir"] == {"medium": "Memory", "sizeLimit": "128Gi"}
+        assert volumes["nccl-topology"]["hostPath"] == {
+            "path": "/var/run/nvidia-topologyd", "type": "DirectoryOrCreate"}
+        container, = spec["containers"]
+        assert {v["mountPath"]: v["readOnly"] for v in container["volumeMounts"]} == {
+            "/mnt/weka": False, "/dev/shm": False, "/var/run/nvidia-topologyd": False}
+        assert container["securityContext"]["capabilities"]["add"] == ["IPC_LOCK", "SYS_RESOURCE", "SYS_PTRACE"]
+        devices = {tp.GPU: 8, "rdma/infiniband": 8}
+        assert container["resources"] == {"limits": {**devices, "memory": "2Ti"},
+                                         "requests": {**devices, "cpu": "96", "memory": "1Ti"}}
+        env = {e["name"]: e["value"] for e in container["env"]}
+        assert env["YETO_MEMBER_NODE_RANK"] == env["SKYPILOT_NODE_RANK"] == str(rank)
+        assert env["YETO_MEMBER_NUM_NODES"] == env["SKYPILOT_NUM_NODES"] == "2"
+        wrapper = container["command"][-1]
+        assert "ulimit -l unlimited 2>/dev/null || true" in wrapper
+        assert "ulimit -n 1048576 2>/dev/null || true" in wrapper
+        assert wrapper.index("umask 022") < wrapper.index("exec setsid")
+    assert "chmod 600 yeto-launch" in tp._START
+
+
+def test_mount_validation_and_resource_opt_out(make):
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        make(weka_pvc_name="shared", weka_host_path="/mnt/disk")
+    with pytest.raises(ValueError, match="rdma_quantity"):
+        make(rdma_quantity=0)
+    p, c = make(shm_size=None, host_ipc=False, capabilities=(), rdma_resource=None, nccl_topo_host_path=None)
+    p.order(0)
+    spec = c.live[0]["spec"]
+    assert spec["nodeSelector"] == {tp.DATA_PLANE: "gpu-preemptible"}
+    assert "volumes" not in spec and "hostIPC" not in spec
+    container, = spec["containers"]
+    assert "volumeMounts" not in container and "securityContext" not in container
+    assert container["resources"] == {"limits": {tp.GPU: 8}, "requests": {tp.GPU: 8}}
+    p, _ = make(weka_host_path="/data", require_rdma_label=False)
+    assert p.node_selector["topology.csi.weka.io/accessible"] == "true"
+    assert "feature.node.kubernetes.io/rdma.capable" not in p.node_selector
+
+
+def test_explicit_weka_label_opt_out_keeps_the_volume(make):
+    p, c = make(weka_pvc_name="shared", require_weka_label=False)
+    p.order(0)
+    spec = c.live[0]["spec"]
+    assert "topology.csi.weka.io/accessible" not in spec["nodeSelector"]
+    assert spec["volumes"][0]["persistentVolumeClaim"] == {"claimName": "shared"}
+    with pytest.raises(ValueError, match="booleans"):
+        make(require_weka_label="false")
+
+
+@pytest.mark.parametrize("alias", ["host_name", "name", "node_id"])
+def test_worker_aliases_preserve_accounting_and_targeted_confirmation(make, alias):
+    p, c = make()
+    c.add("n0")
+    c.desired["num_preemptible_gpus"] = 8
+    worker = dict(node_id="opaque-id", host_name="host-alias", name="name-alias", num_gpus=8,
+                  marked_for_deletion=False, gpu_pool="preemptible")
+    worker[alias] = "n0"
+    c.workers["n0"] = worker
+    t = p.order(0)
+    assert not c.writes
+    c.schedule()
+    c.workers["n0"] = worker
+    assert tp._allocated_gpus(c.get_cluster(), "preemptible") == 8
+    assert p.status(0, t).preempt_at is None
+    p.release(0, t)
+    assert p._rows()[t]["resize"]["workers"] == {"n0": worker["node_id"]}
+    assert ("cordon", "n0", True) in c.calls and c.writes == [("preemptible", 0)]
+
+
+def test_inventory_outage_is_not_preemption(make, monkeypatch):
+    p, c = make()
+    t = p.order(0)
+    c.schedule()
+    get = c.get_cluster
+
+    def fail():
+        raise tp.TogetherError("temporary outage")
+
+    for response in (fail, lambda: {}, lambda: {"status": "Scaling", "gpu_worker_nodes": []},
+                     lambda: {"workers": [{"host_name": "n0", "node_id": "opaque"}]},
+                     lambda: {"workers": [{}]}, get):
+        monkeypatch.setattr(c, "get_cluster", response)
+        assert p.status(0, t).preempt_at is None and "preempt_at" not in p._rows()[t]
+    c.workers["n0"].update(host_name="n0", node_id="opaque", status="Draining")
+    assert p.status(0, t).preempt_at == c.now + p.caps.notice_s
+
+
+@pytest.mark.parametrize("history", ["Deleted", "TERMINATED"])
+def test_status_uses_live_worker_when_hostname_is_reused(make, history):
+    p, c = make()
+    ticket = p.order(0)
+    c.schedule()
+    c.workers["n0"].update(node_id="new", host_name="n0")
+    c.workers["old"] = dict(c.workers["n0"], node_id="old", status=history, marked_for_deletion=True)
+    c.workers["incomplete"] = {"node_id": "other", "host_name": "n0"}
+    c.workers["malformed"] = {"host_name": "n0", "num_gpus": "unknown"}
+    c.workers["bad"] = {}
+    c.workers["null"] = None
+    assert p.status(0, ticket).preempt_at is None
+    c.workers["n0"]["status"] = "Preempting"
+    assert p.status(0, ticket).preempt_at == c.now + p.caps.notice_s
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_durable_resize_after_pod_deletion(make, accepted):
+    p, c = make(nodes_per_member=2)
+    ticket = p.order(0)
+    c.schedule()
+    c.workers["n1"].update(host_name="n1", node_id="opaque")
+    delete, resize = c.delete, c.resize
+
+    def check_delete(selector, timeout):
+        assert p._rows()[ticket]["release_nodes"] == ["n0", "n1"]
+        delete(selector, timeout)
+
+    def fail(pool, target):
+        if accepted:
+            resize(pool, target)
+        raise tp.TogetherError("response lost")
+
+    c.delete, c.resize = check_delete, fail
+    with pytest.raises(tp.TogetherError, match="response lost"):
+        p.release(0, ticket)
+    assert not c.live and not p.released_by_us(ticket) and p.ledger.open_resources()
+    assert p.run_tickets() == [(0, ticket)]
+    c.resize = resize
+    resumed = tp.TogetherProvider("run", image="image", cluster_id="test", nodes_per_member=2,
+                                  client=c, kubectl=c, ledger=p.ledger, record=p.record)
+    assert resumed.sweep() == [ticket]
+    assert c.writes == [("preemptible", 16), ("preemptible", 0)]
+    assert resumed.released_by_us(ticket) and not p.ledger.open_resources()
+
+
+def _lose_shrink_response(provider, cluster, accepted):
+    ticket = provider.order(0)
+    cluster.schedule()
+    resize = cluster.resize
+
+    def fail(pool, target):
+        if accepted:
+            resize(pool, target)
+            for name in list(cluster.inventory):
+                if cluster.workers[name]["marked_for_deletion"]:
+                    del cluster.inventory[name], cluster.workers[name]
+        raise tp.TogetherError("response lost")
+
+    cluster.resize = fail
+    with pytest.raises(tp.TogetherError, match="response lost"):
+        provider.release(0, ticket)
+    cluster.resize = resize
+    assert provider._rows()[ticket]["resize"] and not provider.released_by_us(ticket)
+    return ticket
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_retry_lost_shrink_after_external_grow_uses_worker_ids_and_live_count(make, accepted):
+    p, c = make(scale_down_confirm_timeout_s=0)
+    first = _lose_shrink_response(p, c, accepted)
+    c.resize("preemptible", c.desired["num_preemptible_gpus"] + 16)
+    c.add("other")
+    c.add("spare")
+    c.live.append({"metadata": {}, "spec": {"nodeName": "other"}, "status": {"phase": "Running"}})
+    before = list(c.writes)
+    p.release(0, first)
+    assert p.account_free(0) and not p._rows()[first].get("resize")
+    assert c.writes == before + ([] if accepted else [("preemptible", 16)])
+    assert not any(isinstance(x, tuple) and x[1] in {"other", "spare"} for x in c.calls)
+
+
+def test_external_shrink_to_same_target_does_not_hide_a_rejected_put(make):
+    p, c = make(scale_down_confirm_timeout_s=0)
+    c.desired["num_preemptible_gpus"] = 16
+    c.add("old")
+    c.add("stays")
+    for node in c.inventory.values():
+        node["spec"]["unschedulable"] = True
+    first = _lose_shrink_response(p, c, False)
+    assert p._rows()[first]["resize"]["target"] == 16
+    del c.workers["old"], c.inventory["old"]
+    c.resize("preemptible", 16)
+    p.release(0, first)
+    assert c.writes[-1] == ("preemptible", 8) and p.account_free(0)
+    assert not c.workers["stays"]["marked_for_deletion"]
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_grow_reconciles_another_tickets_lost_shrink_before_order(make, accepted):
+    p, c = make(max_gpus=8, scale_down_confirm_timeout_s=0)
+    first = _lose_shrink_response(p, c, accepted)
+    second = p.order(1)
+    assert c.writes == [("preemptible", 8), ("preemptible", 0), ("preemptible", 8)]
+    c.inventory.clear()
+    c.workers.pop("n0", None)
+    c.schedule()
+    c.workers["n0"].update(node_id="replacement", host_name="n0")
+    p.release(0, first)
+    assert p.released_by_us(first) and p.status(1, second).state == "active"
+    assert not c.workers["n0"]["marked_for_deletion"] and len(c.writes) == 3
+    p.release(1, second)
+    assert c.writes[-1] == ("preemptible", 0) and not p.ledger.open_resources()
+
+
+def test_lingering_mark_after_retry_and_grow_does_not_block_next_shrink(make):
+    p, c = make(max_gpus=8, scale_down_confirm_timeout_s=0)
+    first = _lose_shrink_response(p, c, False)
+    second = p.order(1)
+    assert p.released_by_us(first) and c.workers["n0"]["marked_for_deletion"]
+    c.add("next")
+    c.live[0]["spec"]["nodeName"] = "next"
+    c.live[0]["status"] = {"phase": "Running"}
+    p.release(1, second)
+    assert c.writes == [("preemptible", n) for n in (8, 0, 8, 0)]
+    assert c.calls.count(("annotate", "n0", True)) == 1 and ("annotate", "next", True) in c.calls
+
+
+def test_retry_lost_shrink_only_retires_remaining_workers_and_rejects_unknown_marks(make):
+    p, c = make(nodes_per_member=2, scale_down_confirm_timeout_s=0)
+    first = _lose_shrink_response(p, c, False)
+    del c.inventory["n0"], c.workers["n0"]
+    c.add("other")
+    c.workers["other"]["marked_for_deletion"] = True
+    with pytest.raises(tp.TogetherError, match="unexpected workers"):
+        p.release(0, first)
+    assert not p.account_free(0) and c.writes == [("preemptible", 16)]
+    c.workers["other"]["marked_for_deletion"] = False
+    p.release(0, first)
+    assert p.account_free(0) and c.writes[-1] == ("preemptible", 8)
+
+
+@pytest.mark.parametrize("lose_second", [False, True])
+def test_shrink_finishes_pending_resize_before_marking_the_next_worker(make, lose_second):
+    p, c = make(scale_down_confirm_timeout_s=0)
+    first = p.order(0)
+    second = p.order(1)
+    c.schedule()
+    resize = c.resize
+
+    def fail(pool, target):
+        raise tp.TogetherError("response lost")
+
+    c.resize = fail
+    with pytest.raises(tp.TogetherError, match="response lost"):
+        p.release(0, first)
+    def retry(pool, target):
+        if target == 0 and lose_second:
+            raise tp.TogetherError("second response lost")
+        resize(pool, target)
+
+    c.resize = retry
+    c.calls.clear()
+    if lose_second:
+        with pytest.raises(tp.TogetherError, match="second response lost"):
+            p.release(1, second)
+        c.resize = resize
+    p.release(1, second)
+    assert c.calls.index("put") < c.calls.index(("cordon", "n1", True))
+    assert c.writes[-2:] == [("preemptible", 8), ("preemptible", 0)]
+    assert not p.run_tickets() and not p.ledger.open_resources()
+
+
+def test_grow_finds_pending_shrink_in_another_pool_journal(make, tmp_path):
+    sampler, c = make(scale_down_confirm_timeout_s=0)
+    first = _lose_shrink_response(sampler, c, False)
+    trainer = tp.TogetherProvider("run", image="image", cluster_id="test", pool="trainer",
+                                  client=c, kubectl=c, ledger=sampler.ledger, record=tmp_path / "trainer.json",
+                                  max_gpus=8, scale_down_confirm_timeout_s=0)
+    second = trainer.order(1)
+    assert c.writes == [("preemptible", 8), ("preemptible", 0), ("preemptible", 8)]
+    c.schedule()
+    c.workers["n0"].update(node_id="replacement", host_name="n0")
+    sampler.release(0, first)
+    assert sampler.account_free(0) and trainer.status(1, second).state == "active"
+    assert len(c.writes) == 3
+
+
+def test_shrink_retry_after_mark_confirmation_timeout(make):
+    p, c = make(scale_down_confirm_timeout_s=0)
+    t = p.order(0)
+    c.schedule()
+    c.confirm = False
+    with pytest.raises(tp.TogetherError, match="confirm"):
+        p.release(0, t)
+    assert not p.released_by_us(t) and not c.live
+    c.confirm = True
+    p.release(0, t)
+    assert c.writes[-1] == ("preemptible", 0)
+
+
+@pytest.mark.parametrize("evicted", [False, True])
+def test_partial_pod_set_still_releases_the_whole_allocation(make, evicted):
+    p, c = make(nodes_per_member=2)
+    ticket = p.order(0)
+    c.schedule()
+    if evicted:
+        assert p.status(0, ticket).state == "active"
+        c.live.clear()
+    else:
+        del c.live[1]["spec"]["nodeName"]
+        c.live[1]["status"] = {"phase": "Pending"}
+    assert p.sweep() == [ticket]
+    assert c.writes == [("preemptible", 16), ("preemptible", 0)]
+    assert not p.ledger.open_resources()
+
+
+@pytest.mark.parametrize("reason", ["notice", "marked", "gone"])
+def test_partial_member_returns_idle_growth_after_its_scheduled_rank_leaves(make, reason):
+    p, c = make(nodes_per_member=2, scale_down_confirm_timeout_s=0)
+    ticket = p.order(0)
+    c.add("n0")
+    c.add("idle")
+    c.live[0]["spec"]["nodeName"] = "n0"
+    if reason == "notice":
+        c.inventory["n0"]["status"]["conditions"].append({"type": "TogetherPreemptionNotified", "status": "True"})
+    elif reason == "marked":
+        c.workers["n0"]["marked_for_deletion"] = True
+    else:
+        del c.workers["n0"], c.inventory["n0"]
+    p.release(0, ticket)
+    assert p.account_free(0) and c.writes[-1] == ("preemptible", 8)
+    assert ("cordon", "idle", True) in c.calls and ("cordon", "n0", True) not in c.calls
+
+
+def test_drain_does_not_acknowledge_an_unknown_desired_count(make):
+    p, c = make()
+    t = p.order(0)
+    c.schedule()
+    ops = registry.ProviderPoolOps(p)
+    member = SimpleNamespace(ticket=t, account=0)
+    get = c.get_cluster
+    c.get_cluster = lambda: {}
+    with pytest.raises(tp.TogetherError, match="cannot confirm"):
+        ops.drain(member)
+    assert not ops.released_by_us(t) and not c.live and p.ledger.open_resources()
+    c.get_cluster = get
+    ops.drain(member)
+    assert ops.released_by_us(t) and c.writes[-1] == ("preemptible", 0)
+
+
+def test_no_partial_order_under_gpu_ceiling(make):
+    p, c = make(nodes_per_member=2, max_gpus=8)
+    with pytest.raises(tp.TogetherError, match="full member"):
+        p.order(0)
+    assert not c.live and not c.writes and not p.ledger.open_resources()
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_lost_response_to_growth_is_reconciled(make, accepted):
+    p, c = make()
+    resize = c.resize
+
+    def resize_then_fail(pool, target):
+        if target:
+            row, = p._rows().values()
+            assert row["growth"][:2] == [0, 8]
+            if accepted:
+                resize(pool, target)
+                c.add("new")
+            raise tp.TogetherError("lost growth response")
+        resize(pool, target)
+
+    c.resize = resize_then_fail
+    with pytest.raises(tp.TogetherError, match="lost growth response"):
+        p.order(0)
+    assert c.writes == ([("preemptible", 8), ("preemptible", 0)] if accepted else [])
+    assert not p.ledger.open_resources() and not c.live
+
+
+def test_no_growth_when_desired_capacity_is_unknown(make):
+    p, c = make()
+    c.get_cluster = lambda: {}
+    with pytest.raises(tp.TogetherError, match="cannot confirm"):
+        p.order(0)
+    assert not c.writes and not c.live
+
+
+def test_shrink_will_not_retire_a_replacement_with_a_reused_hostname(make):
+    p, c = make(scale_down_confirm_timeout_s=0)
+    t = p.order(0)
+    c.schedule()
+    c.confirm = False
+    with pytest.raises(tp.TogetherError, match="confirm"):
+        p.release(0, t)
+    c.confirm = True
+    c.workers["n0"].update(node_id="replacement", host_name="n0")
+    with pytest.raises(tp.TogetherError, match="identity changed"):
+        p.release(0, t)
+    assert not p.released_by_us(t) and c.writes == [("preemptible", 8)]
+
+
+def test_together_pool_publishes_the_member_table(tmp_path, monkeypatch):
+    from yeto.launch.pool.controller import _member_table
+    from yeto.rl.engine.member_table import read_tables
+
+    monkeypatch.setenv("YETO_NC_STATE_DIR", str(tmp_path))
+    cfg = {"shard_base": "gpu", "slots": [0], "target": 1,
+           "provider": {"kind": "together", "image": "img", "cluster_id": "id", "store": f"weka://{tmp_path}"}}
+    ops = tp.pool_ops(cfg)
+    assert ops.data_path() is ops.fencer
+    assert _member_table(ops, "gpu", "gpu").publish(["gpu-0", "gpu-1"])
+    table, = read_tables(ops.data_path().records.objects)
+    assert table["shards"] == ["gpu-0", "gpu-1"]
+
+
+@pytest.mark.parametrize("delivery", ["archive", "pvc", "remote_pvc", "configured"])
+def test_trainer_delivers_snapshot_before_setup_and_scopes_permissions(make, tmp_path, delivery, caplog):
+    workdir = tmp_path / "trainer work"
+    (workdir / "yeto").mkdir(parents=True)
+    module = workdir / "yeto" / "__init__.py"
+    module.write_text("origin = 'trainer'")
+    for name in (".git", ".venv", "__pycache__", ".pytest_cache"):
+        (workdir / name).mkdir()
+        (workdir / name / "ignored").write_text("unwanted")
+    mount = tmp_path / "mount"
+    if delivery != "remote_pvc":
+        mount.mkdir()
+    options = {"weka_pvc_name": "shared", "weka_mount_path": str(mount)} if delivery != "archive" else {}
+    if delivery == "configured":
+        options["yeto_code_dir"] = str(workdir)
+    p, _ = make(role="trainer", **options)
+    secret = tmp_path / "private"
+    secret.write_text("token")
+    task = SimpleNamespace(workdir=workdir, file_mounts={"~/key": secret},
+                           setup="""python3 -c "import yeto; assert yeto.origin == 'trainer'" """,
+                           run='test "$PWD" = "$YETO_WORKDIR_PATH" && echo ok > "$HOME/result"')
+    islands = trainer_island.TogetherTrainerIslands(task, p, name="train", jobs_path=tmp_path / "jobs")
+    with caplog.at_level("INFO"):
+        script = islands._script()
+    if delivery == "remote_pvc":
+        assert not mount.exists() and "inline" in caplog.text and str(mount) in caplog.text
+    assert script.index('python3 -c "import yeto"') < script.index(task.setup)
+    if delivery != "configured":
+        module.write_text("origin = 'changed'")
+    if delivery == "pvc":
+        snapshot, = (mount / "_yeto_code").iterdir()
+        assert len(snapshot.name) == 64 and str(snapshot) in script
+        assert str(snapshot) not in islands._script()
+        assert (snapshot / "yeto" / "__init__.py").read_text() == "origin = 'trainer'"
+    elif delivery in ("archive", "remote_pvc"):
+        assert "tar -xzf" in script
+    else:
+        assert not (mount / "_yeto_code").exists()
+    home = tmp_path / "pod"
+    home.mkdir()
+    subprocess.run(["bash"], input=script, text=True, cwd=home, env={"HOME": str(home)}, check=True)
+    assert (home / "result").stat().st_mode & 0o777 == 0o644
+    assert (home / "key").stat().st_mode & 0o777 == 0o600
+    if delivery != "configured":
+        assert not list((home / "sky_workdir").rglob("ignored"))
+    stale = home / "sky_workdir" / "stale.py"
+    stale.write_text("raise RuntimeError('stale module')")
+    subprocess.run(["bash"], input=script, text=True, cwd=home, env={"HOME": str(home)}, check=True)
+    assert not stale.exists()
+
+
+def test_weka_workdir_readable_under_private_head_umask(make, tmp_path):
+    from yeto.launch.code_pack import together_workdir
+
+    source = tmp_path / "source"
+    package = source / "yeto" / "launch"
+    package.mkdir(parents=True)
+    (package / "module.py").write_text("value = 1")
+    command = package / "run"
+    command.write_text("#!/bin/sh\n")
+    command.chmod(0o700)
+    (package / "link").symlink_to("module.py")
+    mount = tmp_path / "shared"
+    mount.mkdir()
+    p, _ = make(weka_host_path=str(mount))
+    previous = os.umask(0o077)
+    try:
+        together_workdir(p, source)
+    finally:
+        os.umask(previous)
+    root = mount / "_yeto_code"
+    snapshot, = root.iterdir()
+    nested = snapshot / "yeto" / "launch"
+    for directory in (root, snapshot, nested.parent, nested):
+        assert directory.stat().st_mode & 0o777 == 0o755
+    assert (nested / "module.py").stat().st_mode & 0o777 == 0o644
+    assert (nested / "run").stat().st_mode & 0o777 == 0o755
+    assert (nested / "link").is_symlink()
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_weka_workdir_write_failure_requires_an_explicit_host_path(make, tmp_path, explicit):
+    from yeto.launch.code_pack import together_workdir
+
+    mount = tmp_path / "weka"
+    mount.mkdir()
+    (mount / "_yeto_code").write_text("cannot create the staging directory")
+    if explicit:
+        p, _ = make(weka_host_path=str(mount))
+        with pytest.raises(FileExistsError):
+            together_workdir(p)
+    else:
+        p, _ = make(weka_pvc_name="shared", weka_mount_path=str(mount))
+        assert "tar -xzf" in together_workdir(p)
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_sampler_bootstrap_executes_with_rank_ordered_peers(make, tmp_path, count):
+    source = tmp_path / "rollout"
+    (source / "yeto").mkdir(parents=True)
+    (source / "yeto" / "__init__.py").write_text("origin = 'rollout'")
+    command = ["python3", "-c", """import json, os, yeto
+print(json.dumps([yeto.origin, os.getcwd(), os.environ['YETO_WORKDIR_PATH'],
+                  os.environ['YETO_MEMBER_NODE_RANK'], os.environ['YETO_MEMBER_NUM_NODES'],
+                  os.environ['YETO_MEMBER_NODE_IPS'], os.environ['SKYPILOT_NODE_IPS']]))"""]
+    opts = {"weka_host_path": str(tmp_path)} if count > 1 else {}
+    p, c = make(command=command, nodes_per_member=count, **opts)
+    t = p.order(0)
+    c.schedule()
+    m = SimpleNamespace(shard="s", ticket=t, account=0)
+    route = tp.TogetherPodRoute(p, {"workdir": str(source)})
+    route.start(m, list(reversed(c.live)), ["s"])
+    ips = "\n".join(pod["status"]["podIP"] for pod in c.live)
+    for rank, (name, _, script) in enumerate(c.scripts):
+        pod = c.live[rank]
+        assert name == pod["metadata"]["name"]
+        assert script.index('python3 -c "import yeto"') < script.index("exec python3")
+        env = {e["name"]: e["value"] for e in pod["spec"]["containers"][0]["env"]}
+        home = tmp_path / f"pod-{rank}"
+        home.mkdir()
+        result = subprocess.run(["bash"], input=script, text=True, cwd=home, env=dict(env, HOME=str(home)),
+                                capture_output=True, check=True)
+        path = str(home / "sky_workdir")
+        assert json.loads(result.stdout.splitlines()[-1]) == ["rollout", path, path, str(rank), str(count), ips, ips]
+
+
+def test_together_binding_rejects_wrong_gpu_count_and_sets_release_mode(make, tmp_path, monkeypatch):
+    cfg = {"image": "i", "cluster_id": "c", "gpus_per_node": 4}
+    args = SimpleNamespace(rl_trainer_island=0, gpu="together:2x8xB200", rl_together_config=cfg,
+                           rl_checkpoint_store=f"weka://{tmp_path}/store", rollout_batch_size=2,
+                           rl_round_cuts="off", tuning="full")
+    island = trainer_island.TrainerIsland("trainer", "together", spec=SimpleNamespace(num_nodes=2, gpus_per_node=8))
+    with pytest.raises(SystemExit, match="gpus_per_node"):
+        trainer_loop._check_trainer_island(args)
+    with pytest.raises(ValueError, match="gpus_per_node"):
+        trainer_island.together_binding(args, island, journal_dir=tmp_path)
+    monkeypatch.setattr(trainer_island, "object_store_binding", lambda args, files, islands, **kw: islands)
+    cfg["gpus_per_node"] = 8
+    bound = trainer_island.together_binding(args, island, journal_dir=tmp_path)
+    assert bound.init_release and bound.provider.gpus_per_node == 8
