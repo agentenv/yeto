@@ -173,6 +173,29 @@ def make(tmp_path, monkeypatch):
     return provider
 
 
+def test_slot_proxy_templates_are_stable_across_ranks_and_replacements(make):
+    p, _ = make(nodes_per_member=2, env={"YETO_RECORDS_PROXY_PUBLIC_BASE": "http://192.0.2.1:{slot_port:30000}",
+                                         "MEMBER": "member-{slot}", "PORT": "{slot_port:10000}"})
+    for slot in (0, 1, 2, 3, 1):
+        for rank in range(2):
+            pod = p._pod("ticket", slot, rank, {"PORT": "{slot_port:20000}", "YETO_SLOT": "-1",
+                                                "PATH_ID": "{slot}/{slot}/{unrelated}"})
+            env = {e["name"]: e["value"] for e in pod["spec"]["containers"][0]["env"]}
+            assert env["YETO_SLOT"] == str(slot)
+            assert env["MEMBER"] == f"member-{slot}"
+            assert env["YETO_RECORDS_PROXY_PUBLIC_BASE"] == f"http://192.0.2.1:{30000 + slot}"
+            assert env["PORT"] == str(20000 + slot)
+            assert env["PATH_ID"] == f"{slot}/{slot}/{{unrelated}}"
+
+
+@pytest.mark.parametrize(("slot", "base"), [(0, 0), (1, 65535)])
+def test_invalid_slot_port_fails_before_provisioning(make, slot, base):
+    p, cluster = make()
+    with pytest.raises(ValueError, match="slot_port"):
+        p.order(slot, env={"PORT": f"{{slot_port:{base}}}"})
+    assert not cluster.writes
+
+
 def test_multi_node_order_and_targeted_release(make):
     p, c = make(nodes_per_member=2, weka_host_path="/mnt/host", weka_mount_path="/mnt/weka",
                 price_usd_h=3, rdma_resource="rdma/hca", env={"TOGETHER_API_KEY": "never-echo"})

@@ -41,6 +41,19 @@ class TogetherError(RuntimeError):
     pass
 
 
+def _slot_value(value, slot):
+    if not isinstance(value, str):
+        return str(value)
+
+    def port(match):
+        number = int(match[1]) + int(slot)
+        if not 1 <= number <= 65535:
+            raise ValueError(f"slot_port outside 1..65535 for slot {slot}: {number}")
+        return str(number)
+
+    return re.sub(r"\{slot_port:(\d+)\}", port, value.replace("{slot}", str(slot)))
+
+
 class _NoRedirect(request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None  # never forward the Authorization header to a redirect
@@ -492,13 +505,14 @@ class TogetherProvider:
             requests["memory"] = self.memory_request
         if self.memory_limit:
             limits["memory"] = self.memory_limit
-        values = {**self.env, **env, "SKYPILOT_NODE_RANK": rank, "SKYPILOT_NUM_NODES": self.nodes_per_member,
+        values = {**self.env, **env, "YETO_SLOT": str(slot),
+                  "SKYPILOT_NODE_RANK": rank, "SKYPILOT_NUM_NODES": self.nodes_per_member,
                   "YETO_MEMBER_NODE_RANK": rank, "YETO_MEMBER_NUM_NODES": self.nodes_per_member,
                   "SKYPILOT_NUM_GPUS_PER_NODE": self.gpus_per_node, "YETO_SPOT_RECLAIM_MARKER": MARKER}
         values.pop(self.api_key_env, None)
         values.pop("TOGETHER_API_KEY", None)
         container = {"name": "yeto", "image": self.image, "command": ["bash", "-c", _SUPERVISOR],
-                     "env": [{"name": k, "value": str(v)} for k, v in values.items()],
+                     "env": [{"name": k, "value": _slot_value(v, slot)} for k, v in values.items()],
                      "resources": {"limits": limits, "requests": requests}}
         if self.capabilities:
             container["securityContext"] = {"capabilities": {"add": list(self.capabilities)}}

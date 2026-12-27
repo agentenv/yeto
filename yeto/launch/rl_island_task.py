@@ -756,8 +756,9 @@ def make_miles_island_task(
             "MILES_DSV41_CPU_OFFLOAD_CHECKPOINTS": "1",
             "MILES_DSV41_CPU_OFFLOAD_PIN_MEMORY": "1",
             "MILES_DSV41_CPU_OFFLOAD_TRIGGER_GB": "76.0",
-            "MILES_DSV41_CPU_OFFLOAD_MAX_POOL_GB": "24.0",
-            "MILES_DSV41_INDEXER_QUERY_CHUNK": "512",
+            "MILES_DSV41_CPU_OFFLOAD_MAX_POOL_GB": "48.0",
+            "MILES_DSV41_HC_FUSED": "1",
+            "MILES_DSV41_INDEXER_QUERY_CHUNK": "2048",
             "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
             "MILES_DASHBOARD": "1",
         }.items())

@@ -10,12 +10,51 @@ result into its own sample type.  Nothing here imports Harbor, Miles or verl.
 from __future__ import annotations
 
 import enum
+import hashlib
+import json
 import math
 import re
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
 _SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,255}\Z")
+
+
+def is_safe_id(value: Any) -> bool:
+    return isinstance(value, str) and _SAFE_ID.fullmatch(value) is not None
+
+
+_TASK_KEYS = frozenset({
+    "task_id", "instance_id", "agent", "agent_name", "provider", "backend", "agent_version", "model_name",
+    "agent_timeout_s", "agent_timeout_sec", "verifier_timeout_s", "verifier_timeout_sec", "wall_clock_s",
+    "max_seq_len", "trajectory_id", "abort_timeout_without_verifier", "agent_template",
+})
+
+
+def _extra_metadata(row: Mapping[str, Any]) -> dict[str, Any]:
+    extra = {}
+    for key, value in row.items():
+        if key in _TASK_KEYS or not isinstance(key, str):
+            continue
+        try:
+            json.dumps(value, allow_nan=False)
+        except (TypeError, ValueError, OverflowError):
+            continue  # Backend rows can also carry local, non-JSON objects.
+        extra[key] = value
+    return extra
+
+
+def _mixed_agent(names: Sequence[str], seed: int, task_id: str, metadata: Mapping[str, Any]) -> str:
+    """Use only the task and seed so retries and every trial in a group agree."""
+    digest = hashlib.sha256(f"{seed}:{task_id}".encode()).digest()
+    index = int.from_bytes(digest, "big")
+    agent = names[index % len(names)]
+    if agent == "pi" and (metadata.get("is_alpine") or task_id.startswith("tt_go__")
+                          or task_id == "lcb__cve-2025-32440"):
+        others = [name for name in names if name != "pi"]
+        if others:
+            agent = others[index % len(others)]
+    return agent
 
 
 class Outcome(str, enum.Enum):
@@ -76,17 +115,19 @@ class AgentTask:
     trajectory_id: str | None = None
     abort_timeout_without_verifier: bool = False
     agent_template: str | None = None
+    extra_metadata: Mapping[str, Any] = field(default_factory=dict, compare=False, hash=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.abort_timeout_without_verifier, bool):
             raise ValueError("abort_timeout_without_verifier must be a boolean")
         for name in ("task_id", "agent", "provider"):
             value = getattr(self, name)
-            if not isinstance(value, str) or _SAFE_ID.fullmatch(value) is None:
+            if not is_safe_id(value):
                 raise ValueError(f"AgentTask.{name} is not a safe identifier: {value!r}")
 
     @classmethod
-    def from_mapping(cls, row: Mapping[str, Any], *, defaults: Mapping[str, Any] | None = None) -> "AgentTask":
+    def from_mapping(cls, row: Mapping[str, Any], *, defaults: Mapping[str, Any] | None = None,
+                     harness_mix: Sequence[str] | None = None, harness_mix_seed: int = 42) -> "AgentTask":
         """Build from a data row (``instance_id`` is accepted as Miles' name for ``task_id``)."""
         def normalized(values: Mapping[str, Any]) -> dict[str, Any]:
             result = {k: v for k, v in values.items() if v is not None}
@@ -102,6 +143,10 @@ class AgentTask:
         base, overrides = normalized(defaults or {}), normalized(row)
         merged = {**base, **overrides}
         task_id = merged.get("task_id", merged.get("instance_id"))
+        extra = _extra_metadata(row)
+        agent_name = merged.get("agent", merged.get("agent_name"))
+        if harness_mix and "agent" not in overrides and isinstance(task_id, str):
+            agent_name = _mixed_agent(harness_mix, harness_mix_seed, task_id, extra)
         agent = _optional_float(merged.get("agent_timeout_s"))
         verifier = _optional_float(merged.get("verifier_timeout_s"))
         wall = float(merged.get("wall_clock_s", AgentBudget.wall_clock_s))
@@ -119,7 +164,7 @@ class AgentTask:
         )
         return cls(
             task_id=task_id,
-            agent=merged.get("agent", merged.get("agent_name")),
+            agent=agent_name,
             provider=merged.get("provider"),
             agent_version=merged.get("agent_version"),
             model_name=str(merged.get("model_name", "model")),
@@ -127,6 +172,7 @@ class AgentTask:
             trajectory_id=merged.get("trajectory_id"),
             agent_template=merged.get("agent_template"),
             abort_timeout_without_verifier=merged.get("abort_timeout_without_verifier", False),
+            extra_metadata=extra,
         )
 
 

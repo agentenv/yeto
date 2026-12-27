@@ -37,15 +37,15 @@ DSV41_OVERLAY_PATCHES = (
                  "Preserve the GPTModel.forward signature through the V4.1 wrapper.",
                  "e915c17ad40d2f92cbe6f85bd521ac21f87215037469ecb4378eb87f535ce29e"),
     OverlayPatch("07_host_offload_drain_and_peak_hbm.patch",
-                 "Pool and drain checkpoint offloads, log per-rank HBM peaks and configure worker ports.",
-                 "25e1ddbb62cf7e9d30053734f670db5d308d74db0491a3fc06ccc29a03c585c5"),
+                 "Reuse checkpoint slabs and Engram rows, rebuild carry layouts on CPU and fuse mHC.",
+                 "d194b2951eb7dfedd0c08297c6b08e6f63972f358a9175ff51c0a130c7342796"),
     OverlayPatch("08_yeto_f1_surface.patch",
                  "Expose rank plugins, sliced extension config and rollout statistics.",
                  "d3b489a3d3cb5147fdca7efc49434439d9bf3ccabef114d66612889b7521fdc0"),
 )
 # git write-tree after applying the seven patches with --index. HEAD stays
 # upstream, while the tree binds every file, including untouched sources.
-DSV41_OVERLAY_TREE = "64ad372161913d7046428df7da5b7764cfdf2279"
+DSV41_OVERLAY_TREE = "907ebeab190f73e85a2d9d13da2b902a01bc93f6"
 
 
 def patch_paths() -> tuple[Path, ...]:

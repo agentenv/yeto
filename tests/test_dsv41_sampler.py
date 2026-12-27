@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import struct
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 
 from test_stage1_gaps import _sampler_spec
 from test_ssh_sampler_pool import conf
 from yeto.launch.ssh_sampler_pool import spec_node_problems
 from yeto.rl.adapters.sampler_engines import from_spec
+from yeto.rl.adapters.sampler_engines.sglang_server import decode_routed_experts, summarize_server_info
 from yeto.rl.engine import engine_sampler_entry as entry
 from yeto.rl.engine import lora_release_merge
 from yeto.rl.engine.engine_sampler import build_engine_sampler
@@ -61,12 +65,19 @@ class Server:
 
 def test_b200_preset_json_roundtrip_and_optional_flags(tmp_path):
     section = json.loads(json.dumps(from_spec.deepseek_v41_b200(tmp_path, max_lora_rank=32)))
+    assert section["server"]["precision"] == section["server"]["quant_scheme"] == "bf16"
+    assert section["options"]["dtype"] == "bfloat16"
+    assert section["options"]["max_running_requests"] == 256
+    assert section["options"]["chunked_prefill_size"] == 32768
+    assert section["options"]["cuda_graph_max_bs_decode"] == 128
+    assert section["options"]["routed_experts_encoding"] == "zstd"
     section["options"].update(max_running_requests=48, chunked_prefill_size=4096, cuda_graph_max_bs_decode=48)
     engine = from_spec.build(section)
     engine._metrics_probe = lambda argv: False
     argv = engine.argv(tmp_path)
     assert engine.supports_lora_hotload and engine.identity.topology == "tp8"
     assert engine.options.nnodes == 1 and engine.options.node_rank == 0
+    assert _value(argv, "--routed-experts-encoding") == "zstd"
     assert argv.count("--enable-return-routed-experts") == 1
     assert argv.count("--no-enable-decoder-swa-bounded-replay") == 1
     assert {"--enable-lora", "--experts-shared-outer-loras", "--lora-use-virtual-experts"} <= set(argv)
@@ -326,12 +337,19 @@ def test_b200_environment_defaults_and_overrides(tmp_path):
         "SGLANG_SKIP_CHECKPOINT_LOAD_CHECK": "1", "SGLANG_DISABLE_MULTIMEM_AG": "1",
     }
     section = from_spec.deepseek_v41_b200(tmp_path)
-    assert section["server"].pop("extra_env") == expected
+    key = "SGLANG_OPT_DEEPGEMM_HC_PRENORM"
+    assert from_spec.build(section).env() == {**expected, key: "1"}
+    section["server"]["in_place_reload"] = True
+    assert from_spec.build(section).env() == expected
+    section["server"]["in_place_reload"] = False
+    section["server"]["extra_env"][key] = "0"
+    assert from_spec.build(section).env() == expected
+    section["server"].pop("extra_env")
     for options in ({"attention_backend": "dsv4"}, {"enable_lora": True, "lora_target_modules": ["wq_a"]}):
         section["options"] = options
-        assert from_spec.build(section).env() == expected
+        assert from_spec.build(section).env() == {**expected, key: "1" if options.get("enable_lora") else "0"}
     section["server"]["extra_env"] = {"SGLANG_DISABLE_MULTIMEM_AG": "0"}
-    assert from_spec.build(section).env() == {**expected, "SGLANG_DISABLE_MULTIMEM_AG": "0"}
+    assert from_spec.build(section).env() == {**expected, key: "1", "SGLANG_DISABLE_MULTIMEM_AG": "0"}
     section["options"] = {"enable_lora": True}
     engine = from_spec.build(section)
     assert engine.options.max_device_loras == 3
@@ -475,3 +493,67 @@ def test_spec_node_count_fallback_and_validation(member, nnodes, valid):
         assert not problems
     else:
         assert any(">= 1" in error for error in problems)
+
+
+def test_routed_encoding_is_optional_and_validated(tmp_path):
+    section = from_spec.deepseek_v41_b200(tmp_path, nnodes=2)
+    assert "routed_experts_encoding" not in section["options"]
+    assert "max_running_requests" not in section["options"]
+    section["options"].update(dist_init_addr="localhost:23000")
+    engine = from_spec.build(section)
+    assert "--routed-experts-encoding" not in engine.argv(tmp_path)
+    section["options"]["routed_experts_encoding"] = "base64_int32"
+    engine = from_spec.build(section)
+    assert _value(engine.argv(tmp_path), "--routed-experts-encoding") == "base64_int32"
+    info = {"routed_experts_encoding": "zstd"}
+    assert summarize_server_info({"server_args": info}) == info
+    section["options"]["routed_experts_encoding"] = "unknown"
+    with pytest.raises(SamplerEngineError, match="routed_experts_encoding"):
+        from_spec.build(section)
+
+
+def _routed_wire(ids, dtype, *, version=1, extra=b""):
+    from yeto.rl.engine.release_delta import _zstd
+
+    if dtype is None:
+        raw = ids.astype("<i4").tobytes()
+    else:
+        header = struct.pack("<4sB3sIHH", b"SGRE", version, dtype, *ids.shape)
+        values = ids.transpose(1, 0, 2).astype(dtype).tobytes()
+        raw = header + _zstd()[0](values + extra, 1)
+    return {"routed_experts": base64.b64encode(raw).decode()}
+
+
+@pytest.mark.parametrize("dtype", [None, b"|u1", b"<i2", b"<i4"])
+@pytest.mark.parametrize("dense", [False, True])
+def test_routed_experts_wire_parity(dtype, dense):
+    ids = np.arange(1, 25, dtype=np.int32).reshape(4, 3, 2)
+    if dtype != b"|u1":
+        ids[1, 1, 1] = -1
+    wire = np.pad(ids, ((0, 0), (1, 0), (0, 0))) if dense else ids
+    for k in (2, None):
+        decoded = decode_routed_experts(_routed_wire(wire, dtype), prompt_tokens=3, completion_tokens=2,
+                                         moe_layers=3, dense_layers=1, top_k=k)
+        assert decoded.dtype == np.uint16 and decoded.flags.c_contiguous
+        np.testing.assert_array_equal(decoded, ids.astype(np.uint16))
+
+
+@pytest.mark.parametrize("dtype", [None, b"<i4"])
+def test_routed_experts_rejects_invalid_layout_and_ids(dtype):
+    kw = dict(prompt_tokens=3, completion_tokens=2, moe_layers=3, dense_layers=1, top_k=2)
+    ids = np.ones((4, 3, 2), dtype=np.int32)
+    for bad, match in [(ids[:3], "positions"), (ids[:, :2], "layers"), (ids * 0, "all 0"),
+                       (ids * -2, "outside uint16"), (ids * 65535, "outside uint16"),
+                       (np.ones((4, 4, 2)), "dense layer")]:
+        with pytest.raises(SamplerEngineError, match=match):
+            decode_routed_experts(_routed_wire(bad, dtype), **kw)
+
+
+def test_sgre_rejects_invalid_header_frame_and_byte_count():
+    ids = np.ones((4, 3, 2))
+    for meta in [_routed_wire(ids, b"<i2", version=2), _routed_wire(ids, b"<f4"),
+                 _routed_wire(ids, b"<i4", extra=b"x"), _routed_wire(ids.reshape(4, 2, 3), b"<i4"),
+                 {"routed_experts": base64.b64encode(b"SGRE")},
+                 {"routed_experts": base64.b64encode(struct.pack("<4sB3sIHH", b"SGRE", 1, b"|u1", 4, 3, 2))}]:
+        with pytest.raises(SamplerEngineError, match="SGRE"):
+            decode_routed_experts(meta, prompt_tokens=3, completion_tokens=2, moe_layers=3, top_k=2)

@@ -858,6 +858,8 @@ def check_task_dirs(spec: Mapping[str, Any], environ: Any = None) -> TaskDirChec
     if not root:
         return None
     agentic = spec.get("agentic") if isinstance(spec.get("agentic"), Mapping) else {}
+    if agentic.get("agent_server_url"):
+        return None  # The remote server owns the task directories.
     defaults = agentic.get("task_defaults") if isinstance(agentic.get("task_defaults"), Mapping) else {}
     return TaskDirCheck(root, mode=mode, defaults=defaults)
 
@@ -1062,22 +1064,17 @@ def check_prompts_static(spec: Mapping[str, Any]) -> None:
     if (fmt == "agentic") != bool(spec.get("agentic")):
         raise SamplerSpecError("prompts.format agentic and the spec's agentic section go together")
     agentic = spec.get("agentic")
-    if isinstance(agentic, Mapping) and agentic.get("turn_rolling") is not None:
+    if isinstance(agentic, Mapping):
         from yeto.rl.agentic import HarnessConfigError  # noqa: PLC0415
 
-        from .agentic_round import turn_rolling_settings  # noqa: PLC0415
+        from .agentic_round import fast_lane_settings, harness_settings, turn_rolling_settings  # noqa: PLC0415
 
         try:
-            turn_rolling_settings(spec)
-        except HarnessConfigError as error:
-            raise SamplerSpecError(str(error)) from None
-    if isinstance(agentic, Mapping) and agentic.get("fast_lane") is not None:
-        from yeto.rl.agentic import HarnessConfigError  # noqa: PLC0415
-
-        from .agentic_round import fast_lane_settings  # noqa: PLC0415
-
-        try:
-            fast_lane_settings(spec)
+            harness_settings(agentic)
+            if agentic.get("turn_rolling") is not None:
+                turn_rolling_settings(spec)
+            if agentic.get("fast_lane") is not None:
+                fast_lane_settings(spec)
         except HarnessConfigError as error:
             raise SamplerSpecError(str(error)) from None
     check_gateway_dispenser(spec)
@@ -1523,6 +1520,8 @@ def sweep_agentenv_orphans(spec: Mapping[str, Any], env: Any, emit: Callable[...
     another incarnation (:mod:`yeto.rl.harness.harbor.agentenv_labels`). Only on an
     AgentENV sampler; never fails the start."""
     agentic = spec.get("agentic") if isinstance(spec.get("agentic"), Mapping) else {}
+    if agentic.get("agent_server_url"):
+        return []  # Sandbox lifecycle belongs to the external server.
     defaults = agentic.get("task_defaults") if isinstance(agentic.get("task_defaults"), Mapping) else {}
     if str(env.get("HARBOR_ENV_TYPE") or defaults.get("provider") or "") != "agentenv":
         return []

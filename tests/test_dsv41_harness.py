@@ -280,3 +280,200 @@ def test_reattach_uses_task_timeout_policy(monkeypatch, strict):
     assert trajectory.outcome == (Outcome.ABORTED if strict else Outcome.POLICY_LIMIT)
     if strict:
         assert trajectory.reason == "agent_timeout_without_verifier"
+
+
+HARNESS_MIX = ["pi", "claude-code", "codex", "opencode", "terminus-2"]
+
+
+@pytest.mark.parametrize(("task_id", "seed", "extra"), [
+    ("alpine", 14, {"is_alpine": True}),
+    ("tt_go__example", 42, {}),
+    ("lcb__cve-2025-32440", 42, {}),
+])
+def test_musl_pi_remap_is_deterministic_and_respects_pins(task_id, seed, extra):
+    import hashlib
+
+    index = int(hashlib.sha256(f"{seed}:{task_id}".encode()).hexdigest(), 16)
+    assert HARNESS_MIX[index % len(HARNESS_MIX)] == "pi"
+    row = {"instance_id": task_id, "provider": "docker", **extra}
+    expected = HARNESS_MIX[1:][index % (len(HARNESS_MIX) - 1)]
+    for trial in range(8):
+        task = AgentTask.from_mapping(dict(row, trajectory_id=str(trial)), harness_mix=HARNESS_MIX,
+                                      harness_mix_seed=seed)
+        assert task.agent == expected
+    assert AgentTask.from_mapping(row, harness_mix=["pi"]).agent == "pi"
+    assert AgentTask.from_mapping(dict(row, agent="pi"), harness_mix=HARNESS_MIX, harness_mix_seed=seed).agent == "pi"
+
+
+def test_task_extra_metadata_is_json_safe_and_preserves_hashability():
+    row = {"task_id": "task", "agent": "codex", "provider": "boat", "cpus": 4, "network_mode": "private",
+           "verifier_template": {"args": ["run"]}, "non_json": object(), "non_finite": float("nan")}
+    task = AgentTask.from_mapping(row)
+    assert task.extra_metadata == {"cpus": 4, "network_mode": "private", "verifier_template": {"args": ["run"]}}
+    assert {task: "ok"}[AgentTask("task", "codex", "boat")] == "ok"
+
+
+@pytest.mark.parametrize(("key", "bad"), [
+    ("harness_mix", []), ("harness_mix", "pi"), ("harness_mix", ["pi", "../bad"]), ("harness_mix", [1]),
+    ("harness_mix_seed", True), ("harness_mix_seed", "42"), ("agent_server_url", "ftp://invalid"),
+    ("agent_server_url", "http://"), ("agent_server_url", "http://host:99999"), ("agent_server_url", 123),
+])
+def test_agentic_harness_spec_validation(key, bad):
+    from yeto.rl.engine import engine_sampler_entry as entry
+
+    with pytest.raises(entry.SamplerSpecError, match=key):
+        entry.check_prompts_static({"prompts": {"format": "agentic"}, "agentic": {key: bad}})
+
+
+def test_remote_harness_static_checks_and_env_resolution():
+    from yeto.launch.agentic_rows import pool_provider
+    from yeto.rl.agentic import HarnessConfigError
+    from yeto.rl.engine import engine_sampler_entry as entry
+    from yeto.rl.engine.agentic_round import harness_settings
+
+    section = {"agent_server_url": "from_env", "harness_mix": HARNESS_MIX}
+    spec = {"prompts": {"format": "agentic"}, "agentic": section}
+    entry.check_prompts_static(spec)
+    assert entry.check_task_dirs(spec, {"HARBOR_TASKS_DIR": "missing"}) is None
+    assert pool_provider(spec) is None
+    with pytest.raises(HarnessConfigError, match="HARBOR_AGENT_SERVER_URL"):
+        harness_settings(section, {})
+    with pytest.raises(HarnessConfigError, match="HTTP"):
+        harness_settings(section, {"HARBOR_AGENT_SERVER_URL": "file:///invalid"})
+    assert harness_settings(dict(section, agent_server_url="https://server.example/run-root/")) == (
+        "https://server.example/run-root", tuple(HARNESS_MIX), 42)
+
+
+@pytest.mark.parametrize(("response", "outcome", "reward"), [
+    ({"eval_report": {"reward": 0.25}, "reward": 1, "reward_valid": True}, Outcome.OK, 0.25),
+    ({"eval_report": {"score": 1}, "exit_status": "AgentTimeLimitExceeded"}, Outcome.OK, 1.0),
+    ({"reward_valid": True, "reward": 0.75}, Outcome.OK, 0.75),
+    ({"exit_status": "AgentTimeLimitExceeded", "eval_report": {}}, Outcome.POLICY_LIMIT, 0.0),
+    ({"exit_status": "SequenceLengthLimitExceeded", "reward": 1.0}, Outcome.POLICY_LIMIT, 0.0),
+    ({"exit_status": "RpcError", "reward": 0.0}, Outcome.ABORTED, 0.0),
+    ({"exit_status": "TaskNotFound", "eval_report": {}}, Outcome.ABORTED, 0.0),
+    ({"exit_status": "SandboxBootFailure", "reward_valid": False, "reward": 0}, Outcome.ABORTED, 0.0),
+    ({"exit_status": "AgentTimeoutError"}, Outcome.ABORTED, 0.0),
+    ({"reward_valid": True, "reward": float("nan")}, Outcome.ABORTED, 0.0),
+    ({"reward_valid": True, "reward": True}, Outcome.ABORTED, 0.0),
+    ({"exit_status": "AgentTimeLimitExceeded", "eval_report": {"_invalid_reward_reason": "verifier crashed"},
+      "reward_valid": True, "reward": 0.0}, Outcome.ABORTED, 0.0),
+    ({"eval_report": {}, "reward": 0}, Outcome.ABORTED, 0.0),
+])
+def test_agent_server_verdict_classification(response, outcome, reward):
+    from yeto.rl.agentic import classify
+    from yeto.rl.harness.harbor.agent_server import verdict_from_response
+
+    verdict = verdict_from_response(dict(response, agent_metrics={"steps": 2}))
+    assert verdict.agent_metrics == {"steps": 2}
+    assert classify(verdict)[:2] == (outcome, reward)
+    if outcome is not Outcome.OK:
+        assert verdict.rewards is None
+    if outcome is Outcome.POLICY_LIMIT:
+        assert response["exit_status"] in verdict.exception_message
+
+
+def test_agent_server_preserves_verifier_trust_checks():
+    from yeto.rl.agentic import TrustViolation, classify
+    from yeto.rl.harness.harbor.agent_server import verdict_from_response
+
+    with pytest.raises(TrustViolation):
+        classify(verdict_from_response({"eval_report": {"reward": 2}, "reward_valid": True, "reward": 1}))
+
+
+@pytest.mark.asyncio
+async def test_remote_trials_call_distinct_proxy_sessions_with_one_group_agent(monkeypatch):
+    import socket
+    import sys
+
+    import httpx
+    from aiohttp import ClientSession, web
+    from aiohttp.test_utils import TestServer
+
+    from yeto.rl.agentic import classify
+    from yeto.rl.engine.agentic_round import round_factory
+    from yeto.rl.engine.engine_sampler import PromptItem
+    from yeto.rl.engine.sampler_engine import Provenance, SamplingParams
+    from yeto.rl.harness.chat_templates import ChatTemplate
+    from yeto.rl.harness.harbor import HarborAgentServerHarness, HarborSettings
+
+    monkeypatch.setitem(sys.modules, "harbor", None)
+    monkeypatch.setattr(HarborSettings, "from_env", lambda: pytest.fail("local Harbor setup"))
+    monkeypatch.setattr(_Template, "spec", SimpleNamespace(name="test", verified=True, stop_tokens=("!",),
+                                                          keeps_history_reasoning=True))
+    monkeypatch.setattr(ChatTemplate, "load", lambda *args, **kwargs: _Template())
+    transport = httpx.AsyncHTTPTransport
+
+    def keepalive_transport(**kwargs):
+        assert (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1) in kwargs["socket_options"]
+        return transport(**kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", keepalive_transport)
+    payloads = []
+
+    async def run(request):
+        payload = await request.json()
+        if payload["task_id"] == "failed":
+            return web.json_response({"eval_report": {"reward": 0.0}}, status=503)
+        payloads.append(payload)
+        body = {"model": "ds41", "messages": [{"role": "user", "content": "task"}]}
+        async with ClientSession() as client:
+            async with client.post(payload["base_url"] + "/chat/completions", json=body) as answer:
+                assert answer.status == 200, await answer.text()
+        return web.json_response({"eval_report": {"reward": 1.0}, "agent_metrics": {"turns": 1}})
+
+    app = web.Application()
+    app.router.add_post("/api/run", run)
+    async with TestServer(app) as server:
+        url = str(server.make_url("/api/"))
+        engine = FakeEngine(token_reply=lambda prompt, index: _Template.encode("ok!"))
+        engine.start(None, 0)
+        spec = {"sampling": {}, "agentic": {"agent_server_url": "from_env", "harness_mix": HARNESS_MIX,
+                                            "turn_max_tokens": 32, "template": "test", "model": "ds41",
+                                            "max_in_flight": 4, "max_response_len": 64}}
+        make = round_factory(spec, engine, {"HARBOR_AGENT_SERVER_URL": url})
+        sampling = SamplingParams(max_tokens=32, n=4)
+        rnd = make(engine, None, prompts=lambda _: [], sampling=sampling, emit=lambda *a, **kw: None,
+                   provenance=Provenance.of(engine.identity, sampler_id="s", sampling=sampling))
+        try:
+            assert isinstance(rnd.harness, HarborAgentServerHarness)
+            extra = {"domain": "shell", "is_alpine": False, "cpus": 2, "memory_mb": 1024,
+                     "container_mode": "docker", "docker_image": "example", "verifier_mode": "separate",
+                     "dataset_name": "test", "orig_task_uid": "xyz", "task_name": "task"}
+            row = dict(extra, instance_id="task-123", agent_timeout_sec=3600, verifier_timeout_sec=300,
+                       agent_template="custom", max_seq_len=262144, base_url="ignored", model="ignored")
+            item = PromptItem("p", "prompt", metadata={"agent_task": row})
+            gate = AdmissionGate(4)
+            trials = [asyncio.run_coroutine_threadsafe(rnd._trial(item, f"session-{i}", gate), rnd.loop.loop)
+                      for i in range(sampling.n)]
+            results = await asyncio.wait_for(asyncio.gather(*(asyncio.wrap_future(t) for t in trials)), 15)
+            assert all(r.trajectory.outcome == Outcome.OK and r.segments.response_ids for r in results)
+            assert len({p["base_url"] for p in payloads}) == sampling.n
+            for payload in payloads:
+                assert payload == {**extra, "instance_id": "task-123", "task_id": "task-123",
+                                   "agent_name": "claude-code", "model": "openai/ds41", "base_url": payload["base_url"],
+                                   "agent_timeout_sec": 3600, "verifier_timeout_sec": 300,
+                                   "agent_template": "custom", "max_seq_len": 262144}
+            failed = await rnd.harness.run(AgentTask("failed", "pi", "docker"), "http://proxy/v1")
+            assert failed.rewards is None and classify(failed)[0] is Outcome.ABORTED
+        finally:
+            rnd.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("wall", "timeout"), [(100, 600), (7200, 7320)])
+async def test_agent_server_timeout_is_infrastructure(monkeypatch, wall, timeout):
+    import httpx
+
+    from yeto.rl.agentic import AgentBudget, classify
+    from yeto.rl.harness.harbor import HarborAgentServerHarness
+
+    async def timed_out(request):
+        assert request.extensions["timeout"]["read"] == timeout
+        raise httpx.ReadTimeout("idle connection")
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **kwargs: httpx.MockTransport(timed_out))
+    task = AgentTask("slow", "codex", "docker", budget=AgentBudget(wall_clock_s=wall))
+    verdict = await HarborAgentServerHarness("http://server").run(task, "http://proxy/v1")
+    assert verdict.rewards is None and classify(verdict)[0] is Outcome.ABORTED
+    assert "ReadTimeout" in verdict.exception_message

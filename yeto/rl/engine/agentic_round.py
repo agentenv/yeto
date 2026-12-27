@@ -749,6 +749,7 @@ class AgenticRound(EngineRound):
     def __init__(self, engine: Any, writer: Any, *, recorder: Any, harness: Any, max_in_flight: int,
                  max_response_len: int, max_prompt_len: int | None = None, min_samples: int = 2,
                  task_defaults: Mapping[str, Any] | None = None,
+                 harness_mix: Sequence[str] | None = None, harness_mix_seed: int = 42,
                  sampling_params: Mapping[str, Any] | None = None,
                  loop: LoopThread | None = None, weight_switch: str = "auto",
                  drain_timeout_s: float | None = None, release_poll_s: float = 5.0, wait_s: float = 0.5,
@@ -791,6 +792,8 @@ class AgenticRound(EngineRound):
         self.max_prompt_len = None if max_prompt_len is None else int(max_prompt_len)
         self.min_samples = int(min_samples)
         self.task_defaults = dict(task_defaults or {})
+        self.harness_mix = tuple(harness_mix or ())
+        self.harness_mix_seed = harness_mix_seed
         self.sampling_params = dict(sampling_params or {"temperature": self.sampling.temperature,
                                                         "top_p": self.sampling.top_p})
         # The round imports harbor lazily on two threads: the caller's (the round's breaker
@@ -1018,7 +1021,8 @@ class AgenticRound(EngineRound):
         if not isinstance(row, Mapping):
             raise HarnessConfigError(f"prompt {item.prompt_id}: no {AGENT_TASK_KEY} mapping")
         try:
-            task = AgentTask.from_mapping(row, defaults=self.task_defaults)
+            task = AgentTask.from_mapping(row, defaults=self.task_defaults, harness_mix=self.harness_mix,
+                                          harness_mix_seed=self.harness_mix_seed)
         except ValueError as exc:
             raise HarnessConfigError(f"prompt {item.prompt_id}: {exc}") from exc
         return dataclasses.replace(task, trajectory_id=session)
@@ -2620,6 +2624,27 @@ def _streaming_mode_setting(proxy_cfg: Mapping[str, Any]) -> str:
     return raw
 
 
+def harness_settings(
+    section: Mapping[str, Any], environ: Mapping[str, str] | None = None,
+) -> tuple[str | None, tuple[str, ...], int]:
+    """Validate the same harness settings at preflight and on the sampler."""
+    from yeto.rl.agentic import HarnessConfigError
+    from yeto.rl.agentic.types import is_safe_id
+
+    mix = section.get("harness_mix")
+    if "harness_mix" in section and (not isinstance(mix, list) or not mix or not all(map(is_safe_id, mix))):
+        raise HarnessConfigError("spec agentic.harness_mix must be a non-empty list of safe agent names")
+    seed = section.get("harness_mix_seed", 42)
+    if type(seed) is not int:
+        raise HarnessConfigError("spec agentic.harness_mix_seed must be an integer")
+    url = section.get("agent_server_url")
+    if url is not None:
+        from yeto.rl.harness.harbor.agent_server import resolve_agent_server_url
+
+        url = resolve_agent_server_url(url, environ)
+    return url, tuple(mix or ()), seed
+
+
 def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, str], *,
                   wal: Any = None) -> Callable[..., AgenticRound]:
     """``make_round`` of :func:`~.engine_sampler.build_engine_sampler` from the
@@ -2684,6 +2709,9 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
       groups, ``warn``; ``pause`` holds the store dispenser's claims for up to 300 s);
     * ``task_defaults``: :meth:`AgentTask.from_mapping` defaults; ``provider``
       falls back to ``HARBOR_ENV_TYPE``;
+    * ``harness_mix`` assigns one agent per task using ``harness_mix_seed`` (default 42).
+      An explicit row agent wins. ``agent_server_url`` runs trials on a remote Harbor
+      server (HTTP(S) base URL, or ``from_env`` for ``HARBOR_AGENT_SERVER_URL``).
     * ``compaction`` (optional, default off): the records proxy's context
       compaction (:func:`spec_compaction`; one training sample per segment).
 
@@ -2709,13 +2737,11 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
     from yeto.rl.harness.gateway import records_env
     from yeto.rl.harness.gateway.proxy import RecordsProxy
     from yeto.rl.harness.gateway.recorder import ProxyTokenRecorder
-    from yeto.rl.harness.harbor import HarborHarness, HarborSettings, build_trial_config
-    from yeto.rl.harness.harbor.agentenv_client import check_in_flight_cap as check_agentenv_cap
-    from yeto.rl.harness.harbor.boat_client import check_in_flight_cap
 
     from .session_host import parse_session_host, resolve_proxy_secret
 
     section = dict(spec["agentic"])
+    server_url, mix, mix_seed = harness_settings(section, environ)
     host = parse_session_host(spec)  # None without session_host: every line below as before
     try:
         sampling = dict(spec["sampling"])
@@ -2824,29 +2850,39 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
                                       port=int(proxy_cfg.get("port", 0)), public_base=public_base,
                                       path_secret=path_secret,
                                       allow_compaction=True)  # one buffer sample per compaction segment
-        settings = dataclasses.replace(HarborSettings.from_env(), turn_max_tokens=signed["max_tokens"])
-        build = partial(build_trial_config, settings=settings)
-        if compaction is not None:
-            build = proxy_compaction_trials(build)
-        harness = HarborHarness(build, setup_retries=settings.setup_retries)
         defaults = {"model_name": model, **dict(section.get("task_defaults") or {})}
-        provider = str(environ.get("HARBOR_ENV_TYPE", "") or "").strip().lower()
-        if provider and "provider" not in defaults:
-            defaults["provider"] = provider
+        if server_url:
+            from yeto.rl.harness.harbor import HarborAgentServerHarness
+
+            harness = HarborAgentServerHarness(server_url)
+            defaults.setdefault("provider", "agent-server")
+        else:
+            from yeto.rl.harness.harbor import HarborHarness, HarborSettings, build_trial_config
+
+            settings = dataclasses.replace(HarborSettings.from_env(), turn_max_tokens=signed["max_tokens"])
+            build = partial(build_trial_config, settings=settings)
+            if compaction is not None:
+                build = proxy_compaction_trials(build)
+            harness = HarborHarness(build, setup_retries=settings.setup_retries)
+            provider = str(environ.get("HARBOR_ENV_TYPE", "") or "").strip().lower()
+            if provider:
+                defaults.setdefault("provider", provider)
         if switch not in WEIGHT_SWITCHES:
             raise HarnessConfigError(f"spec agentic.weight_switch must be one of {WEIGHT_SWITCHES}, got {switch!r}")
         switch = resolve_weight_switch(switch, engine)
         if switch == "live" and not updates_during_generation(engine):
             raise HarnessConfigError("spec agentic.weight_switch live needs an engine with live_update")
-        if defaults.get("provider") == "boat":
-            check_in_flight_cap(max_in_flight)
-        if defaults.get("provider") == "agentenv":
-            check_agentenv_cap(max_in_flight)
-        if defaults.get("provider"):
+        if not server_url and defaults.get("provider"):
             # A trial waiting for a sandbox slot would spend its wall-clock budget waiting:
             # the cap (harness.sandbox_caps.max_sandboxes, required for remote-docker) must cover max_in_flight.
+            from yeto.rl.harness.harbor.agentenv_client import check_in_flight_cap as check_agentenv_cap
+            from yeto.rl.harness.harbor.boat_client import check_in_flight_cap
             from yeto.rl.harness.harbor.capacity import process_limits
 
+            if defaults["provider"] == "boat":
+                check_in_flight_cap(max_in_flight)
+            if defaults["provider"] == "agentenv":
+                check_agentenv_cap(max_in_flight)
             slots = process_limits().slots(str(defaults["provider"]))
             if slots is not None and slots.limit < max_in_flight:
                 raise HarnessConfigError(f"agentic.max_in_flight {max_in_flight} exceeds the {defaults['provider']} "
@@ -2889,6 +2925,7 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
                             max_prompt_len=None if section.get("max_prompt_len") is None
                             else int(section["max_prompt_len"]),
                             min_samples=min_samples, task_defaults=defaults,
+                            harness_mix=mix, harness_mix_seed=mix_seed,
                             sampling_params={"temperature": signed["temperature"], "top_p": signed["top_p"]},
                             weight_switch=switch, drain_timeout_s=drain_timeout_s, loop=loop,
                             abandon_grace_s=abandon_grace_s,

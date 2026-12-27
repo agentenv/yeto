@@ -65,6 +65,8 @@ def deepseek_v41_b200(base_dir: str | Path, *, max_lora_rank: int = 64, nnodes: 
                    "topology": f"tp{tp}", "max_model_len": 262144, "extra_env": dict(DSV41_ENV)},
         "options": {
             "tp": tp, "nnodes": nnodes, "ep_size": tp, "attn_dp_size": 1 if nnodes == 1 else tp, "dtype": "bfloat16",
+            **({"max_running_requests": 256, "chunked_prefill_size": 32768, "cuda_graph_max_bs_decode": 128,
+                "routed_experts_encoding": "zstd"} if nnodes == 1 else {}),
             "attention_backend": "dsv4", "engram_config": json.dumps(engram),
             "enable_return_routed_experts": True, "disable_decoder_swa_bounded_replay": True,
             "enable_lora": True, "max_lora_rank": max_lora_rank, "max_device_loras": 4 if nnodes > 1 else 3,

@@ -117,6 +117,7 @@ import json
 import logging
 import os
 import re
+import struct
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -206,7 +207,7 @@ def run_help_probe(argv: Sequence[str], timeout_s: float = HELP_PROBE_TIMEOUT_S)
 
 SERVER_INFO_KEYS = ("version", "attn_dp_size", "dp_size", "enable_dp_attention", "enable_return_routed_experts",
                     "enable_return_indexer_topk", "enable_fp32_lm_head", "moe_runner_backend", "quantization",
-                    "load_format", "tp_size", "model_path",
+                    "load_format", "tp_size", "model_path", "routed_experts_encoding",
                     # the K3.1 inference knobs of upstream main (resolved values; absent on older servers)
                     "attention_backend", "dsa_prefill_backend", "dsa_decode_backend", "dsa_topk_backend",
                     "dcp_size", "attn_cp_size", "enable_prefill_cp", "moe_a2a_backend", "speculative_algorithm")
@@ -269,12 +270,12 @@ class SGLangOptions:
     sparse_check_elements: int = 256  # elements per sampled tensor
     sparse_prepare_timeout_s: float = 3600.0
     # R3: start with ``--enable-return-routed-experts`` and ask every request for
-    # ``return_routed_experts``; ``meta_info.routed_experts`` (int32 base64 of
-    # ``[prompt + response - 1, L_moe, top_k]``) becomes ``Completion.routed_experts``
+    # ``return_routed_experts``. Both wire encodings become ``Completion.routed_experts``
     # as uint16 (buffer_payload.ROUTED_EXPERTS_DTYPE)
     return_routed_experts: bool = False
     # Enable server support independently of whether every request asks for routing data.
     enable_return_routed_experts: bool = False
+    routed_experts_encoding: str | None = None
     disable_decoder_swa_bounded_replay: bool = False
     # indexer top-k replay: the server flag only (``--enable-return-indexer-topk``);
     # the payload is not decoded in this version (about 196 KB per token on K3.1)
@@ -348,7 +349,6 @@ DSV41_ENV = {
     "SGLANG_OPT_FUSE_WQA_WKV": "0",
     "SGLANG_DSV4_FP4_EXPERTS": "0",
     "SGLANG_OPT_FP8_WO_A_GEMM": "0",
-    "SGLANG_OPT_DEEPGEMM_HC_PRENORM": "0",
     "SGLANG_SKIP_CHECKPOINT_LOAD_CHECK": "1",
     "SGLANG_DISABLE_MULTIMEM_AG": "1",
 }
@@ -549,6 +549,48 @@ def routed_top_k(model_dir: Path) -> int | None:
 
 
 ROUTED_EXPERTS_WIRE_DTYPE = "<i4"  # meta_info.routed_experts: int32 little-endian, no shape
+_SGRE_HEADER = struct.Struct("<4sB3sIHH")
+
+
+def _decode_sgre(data: bytes, rows: int, layers: int, dense: int, top_k: int | None) -> np.ndarray:
+    """Validate the wire geometry before decompressing a single layer-major SGRE frame."""
+    if len(data) < _SGRE_HEADER.size:
+        raise SamplerEngineError("sglang routed_experts: truncated SGRE header")
+    magic, version, dtype_str, tokens, wire_layers, k = _SGRE_HEADER.unpack_from(data)
+    if magic != b"SGRE" or version != 1 or dtype_str not in (b"|u1", b"<i2", b"<i4"):
+        raise SamplerEngineError(f"sglang routed_experts: unsupported SGRE version {version} or dtype {dtype_str!r}")
+    if (tokens != rows or not tokens or not k or wire_layers not in (layers, layers + dense)
+            or (top_k and k != top_k)):
+        raise SamplerEngineError(f"sglang routed_experts: SGRE shape {(tokens, wire_layers, k)} does not match "
+                                 f"{rows} positions, {layers} MoE or {layers + dense} model layers, top_k={top_k}")
+    dtype = np.dtype(dtype_str)
+    nbytes = tokens * wire_layers * k * dtype.itemsize
+    frame = memoryview(data)[_SGRE_HEADER.size:]
+    try:
+        import zstandard
+    except ImportError:
+        try:
+            from compression import zstd  # Python >= 3.14
+        except ImportError as exc:
+            raise SamplerEngineError("sglang routed_experts: install zstandard or use Python >= 3.14") from exc
+        try:
+            decoder = zstd.ZstdDecompressor()
+            raw = decoder.decompress(frame, max_length=nbytes + 1)
+            if not decoder.eof or decoder.unused_data:
+                raise SamplerEngineError("sglang routed_experts: expected one complete SGRE zstd frame")
+        except zstd.ZstdError as exc:
+            raise SamplerEngineError("sglang routed_experts: invalid SGRE zstd frame") from exc
+    else:
+        try:
+            # max_output_size applies only when the frame omits its content size.
+            if zstandard.frame_content_size(frame) not in (-1, nbytes):
+                raise SamplerEngineError(f"sglang routed_experts: expected {nbytes} SGRE bytes")
+            raw = zstandard.ZstdDecompressor().decompress(frame, max_output_size=nbytes, allow_extra_data=False)
+        except zstandard.ZstdError as exc:
+            raise SamplerEngineError("sglang routed_experts: invalid SGRE zstd frame") from exc
+    if len(raw) != nbytes:
+        raise SamplerEngineError(f"sglang routed_experts: expected {nbytes} SGRE bytes, received {len(raw)}")
+    return np.frombuffer(raw, dtype=dtype).reshape(wire_layers, rows, k).transpose(1, 0, 2)
 
 
 def decode_routed_experts(meta: dict[str, Any], *, prompt_tokens: int, completion_tokens: int,
@@ -559,6 +601,9 @@ def decode_routed_experts(meta: dict[str, Any], *, prompt_tokens: int, completio
     ``get_routed_experts_from_response``) and ``L_moe`` = ``moe_layers`` (else
     ``meta_info.routed_experts_num_layers`` when the server sends it). None
     when the response has no field.
+
+    Legacy payloads are little-endian int32. SGRE v1 carries its own shape,
+    dtype and a zstd frame in layer-major order. Both use the same routing checks.
 
     The wire carries one row per *model* layer (Miles reshapes with
     ``args.num_layers``): on sglang-miles-kimi-k31@35708f76 the Kimi-K3-4layer
@@ -581,33 +626,42 @@ def decode_routed_experts(meta: dict[str, Any], *, prompt_tokens: int, completio
     if encoded is None:
         return None
     rows = int(prompt_tokens) + int(completion_tokens) - 1
-    flat = np.frombuffer(base64.b64decode(encoded), dtype=ROUTED_EXPERTS_WIRE_DTYPE)
-    if rows <= 0 or flat.size == 0 or flat.size % rows:
-        raise SamplerEngineError(f"sglang routed_experts has {flat.size} ids for {rows} positions "
+    layers = int(moe_layers or meta.get("routed_experts_num_layers") or 0)
+    dense = max(int(dense_layers or 0), 0)
+    try:
+        data = base64.b64decode(encoded, validate=True)
+        if data.startswith(b"SGRE"):
+            ids = _decode_sgre(data, rows, layers, dense, top_k)
+            top_k = ids.shape[2]  # authoritative even when both layouts divide the row
+        else:
+            ids = np.frombuffer(data, dtype=ROUTED_EXPERTS_WIRE_DTYPE)
+    except (ValueError, TypeError) as exc:
+        raise SamplerEngineError("sglang routed_experts: invalid base64 or int32 data") from exc
+    if rows <= 0 or ids.size == 0 or ids.size % rows:
+        raise SamplerEngineError(f"sglang routed_experts has {ids.size} ids for {rows} positions "
                                  f"({prompt_tokens} prompt + {completion_tokens} output tokens - 1)")
-    if int(flat.min()) < -1 or int(flat.max()) > np.iinfo(np.uint16).max - 1:
-        raise SamplerEngineError(f"sglang routed_experts holds id {int(flat.min())}..{int(flat.max())}, "
+    low, high = int(ids.min()), int(ids.max())
+    if low < -1 or high > np.iinfo(np.uint16).max - 1:
+        raise SamplerEngineError(f"sglang routed_experts holds id {low}..{high}, "
                                  "outside uint16 (-1 is the pad)")
-    if int(flat.max()) == 0 and flat.size > 1:
+    if high == 0 and ids.size > 1:
         raise SamplerEngineError("sglang routed_experts are all 0: the MoE runner backend bypasses the "
                                  "top-k capture (e.g. flashinfer_trtllm); use a backend that routes "
                                  "through TopK (Marlin MXFP4 on K3.1)")
-    layers = moe_layers or meta.get("routed_experts_num_layers")
-    per_row = flat.size // rows
+    per_row = ids.size // rows
     if not layers:
         raise SamplerEngineError("sglang routed_experts: the MoE layer count is unknown (set "
                                  "SGLangOptions.moe_layers or serve a release whose config.json has "
                                  "num_hidden_layers and first_k_dense_replace)")
-    layers = int(layers)
-    dense = max(int(dense_layers or 0), 0)
     if top_k:
         k = int(top_k)
         if per_row == layers * k:
-            return routed_experts_uint16(flat.reshape(rows, layers, k), where="sglang routed_experts")
+            return routed_experts_uint16(np.ascontiguousarray(ids.reshape(rows, layers, k)),
+                                         where="sglang routed_experts")
         if not (dense and per_row == (layers + dense) * k):
             raise SamplerEngineError(f"sglang routed_experts: {per_row} ids per position are neither {layers} MoE "
                                      f"layers nor {layers + dense} model layers of top-{k}")
-        full = flat.reshape(rows, layers + dense, k)
+        full = ids.reshape(rows, layers + dense, k)
         head = full[:, :dense]
         if ((head != 0) & (head != -1)).any():
             raise SamplerEngineError(f"sglang routed_experts: the {dense} leading dense layer(s) carry expert ids "
@@ -616,7 +670,7 @@ def decode_routed_experts(meta: dict[str, Any], *, prompt_tokens: int, completio
     # Both layouts may divide per_row (3 x 8 = 4 x 6): the model layout is taken only when
     # its dense head rows are all zero, which an L_moe layout of real routings never is.
     if dense and per_row % (layers + dense) == 0:
-        full = flat.reshape(rows, layers + dense, per_row // (layers + dense))
+        full = ids.reshape(rows, layers + dense, per_row // (layers + dense))
         head = full[:, :dense]
         if int(head.max()) == 0:
             return routed_experts_uint16(np.ascontiguousarray(full[:, dense:]), where="sglang routed_experts")
@@ -624,7 +678,7 @@ def decode_routed_experts(meta: dict[str, Any], *, prompt_tokens: int, completio
             raise SamplerEngineError(f"sglang routed_experts: the {dense} leading dense layer(s) carry expert ids "
                                      f"(max {int(head.max())}); the model layout is not the one expected")
     if per_row % layers == 0:
-        return routed_experts_uint16(flat.reshape(rows, layers, per_row // layers), where="sglang routed_experts")
+        return routed_experts_uint16(ids.reshape(rows, layers, per_row // layers), where="sglang routed_experts")
     raise SamplerEngineError(f"sglang routed_experts: {per_row} ids per position do not split into "
                              f"{layers} MoE layers" + (f" (nor {layers + dense} model layers)" if dense else ""))
 
@@ -712,6 +766,8 @@ class SGLangServerEngine(ServerEngine):
         super().__init__(config, **kw)
         self.options = options or SGLangOptions()
         o = self.options
+        if o.routed_experts_encoding not in (None, "base64_int32", "zstd"):
+            raise SamplerEngineError("routed_experts_encoding must be base64_int32 or zstd")
         if not 0 <= o.node_rank < o.nnodes or o.tp % o.nnodes:
             raise SamplerEngineError("distributed serving needs a valid node_rank and TP divisible by nnodes")
         if o.max_lora_rank is not None and o.max_lora_rank <= 0:
@@ -847,7 +903,7 @@ class SGLangServerEngine(ServerEngine):
             argv += ["--nnodes", str(o.nnodes), "--node-rank", str(o.node_rank)]
         for name in ("ep_size", "attention_backend", "engram_config", "reasoning_parser", "tool_call_parser",
                      "kv_cache_dtype", "cuda_graph_max_bs_decode", "max_running_requests", "chunked_prefill_size",
-                     "mem_fraction_static", "dtype", "dist_init_addr", "nccl_port"):
+                     "mem_fraction_static", "dtype", "dist_init_addr", "nccl_port", "routed_experts_encoding"):
             value = getattr(o, name)
             if value is not None:
                 argv += ["--" + name.replace("_", "-"), str(value)]
@@ -968,7 +1024,9 @@ class SGLangServerEngine(ServerEngine):
         if o.attention_backend == "dsv4" or (o.enable_lora and (
                 o.experts_shared_outer_loras or o.lora_use_virtual_experts
                 or set(o.lora_target_modules).intersection(DSV41_ATTENTION))):
-            env = {**DSV41_ENV, **env}
+            # Adapter-only reload leaves the fused base weights intact.
+            prenorm = "1" if o.enable_lora and not self.config.in_place_reload else "0"
+            env = {**DSV41_ENV, "SGLANG_OPT_DEEPGEMM_HC_PRENORM": prenorm, **env}
         if self.options.platform == "rocm":  # the preset first: extra_env (super) wins
             env = {**ROCM_ENV_PRESET, **({} if self.options.rocm_aiter is None else
                                          {"SGLANG_USE_AITER": "1" if self.options.rocm_aiter else "0"}), **env}

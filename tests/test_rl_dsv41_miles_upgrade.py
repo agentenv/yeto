@@ -239,20 +239,22 @@ def test_build_lock_and_patch_bundle():
     assert "max_allocated_GB" in paths[-2].read_text() and "max_reserved_GB" in paths[-2].read_text()
 
 
-def _offload_additions(path):
+def _offload_hunks(path):
     patch = overlays.patch_paths()[-2].read_text()
     section = patch.split(f"+++ b/{path}\n", 1)[1].split("diff --git ", 1)[0]
-    return "\n".join(line[1:] for line in section.splitlines() if line.startswith("+"))
+    return ["\n".join(line[1:] for line in hunk.splitlines() if line.startswith("+"))
+            for hunk in re.split(r"^@@ .+? @@.*\n", section, flags=re.M)[1:]]
 
 
 def test_actor_only_drains_an_already_loaded_plugin(monkeypatch):
-    source = _offload_additions("miles/backends/megatron_utils/actor.py")
+    hunks = _offload_hunks("miles/backends/megatron_utils/actor.py")
+    source = next(h for h in hunks if "def _finish_actor_train" in h)
     module = ports_recipe.SPEC[0]
     assert f'sys.modules.get("{module}")' in source
     assert "from miles_plugins" not in source and "import miles_plugins" not in source
     calls = Mock()
-    namespace = {"clear_memory": calls.clear}
-    exec(source.split("            # Reset peak", 1)[0], namespace)
+    namespace = {"clear_memory": calls.clear, "os": os, "sys": sys}
+    exec(source, namespace)
     drain = namespace["_drain_dsv41_host_offload_and_clear_memory"]
     monkeypatch.delitem(sys.modules, module, raising=False)
     drain()
@@ -266,43 +268,85 @@ def test_actor_only_drains_an_already_loaded_plugin(monkeypatch):
     clear = call.clear(clear_host_memory=True)
     assert calls.mock_calls == [clear, clear, call.drain(), clear]
 
+    monkeypatch.delenv("MILES_DSV41_CPU_OFFLOAD_DRAIN_EVERY_STEP", raising=False)
+    plugin.quiesce_cpu_offload_pool = calls.quiesce
+    namespace["_finish_actor_train"]()
+    monkeypatch.setenv("MILES_DSV41_CPU_OFFLOAD_DRAIN_EVERY_STEP", "1")
+    namespace["_finish_actor_train"]()
+    assert calls.mock_calls[-3:] == [call.quiesce(), call.drain(), clear]
+
 
 def test_offload_pool_reuses_slabs_and_rejects_stale_returns(monkeypatch):
-    # Run the actual additions to _install_patches and the module-level drain
-    # without importing Megatron or allocating GPU or pinned memory.
-    source = _offload_additions("miles_plugins/models/deepseek_v4_1/deepseek_v4_1.py")
-    assert "class _ReusableCpuOffloadPool:" in source
-    assert "\ndef drain_cpu_offload_pool()" in source
-    block = SimpleNamespace(_checkpointed_forward=lambda self, value: value)
-    torch = SimpleNamespace(empty=Mock(side_effect=lambda *a, **kw: object()), uint8=object(),
-                            cuda=SimpleNamespace(is_available=lambda: False), _C=SimpleNamespace())
-    namespace = dict(TransformerBlock=block, torch=torch, functools=functools, os=os)
-    exec("def install():\n" + source, namespace)
-    drain = namespace["drain_cpu_offload_pool"]
-    assert drain() == 0
+    # Exercise the packaged pool without allocating GPU or pinned memory.
+    torch = SimpleNamespace(empty=Mock(return_value=object()), uint8=object(),
+                            cuda=SimpleNamespace(is_initialized=lambda: False))
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    namespace = {"__name__": "cpu_offload"}
+    monkeypatch.delenv("MILES_DSV41_CPU_OFFLOAD_MAX_POOL_GB", raising=False)
+    source, = _offload_hunks("miles_plugins/models/deepseek_v4_1/cpu_offload.py")
+    exec(source, namespace)
+    namespace["_allocate_pinned"] = lambda size: object()
+    pool = namespace["_DSV41_CPU_OFFLOAD_POOL"]
+    assert pool._max_bytes == 48 * 1024**3
+    pool._max_bytes = 1024
+    buf, size, pooled, gen = pool.acquire(1000, True)
+    assert pooled and size == 1024
+    assert pool.acquire(512, True)[1:3] == (512, False)
+    event = Mock()
+    event.query.return_value = False
+    pool.release(buf, size, event, gen)
+    assert pool.acquire(999, True)[0] is buf
+    event.synchronize.assert_called_once_with()
+    assert namespace["drain_cpu_offload_pool"]() == size
+    pool.release(buf, size, event, gen)
+    assert event.synchronize.call_count == 2
+    assert pool.acquire(999, True)[0] is not buf
+
+
+def test_checkpoint_hooks_preserve_trigger_and_wrapper(monkeypatch):
+    hunks = _offload_hunks("miles_plugins/models/deepseek_v4_1/deepseek_v4_1.py")
+    block = SimpleNamespace(_checkpointed_forward=lambda self, value: value, _v41_has_engram=False)
+    hooks = Mock(return_value=nullcontext())
+    torch = SimpleNamespace(autograd=SimpleNamespace(graph=SimpleNamespace(saved_tensors_hooks=hooks)))
+    namespace = dict(TransformerBlock=block, torch=torch, functools=functools, os=os,
+                     atexit=Mock(), nullcontext=nullcontext)
+    exec(next(h for h in hunks if "def _checkpoint_offload_hooks" in h), namespace)
+    exec(next(h for h in hunks if "def drain_cpu_offload_pool" in h), namespace)
+    wrapper = next(h for h in hunks if "def _checkpointed_forward_with_cpu_offload" in h)
+    exec("def install():\n" + wrapper[wrapper.index("    if getattr(TransformerBlock"):], namespace)
     namespace["install"]()
     assert block._checkpointed_forward._dsv41_cpu_offload_wrapped
     monkeypatch.delenv("MILES_DSV41_CPU_OFFLOAD_CHECKPOINTS", raising=False)
-    assert block._checkpointed_forward(None, 7) == 7
-    hooks = Mock(return_value=nullcontext())
-    torch.autograd = SimpleNamespace(graph=SimpleNamespace(saved_tensors_hooks=hooks))
+    assert block._checkpointed_forward(block, 7) == 7
+    hooks.assert_not_called()
     monkeypatch.setenv("MILES_DSV41_CPU_OFFLOAD_CHECKPOINTS", "1")
-    assert block._checkpointed_forward(None, 9) == 9
+    monkeypatch.delenv("MILES_DSV41_CPU_OFFLOAD_TRIGGER_GB", raising=False)
+    assert block._checkpointed_forward(block, 9) == 9
     hooks.assert_called_once()
     assert all(callable(fn) for fn in hooks.call_args.args)
-    pool = namespace["_DSV41_CPU_OFFLOAD_POOL"]
-    cap = 16 * 1024**2
-    buf, size, pooled, gen = pool.acquire(1024, True, cap)
-    assert pooled and size == cap
-    assert pool.acquire(2048, True, cap)[1:3] == (2048, False)
-    event = Mock()
-    pool.release(buf, size, event, gen)
-    assert pool.acquire(512, True, cap)[0] is buf
-    event.synchronize.assert_called_once_with()
-    assert drain() == cap
-    pool.release(buf, size, event, gen)
-    assert event.synchronize.call_count == 2
-    assert pool.acquire(512, True, cap)[0] is not buf
+    monkeypatch.setenv("MILES_DSV41_CPU_OFFLOAD_TRIGGER_GB", "76.1")
+    with pytest.raises(ValueError, match="cannot exceed 76.0"):
+        block._checkpointed_forward(block, 9)
+
+
+def test_apply_overlay_on_detached_upstream(tmp_path):
+    source = Path(os.environ.get("MILES_DSV41_SOURCE", ROOT.parent / "miles-dsv41"))
+    if not source.is_dir():
+        pytest.skip("set MILES_DSV41_SOURCE to a local Miles checkout with the pinned upstream commit")
+    # Borrow the local object database and use the same origin as the trainer image.
+    repo, checkout = tmp_path / "source", tmp_path / "miles"
+    subprocess.run(["git", "clone", "--shared", "--no-checkout", "--origin", "source", source, repo], check=True)
+    subprocess.run(["git", "-C", repo, "remote", "add", "origin", pins.MILES_DSV41_REPOSITORY], check=True)
+    subprocess.run(["git", "-C", repo, "worktree", "add", "--detach", checkout, MILES], check=True)
+    try:
+        overlays.verify_overlay_tree(checkout, apply=True)
+        overlays.verify_overlay_tree(checkout)
+        changed = subprocess.check_output(["git", "-C", checkout, "diff", "--cached", "--name-only"], text=True)
+        for name in changed.splitlines():
+            if name.endswith(".py"):
+                compile((checkout / name).read_bytes(), name, "exec")
+    finally:
+        subprocess.run(["git", "-C", repo, "worktree", "remove", "--force", checkout], check=True)
 
 
 def test_overlay_verifier_rejects_corruption_and_duplicate_hunks(tmp_path, monkeypatch):

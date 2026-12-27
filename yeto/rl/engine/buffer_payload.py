@@ -311,8 +311,8 @@ def routed_experts_uint16(value: Any, *, where: str = "routed_experts") -> Any:
         if low < -1 or high > ROUTED_EXPERTS_PAD:
             raise SampleBufferRolloutError(f"{where}: {ROLLOUT_ROUTED_EXPERTS} holds an id outside uint16 "
                                            f"({low}..{high}; -1 / {ROUTED_EXPERTS_PAD} is the pad)")
-        if low == -1:
-            array = numpy.where(array == -1, ROUTED_EXPERTS_PAD, array)
+    # The validated -1 pad casts to 0xffff. Replacing it before the cast
+    # would overflow signed int16 routing data from SGRE.
     return array.astype(ROUTED_EXPERTS_DTYPE, copy=False)
 
 

@@ -30,10 +30,10 @@ MAX_NAMED_ROWS = 5
 def pool_provider(spec: Mapping[str, Any], env: Mapping[str, Any] | None = None) -> str | None:
     """The provider the pool's sandboxes (and its image's SDK) are set up for:
     ``agentic.task_defaults.provider``, else ``agentic.setup.provider``, else the
-    provider env's ``HARBOR_ENV_TYPE``, else remote-docker; None for a spec that is not
-    agentic."""
+    provider env's ``HARBOR_ENV_TYPE``, else remote-docker. None when the sampler
+    runs no local harness, including when an external agent server owns the sandboxes."""
     agentic = spec.get("agentic")
-    if not isinstance(agentic, Mapping):
+    if not isinstance(agentic, Mapping) or agentic.get("agent_server_url"):
         return None
     defaults = agentic.get("task_defaults") if isinstance(agentic.get("task_defaults"), Mapping) else {}
     setup = agentic.get("setup") if isinstance(agentic.get("setup"), Mapping) else {}
