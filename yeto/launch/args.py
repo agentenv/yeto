@@ -30,6 +30,11 @@ def prepare_launch_args(
     allow_local_rl_data = allow_local_rl_data or bool(
         getattr(args, "rl_allow_local_data", False)
     )
+    allow_remote_rl_model = (
+        allow_remote_rl_model
+        or bool(getattr(args, "rl_together_config", None))
+        or str(getattr(args, "rl_checkpoint_store", "") or "").startswith("weka://")
+    )
 
     from ..provenance import (
         file_sha256,
