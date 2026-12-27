@@ -237,7 +237,7 @@ def open_r2(spec: Mapping[str, Any], environ: Mapping[str, str] | None = None) -
     shards = [str(s) for s in spec.get("buffer_shards") or ()]
     if shards and sampler_id not in shards:
         raise SamplerSpecError(f"sampler {sampler_id!r} is not one of the buffer shards {shards}")
-    index = shard_index(sampler_id) if needs_shards(buffer_store) or shards else INDEX
+    index = shard_index(sampler_id) if needs_shards(buffer_store, environ=environ) or shards else INDEX
     buffer = R2Buffer(buffer_store, batch_size=1, index=index)  # as open_buffer(sampler=True)
     return R2DataPath(releases, buffer, buffer_store)
 

@@ -170,21 +170,78 @@ def _notice_time(node):
     return None
 
 
-def _workers(cluster):
+def _aliases(worker):
+    return tuple(str(worker[k]) for k in ("node_id", "host_name", "name") if worker.get(k))
+
+
+def _inventory(cluster):
     workers = cluster.get("gpu_worker_nodes")
-    if workers is None:
-        workers = cluster.get("workers") or ()
-    return {name: w for w in workers if (name := w.get("node_id") or w.get("name"))
-            and int(w.get("num_gpus") or 0) > 0 and str(w.get("status", "")).lower() not in ("deleted", "terminated")}
+    return cluster.get("workers") if workers is None else workers
 
 
-def _count(cluster, pool):
+def _historical(worker):
+    return str(worker.get("status", "")).lower() in ("deleted", "terminated")
+
+
+def _gpu_worker(worker):
+    try:
+        return int(worker.get("num_gpus") or 0) > 0
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def _workers(cluster):
+    """One entry per worker, keyed by Together ID for accounting and confirmation."""
+    return {names[0]: w for w in _inventory(cluster) or () if isinstance(w, dict) and not _historical(w)
+            and (names := _aliases(w)) and _gpu_worker(w)}
+
+
+def _status_leaving(cluster, names):
+    inventory = _inventory(cluster)
+    if not isinstance(inventory, list):
+        return False
+    complete = str(cluster.get("status", "Ready")).lower() == "ready"
+    workers = _worker_index(_workers(cluster).values())
+    for worker in inventory:
+        if not isinstance(worker, dict) or not _aliases(worker):
+            complete = False
+        elif not _historical(worker) and not _gpu_worker(worker):
+            # Legacy responses omit GPU counts. Never let such a record hide
+            # a live replacement that shares the same hostname.
+            if worker.get("num_gpus") is not None:
+                complete = False
+                continue
+            for alias in _aliases(worker):
+                workers.setdefault(alias, worker)
+    return any(_draining(workers[n]) if n in workers else complete for n in names)
+
+
+def _worker_index(workers):
+    """Resolve Kubernetes names without counting workers more than once."""
+    index = {}
+    for worker in workers:
+        if not isinstance(worker, dict) or not _aliases(worker):
+            raise TogetherError("incomplete Together worker inventory")
+        for alias in _aliases(worker):
+            if index.setdefault(alias, worker) is not worker:
+                raise TogetherError(f"ambiguous Together worker name {alias}")
+    return index
+
+
+def _draining(worker):
+    return worker.get("marked_for_deletion") is True or str(worker.get("status", "")).lower() in (
+        "draining", "deleting", "deleted", "terminating", "terminated", "preempting", "preempted")
+
+
+def _count(cluster, pool, *, required=False):
     # GET reports desired capacity. FIELDS contains the distinct PUT spellings.
     fields = ("desired_preemptible_gpus", "num_preemptible_gpus") if pool == "preemptible" else (
         "num_gpus", "desired_gpus")
     value = cluster.get(fields[0])
     if value is None:
         value = cluster.get(fields[1])
+    if required and value is None:
+        raise TogetherError(f"cannot confirm Together {pool} GPU count")
     return int(0 if value is None else value)
 
 
@@ -197,10 +254,10 @@ def _allocated_gpus(cluster, pool):
     other = "on_demand" if pool == "preemptible" else "preemptible"
     single_pool = _count(cluster, other) == 0
     total = 0
-    for name, worker in _workers(cluster).items():
+    for worker in _workers(cluster).values():
         plane = worker.get("gpu_pool") or worker.get("pool")
         if plane is None:
-            if name.startswith("gpu-preemptible-"):
+            if any(alias.startswith("gpu-preemptible-") for alias in _aliases(worker)):
                 plane = "preemptible"
             else:
                 # Older, single-pool responses have arbitrary node names.
@@ -210,13 +267,25 @@ def _allocated_gpus(cluster, pool):
     return total
 
 
-def _require_stable(cluster, pool, current):
+def _require_stable(cluster, pool, current, *, reclaimed=0, retiring=()):
     if str(cluster.get("status", "Ready")).lower() != "ready":
         raise TogetherError("refusing scale-down: Together cluster is not Ready")
     desired = {kind: _count(cluster, kind) for kind in FIELDS}
     if desired[pool] != current:
         raise TogetherError("refusing scale-down: desired GPU count changed")
-    live = sum(int(w["num_gpus"]) for w in _workers(cluster).values())
+    workers = _workers(cluster)
+    if retiring:
+        # A just-acknowledged PUT changes desired capacity before the marked
+        # workers disappear. Keep checking the entire remaining allocation.
+        workers = {wid: w for wid, w in workers.items()
+                   if wid not in retiring or w.get("marked_for_deletion") is not True}
+        cluster = dict(cluster, gpu_worker_nodes=list(workers.values()))
+    live = sum(int(w["num_gpus"]) for w in workers.values())
+    # Desired capacity can lag the disappearance of a preempted sibling. Only
+    # discount the known gap in this pool, and still check both allocations.
+    missing = sum(desired.values()) - live
+    if 0 < missing <= reclaimed:
+        desired[pool] -= missing
     if live != sum(desired.values()):
         raise TogetherError(f"refusing scale-down: {live} live worker GPUs, {sum(desired.values())} desired")
     # Even an on-demand resize must wait for a preemptible resize to settle.
@@ -245,6 +314,8 @@ def _argv(value):
 # shard and the ordered peer IPs once every rank is scheduled. The child inherits
 # stdout/stderr so the trainer's event tape is available through kubectl logs.
 _SUPERVISOR = """
+ulimit -l unlimited 2>/dev/null || true
+ulimit -n 1048576 2>/dev/null || true
 umask 077
 workdir=$PWD
 cd /tmp
@@ -252,7 +323,7 @@ trap 'kill -TERM -- "-$child" 2>/dev/null; wait; exit' TERM
 while true; do
   if mv yeto-next yeto-running 2>/dev/null; then
     rm -f yeto-exit
-    (cd "$workdir" && exec setsid bash /tmp/yeto-running) &
+    (umask 022; cd "$workdir" && exec setsid bash /tmp/yeto-running) &
     child=$!
     echo "$child" > yeto-pid
     wait "$child"
@@ -273,8 +344,15 @@ class TogetherProvider:
                  api_key_env="TOGETHER_API_KEY", api_base=API_BASE, kubeconfig=None, context=None, namespace="default",
                  gpu_pool=None, evictable=None, gpus_per_node=8, nodes_per_member=1, min_gpus=0, max_gpus=None,
                  base_reserved_gpus=0, scale_up_cluster=True, scale_down_cluster=True, weka_host_path=None,
-                 weka_mount_path=None, command=None, args=None, env=None, node_selector=None, tolerations=None,
-                 rdma_resource=None, termination_grace_period_s=270, start_timeout_s=1800,
+                 weka_pvc_name: str | None = None, weka_mount_path=None, yeto_code_dir: str | None = None,
+                 command=None, args=None, env=None, node_selector: dict[str, str] | None = None, tolerations=None,
+                 shm_size: str | None = "128Gi", host_ipc: bool = True,
+                 capabilities: tuple[str, ...] = ("IPC_LOCK", "SYS_RESOURCE", "SYS_PTRACE"),
+                 rdma_resource: str | None = "rdma/infiniband", rdma_quantity: int = 1,
+                 cpu_request: str | None = None, memory_request: str | None = None, memory_limit: str | None = None,
+                 nccl_topo_host_path: str | None = "/var/run/nvidia-topologyd", gpu_product: str | None = None,
+                 require_rdma_label: bool = True, require_weka_label: bool | None = None,
+                 termination_grace_period_s=270, start_timeout_s=1800,
                  scale_down_confirm_timeout_s=120, price_usd_h=None, client=None, kubectl=None, record=None,
                  clock=time.time, sleep=time.sleep, ledger=None):
         if not cluster_id or not image:
@@ -299,9 +377,20 @@ class TogetherProvider:
             raise ValueError("invalid Together timeout")
         if price_usd_h is not None and not 0 <= float(price_usd_h) < math.inf:
             raise ValueError("invalid Together price_usd_h")
-        if weka_mount_path and not weka_host_path or any(p and not Path(p).is_absolute()
-                                                        for p in (weka_host_path, weka_mount_path)):
-            raise ValueError("Together WekaFS requires an absolute host path and mount path")
+        if weka_pvc_name and weka_host_path:
+            raise ValueError("weka_pvc_name and weka_host_path are mutually exclusive")
+        if weka_mount_path and not (weka_host_path or weka_pvc_name):
+            raise ValueError("weka_mount_path requires weka_host_path or weka_pvc_name")
+        if any(p and not Path(p).is_absolute() for p in
+               (weka_host_path, weka_mount_path, nccl_topo_host_path, yeto_code_dir)):
+            raise ValueError("Together mount and code paths must be absolute")
+        if rdma_resource and (type(rdma_quantity) is not int or rdma_quantity < 1):
+            raise ValueError("Together rdma_quantity must be a positive integer")
+        if (not all(isinstance(v, bool) for v in (host_ipc, require_rdma_label))
+                or require_weka_label is not None and not isinstance(require_weka_label, bool)):
+            raise ValueError("Together IPC and label switches must be booleans")
+        if isinstance(capabilities, str):
+            raise ValueError("Together capabilities must be a sequence of capability names")
         self.run_id, self.pool, self.role = run_id, pool, role
         self.slots = list(slots or [])
         self.cluster_id, self.image, self.namespace = cluster_id, image, namespace
@@ -310,13 +399,26 @@ class TogetherProvider:
         self.gpus_per_node, self.nodes_per_member = gpus_per_node, nodes_per_member
         self.min_gpus, self.max_gpus, self.base_reserved_gpus = min_gpus, max_gpus, base_reserved_gpus
         self.scale_up_cluster, self.scale_down_cluster = scale_up_cluster, scale_down_cluster
-        self.weka_host_path, self.weka_mount_path = weka_host_path, weka_mount_path or weka_host_path
+        self.weka_host_path, self.weka_pvc_name = weka_host_path, weka_pvc_name
+        self.weka_mount_path = weka_mount_path or ("/mnt/weka" if weka_pvc_name else weka_host_path)
+        self.yeto_code_dir = yeto_code_dir
+        self.shm_size, self.host_ipc, self.capabilities = shm_size, host_ipc, tuple(capabilities)
+        self.cpu_request, self.memory_request, self.memory_limit = cpu_request, memory_request, memory_limit
+        self.nccl_topo_host_path = nccl_topo_host_path
+        self.require_weka_label = bool(self.weka_mount_path) if require_weka_label is None else bool(require_weka_label)
+        self.require_rdma_label, self.gpu_product = require_rdma_label, gpu_product
         self.command, self.args, self.env = _argv(command), _argv(args), dict(env or {})
         self.node_selector, self.tolerations = dict(node_selector or {}), list(tolerations or [])
         plane = "gpu-preemptible" if self.evictable else "gpu"
         if self.node_selector.setdefault(DATA_PLANE, plane) != plane:
             raise ValueError("Together node_selector data plane must match gpu_pool")
-        self.rdma_resource = rdma_resource
+        self.rdma_resource, self.rdma_quantity = rdma_resource, rdma_quantity
+        if require_rdma_label and rdma_resource:
+            self.node_selector.setdefault("feature.node.kubernetes.io/rdma.capable", "true")
+        if self.require_weka_label:
+            self.node_selector.setdefault("topology.csi.weka.io/accessible", "true")
+        if gpu_product:
+            self.node_selector.setdefault("nvidia.com/gpu.product", gpu_product)
         self.termination_grace_period_s = termination_grace_period_s
         self.start_timeout_s, self.scale_down_confirm_timeout_s = start_timeout_s, scale_down_confirm_timeout_s
         self.price_usd_h = None if price_usd_h is None else float(price_usd_h)
@@ -335,17 +437,18 @@ class TogetherProvider:
                             termination_grace_period_s=termination_grace_period_s,
                             scale_down_confirm_timeout_s=scale_down_confirm_timeout_s)
 
-    def _rows(self):
+    def _rows(self, record=None):
         try:
-            return json.loads(self.record.read_text())
+            return json.loads((record or self.record).read_text())
         except FileNotFoundError:
             return {}
 
-    def _update(self, ticket, **fields):
-        with state_file_lock(self.record):
-            rows = self._rows()
+    def _update(self, ticket, *, record=None, **fields):
+        record = record or self.record
+        with state_file_lock(record):
+            rows = self._rows(record)
             rows.setdefault(ticket, {}).update(fields)
-            write_json_atomic(self.record, rows)
+            write_json_atomic(record, rows)
 
     def _ledger(self, op, ticket, slot, *, intent_only=False):
         from yeto.cost.ledger import record_safely
@@ -381,14 +484,24 @@ class TogetherProvider:
                   "yeto.evictable": str(self.evictable).lower()}
         limits = {GPU: self.gpus_per_node}
         if self.rdma_resource:
-            limits[self.rdma_resource] = 1
+            limits[self.rdma_resource] = self.rdma_quantity
+        requests = dict(limits)
+        if self.cpu_request:
+            requests["cpu"] = self.cpu_request
+        if self.memory_request:
+            requests["memory"] = self.memory_request
+        if self.memory_limit:
+            limits["memory"] = self.memory_limit
         values = {**self.env, **env, "SKYPILOT_NODE_RANK": rank, "SKYPILOT_NUM_NODES": self.nodes_per_member,
+                  "YETO_MEMBER_NODE_RANK": rank, "YETO_MEMBER_NUM_NODES": self.nodes_per_member,
                   "SKYPILOT_NUM_GPUS_PER_NODE": self.gpus_per_node, "YETO_SPOT_RECLAIM_MARKER": MARKER}
         values.pop(self.api_key_env, None)
         values.pop("TOGETHER_API_KEY", None)
         container = {"name": "yeto", "image": self.image, "command": ["bash", "-c", _SUPERVISOR],
                      "env": [{"name": k, "value": str(v)} for k, v in values.items()],
-                     "resources": {"limits": limits}}
+                     "resources": {"limits": limits, "requests": requests}}
+        if self.capabilities:
+            container["securityContext"] = {"capabilities": {"add": list(self.capabilities)}}
         tolerations = list(self.tolerations)
         if self.evictable:
             tolerations.append({"key": "node.together.ai/preemptible", "operator": "Exists", "effect": "NoSchedule"})
@@ -398,9 +511,22 @@ class TogetherProvider:
             distinct = {"labelSelector": {"matchLabels": {"yeto.ticket": ticket}},
                         "topologyKey": "kubernetes.io/hostname"}
             spec["affinity"] = {"podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [distinct]}}
-        if self.weka_host_path:
-            spec["volumes"] = [{"name": "weka", "hostPath": {"path": self.weka_host_path, "type": "Directory"}}]
-            container["volumeMounts"] = [{"name": "weka", "mountPath": self.weka_mount_path}]
+        if self.host_ipc:
+            spec["hostIPC"] = True
+
+        def mount(name, path, **source):
+            spec.setdefault("volumes", []).append({"name": name, **source})
+            container.setdefault("volumeMounts", []).append({"name": name, "mountPath": path, "readOnly": False})
+
+        if self.weka_pvc_name:
+            mount("weka", self.weka_mount_path, persistentVolumeClaim={"claimName": self.weka_pvc_name})
+        elif self.weka_host_path:
+            mount("weka", self.weka_mount_path, hostPath={"path": self.weka_host_path, "type": "Directory"})
+        if self.shm_size:
+            mount("shm", "/dev/shm", emptyDir={"medium": "Memory", "sizeLimit": self.shm_size})
+        if self.nccl_topo_host_path:
+            mount("nccl-topology", "/var/run/nvidia-topologyd",
+                  hostPath={"path": self.nccl_topo_host_path, "type": "DirectoryOrCreate"})
         pod = {"kind": "Pod", "apiVersion": "v1", "metadata": {"name": f"{ticket}-{rank}", "labels": labels,
                                                                "namespace": self.namespace}, "spec": spec}
         self._check_credentials(json.dumps(pod, ensure_ascii=False))
@@ -412,64 +538,82 @@ class TogetherProvider:
             if key and (key in text or json.dumps(key, ensure_ascii=False)[1:-1] in text):
                 raise ValueError("Together API credentials must stay on the head")
 
-    def _grow(self):
+    def _pending_nodes(self, pods):
+        return sum(1 for p in pods if not _node(p) and _phase(p) == "Pending"
+                   and p["metadata"].get("labels", {}).get("yeto.evictable") == str(self.evictable).lower())
+
+    def _grow(self, ticket):
+        self._reconcile_resizes()
         cluster = self.client.get_cluster()
-        current = _count(cluster, self.gpu_pool)
+        current = _count(cluster, self.gpu_pool, required=True)
         pods = self.kubectl.pods()
         busy = _busy(pods)
-        workers = _workers(cluster)
+        workers = _worker_index(_workers(cluster).values())
         free = 0
         for node in self.kubectl.nodes():
             name = _name(node)
             labels = node["metadata"].get("labels", {})
             count = int(node["status"].get("allocatable", {}).get(GPU, 0))
-            if (name in busy or name not in workers or workers[name].get("marked_for_deletion")
+            if (name in busy or name not in workers or _draining(workers[name])
                     or count < self.gpus_per_node or _leaving(node)
                     or any(labels.get(k) != v for k, v in self.node_selector.items())):
                 continue
             free += 1
         # An earlier ticket waiting for the scheduler gets first use of idle nodes.
-        pending = sum(1 for p in pods if not _node(p) and _phase(p) == "Pending"
-                      and p["metadata"].get("labels", {}).get("yeto.evictable") == str(self.evictable).lower())
-        shortage = max(0, self.nodes_per_member - max(0, free - pending))
+        shortage = max(0, self.nodes_per_member - max(0, free - self._pending_nodes(pods)))
         if shortage <= 0:
             return None
-        target = max(self.min_gpus, self.base_reserved_gpus + self.gpus_per_node * self.nodes_per_member,
-                     current + shortage * self.gpus_per_node)
+        needed = current + shortage * self.gpus_per_node
+        target = max(self.min_gpus, self.base_reserved_gpus + self.gpus_per_node * self.nodes_per_member, needed)
         if self.max_gpus is not None:
+            if needed > self.max_gpus:
+                raise TogetherError(f"Together max_gpus={self.max_gpus} cannot fit a full member (need {needed})")
             target = min(target, self.max_gpus)
         if target > current:
+            # A resize may succeed even when the client never gets a response.
+            growth = current, target, sorted(_workers(cluster))
+            self._update(ticket, growth=growth)
             self.client.resize(self.gpu_pool, target)
-            return current, target, set(workers)
+            return growth
         return None
 
-    def _undo_growth(self, growth):
-        """Only retire idle workers added by this resize. Never reduce the old allocation."""
+    def _undo_growth(self, ticket, growth, *, retiring=()):
+        """Return at most this order's growth, leaving other orders their capacity."""
         previous, target, existing = growth
         floor = max(previous, self.min_gpus, self.base_reserved_gpus)
-        removable = (target - floor) // self.gpus_per_node
-        if removable <= 0:
-            return
+        assigned = set(self._rows()[ticket].get("release_nodes", ()))
         deadline = self.clock() + self.scale_down_confirm_timeout_s
         while True:
             cluster = self.client.get_cluster()
-            if _count(cluster, self.gpu_pool) != target:
-                return  # another resize owns the new desired size
+            current = _count(cluster, self.gpu_pool, required=True)
+            removable = min(target - previous, current - floor) // self.gpus_per_node
+            if removable <= 0:
+                return
+            workers = _worker_index(_workers(cluster).values())
+            nodes = {_name(n): n for n in self.kubectl.nodes()}
+            healthy, _, reclaimed = self._release_candidates(assigned, nodes, workers)
+            leaving = assigned - healthy
             try:
-                _require_stable(cluster, self.gpu_pool, target)
+                _require_stable(cluster, self.gpu_pool, current, reclaimed=reclaimed, retiring=retiring)
             except TogetherError:
                 if self.clock() >= deadline:
                     raise
             else:
                 # Kubernetes registration can lag Together's Ready response.
-                added = _workers(cluster).keys() - existing
-                names = {_name(n) for n in self.kubectl.nodes() if _name(n) in added and not _leaving(n)
-                         and n["metadata"].get("labels", {}).get(DATA_PLANE) == self.node_selector[DATA_PLANE]}
-                if len(names) >= removable or self.clock() >= deadline:
-                    idle = names - _busy(self.kubectl.pods())
+                ready = {name for name, n in nodes.items() if not _leaving(n)
+                         and n["metadata"].get("labels", {}).get(DATA_PLANE) == self.node_selector[DATA_PLANE]
+                         and name in workers and not _draining(workers[name])}
+                added = {n for n in ready if _aliases(workers[n])[0] not in existing}
+                if len(added) + len(leaving) >= removable:
+                    pods = self.kubectl.pods()
+                    free = ready - _busy(pods)
+                    excess = min(removable, max(0, len(free) - self._pending_nodes(pods)))
+                    idle = sorted(added & free)[:excess]
                     if idle:
-                        self._shrink(idle, minimum=previous, expected=target)
+                        self._shrink(ticket, idle, minimum=floor, expected=current, retiring=retiring, siblings=leaving)
                     return
+                if self.clock() >= deadline:
+                    raise TogetherError("cannot confirm new Together workers to undo growth")
             self.sleep(min(2, max(0, deadline - self.clock())))
 
     def order(self, slot, *, env=None, on_ticket=None) -> str:
@@ -483,7 +627,7 @@ class TogetherProvider:
             growth = None
             try:
                 if self.scale_up_cluster:
-                    growth = self._grow()
+                    growth = self._grow(ticket)
                 for pod in pods:
                     self.kubectl.create(pod)
             except Exception:
@@ -502,17 +646,23 @@ class TogetherProvider:
         if row.get("released"):
             return LeaseStatus("ended", end_reason="released")
         pods = self.pods(ticket, slot)
+        names = {_node(p) for p in pods if _node(p)}
+        if names and not names.issubset(row.get("scheduled_nodes", ())):
+            # An evicted pod may disappear before release can read its nodeName.
+            self._update(ticket, slot=slot, scheduled_nodes=sorted(names.union(row.get("scheduled_nodes", ()))))
         if len(pods) != self.nodes_per_member or any(_phase(p) in ("Failed", "Succeeded") for p in pods):
             return LeaseStatus("ended", end_reason="preempted")
-        names = {_node(p) for p in pods if _node(p)}
         leaving = any(p["metadata"].get("deletionTimestamp") for p in pods)
         nodes = {}
         if names:
             nodes = {_name(n): n for n in self.kubectl.nodes()}
             leaving |= any(n not in nodes or _leaving(nodes[n]) for n in names)
             if not leaving:
-                workers = _workers(self.client.get_cluster())
-                leaving = any(n not in workers or workers[n].get("marked_for_deletion") for n in names)
+                try:
+                    leaving = _status_leaving(self.client.get_cluster(), names)
+                except (TogetherError, OSError, ValueError, TypeError):
+                    # A failed inventory read cannot start an irreversible reclaim countdown.
+                    logging.getLogger(__name__).warning("Together worker inventory unavailable for %s", ticket)
         now = self.clock()
         deadline = row.get("preempt_at")
         if leaving:
@@ -532,14 +682,15 @@ class TogetherProvider:
         if busy:
             raise TogetherError(f"refusing scale-down, active workloads remain on {sorted(busy)}")
 
-    def _confirm(self, names):
+    def _confirm(self, names, *, draining=frozenset()):
         deadline = self.clock() + self.scale_down_confirm_timeout_s
         while True:
             cluster = self.client.get_cluster()
             marked = {name for name, w in _workers(cluster).items() if w.get("marked_for_deletion") is True}
-            if marked - names:
-                raise TogetherError(f"unexpected workers marked for deletion: {sorted(marked - names)}")
-            if marked == names:
+            unexpected = marked - names - draining
+            if unexpected:
+                raise TogetherError(f"unexpected workers marked for deletion: {sorted(unexpected)}")
+            if names <= marked:
                 return cluster
             left = deadline - self.clock()
             if left <= 0:
@@ -558,7 +709,7 @@ class TogetherProvider:
                     self.kubectl.annotate(name, False)
                 # The annotation may still be propagating. Only a fresh positive
                 # read from both planes makes the worker safe to schedule again.
-                worker = _workers(self.client.get_cluster()).get(name)
+                worker = _worker_index(_workers(self.client.get_cluster()).values()).get(name)
                 node = next((n for n in self.kubectl.nodes() if _name(n) == name), None)
                 if (node and _healthy(node) and worker and worker.get("marked_for_deletion") is False
                         and DELETE_ANNOTATION not in node["metadata"].get("annotations", {})):
@@ -568,29 +719,53 @@ class TogetherProvider:
         if failed:
             raise TogetherError(f"Together scale-down aborted, rollback failed for {failed}")
 
-    def _shrink(self, names, *, minimum=0, expected=None):
+    def _release_candidates(self, names, nodes, workers):
+        """Separate workers we must retire from ranks Together is already reclaiming."""
+        eligible, draining = set(), set()
+        reclaimed = 0
+        for name in names:
+            worker = workers.get(name)
+            if name not in nodes or _leaving(nodes[name]) or (worker and _draining(worker)):
+                if worker is None:
+                    reclaimed += self.gpus_per_node
+                else:
+                    draining.add(_aliases(worker)[0])
+                continue
+            if worker is None:
+                raise TogetherError(f"refusing scale-down: cannot confirm live Together worker {name}")
+            eligible.add(name)
+        return eligible, draining, reclaimed
+
+    def _shrink(self, ticket, names, *, minimum=0, expected=None, retiring=(), siblings=()):
         cluster = self.client.get_cluster()
-        current = _count(cluster, self.gpu_pool)
+        current = _count(cluster, self.gpu_pool, required=True)
         floor = max(minimum, self.min_gpus, self.base_reserved_gpus)
-        removable = min(len(names), max(0, (current - floor) // self.gpus_per_node))
+        removable = (current - floor) // self.gpus_per_node
         if removable <= 0:
             return
-        _require_stable(cluster, self.gpu_pool, current if expected is None else expected)
-        workers = _workers(cluster)
+        workers = _worker_index(_workers(cluster).values())
         nodes = {_name(n): n for n in self.kubectl.nodes()}
-        eligible = [name for name in sorted(names) if name in nodes and not _leaving(nodes[name])
-                    and name in workers and not workers[name].get("marked_for_deletion")]
-        targets = eligible[:removable]
+        eligible, draining, reclaimed = self._release_candidates(set(names).union(siblings), nodes, workers)
+        targets = sorted(eligible.intersection(names))[:removable]
         if not targets:
             return
+        _require_stable(cluster, self.gpu_pool, current if expected is None else expected,
+                        reclaimed=reclaimed, retiring=retiring)
         for name in targets:
             node = nodes[name]
             if (int(workers[name]["num_gpus"]) != self.gpus_per_node
                     or node["metadata"].get("labels", {}).get(DATA_PLANE) != self.node_selector[DATA_PLANE]
                     or DELETE_ANNOTATION in node["metadata"].get("annotations", {})):
                 raise TogetherError(f"cannot confirm target pool or ownership of {name}")
+        ids = {name: _aliases(workers[name])[0] for name in targets}
+        if len(set(ids.values())) != len(targets) or draining.intersection(ids.values()):
+            raise TogetherError("refusing scale-down: multiple nodes alias the same worker")
+        saved = self._rows()[ticket].get("target_ids")
+        if saved is not None and not ids.items() <= saved.items():
+            raise TogetherError("refusing scale-down: Together worker identity changed")
         target_set = set(targets)
         self._idle(target_set)
+        self._update(ticket, target_ids=ids)
         cordoned, annotated = [], set()
         try:
             for name in targets:
@@ -599,34 +774,130 @@ class TogetherProvider:
                 self._idle({name})
                 self.kubectl.annotate(name, True)
                 annotated.add(name)
-            confirmed = self._confirm(target_set)
+            confirmed = self._confirm(set(ids.values()), draining=draining.union(retiring))
             self._idle(target_set)
-            _require_stable(confirmed, self.gpu_pool, current)
+            _require_stable(confirmed, self.gpu_pool, current, reclaimed=reclaimed, retiring=retiring)
+            self._check_targets(confirmed, ids)
+            target = current - len(targets) * self.gpus_per_node
+            # Trainer and rollout tickets use separate files but share this cluster lock.
+            # Publish the journal name first so a crash cannot hide a pending PUT.
+            write_json_atomic(self.cluster_lock, {"record": self.record.name, "retiring": sorted(retiring)})
+            self._update(ticket, resize={"workers": ids, "before": current, "target": target,
+                                         "pool": self.gpu_pool, "gpus_per_node": self.gpus_per_node,
+                                         "floor": floor, "draining": sorted(draining), "reclaimed": reclaimed})
         except Exception:
             self._rollback(cordoned, annotated)
             raise
         # A failed PUT can have been accepted. Never uncordon after sending it.
-        self.client.resize(self.gpu_pool, current - len(targets) * self.gpus_per_node)
+        self.client.resize(self.gpu_pool, target)
+
+    @staticmethod
+    def _check_targets(cluster, ids):
+        workers = _worker_index(_workers(cluster).values())
+        if any(name not in workers or _aliases(workers[name])[0] != worker_id for name, worker_id in ids.items()):
+            raise TogetherError("refusing scale-down: Together worker identity changed")
+
+    def _retry_resize(self, record, ticket, plan, draining, retiring):
+        """A lost PUT response leaves the exact, already cordoned workers in the journal."""
+        cluster = self.client.get_cluster()
+        inventory = _inventory(cluster)
+        if not isinstance(inventory, list) or any(not isinstance(w, dict) or not _aliases(w) for w in inventory):
+            raise TogetherError("cannot confirm Together worker inventory after resize")
+        live = {_aliases(w)[0] for w in inventory if not _historical(w)}
+        ids = {name: wid for name, wid in plan["workers"].items() if wid in live}
+        if not ids:
+            return set()  # Already gone, even if another order changed the desired count.
+        pool = plan.get("pool", self.gpu_pool)
+        size = plan.get("gpus_per_node", self.gpus_per_node)
+        plane = "gpu-preemptible" if pool == "preemptible" else "gpu"
+        current = _count(cluster, pool, required=True)
+        floor = plan.get("floor", 0)
+        if record == self.record and self.gpu_pool == pool:
+            floor = max(floor, self.min_gpus, self.base_reserved_gpus)
+        target = max(floor, current - len(ids) * size)
+        if target >= current or (current == plan["target"] and _allocated_gpus(cluster, pool) > current):
+            return set(ids.values())  # The desired count fell before the workers disappeared.
+        reclaimed = plan.get("reclaimed", 0) + (len(plan["workers"]) - len(ids)) * size
+        _require_stable(cluster, pool, current, reclaimed=reclaimed, retiring=retiring)
+        self._check_targets(cluster, ids)
+        nodes = {_name(n): n for n in self.kubectl.nodes()}
+        for name in ids:
+            if (name not in nodes or not nodes[name].get("spec", {}).get("unschedulable")
+                    or nodes[name]["metadata"].get("labels", {}).get(DATA_PLANE) != plane):
+                raise TogetherError(f"cannot confirm cordoned Together worker {name}")
+        confirmed = self._confirm(set(ids.values()), draining=draining.union(retiring, plan.get("draining", ())))
+        _require_stable(confirmed, pool, current, reclaimed=reclaimed, retiring=retiring)
+        self._check_targets(confirmed, ids)
+        self._idle(set(ids))
+        self._update(ticket, record=record, resize=dict(plan, workers=ids, before=current, target=target,
+                                                       reclaimed=reclaimed))
+        self.client.resize(pool, target)
+        return set(ids.values())
+
+    def _reconcile_resizes(self):
+        """Finish outstanding PUTs under the cluster lock before computing another absolute target."""
+        records = {self.record}
+        state = json.loads(self.cluster_lock.read_text()) if self.cluster_lock.exists() else {}
+        if state.get("record"):
+            records.add(self.record.with_name(state["record"]))
+        retiring = set(state.get("retiring", ()))
+        if retiring:
+            # Only an uninterrupted deletion mark can carry over to another resize.
+            workers = _workers(self.client.get_cluster())
+            retiring.intersection_update(wid for wid, w in workers.items() if w.get("marked_for_deletion") is True)
+        pending = [(record, ticket, row) for record in records for ticket, row in self._rows(record).items()
+                   if row.get("resize") and not row.get("released")]
+        draining = {wid for _, _, row in pending for wid in row["resize"]["workers"].values()}
+        for record, ticket, row in pending:
+            retiring.update(self._retry_resize(record, ticket, row["resize"], draining, retiring))
+            if record == self.record:
+                self._update(ticket, resize=None, open=False, released=True)
+                self._ledger("released", ticket, row["slot"], intent_only=row.get("intent_only", False))
+            else:
+                # The owning provider closes its own billing ledger on release.
+                self._update(ticket, record=record, resize=None, resize_done=True)
+        if retiring:
+            write_json_atomic(self.cluster_lock, {"retiring": sorted(retiring)})
+        elif state:
+            self.cluster_lock.unlink()
+        return retiring
 
     def release(self, slot, ticket, *, intent_only=False):
         with state_file_lock(self.cluster_lock):
             return self._release_locked(slot, ticket, intent_only=intent_only)
 
     def _release_locked(self, slot, ticket, *, intent_only, growth=None):
-        if self.released_by_us(ticket):
+        row = self._rows().get(ticket, {})
+        if row.get("released"):
             return {"ticket": ticket, "state": "ended"}
+        if row.get("slot", slot) != slot:
+            raise PermissionError("refusing foreign Together ticket")
         pods = self.pods(ticket, slot)
-        names = {_node(p) for p in pods if _node(p)}
+        names = set(row.get("release_nodes", row.get("scheduled_nodes", ()))) | {_node(p) for p in pods if _node(p)}
+        growth = growth or row.get("undo_growth")
+        if not growth and len(names) < self.nodes_per_member:
+            # A pending or partially scheduled member can still have acquired its whole allocation.
+            growth = row.get("growth")
+        intent_only = intent_only or row.get("intent_only", False)
+        # Once the pods are gone there is no other way to reconstruct their placement.
+        self._update(ticket, slot=slot, release_nodes=sorted(names), undo_growth=growth, intent_only=intent_only)
         if pods:
             self.kubectl.delete(self._selector(ticket), self.termination_grace_period_s + 60)
             if self.pods(ticket, slot):
                 raise TogetherError("Together pod termination unconfirmed")
-        if self.scale_down_cluster:
+        retiring = set()
+        if self.scale_down_cluster and not row.get("resize_done") and (row.get("resize") or growth or names):
+            retiring = self._reconcile_resizes()
+            if row.get("resize"):
+                return {"ticket": ticket, "state": "ended"}
             if growth:
-                self._undo_growth(growth)
+                self._undo_growth(ticket, growth, retiring=retiring)
             elif names:
-                self._shrink(names)
+                self._shrink(ticket, names, retiring=retiring)
         self._update(ticket, slot=slot, open=False, released=True)
+        if plan := self._rows()[ticket].get("resize"):
+            retiring.update(plan["workers"].values())
+            write_json_atomic(self.cluster_lock, {"retiring": sorted(retiring)})
         self._ledger("released", ticket, slot, intent_only=intent_only)
         return {"ticket": ticket, "state": "ended"}
 
@@ -643,7 +914,9 @@ class TogetherProvider:
         return not any(s == slot for s, _ in self.run_tickets())
 
     def run_tickets(self):
-        pairs = set()
+        pairs = {(row["slot"], ticket) for ticket, row in self._rows().items()
+                 if ("release_nodes" in row or row.get("growth") or row.get("scheduled_nodes"))
+                 and not row.get("released")}
         for pod in self.kubectl.pods(self._selector()):
             labels = pod["metadata"]["labels"]
             if self.labels.items() <= labels.items():
@@ -663,6 +936,7 @@ umask 077
 cd /tmp
 if test ! -e yeto-running && test ! -e yeto-next; then
   cat > yeto-launch
+  chmod 600 yeto-launch
   rm -f yeto-exit
   mv yeto-launch yeto-next
 fi
@@ -687,8 +961,13 @@ def start_pods(provider, pods, script):
     """Deliver one script after scheduling so all ranks have the same rendezvous."""
     if len(pods) != provider.nodes_per_member or any(_phase(p) != "Running" for p in pods):
         raise TogetherError("Together pods are not all running")
-    ips = "\n".join(p["status"]["podIP"] for p in pods)
-    script = f"export SKYPILOT_NODE_IPS={shlex.quote(ips)}\n" + script
+    pods = sorted(pods, key=lambda p: int(_name(p).rsplit("-", 1)[1]))
+    addresses = [p["status"].get("podIP") for p in pods]
+    if not all(addresses) or len(set(addresses)) != len(pods):
+        raise TogetherError("Together ranks require distinct pod IPs")
+    ips = "\n".join(addresses)
+    script = (f"export SKYPILOT_NODE_IPS={shlex.quote(ips)}\n"
+              'export YETO_MEMBER_NODE_IPS="$SKYPILOT_NODE_IPS"\n' + script)
     provider._check_credentials(script)
     for pod in pods:
         provider.kubectl.exec(_name(pod), _START, data=script)
@@ -699,15 +978,21 @@ class TogetherPodRoute:
         self.provider, self.cfg = provider, cfg or {}
 
     def start(self, member, node, shards):
+        from ..code_pack import together_workdir
+        from ..topology import multinode_env_prelude
+
         command = self.provider.command or ["python", "-m", "yeto.rl.engine.engine_sampler_entry",
                                             "--spec", "/tmp/yeto-spec.json"]
         script = f"set -e\nexport YETO_SHARD={shlex.quote(member.shard)}\n"
+        script += "umask 022\n" + together_workdir(self.provider, self.cfg.get("workdir"))
+        script += multinode_env_prelude("together", self.provider.nodes_per_member)
         if self.cfg.get("spec"):
             from ..nc.cli import render_spec
 
             spec = render_spec(self.cfg, member, shards)
             self.provider._update(member.ticket, event_tape=spec.get("event_tape"))
-            script += f"printf '%s' {shlex.quote(json.dumps(spec))} > /tmp/yeto-spec.json\n"
+            script += (f"(umask 077; printf '%s' {shlex.quote(json.dumps(spec))} > /tmp/yeto-spec.json)\n"
+                       "chmod 600 /tmp/yeto-spec.json\n")
         start_pods(self.provider, node, script + "exec " + shlex.join([*command, *self.provider.args]))
 
     def restart(self, member, node, shards):

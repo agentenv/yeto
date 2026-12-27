@@ -1572,7 +1572,9 @@ def run(args, on_clusters=None, local_syncer=None, on_instance_ids=None) -> int:
         # controller cannot be built
         fleet_log = _dashboard_fleet_log(args, tasks, results,
                                          objects=None if island_states is None else island_states.objects)
-        controller = FleetController(
+        scheduler_owned = held_name is not None and not results
+        rollout = _rollout_controller(args)
+        controller = None if scheduler_owned else FleetController(
             learners={name: (tasks[name], job_id) for name, (job_id, _h) in results.items()},
             syncer=None if syncer_cluster is None else (syncer_cluster, syncer_task, syncer_job),
             sky_ops=RoutingOps(
@@ -1619,7 +1621,7 @@ def run(args, on_clusters=None, local_syncer=None, on_instance_ids=None) -> int:
             wan_probe_relaunches=wan_probe_relaunches(args),
             island_relaunch_envs=peer_recovery_relaunch_envs(args),
             followers=_follower_islands(args, specs, learner_names),
-            rollout=_rollout_controller(args),
+            rollout=rollout,
             recorder=recorder,
             incarnations={name: {"incarnation": a.incarnation, "relaunches": a.relaunches, "adopted": a.adopt,
                                  # the relaunches on a new machine its record counts (trainer.nan)
@@ -1665,14 +1667,18 @@ def run(args, on_clusters=None, local_syncer=None, on_instance_ids=None) -> int:
                     name=f"yeto-engine-watch-{name}", daemon=True).start()
         try:
             exit_codes = trainer_loop.run_with_trainer_loop(
-                args, controller.run,
+                args, None if scheduler_owned else controller.run,
                 island=None if held_name is None else trainer_loop.TrainerIsland(
                     held_name, specs[held].cloud, held_cfg, modal_ops, sky_task=held_task,
                     spec=specs[held], events_dir=events_dir,
                     ssh=_ssh_trainer_spec(args, specs[held], held_task, name=held_name),
                     # a sky incarnation's cluster is priced like an ordered one (SkySource.ledger_attrs)
                     ledger=cost_ledger, ledger_attrs=provision.ledger_attrs(provision.held)),
-                abort=controller.abort, states=island_states)  # s1: this launcher's fenced records
+                abort=None if scheduler_owned else controller.abort, states=island_states,
+                rollout=rollout if scheduler_owned else None)
+            if scheduler_owned:
+                # The held island published its results in the checkpoint store.
+                return 0
         except trainer_loop.TrainerLoopGaveUp as error:
             # the trainer scheduler released the trainer and stopped; the samplers
             # cannot finish the run usefully: tear everything down

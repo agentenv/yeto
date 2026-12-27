@@ -23,7 +23,7 @@ def add_parser(sub) -> None:
                        help="extra tape files or directories (*.jsonl up to 2 levels deep): learner tapes, "
                        "syncer tape, controller journal.jsonl, fleet.jsonl")
         p.add_argument("--store", default=None, metavar="URI",
-                       help="run store (s3://bucket/runs/<run> or a directory): read every island's tape "
+                       help="run store (s3://bucket/runs/<run>, weka:///path or a directory): read every island's tape "
                        "uploaded under tapes/ (samplers on leased nodes, replacements included)")
         p.add_argument("--prices", default=None, help="price table JSON (default: built-in example, not a bill)")
         p.add_argument("--budget", type=float, default=None, help="budget cap in $ for the cost bar/alerts")

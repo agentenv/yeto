@@ -155,6 +155,9 @@ def init_release_block(args, model: str, spec=None) -> str:
               "before Ray starts); a first launch starts from the base", file=sys.stderr, flush=True)
     command = (f"python3 -m yeto.rl.engine.init_from_release --release {shlex.quote(str(selector))} "
                f"--model {shlex.quote(model)} --out {RL_INIT_RELEASE_DIR}")
+    store = str(getattr(args, "rl_checkpoint_store", "") or "")
+    if store.startswith("weka://"):
+        command += f" --store {shlex.quote(store)}"
     if conditional:
         command += " --if-released"
     if args.model_revision:
@@ -646,7 +649,7 @@ def make_miles_island_task(
     if str(args.model or "").rstrip("/").rsplit("/", 1)[-1] in _fn.MODEL_NAMES.values():
         # run_qwen3_8_next.py extra_env_vars, exported before `ray start`
         envs.update(_fn.PORTS_RUNTIME_ENV)
-    if args.rl_model_recipe == "deepseek-v4-flash":
+    if args.rl_model_recipe in ("deepseek-v4-flash", "deepseek_v41"):
         envs.update(
             {
                 "SGLANG_SKIP_CHECKPOINT_LOAD_CHECK": "1",
@@ -655,6 +658,8 @@ def make_miles_island_task(
                 "SGLANG_DG_CACHE_DIR_PER_PROCESS": "1",
                 "SGLANG_OPT_FP8_WO_A_GEMM": "0",
                 "SGLANG_OPT_FUSE_WQA_WKV": "0",
+                "SGLANG_OPT_DEEPGEMM_HC_PRENORM": "0",
+                "SGLANG_DISABLE_MULTIMEM_AG": "1",
             }
         )
     if getattr(args, "expert_full_count", 0):
@@ -745,6 +750,17 @@ def make_miles_island_task(
     registry_login = registry_login_for(args)
     login_unset = DOCKER_LOGIN_UNSET if registry_login else ""
     setup_script = login_unset + "\n".join(setup_steps)
+    runtime_defaults = ""
+    if args.rl_model_recipe == "deepseek_v41" and spec.gpu.upper() == "B200":
+        runtime_defaults = "".join(f"export {key}=${{{key}:-{value}}}\n" for key, value in {
+            "MILES_DSV41_CPU_OFFLOAD_CHECKPOINTS": "1",
+            "MILES_DSV41_CPU_OFFLOAD_PIN_MEMORY": "1",
+            "MILES_DSV41_CPU_OFFLOAD_TRIGGER_GB": "76.0",
+            "MILES_DSV41_CPU_OFFLOAD_MAX_POOL_GB": "24.0",
+            "MILES_DSV41_INDEXER_QUERY_CHUNK": "512",
+            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+            "MILES_DASHBOARD": "1",
+        }.items())
     run_script = (
             f"{login_unset}{HF_TOKEN_ENV}\n"
             f"{store_env}"
@@ -752,6 +768,7 @@ def make_miles_island_task(
             "cd ~/sky_workdir\n"
             f"{overlay_startup}"
             f"{island_pre_run_block(getattr(args, 'rl_island_pre_run_script', None))}"
+            f"{runtime_defaults}"
             f"{init_release_block(args, model, spec)}"
             f"{multinode_env_prelude(spec.cloud, spec.num_nodes, fabric=island_fabric(args, spec))}"
             'MASTER_ADDR=$(echo "$SKYPILOT_NODE_IPS" | head -n1)\n'
@@ -807,16 +824,20 @@ def make_miles_island_task(
             # revision, idempotent) before joining the Ray; a failed fetch
             # ends this node non-zero instead of a later engine start error.
             f"{worker_model_fetch}"
-            "  for _ in $(seq 1 150); do "
+            "  _join_deadline=$((SECONDS + 300))\n"
+            "  _join_failed() { echo '[yeto-island] worker could not join the Ray head' >&2; exit 1; }\n"
+            "  while true; do\n"
+            "    (( SECONDS < _join_deadline )) || _join_failed\n"
+            "    timeout -k 5s 60s "
             'ray start --address="$MASTER_ADDR:6379" --temp-dir="$MILES_RAY_DIR"'
             f"{_worker_node_ip_flag(spec.cloud)}"
             f"{rl_island_ray_gpus(args, spec)}{rl_island_ray_cpus(args)}"
             f"{rl_island_ray_storage(args, head=False, cloud=spec.cloud)}"
-            f"{_agent_ports_flags(spec.cloud)} && break; "
-            "sleep 2; done\n"
-            "  ray status --address=\"$MASTER_ADDR:6379\" >/dev/null 2>&1 "
-            "|| { echo '[yeto-island] worker could not join the Ray head' >&2; exit 1; }\n"
-            "  while ray status --address=\"$MASTER_ADDR:6379\" "
+            f"{_agent_ports_flags(spec.cloud)} && break\n"
+            "    sleep 2\n"
+            "  done\n"
+            "  timeout -k 5s 30s ray status --address=\"$MASTER_ADDR:6379\" >/dev/null 2>&1 || _join_failed\n"
+            "  while timeout -k 5s 30s ray status --address=\"$MASTER_ADDR:6379\" "
             ">/dev/null 2>&1; do sleep 5; done\n"
             "fi"
     )
@@ -1009,11 +1030,11 @@ def _worker_node_ip_flag(cloud: str) -> str:
 # range starts below 20000 (net.ipv4.ip_local_port_range) hits that.
 RAY_AGENT_PORTS = {"--metrics-export-port": 52366, "--dashboard-agent-grpc-port": 52367,
                    "--runtime-env-agent-port": 52368}
-PINNED_AGENT_PORT_CLOUDS = frozenset({"ssh"})
+PINNED_AGENT_PORT_CLOUDS = frozenset({"ssh", "together"})
 
 
 def _agent_ports_flags(cloud: str) -> str:
-    """The pinned agent ports of :data:`RAY_AGENT_PORTS` on an SSH island's nodes;
+    """The pinned agent ports of :data:`RAY_AGENT_PORTS` on SSH and Together nodes;
     other clouds: unchanged argv."""
     if cloud not in PINNED_AGENT_PORT_CLOUDS:
         return ""

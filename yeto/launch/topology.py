@@ -36,7 +36,31 @@ IB_FABRICS = RDMA_FABRICS | {FABRIC_RDMA}
 # AWS instances with EFA, by (gpu, gpus per node): p4d/p4de (A100), p5 (H100),
 # p5e/p5en (H200), p6 (B200). Any other AWS shape has no EFA and runs over TCP.
 AWS_EFA_SHAPES = frozenset({("A100", 8), ("A100-80GB", 8), ("H100", 8), ("H200", 8), ("B200", 8)})
-MULTINODE_IB_CLOUDS = frozenset({"modal"})  # always ordered with RDMA, whatever the shape
+MULTINODE_IB_CLOUDS = frozenset({"modal", "together"})
+_TOGETHER_IB = '''if [ -z "${NCCL_IB_HCA:-}" ]; then
+  _hcas=
+  for _dev in /sys/class/infiniband/mlx5_*; do
+    _port="$_dev/ports/1"
+    [ -r "$_port/rate" ] && [ -r "$_port/state" ] || continue
+    grep -Eq '^400 Gb/sec([[:space:]]|$)' "$_port/rate" || continue
+    grep -Eq '(^|[[:space:]])ACTIVE$' "$_port/state" || continue
+    if [ -r "$_port/link_layer" ]; then
+      grep -qx InfiniBand "$_port/link_layer" || continue
+    fi
+    _hcas="${_hcas:+$_hcas,}${_dev##*/}"
+  done
+  if [ -n "$_hcas" ]; then
+    export NCCL_IB_HCA="=$_hcas"
+  else
+    export NCCL_IB_DISABLE=1
+    echo "[yeto-island] No active 400G InfiniBand ports, using sockets" >&2
+  fi
+fi
+unset NCCL_IB_GID_INDEX
+if [ -f /var/run/nvidia-topologyd/virtualTopology.xml ]; then
+  export NCCL_TOPO_FILE="${NCCL_TOPO_FILE:-/var/run/nvidia-topologyd/virtualTopology.xml}"
+fi
+export NCCL_NVLS_ENABLE="${NCCL_NVLS_ENABLE:-0}"'''
 # A node ordered with IB may still not reach it from the container (no /dev/infiniband,
 # or a limited memlock, where NCCL fails hard instead of falling back): turn IB off there
 # and say why.
@@ -123,10 +147,9 @@ def multinode_fabric(cloud: str, gpu: str | None = None, gpus_per_node: int | No
     Derived from the source (``cloud``), the device family (``gpu``) and what the order
     asked for: ``network_tier`` is the island's ``--rl-island-network-tier`` ("none"
     orders no fabric tier), and the cloud's tier is the one :func:`multinode_network_tier`
-    requests for this shape. Without ``gpu`` the order is not known, so only Modal's
-    RDMA is assumed (the cloud-name rule of before)."""
+    requests for this shape. Modal and Together supply their own fabric."""
     if cloud in MULTINODE_IB_CLOUDS:
-        return FABRIC_RDMA
+        return FABRIC_IB if cloud == "together" else FABRIC_RDMA
     best, shapes = _TIER_BEST_FABRIC.get(cloud, (None, frozenset()))
     if best is None or gpu is None or gpus_per_node is None or int(num_nodes) <= 1:
         return FABRIC_TCP
@@ -193,7 +216,7 @@ def multinode_env_prelude(cloud: str, num_nodes: int, *, fabric: str | None = No
     RoCE and is off otherwise (an IB / RoCE node without ``/dev/infiniband`` or with a
     limited memlock turns it off and says so); over EFA libfabric is pointed at it
     (``FI_PROVIDER``) when an EFA device is present. None:
-    :func:`multinode_fabric` of the cloud alone (Modal RDMA, TCP elsewhere)."""
+    :func:`multinode_fabric` of the cloud alone (Modal RDMA, Together IB, TCP elsewhere)."""
     if num_nodes <= 1:
         return ""
     fabric = multinode_fabric(cloud, num_nodes=num_nodes) if fabric is None else fabric
@@ -204,6 +227,8 @@ def multinode_env_prelude(cloud: str, num_nodes: int, *, fabric: str | None = No
              "export NCCL_DEBUG=${NCCL_DEBUG:-WARN}"]
     if fabric in RDMA_FABRICS:  # ordered, not proven reachable (Modal's RDMA is)
         lines.append(_IB_GUARD)
+        if cloud == "together":
+            lines.append(_TOGETHER_IB)
     if fabric == FABRIC_EFA:
         lines.append(_EFA_GUARD)
     iface = MULTINODE_SOCKET_IFNAME.get(cloud, "")

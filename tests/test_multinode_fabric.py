@@ -199,3 +199,102 @@ def test_the_dry_run_prints_the_note(monkeypatch, capsys, _fake_sky, _no_modal_l
     out = capsys.readouterr().out
     assert "[preflight] note: island 0 (nebius:2x8xH100) runs NCCL between its 2 nodes over TCP sockets" in out
     assert "cross-node bandwidth" not in json.dumps(plan)  # a note only: the plan is unchanged
+
+
+def test_together_discovers_only_active_400g_ib_ports(tmp_path):
+    from yeto.launch.topology import MULTINODE_IB_CLOUDS, multinode_env_prelude, multinode_fabric
+
+    assert "together" in MULTINODE_IB_CLOUDS
+    assert multinode_fabric("together", "B200", 8, num_nodes=2) == "ib"
+    assert multinode_env_prelude("together", 1) == ""
+    script = multinode_env_prelude("together", 2)
+    assert 'NCCL_IB_DISABLE=${NCCL_IB_DISABLE:-0}' in script
+    assert 'export NCCL_TOPO_FILE="${NCCL_TOPO_FILE:-/var/run/nvidia-topologyd/virtualTopology.xml}"' in script
+    assert 'export NCCL_NVLS_ENABLE="${NCCL_NVLS_ENABLE:-0}"' in script
+    for index, (rate, state, layer) in enumerate([
+        (400, "ACTIVE", "InfiniBand"), (100, "ACTIVE", "Ethernet"), (400, "DOWN", "InfiniBand"),
+        (400, "ACTIVE", "Ethernet"), (400, "ACTIVE", "InfiniBand"),
+    ]):
+        port = tmp_path / f"mlx5_{index}" / "ports" / "1"
+        port.mkdir(parents=True)
+        (port / "rate").write_text(f"{rate} Gb/sec (4X NDR)\n")
+        (port / "state").write_text(f"4: {state}\n")
+        (port / "link_layer").write_text(layer + "\n")
+    xml = tmp_path / "virtualTopology.xml"
+    xml.touch()
+    script = script.replace("/sys/class/infiniband", str(tmp_path)).replace("/var/run/nvidia-topologyd", str(tmp_path))
+    script = script.replace("/dev/infiniband", str(tmp_path)).replace("$(ulimit -l)", "unlimited")
+    script += 'printf "%s " "$NCCL_IB_HCA" "$NCCL_IB_DISABLE" "${NCCL_IB_GID_INDEX-unset}" "$NCCL_NVLS_ENABLE" "$NCCL_TOPO_FILE"'
+    for overrides in ({}, {"NCCL_IB_HCA": "=custom", "NCCL_NVLS_ENABLE": "1"}):
+        proc = subprocess.run(["bash", "-eu"], input=script, env={"NCCL_IB_GID_INDEX": "2", **overrides},
+                              capture_output=True, text=True, check=True)
+        assert proc.stdout.split() == [overrides.get("NCCL_IB_HCA", "=mlx5_0,mlx5_4"), "0", "unset",
+                                       overrides.get("NCCL_NVLS_ENABLE", "0"), str(xml)]
+    for index in (0, 4):
+        (tmp_path / f"mlx5_{index}/ports/1/state").write_text("2: DOWN\n")
+    proc = subprocess.run(["bash", "-e"], input=script, env={}, capture_output=True, text=True, check=True)
+    assert proc.stdout.split() == ["1", "unset", "0", str(xml)]
+    assert "No active 400G" in proc.stderr
+
+
+def _together_task(monkeypatch, recipe="deepseek_v41", gpu="B200"):
+    from test_rl_launcher import _Task, _args, _prepare_rl_args
+
+    monkeypatch.setitem(sys.modules, "sky", types.SimpleNamespace(Task=_Task))
+    args = _args(("--gpu", f"together:2x8x{gpu}", "--rl-engine", "ports", "--rl-placement", "fixed-partition",
+                  "--rl-rollout-gpus", "8", "--rollout-num-gpus-per-engine", "8", "--tensor-parallel", "2"))
+    args.model_revision, args.data_revision = "a" * 40, "b" * 40
+    args.source_sha256, args.reward_sha256 = "c" * 64, "d" * 64
+    _prepare_rl_args(args)
+    args.rl_model_recipe = recipe
+    return launcher.make_miles_island_task(args, parse_gpu_spec(args.gpu)[0], 0, 1, "127.0.0.1:29400")
+
+
+def test_together_deepseek_runtime_defaults_and_overrides(monkeypatch):
+    from yeto.launch.rl_island_task import RAY_AGENT_PORTS
+
+    task = _together_task(monkeypatch)
+    for name, value in {"SGLANG_SKIP_CHECKPOINT_LOAD_CHECK": "1", "SGLANG_DSV4_FP4_EXPERTS": "0",
+                        "SGLANG_OPT_FP8_WO_A_GEMM": "0", "SGLANG_OPT_DEEPGEMM_HC_PRENORM": "0",
+                        "SGLANG_OPT_FUSE_WQA_WKV": "0", "SGLANG_DISABLE_MULTIMEM_AG": "1"}.items():
+        assert task.envs[name] == value
+    defaults = {"MILES_DSV41_CPU_OFFLOAD_CHECKPOINTS": "1", "MILES_DSV41_CPU_OFFLOAD_PIN_MEMORY": "1",
+                "MILES_DSV41_CPU_OFFLOAD_TRIGGER_GB": "76.0", "MILES_DSV41_CPU_OFFLOAD_MAX_POOL_GB": "24.0",
+                "MILES_DSV41_INDEXER_QUERY_CHUNK": "512", "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+                "MILES_DASHBOARD": "1"}
+    for flag, port in RAY_AGENT_PORTS.items():
+        assert task.run.count(f"{flag}={port}") == 2
+    before_ray = task.run.split("ray start --head")[0]
+    assert "NCCL_IB_HCA" in before_ray
+    lines = []
+    for key, value in defaults.items():
+        line = f"export {key}=${{{key}:-{value}}}"
+        assert line in before_ray
+        lines.append(line)
+    overrides = {"MILES_DSV41_INDEXER_QUERY_CHUNK": "256", "MILES_DASHBOARD": "0"}
+    result = subprocess.run(["bash"], input="\n".join([*lines, "env"]), env=overrides, capture_output=True,
+                            text=True, check=True)
+    assert {f"{k}={v}" for k, v in {**defaults, **overrides}.items()} <= set(result.stdout.splitlines())
+    for other in (_together_task(monkeypatch, "deepseek-v4-flash"), _together_task(monkeypatch, gpu="H100")):
+        assert "MILES_DSV41_INDEXER_QUERY_CHUNK" not in other.run
+
+
+@pytest.mark.parametrize("starts", [False, True])
+def test_ray_worker_requires_a_successful_local_start(monkeypatch, starts):
+    run = _together_task(monkeypatch).run
+    worker = run[run.index("  _join_deadline="):].rsplit("\nfi", 1)[0]
+    assert "timeout -k 5s 60s ray start" in worker and worker.count("timeout -k 5s 30s ray status") == 2
+    # Accelerate the shell's deadline and let the head report healthy even on a failed local join.
+    functions = """
+set -e
+sleep() { SECONDS=400; }
+checks=0
+timeout() {
+    if [ "$5" = start ]; then return START_RC; fi
+    checks=$((checks+1))
+    [ "$checks" = 1 ]
+}
+""".replace("START_RC", "0" if starts else "1")
+    proc = subprocess.run(["bash"], input=functions + worker, capture_output=True, text=True, timeout=5)
+    assert proc.returncode == (0 if starts else 1)
+    assert ("worker could not join" in proc.stderr) == (not starts)

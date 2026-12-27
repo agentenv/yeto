@@ -619,6 +619,46 @@ class _TogetherJob:
     poll_errors: int = 0
 
 
+class _TogetherLifecycle(RemoteTrainerLifecycle):
+    """A pending pod has no trained state to cut when its launcher stops."""
+
+    _handoff: BaseException | None = None
+
+    def handoff(self, reason):
+        self._handoff = reason
+        self.interrupt()
+
+    def _check_ownership(self):
+        if self._handoff is not None:
+            raise self._handoff
+
+    def _end(self, handle, reason):
+        self._check_ownership()
+        super()._end(handle, reason)
+
+    def _wait(self, handle, done, deadline):
+        """STOP may arrive during readiness, a round or an already running drain."""
+        from yeto.rl.leave_code import LeaveReason
+
+        while True:
+            self._check_ownership()
+            interrupted = self._interrupted.is_set()
+            if interrupted:
+                if not handle.ready_seen and handle.requested_reason is None:
+                    self._end(handle, LeaveReason.STOPPED)
+                    return
+                # Keep polling for the final cut without sliding the original deadline.
+                deadline = min(deadline, self.clock() + self.interrupted_drain_s)
+            self._pump(handle)
+            left = deadline - self.clock()
+            if done() or handle.island_ended or left <= 0:
+                return
+            if interrupted:
+                self.sleep(min(left, self.poll_s))
+            else:
+                self._interrupted.wait(min(left, self.poll_s))
+
+
 class TogetherTrainerIslands:
     """One managed pod per rank, held from launch to the trainer's STOPPED event."""
 
@@ -643,8 +683,12 @@ class TogetherTrainerIslands:
         import base64
         import shlex
 
+        from .code_pack import together_workdir
+
         # Ship task secrets only on exec stdin, never in pod manifests or command lines.
-        lines = ["set -e", "mkdir -p ~/sky_workdir", "cd ~/sky_workdir"]
+        lines = ["set -e", "umask 022", together_workdir(
+            self.provider, getattr(self.task, "workdir", None),
+            release_image="--code-pack-mode release" in (getattr(self.task, "run", None) or ""))]
         for name, value in (getattr(self.task, "secrets", None) or {}).items():
             if name not in (self.provider.api_key_env, "TOGETHER_API_KEY"):
                 if not name.isascii() or not name.isidentifier():
@@ -669,7 +713,8 @@ class TogetherTrainerIslands:
                 if any(key and key.encode() in data for key in keys):
                     raise ValueError("Together API credentials must stay on the head")
                 lines += [f'mkdir -p -- "$(dirname -- {target})"',
-                          f"(umask 077; base64 -d > {target} <<< {shlex.quote(base64.b64encode(data).decode())})"]
+                          f"(umask 077; base64 -d > {target} <<< {shlex.quote(base64.b64encode(data).decode())})",
+                          f"chmod 600 -- {target}"]
                 if path.stat().st_mode & 0o111:
                     lines.append(f"chmod u+x -- {target}")
         lines.append(getattr(self.task, "setup", None) or "")
@@ -785,7 +830,9 @@ def together_binding(args, island: TrainerIsland, *, journal_dir: Path, files=No
     if islands is None:
         if provider is None:
             options = together_options(args)
-            options.setdefault("gpus_per_node", island.spec.gpus_per_node)
+            if options.get("gpus_per_node", island.spec.gpus_per_node) != island.spec.gpus_per_node:
+                raise ValueError("Together gpus_per_node must match the trainer GPU spec")
+            options["gpus_per_node"] = island.spec.gpus_per_node
             options["nodes_per_member"] = island.spec.num_nodes
             if getattr(args, "trainer_usd_per_hour", None) is not None:
                 options.setdefault("price_usd_h", float(args.trainer_usd_per_hour) * island.spec.num_nodes)
@@ -793,6 +840,7 @@ def together_binding(args, island: TrainerIsland, *, journal_dir: Path, files=No
         islands = TogetherTrainerIslands(island.sky_task, provider, name=island.name,
                                           jobs_path=Path(journal_dir) / JOBS_FILE, events_dir=island.events_dir,
                                           poll_s=getattr(args, "rl_trainer_command_poll_seconds", None))
+        islands.init_release = _init_release(args)
     return object_store_binding(args, files, islands, journal_dir=journal_dir)
 
 
@@ -818,10 +866,24 @@ def sky_binding(args: Any, island: TrainerIsland, *, journal_dir: Path,
 def object_store_binding(args: Any, files: ObjectStore, islands: Any, *,
                          journal_dir: Path) -> CloudTrainerBinding:
     """The binding over a store the head reads by object key (sky, SSH islands).
-    A sharded buffer (OSS) also counts the shard records the trainer has not
+    A sharded buffer also counts the shard records the trainer has not
     merged yet: a stopped trainer merges nothing."""
-    buffer = FileSampleBuffer(files, batch_size=int(args.rollout_batch_size))  # by object key
-    unmerged = UnmergedShards(files) if needs_shards(files) else None
+    from yeto.rl.engine.batch_reader import buffer_shards
+
+    from . import island_env_view
+
+    buffer = FileSampleBuffer(files, batch_size=int(args.rollout_batch_size))
+    env = island_env_view(args)
+    expected = getattr(args, "rl_buffer_shards", None) or buffer_shards(env)
+    if getattr(args, "rl_island_buffer_shards", None):
+        from yeto.gpu_spec import parse_gpu_spec
+        from yeto.rl.engine.sample_roles import island_buffer_shards
+
+        by_island = island_buffer_shards(args, len(parse_gpu_spec(args.gpu)))
+        expected = by_island.get(getattr(args, "rl_trainer_island", None) or 0, expected)
+    unmerged = None
+    if expected or needs_shards(files, environ=env):
+        unmerged = UnmergedShards(files, expected_shards=expected, environ=env)
     return _binding(args, files, islands, journal_dir=journal_dir, buffer=buffer, unmerged=unmerged)
 
 
@@ -865,7 +927,8 @@ def _binding(args: Any, files: StoreFiles, islands: Any, *, journal_dir: Path,
     lifecycles: list[RemoteTrainerLifecycle] = []
 
     def lifecycle(first: int) -> RemoteTrainerLifecycle:
-        lifecycles.append(RemoteTrainerLifecycle(islands, files, first_incarnation=first, poll_s=poll_s))
+        kind = _TogetherLifecycle if isinstance(islands, TogetherTrainerIslands) else RemoteTrainerLifecycle
+        lifecycles.append(kind(islands, files, first_incarnation=first, poll_s=poll_s))
         return lifecycles[-1]
 
     def watermark() -> int:

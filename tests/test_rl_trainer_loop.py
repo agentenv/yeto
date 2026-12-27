@@ -302,3 +302,22 @@ def test_switch_on_runs_the_loop_beside_the_controller(tmp_path, monkeypatch):
     assert [r["event"] for r in journal.records if r["kind"] == LOOP_KIND] == [
         "started", "ready", "stopped", "finished"]
     journal.close()
+
+
+def test_scheduler_owned_trainer_stops_at_the_requested_version(tmp_path, monkeypatch):
+    args = _args(tmp_path, monkeypatch, "s1")
+    args.total_steps = 2
+    cloud = _FakeCloud(tmp_path)
+    cloud.new_buffer()
+    FakeSampler(cloud.buffer, cloud.published).produce(4 * BATCH)
+
+    def binding(_args, _island):
+        return launch_loop.CloudTrainerBinding(
+            lifecycle=lambda first: DriverLifecycle(cloud.build, membership=cloud.membership,
+                                                    cuts=cloud.cuts, release=cloud.release,
+                                                    first_incarnation=first),
+            buffer=cloud.buffer, cuts=cloud.cuts)
+
+    assert launch_loop.run_with_trainer_loop(args, None, factory=binding) is None
+    assert cloud.membership.tape == [("JOIN", 0), ("LEAVE", 0, LeaveReason.FINISHED)]
+    assert cloud.cuts.latest().policy_version == 2

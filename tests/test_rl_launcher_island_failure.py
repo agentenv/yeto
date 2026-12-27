@@ -438,3 +438,47 @@ def test_launcher_run_skips_syncer_in_no_sync_mode(monkeypatch, tmp_path, no_syn
         assert launched  # the island itself was launched
     else:
         assert len(syncer_tasks) == 1 and syncers
+
+
+@pytest.mark.parametrize("outcome", ["exhausted", "fatal", "stop", "gave_up"])
+def test_held_together_runs_without_a_fleet_controller(tmp_path, monkeypatch, outcome):
+    from yeto import runs
+    from yeto.launch import trainer_loop
+    from yeto.rl.engine.trainer_lifecycle import BacklogStats
+
+    _setup(monkeypatch, tmp_path, failing=set(), clock=Clock(), record=[])
+    args = _launcher_args("ports", ("--controller", "local", "--rl-single-island-no-sync",
+                                    "--rl-trainer-scheduler", "s1", "--rl-trainer-island", "0",
+                                    "--rl-trainer-scheduler-interval", "0.001", "--rl-code-pack", "off",
+                                    "--rl-checkpoint-store", f"weka://{tmp_path}/run"),
+                          gpu="together:8xB200")
+    args.rl_together_config = {"cluster_id": "test", "image": "trainer"}
+    args.keep, args.recover_timeout, args.controller_poll = False, 0.0, 30.0
+    monkeypatch.setattr(launcher, "FleetController", lambda **kw: pytest.fail("no ordinary learners"))
+    ticks = []
+
+    def backlog(version):
+        ticks.append(version)
+        if outcome == "fatal":
+            raise LookupError("scheduler failed")
+        if outcome == "gave_up":
+            raise trainer_loop.TrainerLoopGaveUp("too many failures")
+        if outcome == "stop":
+            runs.stop_flag_path(args.cluster_prefix).touch()
+        return BacklogStats(batches=0, samples=0, data_ended=outcome == "exhausted" and len(ticks) >= 2)
+
+    def bind(args, island):
+        assert island.cloud == "together" and island.sky_task is not None
+        return trainer_loop.CloudTrainerBinding(lifecycle=lambda _: None, buffer=types.SimpleNamespace(backlog=backlog),
+                                                 cuts=types.SimpleNamespace(latest=lambda: None))
+
+    monkeypatch.setattr(trainer_loop, "binding_factory", bind)
+    if outcome == "fatal":
+        with pytest.raises(LookupError, match="scheduler failed"):
+            launcher.run(args)
+    else:
+        expected = {"stop": launcher.RUN_STOPPED_EXIT, "exhausted": 0, "gave_up": launcher.TRAINER_GAVE_UP_EXIT}
+        assert launcher.run(args) == expected[outcome]
+    assert ticks
+    if outcome == "exhausted":
+        assert len(ticks) >= 2

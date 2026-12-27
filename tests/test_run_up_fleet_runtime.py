@@ -207,7 +207,7 @@ def _trainer_exit(run):
 
 
 def test_a_restart_after_a_trainer_exit_does_not_stop_every_island(fleet_run, monkeypatch):
-    """P5-6: the previous launcher exited at once (run.trainer_exit, fleet-wide, recorded on
+    """The previous launcher exited at once (run.trainer_exit, fleet-wide, recorded on
     every island). The next run up of the same run starts a new trainer: it must not take
     the old stop for its own and STOP the new launch, and it drives the pools again."""
     run = fleet_run()
@@ -838,3 +838,12 @@ def test_the_two_island_example_runs_island_by_island_through_the_monitor(fleet_
     assert spend.total_usd == pytest.approx(pools + hours * 16.0 + hours * 0.5)
     assert spend.islands_usd == pytest.approx((hours * 8.0, hours * 8.0)) and hours > 0
     assert run.spend_usd() == pytest.approx(spend.total_usd)
+
+
+def test_fleet_first_group_ignores_end_only_islands(fleet_run):
+    run = fleet_run(first_group={"timeout_s": 120, "poll_s": 60})
+    _groups(run, 0, "vl-i0-0", 0, end=True)
+    _groups(run, 1, "sg-i1-0", 1)
+    assert run.wait_first_group() is None
+    assert run.state["steps"]["first_group"]["islands"] == [1]
+    assert run.fleet_rt().stops().stop_reason(0) == "breaker:run.first_group"

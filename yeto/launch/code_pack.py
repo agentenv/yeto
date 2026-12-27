@@ -21,6 +21,7 @@ tree; release mode covers the islands only.
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 
 from . import REPO_ROOT
@@ -175,3 +176,86 @@ def prepare_run_code_pack(args, *, store=None, repo: str | Path | None = None,
     args.code_pack = resolved.pack
     args.code_pack_tree = str(resolved.tree)
     args.source_sha256 = source_tree_sha256(resolved.tree / "yeto")
+
+
+def _publish_weka_workdir(provider, data: bytes) -> str | None:
+    """Publish the complete tree atomically and return its path inside the pod."""
+    import hashlib
+    import io
+    import tarfile
+    import tempfile
+
+    from ..cloud.weka_store import check_weka_mount
+
+    mount = Path(provider.weka_mount_path)
+    host = Path(provider.weka_host_path or mount)
+    root = host if host.is_dir() else mount
+    if not root.is_dir():
+        logging.getLogger(__name__).info("WekaFS is not mounted on the head at %s, sending code inline", root)
+        return None
+    check_weka_mount(root)
+    rel = Path("_yeto_code") / hashlib.sha256(data).hexdigest()
+    target = root / rel
+    if not target.is_dir():
+        target.parent.mkdir(exist_ok=True)
+        if target.parent.stat().st_mode & 0o755 != 0o755:
+            target.parent.chmod(0o755)
+        with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+            with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+                archive.extractall(tmp, filter="data")
+            # Implicit tar directories inherit the head's umask. Pod users may have a different UID.
+            for path in Path(tmp).rglob("*"):
+                if not path.is_symlink():
+                    path.chmod(0o755 if path.is_dir() else 0o644 | (path.stat().st_mode & 0o111))
+            Path(tmp).chmod(0o755)
+            try:
+                Path(tmp).rename(target)
+            except OSError:
+                if not target.is_dir():  # another head published the same snapshot
+                    raise
+    return str(mount / rel)
+
+
+def together_workdir(provider, workdir=None, *, release_image=False) -> str:
+    """Deliver one snapshot via the shared mount or the launch script's stdin."""
+    import base64
+    import gzip
+    import os
+    import shlex
+
+    from ..codepack import workdir_archive
+
+    lines = ['export YETO_WORKDIR_PATH="$HOME/sky_workdir"']
+    if not release_image:
+        source = provider.yeto_code_dir
+        if not source:
+            data = workdir_archive(Path(workdir or REPO_ROOT))
+            for name in {provider.api_key_env, "TOGETHER_API_KEY"}:
+                key = os.environ.get(name)
+                if key and key.encode() in data:
+                    raise ValueError("Together API credentials must stay on the head")
+            if provider.weka_mount_path:
+                try:
+                    source = _publish_weka_workdir(provider, data)
+                except OSError as error:
+                    if provider.weka_host_path:
+                        raise
+                    logging.getLogger(__name__).warning("Cannot stage code on the head at %s, sending it inline (%s)",
+                                                        provider.weka_mount_path, error)
+        # Build a fresh private tree on every restart, including when files were removed.
+        lines += ['_stage=$(mktemp -d "$HOME/.yeto-workdir.XXXXXXXX")', 'mkdir "$_stage/src"']
+        if source:
+            lines.append(f'cp -R -- {shlex.quote(source.rstrip("/") + "/.")} "$_stage/src/"')
+        else:
+            payload = base64.b64encode(gzip.compress(data, compresslevel=3, mtime=0)).decode()
+            lines += ['(set -o pipefail; base64 -d <<\'YETO_SOURCE\' | tar -xzf - -C "$_stage/src"',
+                      payload, "YETO_SOURCE", ")"]
+        # Preserve a workdir supplied by the image. Only discard our own previous copy.
+        lines += ['if [ -L "$YETO_WORKDIR_PATH" ]; then unlink "$YETO_WORKDIR_PATH"',
+                  'elif [ -e "$YETO_WORKDIR_PATH" ]; then mv "$YETO_WORKDIR_PATH" "$_stage/old"; fi',
+                  'mv "$_stage/src" "$YETO_WORKDIR_PATH"',
+                  'if [ -f "$HOME/.yeto-workdir-installed" ]; then rm -rf -- "$_stage/old"; fi',
+                  'touch "$HOME/.yeto-workdir-installed"', 'rmdir "$_stage" 2>/dev/null || true']
+    lines += ['cd "$YETO_WORKDIR_PATH"', 'export PYTHONPATH="$YETO_WORKDIR_PATH${PYTHONPATH:+:$PYTHONPATH}"',
+              'python3 -c "import yeto"']
+    return "\n".join(lines) + "\n"

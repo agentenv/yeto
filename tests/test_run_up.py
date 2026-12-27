@@ -769,3 +769,37 @@ def test_run_up_names_a_trainer_that_does_not_fit_its_gpu():
     k31 = _plan_with("B300", 268.0, 241.0, False)
     k31["island_requests"][0]["memory_estimate"]["estimated_by"] = "k31_checks"
     assert plan_memory_warnings(k31) == []
+
+
+def test_first_group_needs_a_committed_payload(make_run, tmp_path, monkeypatch):
+    from yeto.cloud.weka_store import WekaObjectStore
+    from yeto.rl.engine.sample_buffer import FileSampleBuffer, shard_index
+    from yeto.rl.engine.trainer_lifecycle import SampleIndexEntry
+
+    run = make_run()
+    objects = WekaObjectStore(tmp_path / "weka")
+    monkeypatch.setattr(run, "_objects", lambda: objects)
+    writer = FileSampleBuffer(objects, batch_size=1, index=shard_index("ended"))
+    writer.mark_data_end()
+    objects.write("sample-buffer/shards/noise/lease.json", b"{}")
+    writer = FileSampleBuffer(objects, batch_size=1, index=shard_index("active"))
+    ref = writer.write_payload("uncommitted", b"payload")
+    assert run.buffer_objects() == 0
+    writer.append(SampleIndexEntry("uncommitted", 1, ref, 8, 1.0))
+    assert run.buffer_objects() == 1
+    objects.delete("sample-buffer/" + ref)
+    assert run.buffer_objects() == 0
+
+
+@pytest.mark.parametrize("breach", [None, "trainer: launcher finished FAILED (exit code 8)"])
+def test_drive_returns_the_monitor_verdict(make_run, monkeypatch, breach):
+    run = make_run()
+    run.state["trainer_finished"] = "now" if not breach else None
+    for name in ("trainer", "dashboard", "up_heartbeat", "rollout_stall_alert", "seal_data_end"):
+        monkeypatch.setattr(run, name, lambda: None)
+    monkeypatch.setattr(run, "on_trainer_finished", lambda: True)
+    monkeypatch.setattr(run, "breach", lambda: breach)
+    stopped = []
+    monkeypatch.setattr(run, "on_breach", stopped.append)
+    assert up._drive(run, types.SimpleNamespace(trainer_now=True, no_monitor=False)) == int(bool(breach))
+    assert stopped == ([breach] if breach else [])

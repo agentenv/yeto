@@ -154,7 +154,7 @@ def dirty_patch(repo: str | os.PathLike[str]) -> bytes:
                     "HEAD", "--", ".", env=env)
 
 
-def _tar_bytes(root: Path, files: Iterable[str], info: Mapping[str, Any]) -> bytes:
+def _tar_bytes(root: Path, files: Iterable[str], info: Mapping[str, Any] | None) -> bytes:
     """The deterministic tar of ``files`` under ``root``, :data:`PACK_INFO` first."""
 
     buf = io.BytesIO()
@@ -174,7 +174,8 @@ def _tar_bytes(root: Path, files: Iterable[str], info: Mapping[str, Any]) -> byt
                 entry.size = len(data or b"")
                 tar.addfile(entry, io.BytesIO(data or b""))
 
-        add(PACK_INFO, data=(json.dumps(info, sort_keys=True, indent=1) + "\n").encode())
+        if info is not None:
+            add(PACK_INFO, data=(json.dumps(info, sort_keys=True, indent=1) + "\n").encode())
         for name in files:
             path = root / name
             if path.is_symlink():
@@ -183,6 +184,33 @@ def _tar_bytes(root: Path, files: Iterable[str], info: Mapping[str, Any]) -> byt
                 executable = os.stat(path).st_mode & 0o111
                 add(name, data=path.read_bytes(), mode=0o755 if executable else 0o644)
     return buf.getvalue()
+
+
+def workdir_archive(root: Path) -> bytes:
+    """Snapshot an arbitrary workdir, preserving an existing CodePack manifest."""
+    root = root.expanduser().resolve(strict=True)
+    if not root.is_dir():
+        raise CodePackError(f"not a workdir: {root}")
+    excluded = {".git", ".venv", "__pycache__", ".pytest_cache", ".env", "_yeto_code"}
+    if (root / ".git").is_file() or (root / ".git" / "HEAD").is_file():
+        files = [name for name in pack_file_list(root) if excluded.isdisjoint(Path(name).parts)]
+    else:
+        files = []
+        for parent, dirs, names in os.walk(root):
+            dirs[:] = sorted(set(dirs) - excluded)
+            for name in [*names, *(d for d in dirs if Path(parent, d).is_symlink())]:
+                rel = Path(parent, name).relative_to(root).as_posix()
+                if name not in excluded and not _excluded(rel):
+                    files.append(rel)
+    for name in files:
+        path = root / name
+        if path.is_symlink():
+            link = Path(os.readlink(path))
+            if link.is_absolute() or ".." in link.parts or not path.resolve().is_relative_to(root):
+                raise CodePackError(f"unsafe workdir symlink: {name}")
+        elif not path.is_file():
+            raise CodePackError(f"unsupported workdir entry: {name}")
+    return _tar_bytes(root, sorted(files), None)
 
 
 def build_pack(repo: str | os.PathLike[str]) -> tuple[CodePack, bytes]:
@@ -395,6 +423,31 @@ def pack_store_for(store_uri: str) -> PackStore:
     return DirPackStore(root, uri_base=value.rstrip("/"))
 
 
+class WekaCodePackStore:
+    """Publish a run's code packs atomically through its mounted WekaFS store."""
+
+    def __init__(self, store_uri: str) -> None:
+        from .cloud.weka_store import head_objects
+
+        self.base = store_uri.rstrip("/")
+        self.objects = head_objects(store_uri)
+
+    def put(self, digest: str, data: bytes) -> str:
+        key = f"{PACK_DIR}/{digest}.tar"
+        self.objects.write(key, data)
+        return f"{self.base}/{key}"
+
+    def get(self, uri: str) -> bytes:
+        prefix = f"{self.base}/{PACK_DIR}/"
+        name = uri[len(prefix):]
+        if not uri.startswith(prefix) or name in ("", ".", "..") or "/" in name:
+            raise CodePackError(f"{uri!r} is not a code pack in {self.base!r}")
+        data = self.objects.read(uri[len(self.base) + 1:])
+        if data is None:
+            raise CodePackError(f"code pack {uri} is missing from the store")
+        return data
+
+
 class _S3PackStore:
     """``s3://bucket[/prefix]``: the run's object store client
     (:mod:`yeto.cloud.s3_store`: its endpoint, credentials or profile, timeouts and
@@ -458,6 +511,7 @@ class _ModalVolumePackStore:
 
 
 def _register_builtin_stores() -> None:
+    _PACK_STORES.setdefault("weka", WekaCodePackStore)
     _PACK_STORES.setdefault("s3", _S3PackStore)
     _PACK_STORES.setdefault("modal-volume", _ModalVolumePackStore)
 

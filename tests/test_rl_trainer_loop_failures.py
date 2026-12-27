@@ -282,3 +282,144 @@ def test_progress_past_the_previous_crash_resets_the_count():
     for _ in range(60):
         loop.tick()
     assert len(lifecycle.started) > 5 and loop.consecutive_failures <= 1
+
+
+@pytest.mark.parametrize("during_drain", [False, True])
+def test_unexpected_scheduler_errors_abort_the_fleet_and_propagate(tmp_path, monkeypatch, during_drain):
+    args = _args(tmp_path, monkeypatch)
+    aborted = threading.Event()
+    errors = []
+
+    def abort(error):
+        errors.append(error)
+        aborted.set()
+
+    def backlog(_version):
+        if not during_drain:
+            raise LookupError("scheduler error")
+        return BacklogStats(batches=0, samples=0)
+
+    def finish():
+        raise LookupError("scheduler error")
+
+    def binding(_args, _island):
+        return launch_loop.CloudTrainerBinding(lifecycle=lambda _: None, cuts=_Cuts(),
+                                               buffer=SimpleNamespace(backlog=backlog), on_finished=finish
+                                               if during_drain else None)
+
+    def run():
+        if not during_drain:
+            assert aborted.wait(5)
+        return {}
+
+    with pytest.raises(LookupError, match="scheduler error") as exc:
+        launch_loop.run_with_trainer_loop(args, run, factory=binding, abort=abort)
+    assert errors == [exc.value]
+
+
+def test_lost_scheduler_lock_hands_off_trainer_and_rollouts(tmp_path, monkeypatch):
+    from yeto.launch.island_lifecycle import IslandRecordsFenced
+
+    monkeypatch.setattr(launch_loop, "S1Scheduler", _Scheduler)
+    args = _args(tmp_path, monkeypatch)
+    ownership = SimpleNamespace(fenced=None)
+    calls = []
+    rollout = SimpleNamespace(start=lambda: calls.append("start"), check=lambda: None,
+                              detach=lambda why: calls.append("detach"), stop=lambda why: pytest.fail("drained"))
+
+    class Waiting(_Lifecycle):
+        def ready(self, handle, deadline):
+            ownership.fenced = "taken over"
+            assert handed_off.wait(5)
+            raise IslandRecordsFenced(ownership.fenced)
+
+        def handoff(self, reason):
+            handed_off.set()
+
+    handed_off = threading.Event()
+    lifecycle = Waiting(["ok"])
+    with pytest.raises(IslandRecordsFenced, match="taken over"):
+        launch_loop.run_with_trainer_loop(args, None, factory=_binding(lifecycle), states=ownership, rollout=rollout)
+    assert not lifecycle.stopped and calls == ["start", "detach"]
+
+
+def test_fenced_scheduler_never_restores_or_orders(tmp_path, monkeypatch):
+    from yeto.launch.island_lifecycle import IslandRecordsFenced
+
+    args = _args(tmp_path, monkeypatch)
+    with pytest.raises(IslandRecordsFenced, match="taken over"):
+        launch_loop.run_with_trainer_loop(
+            args, None, states=SimpleNamespace(fenced="taken over"),
+            factory=lambda *_: pytest.fail("bound trainer after losing the lock"),
+            rollout=SimpleNamespace(start=lambda: pytest.fail("started rollouts after losing the lock")))
+
+
+@pytest.mark.parametrize("loss", ["flag", "expired"])
+def test_scheduler_checks_live_ownership_before_binding(tmp_path, monkeypatch, loss):
+    from yeto.launch.island_lifecycle import IslandRecordsFenced, IslandRecordsUnconfirmed
+
+    def guard(what):
+        if loss == "expired":
+            raise IslandRecordsUnconfirmed(what, lease_over=True)
+
+    states = SimpleNamespace(fenced=None, _handed_off=lambda: loss == "flag", guard_order=guard)
+    with pytest.raises(IslandRecordsUnconfirmed if loss == "expired" else IslandRecordsFenced):
+        launch_loop.run_with_trainer_loop(_args(tmp_path, monkeypatch), None, states=states,
+                                          factory=lambda *_: pytest.fail("bound after ownership loss"))
+
+
+@pytest.mark.parametrize("loss", ["fenced", "flag", "runner", "expired"])
+def test_concurrent_handoff_during_rollout_check_preserves_primary_error(tmp_path, monkeypatch, loss):
+    from yeto.launch.fleet import RunStopRequested
+    from yeto.launch.island_lifecycle import IslandRecordsFenced, IslandRecordsUnconfirmed
+
+    calls = []
+    primary = RunStopRequested("STOP flag") if loss != "flag" else RuntimeError("rollout failure")
+
+    def guard(what):
+        if loss == "expired" and "check" in calls:
+            raise IslandRecordsUnconfirmed(what, lease_over=True)
+
+    states = SimpleNamespace(fenced=None, guard_order=guard, _handed_off=lambda: loss == "flag" and "check" in calls)
+
+    def check():
+        calls.append("check")
+        if loss == "fenced":
+            states.fenced = "taken over"
+        if loss == "runner":
+            runner.error = IslandRecordsFenced("taken over")
+        raise primary
+
+    rollout = SimpleNamespace(start=lambda: calls.append("start"), check=check,
+                              detach=lambda why: calls.append("detach"), stop=lambda why: pytest.fail("drained"))
+    lifecycle = SimpleNamespace(handoff=lambda reason: calls.append("handoff"))
+    runner = SimpleNamespace(error=None, start=lambda: runner, join=lambda timeout: False,
+                             stop=lambda **kw: calls.append(("stop", kw["close_reason"])))
+    monkeypatch.setattr(launch_loop, "TrainerLoopThread", lambda *args, **kw: runner)
+    with pytest.raises(type(primary)) as exc:
+        launch_loop.run_with_trainer_loop(_args(tmp_path, monkeypatch), None, factory=_binding(lifecycle),
+                                          states=states, rollout=rollout)
+    assert exc.value is primary
+    assert calls == ["start", "check", "handoff", ("stop", None), "detach"]
+
+
+@pytest.mark.parametrize("failure", ["RunStopRequested", "IslandConfigError", "RunStalled", "KeyboardInterrupt", None])
+def test_shutdown_error_only_surfaces_without_a_primary_error(tmp_path, monkeypatch, failure):
+    from yeto.launch import fleet
+
+    primary = KeyboardInterrupt() if failure == "KeyboardInterrupt" else (
+        getattr(fleet, failure)("primary") if failure else None)
+    secondary = LookupError("shutdown")
+
+    def run():
+        if primary:
+            raise primary
+
+    def stop():
+        runner.error = secondary
+
+    runner = SimpleNamespace(error=None, start=lambda: runner, join=lambda timeout: True, stop=stop)
+    monkeypatch.setattr(launch_loop, "TrainerLoopThread", lambda *args, **kw: runner)
+    with pytest.raises(type(primary or secondary)) as exc:
+        launch_loop.run_with_trainer_loop(_args(tmp_path, monkeypatch), run, factory=_binding(_Lifecycle([])))
+    assert exc.value is (primary or secondary)

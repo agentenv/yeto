@@ -10,7 +10,7 @@ type, run as a subprocess with the run config's environment:
 2. sandbox     ``yeto sandbox prepare`` (idempotent; a ready host is left alone)
 3. pool        ``python -m yeto.launch.nc pool`` as a detached process (it orders, sets up
                every node through ``agentic.setup``, replaces lost nodes)
-4. first group waits until the store holds a sample-buffer object (``--trainer-now``: no
+4. first group waits until a committed sample payload is visible (``--trainer-now``: no
                wait, the trainer starts while the NC nodes set up)
 5. trainer     ``yeto launch`` (detached; ``yeto down <run>`` stops it)
 6. dashboard   ``yeto dashboard serve --store`` (reads the run store only)
@@ -107,6 +107,7 @@ from pathlib import Path
 from typing import Any
 
 from yeto.rl import up_consistency, up_segments, up_state_mirror
+from yeto.rl.up_fleet_runtime import FleetRuntime
 
 # ``YETO_STATE_DIR`` moves it (read once, at import); the default is ``~/.yeto/rl-up``.
 STATE_ROOT = Path(os.environ.get("YETO_STATE_DIR") or "~/.yeto/rl-up").expanduser()
@@ -724,6 +725,13 @@ def _killpg(proc: subprocess.Popen) -> None:
         proc.kill()
     proc.wait()
 
+class _RunFleetRuntime(FleetRuntime):
+    """Apply the run's committed-payload check to each island's own store."""
+
+    def buffer_keys(self, k: int) -> set[str] | None:
+        return _committed_payloads(lambda: self.objects(k))
+
+
 class Run:
     def __init__(self, cfg: dict[str, Any], state_root: Path | None = None):
         self.cfg = cfg
@@ -1167,9 +1175,7 @@ class Run:
         call only when :meth:`fleet_plan` is set."""
         rt = getattr(self, "_fleet_rt", None)
         if rt is None:
-            from yeto.rl.up_fleet_runtime import FleetRuntime  # noqa: PLC0415
-
-            rt = self._fleet_rt = FleetRuntime(self)
+            rt = self._fleet_rt = _RunFleetRuntime(self)
         return rt
 
     def _pool_suffix(self, i: int) -> str:
@@ -3700,7 +3706,7 @@ class Run:
 
     def rules_problem(self) -> str | None:
         """The dependency rules between the run's breaker thresholds
-        (:mod:`yeto.breakers.rules`, D1-D21: the stall timer and the silence backstop,
+        (:mod:`yeto.breakers.rules`, including the stall timer and the silence backstop,
         the samplers' backlog caps against the release cadence, dispense coverage,
         nested timeouts, ...): a warning or a note is a preflight line; an error
         refuses the run before anything is ordered. First the cap the pools'
@@ -4055,12 +4061,7 @@ class Run:
         return None
 
     def buffer_keys(self) -> set[str] | None:
-        """The object keys under ``sample-buffer/shards/`` (None: the listing failed)."""
-        try:
-            return set(self._objects().list("sample-buffer/shards/"))
-        except Exception as error:  # noqa: BLE001
-            _log(f"store list failed: {type(error).__name__}: {error}"[:300])
-            return None
+        return _committed_payloads(self._objects)
 
     SHARD_SCAN_EVERY = 6  # incremental checks between two scans of ``shard-names/`` (new shards)
 
@@ -4569,7 +4570,8 @@ class Run:
                        value=getattr(verdict, "stalled_s", None), limit=getattr(verdict, "limit_s", None),
                        after="`yeto run up --config <run.json>` resumes the trainer from its latest cut")
 
-    def monitor(self, poll_s: float = 60.0) -> None:
+    def monitor(self, poll_s: float = 60.0) -> int:
+        """Return the run exit code after handling any terminal breach."""
         # from here a state.json write that fails (ENOSPC / EROFS / EIO) is logged and kept
         # in memory: raised, it ended the monitor (breaker, forced pool-stop) with nodes billing
         self.soft_save = True
@@ -4581,7 +4583,7 @@ class Run:
                 self.on_breach(why)
                 if self.limit_breach(why) and not self.release_nc_on_breach:
                     self.watch_nc_after_breach(why, poll_s)
-                return
+                return 1
             tr = (self.state.get("procs") or {}).get("trainer")
             # the data ended: no new group is the normal end, not starvation (the trainer
             # finishes on the ended shards; its own stall timeout still bounds a hang)
@@ -4590,24 +4592,24 @@ class Run:
                 why = self.starvation_check(time.time())
                 if why:
                     self.starvation_stop(why)
-                    return
+                    return 1
             if tr and _alive(tr["pid"]) and not self.state.get("trainer_finished"):
                 why = self.release_stall_check(time.time())
                 if why:
                     self.release_stall_stop(why)
-                    return
+                    return 1
                 if self.fleet_plan() is not None:
                     self.fleet_rt().trainer_check(time.time())
                 why = self.fleet_all_stopped()
                 if why:
                     self.fleet_stop(why)
-                    return
+                    return 1
             if tr and not _alive(tr["pid"]) and not self.state.get("trainer_exit_seen"):
                 _log(f"trainer launcher PID {tr['pid']} exited")
                 self.state["trainer_exit_seen"] = _now()
                 self.save()
             if self.state.get("trainer_finished") and self.on_trainer_finished():
-                return
+                return 0
             time.sleep(poll_s)
 
     def pools_phrase(self) -> str:
@@ -5172,6 +5174,23 @@ class Run:
 
             return ledger_objects(store)
         return head_objects(str(store).replace("r2://", "s3://", 1), environ=self.env)
+
+
+def _committed_payloads(objects_of: Callable[[], Any]) -> set[str] | None:
+    """Count only payloads visible through the same indices the trainer reads."""
+    from yeto.rl.engine.sample_buffer import BUFFER_DIR, PAYLOADS, FileSampleBuffer, UnmergedShards
+
+    try:
+        objects = objects_of()
+        payloads = set(objects.list(f"{BUFFER_DIR}/{PAYLOADS}/"))
+        if not payloads:
+            return set()
+        merged = FileSampleBuffer(objects, batch_size=1, create_index=False)
+        pending, _ = UnmergedShards(objects).pending(merged.shard_positions(len(merged)))
+        return payloads.intersection(f"{BUFFER_DIR}/{entry.payload_ref}" for entry in merged.entries() + pending)
+    except Exception as error:  # an unreadable store is no evidence of a committed group
+        _log(f"store list failed: {type(error).__name__}: {error}"[:300])
+        return None
 
 
 def _shard_groups(objects: Any, keys: list[str], owner: Any) -> tuple[int, Any]:
@@ -5858,5 +5877,4 @@ def _drive(run: Run, args) -> int:
     run.dashboard()
     if args.no_monitor:
         return 0
-    run.monitor()
-    return 0
+    return run.monitor() or 0

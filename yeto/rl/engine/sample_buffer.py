@@ -718,10 +718,15 @@ def _objects_of(store: CheckpointStore | ObjectStore) -> ObjectStore | None:
     return store.objects if isinstance(store, CheckpointStore) else store
 
 
-def needs_shards(store: CheckpointStore | ObjectStore) -> bool:
-    """Whether every sampler island must write its own shard of this store's buffer."""
+def needs_shards(store: CheckpointStore | ObjectStore, *, environ: Mapping[str, str] | None = None) -> bool:
+    """Use per-sampler indices for sharded stores and dynamic pool membership."""
+    from . import member_table
+    from .batch_reader import buffer_shards
+
     objects = _objects_of(store)
-    return bool(getattr(objects, "buffer_shards", False))
+    env = os.environ if environ is None else environ
+    return bool(buffer_shards(env) or (objects is not None and (
+        getattr(objects, "buffer_shards", False) or member_table.enabled(env))))
 
 
 def shard_prefix(shard: str) -> str:
@@ -743,6 +748,15 @@ def _entry(record: dict[str, Any]) -> SampleIndexEntry:
         sampler_round=record.get("sampler_round"))
 
 
+def _member_reader(objects, shards, env):
+    from . import member_table
+
+    if objects is None or not member_table.enabled(env):
+        return None
+    lanes = member_table.lanes_from(env, shards or ())
+    return member_table.MemberTableReader(objects, lanes=lanes or None)
+
+
 class UnmergedShards:
     """The head's read-only view of the sampler shard records that the consumer
     has not merged into the index yet (rl-cross-site-sample-store).
@@ -753,8 +767,11 @@ class UnmergedShards:
     :meth:`pending` reads every shard by object key (never writes) and returns
     the records at or above the merged position of their shard."""
 
-    def __init__(self, objects: ObjectStore) -> None:
+    def __init__(self, objects: ObjectStore, *, expected_shards: Iterable[str] = (),
+                 environ: Mapping[str, str] | None = None) -> None:
         self.objects = objects
+        self._expected = {_shard_name(s) for s in expected_shards}
+        self._members = _member_reader(objects, self._expected, environ or {})
         self._readers: dict[str, ObjectIndex] = {}
         # (shard position, entry, when first read here: -inf on the first read, the history)
         self._records: dict[str, list[tuple[int, SampleIndexEntry, float]]] = {}
@@ -775,7 +792,18 @@ class UnmergedShards:
         the reader's clock; -inf for the records of the first read: the history)."""
         stamp = -math.inf if not self._primed or now is None else float(now)
         self._primed = True
-        names = shard_names(self.objects)
+        # An expected shard can register after its siblings have already ended.
+        names = set(shard_names(self.objects))
+        retired = set()
+        confirmed = True
+        if self._members is not None:
+            errors = self._members.errors
+            self._members.poll(force=True)
+            confirmed = errors == self._members.errors
+            self._expected.update(_shard_name(s) for s in self._members.shards)
+            retired = {_shard_name(s) for s in self._members.retired}
+        expected = self._expected or names
+        names = sorted(names & expected)
         for shard in names:
             if shard in self._ended:  # its end record is its last: no LIST per poll for it (a spot
                 continue  # pool leaves one ended shard per reclaim, the run lists only live ones)
@@ -801,7 +829,7 @@ class UnmergedShards:
             done = next((i for i, (pos, _, _) in enumerate(records) if pos >= below), len(records))
             del records[:done]  # merged: forgotten here
             out.extend((entry, at) for _, entry, at in records)
-        return out, bool(names) and self._ended >= set(names)
+        return out, confirmed and bool(expected) and (self._ended | retired) >= expected
 
 
 def index_for(store: CheckpointStore | ObjectStore, *, index: str = INDEX,
@@ -897,13 +925,8 @@ class FileSampleBuffer:
         self._members: Any = None
         self._retired_shards: set[str] = set()
         self.member_epoch: int | None = None
-        if merge_shards and expected_shards is not None:
-            from . import member_table  # noqa: PLC0415
-
-            objects = getattr(self.index, "objects", None)
-            if objects is not None and member_table.enabled(os.environ):
-                self._members = member_table.MemberTableReader(
-                    objects, lanes=member_table.lanes_from(os.environ, expected_shards))
+        if merge_shards:
+            self._members = _member_reader(getattr(self.index, "objects", None), self._expected_shards, os.environ)
         self._shard_of: list[str | None] = []  # the shard of each position (merged records)
         self._shard_pos_of: list[int | None] = []  # its position in that shard
         self._shard_next: dict[str, int] = {}  # per shard: the highest merged shard position + 1

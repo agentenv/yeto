@@ -317,3 +317,30 @@ def test_redact_text_is_linear_on_long_keyword_dense_words():
     t0 = time.monotonic()
     redact_text("token" * 40000 + " " + "accesskey" * 20000, {})
     assert time.monotonic() - t0 < 2.0
+
+
+def test_weka_init_uses_the_shared_mount_and_validates_sizes(tmp_path, monkeypatch):
+    from yeto.cloud.weka_store import WekaStore
+    from yeto.launch.rl_island_task import init_release_block
+    from yeto.rl.engine.policy_release import ReleaseIncomplete
+
+    store = WekaStore(tmp_path / "shared")
+    releases = PolicyReleaseStore(store, cache_dir=tmp_path / "cache")
+    release = _release(releases, 1, "weights", manifest=None)
+    monkeypatch.setattr(PolicyReleaseStore, "_download", lambda *a, **kw: pytest.fail("copied mounted weights"))
+    directory = store.root / "policy-releases" / release.path
+    assert releases.resolve(release, only=["config.json"]) == directory
+    assert not releases.cache_dir.exists()
+    out = tmp_path / "initialized"
+    env = {"YETO_RL_STORE_WEKA_URI": store.uri, "YETO_RL_STORE_S3_STAGE": str(tmp_path / "wrong")}
+    assert main(["--release", "latest", "--model", str(_base(tmp_path)), "--out", str(out)], environ=env) == 0
+    assert read_record(out)["path"] == release.path
+    args = SimpleNamespace(rl_init_from_release="latest", model_revision=None, rl_checkpoint_store=store.uri)
+    assert f"--store {store.uri}" in init_release_block(args, "model")
+    weight = directory / "model-00001.safetensors"
+    weight.write_bytes(b"x")
+    with pytest.raises(ReleaseIncomplete):
+        releases.resolve(release)
+    weight.unlink()
+    with pytest.raises(ReleaseIncomplete):
+        releases.resolve(release)

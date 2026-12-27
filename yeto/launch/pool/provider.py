@@ -288,6 +288,10 @@ class ProviderPoolOps:
             if getattr(fencer, "shard_ended", None) is not None:
                 self.shard_ended = fencer.shard_ended
 
+    def data_path(self) -> Any:
+        """Expose the pool's rollout records to the member table publisher."""
+        return self.fencer
+
     def route_of(self, member: Any) -> Any:
         if self.routes is None or not isinstance(self.routes, Mapping):
             return self.routes
@@ -390,8 +394,8 @@ class ProviderPoolOps:
                 route.stop(member)
             except Exception:  # noqa: BLE001 - best effort: the release below is what stops billing
                 pass
-        self._released.add(member.ticket)
         self.provider.release(member.account, member.ticket)
+        self._released.add(member.ticket)
 
 
 # -- the registry ---------------------------------------------------------------

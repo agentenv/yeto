@@ -2,32 +2,32 @@
  "k31-baremetal-trainer": [
   {
    "incarnation": 0,
-   "script": "set -eu\nexport __yeto_state_home=\"$HOME\"\nexport CUDA_DEVICE_MAX_CONNECTIONS=1\nexport CYBERGYM_AGENT_ID=yeto_agent\nexport CYBERGYM_TIMEOUT=60.0\nexport CYBERGYM_URL=http://127.0.0.1:8666\nexport GLOO_SOC...<1166468 bytes, sha256 4eccf25079a58b3676d0785178637674ef65d6d626e478400ee80a2e7ee4f090>",
+   "script": "set -eu\nexport __yeto_state_home=\"$HOME\"\nexport CUDA_DEVICE_MAX_CONNECTIONS=1\nexport CYBERGYM_AGENT_ID=yeto_agent\nexport CYBERGYM_TIMEOUT=60.0\nexport CYBERGYM_URL=http://127.0.0.1:8666\nexport GLOO_SOC...<1166636 bytes, sha256 4062593a1926d153479ed36751a9132bdcdfcf79b849035e93f95f6f77146bb6>",
    "ssh_start": "b300-0"
   },
   {
    "incarnation": 0,
-   "script": "set -eu\nexport __yeto_state_home=\"$HOME\"\nexport CUDA_DEVICE_MAX_CONNECTIONS=1\nexport CYBERGYM_AGENT_ID=yeto_agent\nexport CYBERGYM_TIMEOUT=60.0\nexport CYBERGYM_URL=http://127.0.0.1:8666\nexport GLOO_SOC...<1166468 bytes, sha256 be8f3009a50b056b9e0324e6b3f8083921f91f4208c8bd8e8c8903dd2b7d5b81>",
+   "script": "set -eu\nexport __yeto_state_home=\"$HOME\"\nexport CUDA_DEVICE_MAX_CONNECTIONS=1\nexport CYBERGYM_AGENT_ID=yeto_agent\nexport CYBERGYM_TIMEOUT=60.0\nexport CYBERGYM_URL=http://127.0.0.1:8666\nexport GLOO_SOC...<1166636 bytes, sha256 54c2dd041088372b2a0d6ccd25342492248863f3c37ffd37799b7215043976b2>",
    "ssh_start": "b300-1"
   },
   {
    "incarnation": 0,
-   "script": "set -eu\nexport __yeto_state_home=\"$HOME\"\nexport CUDA_DEVICE_MAX_CONNECTIONS=1\nexport CYBERGYM_AGENT_ID=yeto_agent\nexport CYBERGYM_TIMEOUT=60.0\nexport CYBERGYM_URL=http://127.0.0.1:8666\nexport GLOO_SOC...<1166468 bytes, sha256 30602d095b03d1205f82a317d1f81b6bd72bfd5d50be24a7ee4fcb7df0e34aee>",
+   "script": "set -eu\nexport __yeto_state_home=\"$HOME\"\nexport CUDA_DEVICE_MAX_CONNECTIONS=1\nexport CYBERGYM_AGENT_ID=yeto_agent\nexport CYBERGYM_TIMEOUT=60.0\nexport CYBERGYM_URL=http://127.0.0.1:8666\nexport GLOO_SOC...<1166636 bytes, sha256 1ed696df75aee5a714957a9370a80e00777eba863a0954d37bd25e2c4738bd29>",
    "ssh_start": "b300-2"
   },
   {
    "incarnation": 0,
-   "script": "set -eu\nexport __yeto_state_home=\"$HOME\"\nexport CUDA_DEVICE_MAX_CONNECTIONS=1\nexport CYBERGYM_AGENT_ID=yeto_agent\nexport CYBERGYM_TIMEOUT=60.0\nexport CYBERGYM_URL=http://127.0.0.1:8666\nexport GLOO_SOC...<1166468 bytes, sha256 f514f8af94d2d1c1661639e84e03eec769e27a2e2e9a5bcdcf3bba4f13612692>",
+   "script": "set -eu\nexport __yeto_state_home=\"$HOME\"\nexport CUDA_DEVICE_MAX_CONNECTIONS=1\nexport CYBERGYM_AGENT_ID=yeto_agent\nexport CYBERGYM_TIMEOUT=60.0\nexport CYBERGYM_URL=http://127.0.0.1:8666\nexport GLOO_SOC...<1166636 bytes, sha256 76ba6369649a59f4dda4d95d99a46c6ea78059ef950edc64931c7ddaf0a991a8>",
    "ssh_start": "b300-3"
   },
   {
    "incarnation": 0,
-   "script": "set -eu\nexport __yeto_state_home=\"$HOME\"\nexport CUDA_DEVICE_MAX_CONNECTIONS=1\nexport CYBERGYM_AGENT_ID=yeto_agent\nexport CYBERGYM_TIMEOUT=60.0\nexport CYBERGYM_URL=http://127.0.0.1:8666\nexport GLOO_SOC...<1166468 bytes, sha256 7b39dcbca3e2bdb8fddf792b8eb11ef9f79857afbe1d198944d015f62c224bce>",
+   "script": "set -eu\nexport __yeto_state_home=\"$HOME\"\nexport CUDA_DEVICE_MAX_CONNECTIONS=1\nexport CYBERGYM_AGENT_ID=yeto_agent\nexport CYBERGYM_TIMEOUT=60.0\nexport CYBERGYM_URL=http://127.0.0.1:8666\nexport GLOO_SOC...<1166636 bytes, sha256 15df3d679c9ab04e537a8db67f351a1df94e265a5a4c014da1dce068b83baec8>",
    "ssh_start": "b300-4"
   },
   {
    "incarnation": 0,
-   "script": "set -eu\nexport __yeto_state_home=\"$HOME\"\nexport CUDA_DEVICE_MAX_CONNECTIONS=1\nexport CYBERGYM_AGENT_ID=yeto_agent\nexport CYBERGYM_TIMEOUT=60.0\nexport CYBERGYM_URL=http://127.0.0.1:8666\nexport GLOO_SOC...<1166468 bytes, sha256 f35cd0fdaf20a3d7db4374caa213173e4e9a9f7f4ab065744dca14806cb8ddc5>",
+   "script": "set -eu\nexport __yeto_state_home=\"$HOME\"\nexport CUDA_DEVICE_MAX_CONNECTIONS=1\nexport CYBERGYM_AGENT_ID=yeto_agent\nexport CYBERGYM_TIMEOUT=60.0\nexport CYBERGYM_URL=http://127.0.0.1:8666\nexport GLOO_SOC...<1166636 bytes, sha256 97686cc0bbeb6626e9bc559b2ce4c82be844577ccc088848a3c515696bf46a90>",
    "ssh_start": "b300-5"
   }
  ],
@@ -100,7 +100,7 @@
     "region": null,
     "registry_login": false,
     "retries": 10,
-    "run_script": "[ -f ~/.cache/huggingface/token ] && [ -n \"$HF_HOME\" ] && mkdir -p $HF_HOME && cp -n ~/.cache/huggingface/token $HF_HOME/token || true\nif [ -f /mnt/yeto-models/hf/Kimi-K3.1-Pro/aaaaaaaa/MANIFEST.json ...<7607 bytes, sha256 52c7a0d00d8636583976279311c74f287a11534d38edb5b7b3cbd05c750ef8a6>",
+    "run_script": "[ -f ~/.cache/huggingface/token ] && [ -n \"$HF_HOME\" ] && mkdir -p $HF_HOME && cp -n ~/.cache/huggingface/token $HF_HOME/token || true\nif [ -f /mnt/yeto-models/hf/Kimi-K3.1-Pro/aaaaaaaa/MANIFEST.json ...<7775 bytes, sha256 a8dc3c042e93e2bb2f4d21a6c9be44250800e763e55b7e80e65533c27d7f5022>",
     "setup_script": "rm -rf \"$HOME/.yeto-start-phases\" >/dev/null 2>&1 || true\n{ mkdir -p \"$HOME/.yeto-start-phases\" && date +%s.%N > \"$HOME/.yeto-start-phases/container_ready\"; } >/dev/null 2>&1 || true\nsudo modprobe tcp...<8675 bytes, sha256 3f9c2697c6c941297c3457a763f1f041a1918bf733444d5b5b38e9e6f7302ab7>",
     "tape_subdir": null,
     "tape_volume_name": null,
@@ -164,7 +164,7 @@
      "type": "_Resources",
      "use_spot": true
     },
-    "run": "[ -f ~/.cache/huggingface/token ] && [ -n \"$HF_HOME\" ] && mkdir -p $HF_HOME && cp -n ~/.cache/huggingface/token $HF_HOME/token || true\nset -e\ncd ~/sky_workdir\nMASTER_ADDR=$(echo \"$SKYPILOT_NODE_IPS\" |...<2959 bytes, sha256 5b8077ff3984e2dfb83bb7280bc526df1e3c13e42f4418bc4b907b098d0914c6>",
+    "run": "[ -f ~/.cache/huggingface/token ] && [ -n \"$HF_HOME\" ] && mkdir -p $HF_HOME && cp -n ~/.cache/huggingface/token $HF_HOME/token || true\nset -e\ncd ~/sky_workdir\nMASTER_ADDR=$(echo \"$SKYPILOT_NODE_IPS\" |...<3127 bytes, sha256 35c596ab37735416b786231dd5c96358c02d0984ce1c89bcbc8dc13280c1e8db>",
     "secrets": {
      "YETO_ISLAND_HMAC_KEY": "<HMAC>"
     },
@@ -232,7 +232,7 @@
     "region": null,
     "registry_login": false,
     "retries": 10,
-    "run_script": "[ -f ~/.cache/huggingface/token ] && [ -n \"$HF_HOME\" ] && mkdir -p $HF_HOME && cp -n ~/.cache/huggingface/token $HF_HOME/token || true\nset -e\ncd ~/sky_workdir\nMASTER_ADDR=$(echo \"$SKYPILOT_NODE_IPS\" |...<3048 bytes, sha256 33a7b5126552ee2324a43204a918f5d5adc535293f2627cdebcc219e7c9d4c49>",
+    "run_script": "[ -f ~/.cache/huggingface/token ] && [ -n \"$HF_HOME\" ] && mkdir -p $HF_HOME && cp -n ~/.cache/huggingface/token $HF_HOME/token || true\nset -e\ncd ~/sky_workdir\nMASTER_ADDR=$(echo \"$SKYPILOT_NODE_IPS\" |...<3216 bytes, sha256 c0cc66100a6e7697e362d6f9f34efa3e279de475b8be78d593fc66ef590ca3ef>",
     "setup_script": "rm -rf \"$HOME/.yeto-start-phases\" >/dev/null 2>&1 || true\n{ mkdir -p \"$HOME/.yeto-start-phases\" && date +%s.%N > \"$HOME/.yeto-start-phases/container_ready\"; } >/dev/null 2>&1 || true\nsudo modprobe tcp...<7322 bytes, sha256 392104d0ddb9130bd9a14e1fb7052fab9977551e93162c0feb078fbecfc0209f>",
     "tape_subdir": null,
     "tape_volume_name": null,
@@ -309,7 +309,7 @@
     "region": null,
     "registry_login": false,
     "retries": 10,
-    "run_script": "[ -f ~/.cache/huggingface/token ] && [ -n \"$HF_HOME\" ] && mkdir -p $HF_HOME && cp -n ~/.cache/huggingface/token $HF_HOME/token || true\nset -e\ncd ~/sky_workdir\nMASTER_ADDR=$(echo \"$SKYPILOT_NODE_IPS\" |...<3048 bytes, sha256 33a7b5126552ee2324a43204a918f5d5adc535293f2627cdebcc219e7c9d4c49>",
+    "run_script": "[ -f ~/.cache/huggingface/token ] && [ -n \"$HF_HOME\" ] && mkdir -p $HF_HOME && cp -n ~/.cache/huggingface/token $HF_HOME/token || true\nset -e\ncd ~/sky_workdir\nMASTER_ADDR=$(echo \"$SKYPILOT_NODE_IPS\" |...<3216 bytes, sha256 c0cc66100a6e7697e362d6f9f34efa3e279de475b8be78d593fc66ef590ca3ef>",
     "setup_script": "rm -rf \"$HOME/.yeto-start-phases\" >/dev/null 2>&1 || true\n{ mkdir -p \"$HOME/.yeto-start-phases\" && date +%s.%N > \"$HOME/.yeto-start-phases/container_ready\"; } >/dev/null 2>&1 || true\nsudo modprobe tcp...<7322 bytes, sha256 392104d0ddb9130bd9a14e1fb7052fab9977551e93162c0feb078fbecfc0209f>",
     "tape_subdir": null,
     "tape_volume_name": null,
@@ -367,7 +367,7 @@
     "region": null,
     "registry_login": false,
     "retries": 10,
-    "run_script": "[ -f ~/.cache/huggingface/token ] && [ -n \"$HF_HOME\" ] && mkdir -p $HF_HOME && cp -n ~/.cache/huggingface/token $HF_HOME/token || true\nset -e\ncd ~/sky_workdir\nexport NCCL_IB_DISABLE=${NCCL_IB_DISABLE:...<3585 bytes, sha256 18467f61284ba55a1b057f6887116bf983c0dcebac809fd2f47507be7263de49>",
+    "run_script": "[ -f ~/.cache/huggingface/token ] && [ -n \"$HF_HOME\" ] && mkdir -p $HF_HOME && cp -n ~/.cache/huggingface/token $HF_HOME/token || true\nset -e\ncd ~/sky_workdir\nexport NCCL_IB_DISABLE=${NCCL_IB_DISABLE:...<3753 bytes, sha256 892adb21ec9b15a82290457d1420f247701bfc8d8bae6e886c282a76499005a8>",
     "setup_script": "rm -rf \"$HOME/.yeto-start-phases\" >/dev/null 2>&1 || true\n{ mkdir -p \"$HOME/.yeto-start-phases\" && date +%s.%N > \"$HOME/.yeto-start-phases/container_ready\"; } >/dev/null 2>&1 || true\nsudo modprobe tcp...<7322 bytes, sha256 392104d0ddb9130bd9a14e1fb7052fab9977551e93162c0feb078fbecfc0209f>",
     "tape_subdir": null,
     "tape_volume_name": null,
@@ -434,7 +434,7 @@
      "type": "_Resources",
      "use_spot": true
     },
-    "run": "[ -f ~/.cache/huggingface/token ] && [ -n \"$HF_HOME\" ] && mkdir -p $HF_HOME && cp -n ~/.cache/huggingface/token $HF_HOME/token || true\nset -e\ncd ~/sky_workdir\nMASTER_ADDR=$(echo \"$SKYPILOT_NODE_IPS\" |...<2959 bytes, sha256 2d96909648bda8e1b86ca762cd9342485085254bd7cdc0a8b61ce107e60673f8>",
+    "run": "[ -f ~/.cache/huggingface/token ] && [ -n \"$HF_HOME\" ] && mkdir -p $HF_HOME && cp -n ~/.cache/huggingface/token $HF_HOME/token || true\nset -e\ncd ~/sky_workdir\nMASTER_ADDR=$(echo \"$SKYPILOT_NODE_IPS\" |...<3127 bytes, sha256 9642b22180c17039b7db0bbfe7ca254f841c8691bdff1861b4fc2002add666b0>",
     "secrets": {
      "YETO_ISLAND_HMAC_KEY": "<HMAC>"
     },
@@ -490,7 +490,7 @@
      "type": "_Resources",
      "use_spot": true
     },
-    "run": "[ -f ~/.cache/huggingface/token ] && [ -n \"$HF_HOME\" ] && mkdir -p $HF_HOME && cp -n ~/.cache/huggingface/token $HF_HOME/token || true\nset -e\ncd ~/sky_workdir\nexport NCCL_IB_DISABLE=${NCCL_IB_DISABLE:...<3496 bytes, sha256 6e96811d46a1007d6382c5e91a262263e8dc95eab390436092d7a497d362035f>",
+    "run": "[ -f ~/.cache/huggingface/token ] && [ -n \"$HF_HOME\" ] && mkdir -p $HF_HOME && cp -n ~/.cache/huggingface/token $HF_HOME/token || true\nset -e\ncd ~/sky_workdir\nexport NCCL_IB_DISABLE=${NCCL_IB_DISABLE:...<3664 bytes, sha256 cf1ed639f3edf99846bda5e8bfbf36f61b8b63cde8f8b66122491e35a481d778>",
     "secrets": {
      "YETO_ISLAND_HMAC_KEY": "<HMAC>"
     },
@@ -512,12 +512,12 @@
  "ssh-resident": [
   {
    "incarnation": 0,
-   "script": "set -eu\nexport __yeto_state_home=\"$HOME\"\nexport CUDA_DEVICE_MAX_CONNECTIONS=1\nexport CYBERGYM_AGENT_ID=yeto_agent\nexport CYBERGYM_TIMEOUT=60.0\nexport CYBERGYM_URL=http://127.0.0.1:8666\nexport GLOO_SOC...<19414 bytes, sha256 40ca4b0a3410362b44ec48046b36856dc3171d511057e49f83fefce8f5f63910>",
+   "script": "set -eu\nexport __yeto_state_home=\"$HOME\"\nexport CUDA_DEVICE_MAX_CONNECTIONS=1\nexport CYBERGYM_AGENT_ID=yeto_agent\nexport CYBERGYM_TIMEOUT=60.0\nexport CYBERGYM_URL=http://127.0.0.1:8666\nexport GLOO_SOC...<19582 bytes, sha256 ab310038d61b89519ea4515a4030be0da00fef20d59dae458620ba82da16df07>",
    "ssh_start": "h100-0"
   },
   {
    "incarnation": 0,
-   "script": "set -eu\nexport __yeto_state_home=\"$HOME\"\nexport CUDA_DEVICE_MAX_CONNECTIONS=1\nexport CYBERGYM_AGENT_ID=yeto_agent\nexport CYBERGYM_TIMEOUT=60.0\nexport CYBERGYM_URL=http://127.0.0.1:8666\nexport GLOO_SOC...<19414 bytes, sha256 f514f2717a45673eb196ae9379828ee46c67024f5194a4cc0da77a11107f11f3>",
+   "script": "set -eu\nexport __yeto_state_home=\"$HOME\"\nexport CUDA_DEVICE_MAX_CONNECTIONS=1\nexport CYBERGYM_AGENT_ID=yeto_agent\nexport CYBERGYM_TIMEOUT=60.0\nexport CYBERGYM_URL=http://127.0.0.1:8666\nexport GLOO_SOC...<19582 bytes, sha256 0d03022af9c0985eda1953f172adcfac13d3d1049963e432bec09ffc39a9143f>",
    "ssh_start": "h100-1"
   }
  ]
