@@ -6,39 +6,6 @@ learner island trains on its own and exchanges weights with the others through
 an asynchronous syncer, so a slow link or a reclaimed spot VM does not stop
 the rest of the fleet.
 
-## What it does
-
-**Fine-tuning (SFT)**
-- Causal-LM LoRA, QLoRA (NF4 base) and full-parameter fine-tuning;
-  diffusion image/video LoRA through Diffusers.
-- Asynchronous multi-island training based on Decoupled DiLoCo: islands push
-  parameter fragments to a Rust syncer that merges them (quorum with an
-  adaptive grace window, token-weighted merge, Nesterov outer step).
-- Adapter lifecycle: strict resume (`--resume-from`), branching into a new run
-  with recorded lineage (`--branch-from`), and merging an adapter into its base
-  model with sharded SafeTensors output (`yeto merge`).
-
-**Reinforcement learning**
-- Two trainer backends behind one framework-neutral engine: Miles (default)
-  and verl (`--rl-backend`), with Megatron-Core or FSDP inside an island.
-- SGLang or vLLM rollout engines, optionally decoupled from the trainer
-  through a durable sample buffer (local disk, Modal Volume, S3 or OSS).
-- Streaming agentic rollouts that record exact token ids and log-probs.
-- Policy releases as full checkpoints or lossless bf16 deltas, checked against
-  their sha256.
-- Several rollout islands per run with disjoint prompt slots, round cuts and
-  checkpoint stores for resume, strict or async multi-island sync
-  (`--rl-sync-mode`), and opt-in elastic GPU moves between rollout and
-  training (`--rl-elastic`).
-
-**Fleets, clouds and hardware**
-- AWS, Nebius, Verda and RunPod through SkyPilot, Modal GPU containers, and
-  existing machines over SSH or as external learners.
-- A fleet planner (`yeto shape`) that maximizes effective TFLOPs under a $/hr
-  budget, or minimizes cost to reach a TFLOPs target.
-- NVIDIA GPUs, Huawei Ascend NPUs (910B family) and Apple-silicon Macs (MLX).
-- A read-only fleet dashboard and optional Weights & Biases telemetry.
-
 ## Architecture
 
 ```
@@ -129,12 +96,6 @@ yeto launch --training-mode rl --gpu aws:8xa100@us-east-1,aws:8xa100@us-west-2 \
   --rollout-batch-size 16 --n-samples-per-prompt 4 --total-steps 8
 ```
 
-RL needs immutable inputs: pass the 40-character Hub commits with
-`--model-revision` / `--data-revision`. `--reward-function` takes a built-in
-reward (`yeto.rl.*`, listed in [examples/README.md](examples/README.md)), any
-`package.module:function` importable from the repository root or the
-environment, or a `path/to/file.py:function` inside the repository.
-
 The `--gpu` grammar, data formats, `--output`, QLoRA, resume/branch and every
 flag are described in [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md).
 
@@ -172,7 +133,6 @@ learners directly; see
 | [RL_ALGORITHMS.md](docs/RL_ALGORITHMS.md) | RL algorithm specs |
 | [CLOUDS.md](docs/CLOUDS.md) | per-cloud credentials, regions, planner signals, Modal islands |
 | [KIMI_K31_ASYNC_RL_GUIDE.md](docs/KIMI_K31_ASYNC_RL_GUIDE.md) | Kimi K3.1 async GRPO (agentic RL) end to end: Modal trainer, NC samplers, run config, dashboard, operations |
-| [K31_FULL_262K_LAYOUT.md](docs/K31_FULL_262K_LAYOUT.md) | Kimi K3.1 128-expert full-parameter trainer layout on 6x8 B300 |
 | [NC_POOL.md](docs/NC_POOL.md) | National Compute sampler pool: config, dry run, status, stop, billing |
 | [DISPENSER.md](docs/DISPENSER.md) | task dispenser over a shared bucket (store dispenser) |
 | [ASCEND.md](docs/ASCEND.md) | Ascend NPU islands and a pure-Ascend fleet |
