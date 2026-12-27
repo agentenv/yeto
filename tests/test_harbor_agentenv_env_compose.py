@@ -33,7 +33,7 @@ from yeto.rl.harness.harbor.agentenv_sandbox import AgentenvSandbox, SandboxSpec
 
 
 def _env(tmp_path: Path, *, compose: bool = False, client=None, pool=False, network_policy=None,
-         phase_network_policies=None, **config) -> agentenv_env.AgentenvEnvironment:
+         phase_network_policies=None, agent_template=None, **config) -> agentenv_env.AgentenvEnvironment:
     env_dir = tmp_path / "environment"
     env_dir.mkdir(exist_ok=True)
     if compose:
@@ -46,7 +46,7 @@ def _env(tmp_path: Path, *, compose: bool = False, client=None, pool=False, netw
         trial_paths=TrialPaths(trial_dir=tmp_path / "trial"),
         task_env_config=EnvironmentConfig(**config), client=client or FakeAgentenv(),
         quota=AgentenvQuota(2, 30), pool=pool, network_policy=network_policy,
-        phase_network_policies=phase_network_policies)
+        phase_network_policies=phase_network_policies, agent_template=agent_template)
 
 
 def _fast_box(env) -> None:
@@ -138,12 +138,7 @@ def no_size_env(monkeypatch):
 
 
 def test_single_image_public_golden(tmp_path, monkeypatch, record_client, no_size_env):
-    """A public single-image task makes exactly the pre-compose calls.
-
-    No compose plan, no ``/network`` call, and a create whose keyword set and
-    resulting request body are the ones ``cyber/harbor-web-sandbox`` sent (the
-    declared cpus/memory are not forwarded on the single-image path).
-    """
+    """An explicit image always goes to the cold endpoint with single-image sizing."""
     def no_plan(*args, **kwargs):
         raise AssertionError("a single-image task must not plan compose")
 
@@ -163,10 +158,11 @@ def test_single_image_public_golden(tmp_path, monkeypatch, record_client, no_siz
     assert client.networks == []  # public: no PUT /network
     assert env._compose_guest is None
     (kwargs,) = client.create_kwargs
-    assert set(kwargs) == {"template", "ttl_seconds", "metadata", "env", "idempotency_key"}
+    assert set(kwargs) == {"template", "ttl_seconds", "metadata", "env", "idempotency_key", "prebaked"}
+    assert kwargs["prebaked"] is False
     assert kwargs["template"] == "img-1" and kwargs["env"] == {"FOO": "bar"}
 
-    # The same call through the real client builds the old bodies, both routes.
+    # The explicit image takes precedence over the client's default route.
     record_client.create(**kwargs)
     warm = _BodyRecordingClient()
     warm._cold = False
@@ -175,8 +171,29 @@ def test_single_image_public_golden(tmp_path, monkeypatch, record_client, no_siz
     assert record_client.posted == [{"path": "/sandboxes-cold", "body": {
         "image": "img-1", "timeout": ttl, "cpuCount": 2, "memoryMB": 4096, "diskSizeMB": 65536,
         "metadata": metadata, "envVars": {"FOO": "bar"}}}]
-    assert warm.posted == [{"path": "/sandboxes", "body": {
-        "templateID": "img-1", "timeout": ttl, "metadata": metadata, "envVars": {"FOO": "bar"}}}]
+    assert warm.posted == record_client.posted
+
+
+@pytest.mark.parametrize("image", [None, "registry.example/task:latest"])
+def test_prebaked_template_overrides_image_and_cold_default(tmp_path, image, record_client):
+    (tmp_path / "task.toml").write_text('[metadata]\nagent_template = "  warm-alias  "\n')
+    client = _GoldenClient()
+    env = _env(tmp_path, docker_image=image, client=client, network_policy=PUBLIC)
+    _fast_box(env)
+
+    async def go():
+        await env.start(force_build=False)
+        await env.stop(delete=True)
+
+    asyncio.run(go())
+    (kwargs,) = client.create_kwargs
+    assert kwargs["prebaked"] is True
+    record_client._cold = True
+    record_client.create(**kwargs)
+    (request,) = record_client.posted
+    assert request["path"] == "/sandboxes"
+    assert request["body"]["templateID"] == "warm-alias"
+    assert "image" not in request["body"]
 
 
 def test_single_image_trial_config_golden(tmp_path):
@@ -1191,3 +1208,10 @@ def test_the_compose_budget_counts_from_start_and_ends_before_harbors_bound():
     assert budget(env, time.monotonic() - 10_000) == ae.COMPOSE_MIN_STARTUP_S
     short = SimpleNamespace(task_env_config=SimpleNamespace(build_timeout_sec=100))
     assert budget(short) == 100 - 0.4 * 100
+
+
+@pytest.mark.parametrize("value", ["", "  ", 0, False])
+def test_invalid_agent_template_cannot_fall_back_to_image_or_task(tmp_path, value):
+    (tmp_path / "task.toml").write_text('[metadata]\nagent_template = "fallback"\n')
+    with pytest.raises(ValueError, match="agent_template must be a non-empty string"):
+        _env(tmp_path, docker_image="img:1", agent_template=value)

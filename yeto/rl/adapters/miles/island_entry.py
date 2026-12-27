@@ -170,7 +170,11 @@ def build_ports_launch(args, run_config, extra_argv=()):
     from yeto.rl.engine.algorithm import resolve_ports_algorithm
     from yeto.rl.adapters.miles.algorithm_flags import absorb_extra_argv
     from yeto.rl.adapters.miles.config import translate_run_config
+    from yeto.rl.adapters.miles.run_config_rules import initial_lora_path
 
+    path = initial_lora_path(args)
+    if path is not None:
+        extra_argv = (*extra_argv, "--lora-adapter-path", path)
     layout = getattr(args, "rl_qkv_format", None)
     replay = getattr(args, "rl_enable_indexer_replay", False)
     if layout or replay:
@@ -192,6 +196,8 @@ def build_ports_launch(args, run_config, extra_argv=()):
                                 max_policy_age=int(getattr(args, "rl_max_policy_age", 0) or 0),
                                 async_buffer_rounds=getattr(args, "rl_async_buffer_rounds", None),
                                 full_parameter_sync=not _no_sync_island(args),
+                                resume_lora_optimizer=getattr(args, "rl_resume_lora_optimizer", False),
+                                lora_alpha=getattr(args, "lora_alpha", None),
                                 rollout_ahead=int(getattr(args, "rl_rollout_ahead", 0) or 0),
                                 miles_commit=getattr(args, "miles_commit", None))
 
@@ -987,11 +993,22 @@ def release_tags(values) -> dict[str, str]:
     return tags
 
 
-def release_manifest(args, provider) -> dict | None:
-    """``PolicyRelease.manifest`` of this island: the kimi_k31 fields and the
-    ``--rl-release-tag`` labels under ``tags``; None when there is neither."""
-
+def release_manifest(args, provider, *, lora_alpha: float | None = None) -> dict | None:
+    """Model-specific release metadata and optional operator tags."""
     manifest = _kimi_k31_release_manifest(args, provider)
+    if (getattr(args, "rl_model_recipe", None) == "deepseek_v41"
+            and getattr(args, "parameter_mode", None) == "lora"):
+        from .models.deepseek_v41 import ports_recipe
+
+        routed = ports_recipe.adapts_routed_experts(args.lora_targets)
+        if lora_alpha is None:
+            lora_alpha = getattr(args, "lora_alpha", None) or args.lora_r
+        manifest = {"lora": {
+            "model": ports_recipe.MODEL_TYPE, "rank": int(args.lora_r), "alpha": lora_alpha,
+            "targets": args.lora_targets, "lora_targets": args.lora_targets,
+            "target_modules": list(ports_recipe.target_modules(args.lora_targets)),
+            "routed_experts": routed, "experts_shared_outer": routed,
+        }}
     tags = release_tags(getattr(args, "rl_release_tag", None))
     if tags:
         manifest = {**(manifest or {}), "tags": tags}
@@ -2373,7 +2390,8 @@ def run_miles(
     miles_args.yeto_rl_init_from_release_dir = getattr(args, "rl_init_from_release_dir", None)
     # what a lossless release whose hash differs from the loaded weights' does (LoadedReleaseCheck)
     miles_args.yeto_rl_init_from_release_hash_check = getattr(args, "rl_init_from_release_hash_check", None)
-    miles_args.yeto_rl_release_manifest = release_manifest(args, provider)
+    miles_args.yeto_rl_release_manifest = release_manifest(
+        args, provider, lora_alpha=getattr(miles_args, "lora_alpha", None))
     if yeto_policy_sync:
         if full_parameter_sync:
             from yeto.provenance import file_sha256

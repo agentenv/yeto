@@ -616,6 +616,7 @@ K31_FEATURES = {**K31_FEATURES, MXFP4_SR_FEATURE: MILES_K31_SR_COMMIT}
 # In particular, the k31-only critic, loss variants and MXFP4 SR are absent.
 DSV41_FEATURES: Mapping[str, str] = {
     "run_plugin": MILES_DSV41_COMMIT,
+    "rollout_runtime_stats": MILES_DSV41_COMMIT,
     "worker_dynamic_port_start": MILES_DSV41_COMMIT,
     "light_actor_imports": MILES_DSV41_COMMIT,
     "yeto_ext": MILES_DSV41_COMMIT,

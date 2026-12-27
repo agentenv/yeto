@@ -63,7 +63,8 @@ def policy_output_failure(trajectory: AgentTrajectory, policy_errors: Sequence[s
                    reason=f"{POLICY_OUTPUT_ERROR_REASON}: {policy_errors[0][:200]}")
 
 
-def classify(verdict: TrialVerdict, *, reward_range: tuple[float, float] = (0.0, 1.0)) -> tuple[Outcome, float, str]:
+def classify(verdict: TrialVerdict, *, reward_range: tuple[float, float] = (0.0, 1.0),
+             abort_timeout_without_verifier: bool = False) -> tuple[Outcome, float, str]:
     """Return ``(outcome, reward, reason)`` for one verdict.
 
     A verifier result that breaks the trust rules raises
@@ -73,6 +74,8 @@ def classify(verdict: TrialVerdict, *, reward_range: tuple[float, float] = (0.0,
     low, high = reward_range
     rewards = verdict.rewards
     exc = verdict.exception_type
+    if abort_timeout_without_verifier and exc == "AgentTimeoutError" and not rewards:
+        return Outcome.ABORTED, 0.0, "agent_timeout_without_verifier"
     if exc in POLICY_LIMIT_EXCEPTIONS:
         reward = verified_reward(rewards, low=low, high=high) if rewards else low
         return Outcome.POLICY_LIMIT, reward, exc

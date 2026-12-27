@@ -11,6 +11,42 @@ from __future__ import annotations
 from pathlib import Path
 
 
+def initial_lora_path(args, *, launcher: bool = False) -> str | None:
+    """Check the adapter on the trainer mount. A launcher may lack the Weka mount."""
+    from .config import MilesConfigError
+
+    value = getattr(args, "rl_initial_lora_path", None)
+    if value is None:
+        if getattr(args, "rl_resume_lora_optimizer", False):
+            raise MilesConfigError("--rl-resume-lora-optimizer requires --rl-initial-lora-path")
+        return None
+    if (not getattr(args, "rl_single_island_no_sync", False)
+            or getattr(args, "parameter_mode", getattr(args, "tuning", "lora")) != "lora"):
+        raise MilesConfigError("--rl-initial-lora-path requires --rl-single-island-no-sync and LoRA training")
+    if any(getattr(args, key, None) for key in ("rl_initial_adapter", "initial_adapter", "rl_init_from_release",
+                                                "rl_init_from_release_dir", "rl_init_release")):
+        raise MilesConfigError("--rl-initial-lora-path conflicts with another initial adapter or release")
+    path = str(value)
+    if path.startswith("weka://"):
+        from yeto.cloud.weka_store import parse_weka_uri
+
+        path = parse_weka_uri(path)
+        if launcher and not Path(path).exists():
+            return str(value)
+    root = Path(path).expanduser().resolve()
+    if (root / "adapter" / "adapter_parametrization.json").is_file():
+        raise MilesConfigError(f"--rl-initial-lora-path points at an iteration directory. Pass {root / 'adapter'}")
+    if root.name == "adapter_state":
+        raise MilesConfigError(f"--rl-initial-lora-path cannot load bare adapter_state. Pass {root.parent}")
+    native = (root / "adapter_parametrization.json").is_file() and (root / "adapter_state/.metadata").is_file()
+    export = (root / "adapter_config.json").is_file() and (root / "adapter_model.safetensors").is_file()
+    if not path.strip() or not (native or export):
+        raise MilesConfigError(
+            f"--rl-initial-lora-path needs an adapter checkpoint directory with adapter_parametrization.json "
+            f"and adapter_state/.metadata or adapter_config.json and adapter_model.safetensors, got {value!r}")
+    return str(root)
+
+
 def resolve_ref_load(args, model_path) -> str:
     """``--megatron-ref-load``: an absolute local Megatron *release* checkpoint."""
     configured = getattr(args, "megatron_ref_load", None)

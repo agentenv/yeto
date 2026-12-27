@@ -64,6 +64,8 @@ def chat_to_messages(body: dict[str, Any]) -> list[dict[str, Any]]:
         for key in ("reasoning_content", "tool_calls", "tool_call_id"):
             if key in m:
                 canon[key] = m[key]
+        if m["role"] == "assistant" and canon.get("reasoning_content") is None and m.get("reasoning") is not None:
+            canon["reasoning_content"] = m["reasoning"]
         out.append(canon)
     return out
 

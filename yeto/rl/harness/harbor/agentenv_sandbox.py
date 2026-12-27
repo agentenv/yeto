@@ -307,10 +307,8 @@ def _ensure_sweeper(client: object) -> None:
 class SandboxSpec:
     """What a task needs from its microVM.
 
-    ``template`` is the AgentENV template / OCI image the microVM boots from
-    (Harbor carries it as ``[environment].docker_image``; AgentENV converts an
-    OCI image to a rootfs).  TODO(verify on hardware): confirm whether a task
-    names its microVM by ``docker_image`` or by a dedicated template field.
+    ``template`` is the snapshot alias or OCI image the microVM boots from.
+    ``prebaked`` distinguishes explicit templates from images with simple names.
     """
 
     template: str
@@ -322,6 +320,7 @@ class SandboxSpec:
     # compose service image drives (``{"driveID", "readOnly", "mountPath", "source"}``),
     # one per service; empty for a single-image task.
     drives: tuple[dict[str, Any], ...] = ()
+    prebaked: bool | None = None  # None keeps auto-detection for legacy callers
 
 
 @dataclass(frozen=True)
@@ -352,6 +351,7 @@ class AgentenvSandbox:
         self.usage_seconds: float | None = None
         # ``template`` labels the current/last microVM image for pool pairing.
         self.template: str | None = template
+        self.prebaked: bool | None = None
         self.image: str | None = template  # pool uses ``image`` for same-image preference
         self.timings: dict[str, float] = {}
         self.reuse_count = 0
@@ -390,6 +390,7 @@ class AgentenvSandbox:
             self.timings["create_s"] = time.monotonic() - started
             logger.info("agentenv sandbox %s created for %s (%s)", self.sandbox_id, self._name, template)
             self.template = self.image = template
+            self.prebaked = spec.prebaked if spec else None
             if run:
                 assert spec is not None
                 await self._prepare_workdir(spec)
@@ -408,7 +409,8 @@ class AgentenvSandbox:
         name = self._name
         _TRACKER.begin_create(name)  # before the create: the sweep never takes it meanwhile
         extra: dict[str, Any] = {}
-        # Only what is set goes: a single-image create calls the client exactly as before.
+        if spec is not None and spec.prebaked is not None:
+            extra["prebaked"] = spec.prebaked
         if drives:
             extra["drives"] = list(drives)
         for key, value in (("cpus", cpus), ("memory_mb", memory_mb), ("disk_size_mb", disk_size_mb)):
@@ -601,6 +603,7 @@ class AgentenvSandbox:
         self.forked = True
         self._name = name
         self.template = self.image = spec.template
+        self.prebaked = spec.prebaked
         self.timings = {"create_s": 0.0, "fork_s": 0.0}
         try:
             await self._prepare_workdir(spec)

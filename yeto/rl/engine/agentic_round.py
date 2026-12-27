@@ -1113,7 +1113,8 @@ class AgenticRound(EngineRound):
                                 sentinel_path=recovered.trial.agent_sentinel_path),
                     timeout=task.budget.wall_clock_s,
                 )
-            outcome, reward, reason = classify(verdict)
+            outcome, reward, reason = classify(
+                verdict, abort_timeout_without_verifier=task.abort_timeout_without_verifier)
             trajectory = AgentTrajectory(
                 task=task, outcome=outcome, reward=reward, reason=reason,
                 verdict=verdict, policy_version=admission.policy_version,
@@ -2504,7 +2505,7 @@ def drain_timeout_warning(spec: Mapping[str, Any], *, live_engine: bool | None =
 
 def drain_cut_warning(drain: float | None, cap: float, *, compaction: bool = False) -> str | None:
     """The warning of a drain-mode sampler's cut (:func:`drain_timeout_warning`, the
-    dependency rule D1 of :mod:`yeto.breakers.rules_timing`): ``drain`` the
+    dependency rule in :mod:`yeto.breakers.rules_timing`): ``drain`` the
     ``agentic.drain_timeout_s`` (None: unset), ``cap`` the ``reload_max_defer_s``."""
     note = None
     if compaction:

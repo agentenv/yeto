@@ -2608,9 +2608,19 @@ def spec_node_problems(conf: SshPoolConf, spec: Mapping[str, Any]) -> list[str]:
             out.append(f"ssh provider: {error}")
             continue
         cards = min(len(conf.devices), have) if conf.devices else have
-        if tp is not None and tp > cards:
+        options = (spec.get("engine") or {}).get("options") or {}
+        nodes = next((n for n in (spec.get("nodes_per_member"), options.get("nnodes"),
+                                  getattr(conf, "nodes_per_member", None)) if n is not None), 1)
+        if isinstance(nodes, str) and nodes.strip().isdecimal():
+            nodes = int(nodes)
+        if isinstance(nodes, bool) or not isinstance(nodes, int) or nodes < 1:
+            out.append(f"ssh provider: nodes_per_member or engine.options.nnodes must be an integer >= 1, got {nodes!r}")
+            continue
+        if tp is not None and tp > cards * nodes:
             where = (f"provider.devices {list(conf.devices)} give it {cards}" if conf.devices
                      else f"it has {cards}")
+            if nodes > 1:
+                where += f" per node across {nodes} nodes"
             out.append(f"ssh provider: node {node.name}: the spec's engine tensor parallel size is {tp} cards, "
                        f"{where}; lower engine.options.tp or give the pool more cards of the node")
     return out

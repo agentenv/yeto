@@ -141,16 +141,32 @@ def miles_members(actor: Any, *, save_moments: bool) -> Any:
                                        save_moments=save_moments)
 
 
-def gloo_all_gather(local: list[Piece]) -> list[list[Piece]]:
-    """Every rank's pieces, over Miles' Gloo group (one process: just ``local``)."""
+def gloo_all_gather(local: list[Piece], *, is_main: bool | None = None) -> list[list[Piece]]:
+    """Collect the large piece lists only on the publishing rank."""
     import torch.distributed as dist
 
     if not (dist.is_available() and dist.is_initialized()):
         return [local]
     from miles.backends.training_utils.checkpoint.adapter.adapter_state import gloo_group
 
-    gathered: list[Any] = [None] * dist.get_world_size()
-    dist.all_gather_object(gathered, local, group=gloo_group())
+    group = gloo_group()
+    if not callable(getattr(dist, "gather_object", None)):
+        gathered: list[Any] = [None] * dist.get_world_size()
+        dist.all_gather_object(gathered, local, group=group)
+        return gathered
+    rank = dist.get_rank()
+    main_rank = 0
+    if is_main is not None:
+        # Miles publishes on the last pipeline stage, which need not be global rank zero.
+        import torch
+
+        destination = torch.tensor(rank if is_main else -1, dtype=torch.long)
+        dist.all_reduce(destination, op=dist.ReduceOp.MAX, group=group)
+        main_rank = int(destination.item())
+        if main_rank < 0:
+            raise NativeSlotsError("no publishing rank in the adapter group")
+    gathered = [None] * dist.get_world_size() if rank == main_rank else []
+    dist.gather_object(local, gathered if rank == main_rank else None, dst=main_rank, group=group)
     return gathered
 
 
@@ -169,7 +185,8 @@ def export_tensors(actor: Any, *, is_main: bool,
                    gather: Callable[[list[Piece]], list[list[Piece]]] | None = None) -> dict[str, Any] | None:
     """Collective: canonical fp32 tensors on the main rank, None elsewhere."""
     state = (members or miles_members)(actor, save_moments=False).export_adapter_state(0)
-    gathered = (gather or gloo_all_gather)(primary_pieces(state))
+    local = primary_pieces(state)
+    gathered = gather(local) if gather else gloo_all_gather(local, is_main=is_main)
     return assemble(gathered) if is_main else None
 
 

@@ -60,7 +60,7 @@ from .buffer_payload import (
     routed_experts_uint16,
 )
 from .loop_guard import LoopGuard
-from .policy_release import PolicyFollower, PolicyReleaseStore, ReleaseNotLoaded, checkpoint_fingerprint
+from .policy_release import LORA, PolicyFollower, PolicyRelease, PolicyReleaseStore, ReleaseNotLoaded, checkpoint_fingerprint
 from .policy_versions import engine_weight_version
 from .sampler_breakers import trip
 from .sampler_checks import PortReleaseLoader, PostLoadChecks, SamplerLoadFatal, check_sampling_fits
@@ -527,6 +527,9 @@ class EngineSamplerConfig:
     max_prompt_tokens: int
     base_version: int = 0
     base_dir: Path | None = None  # None: the engine's configured base weights
+    require_release: bool | None = None
+    initial_lora_dir: Path | None = None
+    initial_lora_release: PolicyRelease | None = None
     min_round_s: float | None = None
     poll_s: float = 5.0
     live_poll_s: float | None = None  # store poll during a round (engines that update live); None: poll_s
@@ -623,17 +626,22 @@ def build_engine_sampler(config: EngineSamplerConfig, *, engine: SamplerEngine,
     injected = loader is not None
     start_version = int(config.base_version)
     if loader is None:
-        loader = PortReleaseLoader(engine, checks or PostLoadChecks(), emit,
+        loader = PortReleaseLoader(engine, checks or PostLoadChecks(), emit, base_dir=config.base_dir,
                                    max_consecutive_failures=config.max_consecutive_load_failures,
                                    expected_selection_sha256=config.expert_selection_sha256,
                                    expected_trainable_sha256=config.expert_trainable_sha256)
+        start_release = config.initial_lora_release or started_on_release(releases, start_version)
         try:
-            loader.start(config.base_dir, int(config.base_version))
+            if start_release is not None and start_release.weights == LORA:
+                directory = config.initial_lora_dir or Path(releases.resolve(start_release))
+                start_version = int(start_release.version)
+                loader.start(directory, start_version, release=start_release)
+            else:
+                loader.start(config.base_dir, start_version)
         except ReleaseNotLoaded as error:  # no served version to fall back to
             raise SamplerLoadFatal(f"the engine failed its start checks: {error}") from error
         base_fingerprint = checkpoint_fingerprint(
             config.base_dir or getattr(getattr(engine, "config", None), "base_dir", None))
-        start_release = started_on_release(releases, start_version)
     else:  # a session host: the engines start on the newest release when they were started on it
         # (and on a newer one when every engine refused it: the loader reads ``latest`` again)
         start_release = started_on_release(releases, start_version)
@@ -684,6 +692,8 @@ def build_engine_sampler(config: EngineSamplerConfig, *, engine: SamplerEngine,
                        max_backlog_groups=int(config.max_backlog_groups), emit=emit,
                        poll_s=config.poll_s, should_stop=should_stop,
                        min_round_s=config.min_round_s, loaded_fields=loader.loaded_fields,
+                       require_release=(getattr(engine, "supports_lora_hotload", False)
+                                        if config.require_release is None else config.require_release),
                        ready=lambda: loader.ready, live_poll_s=config.live_poll_s, **extra)
     if injected and callable(getattr(loader, "not_ready_reason", None)):
         loop.not_ready_reason = loader.not_ready_reason  # rl_sampler_waiting reason: engines

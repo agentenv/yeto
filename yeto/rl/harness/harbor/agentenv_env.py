@@ -81,6 +81,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import tomllib
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from types import SimpleNamespace
@@ -1046,7 +1047,10 @@ class AgentenvEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                  reach_endpoints: Mapping[str, str] | None = None,
                  compose_interpolation_env: Mapping[str, str] | None = None,
                  aenv_images: Mapping[str, str] | None = None,
-                 image_entrypoint: bool | None = None, **kwargs: Any) -> None:
+                 image_entrypoint: bool | None = None, agent_template: str | None = None,
+                 metadata: Mapping[str, Any] | None = None, **kwargs: Any) -> None:
+        # BaseEnvironment invokes _validate_definition during its constructor.
+        self._agent_template = agent_template if agent_template is not None else (metadata or {}).get("agent_template")
         super().__init__(*args, **kwargs)
         # ``{docker_ref: aenv_ref}`` for compose images (see agentenv_compose.load_image_map).
         if aenv_images is not None and not isinstance(aenv_images, Mapping):
@@ -1078,7 +1082,7 @@ class AgentenvEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         self._entrypoint_pid: str | None = None
         if image_entrypoint is None:
             image_entrypoint = os.environ.get(IMAGE_ENTRYPOINT_ENV, "").strip() != "0"
-        if image_entrypoint and not self._uses_compose:
+        if image_entrypoint and not self._uses_compose and not self._agent_template:
             config = image_config_for(self.environment_dir, self.task_env_config.docker_image)
             if config and config.get("entrypoint"):
                 self._entrypoint_config = config
@@ -1128,13 +1132,8 @@ class AgentenvEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         return any(policy.network_mode != NetworkMode.PUBLIC for policy in policies)
 
     def _template(self) -> str:
-        """The AgentENV template / OCI image the microVM boots from.
-
-        TODO(verify on hardware): yeto maps it from ``[environment].docker_image``
-        (AgentENV converts an OCI image to a rootfs).  Confirm whether a task
-        instead names a dedicated template id/alias field.
-        """
-        return self.task_env_config.docker_image
+        """A task's explicit snapshot takes precedence over its OCI image."""
+        return self._agent_template or self.task_env_config.docker_image
 
     @property
     def _compose_file(self) -> Path:
@@ -1157,9 +1156,20 @@ class AgentenvEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                 "a pure extra_docker_compose overlay without a base project is not supported yet")
         if self._uses_compose:
             return
-        if not self.task_env_config.docker_image:
-            raise ValueError("agentenv provider needs [environment].docker_image (the OCI image / "
-                             "template the microVM boots from) or environment/docker-compose.yaml; "
+        # Harbor passes only [environment] to this constructor, not the task's metadata.
+        if self._agent_template is None:
+            metadata = getattr(self.task_env_config, "metadata", None) or {}
+            self._agent_template = metadata.get("agent_template")
+        task = self.environment_dir.parent / "task.toml"
+        if self._agent_template is None and task.is_file():
+            self._agent_template = tomllib.loads(task.read_text()).get("metadata", {}).get("agent_template")
+        if self._agent_template is not None:
+            if not isinstance(self._agent_template, str) or not self._agent_template.strip():
+                raise ValueError("metadata.agent_template must be a non-empty string")
+            self._agent_template = self._agent_template.strip()
+        if not self._template():
+            raise ValueError("agentenv provider needs [environment].docker_image, "
+                             "[metadata].agent_template or environment/docker-compose.yaml; "
                              "a Dockerfile alone is not enough")
 
     @property
@@ -1203,6 +1213,7 @@ class AgentenvEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             return await self._start_compose(force_build)
         spec = SandboxSpec(
             template=self._template(),
+            prebaked=bool(self._agent_template),
             workdir=self.task_env_config.workdir,
             cpus=self._effective_cpus,
             memory_mb=self._effective_memory_mb,

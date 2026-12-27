@@ -37,12 +37,15 @@ DSV41_OVERLAY_PATCHES = (
                  "Preserve the GPTModel.forward signature through the V4.1 wrapper.",
                  "e915c17ad40d2f92cbe6f85bd521ac21f87215037469ecb4378eb87f535ce29e"),
     OverlayPatch("07_host_offload_drain_and_peak_hbm.patch",
-                 "Pool and drain checkpoint offloads, log per-rank HBM peaks and provide Yeto trainer hooks.",
-                 "a04220cf0052d28bf24510d6c160a1bb3f01216cce16ab940c486da68dd9903d"),
+                 "Pool and drain checkpoint offloads, log per-rank HBM peaks and configure worker ports.",
+                 "25e1ddbb62cf7e9d30053734f670db5d308d74db0491a3fc06ccc29a03c585c5"),
+    OverlayPatch("08_yeto_f1_surface.patch",
+                 "Expose rank plugins, sliced extension config and rollout statistics.",
+                 "d3b489a3d3cb5147fdca7efc49434439d9bf3ccabef114d66612889b7521fdc0"),
 )
-# git write-tree after applying the six patches with --index. HEAD stays
+# git write-tree after applying the seven patches with --index. HEAD stays
 # upstream, while the tree binds every file, including untouched sources.
-DSV41_OVERLAY_TREE = "7ab5481d6bcb9dd7b747f53b356de9b36ddfa8d5"
+DSV41_OVERLAY_TREE = "64ad372161913d7046428df7da5b7764cfdf2279"
 
 
 def patch_paths() -> tuple[Path, ...]:
@@ -63,7 +66,12 @@ def verify_patch_bundle() -> None:
             raise ValueError(f"Missing git diff header in {patch.filename}")
         for section in sections[1:]:
             header, *hunks = re.split(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@[^\n]*\n", section, flags=re.M)
-            target = re.search(r"^--- a/(.+)\n\+\+\+ b/\1\n\Z", header, flags=re.M)
+            target = re.match(r"a/(\S+) b/\1\n", header)
+            if target:
+                path_name = target[1]
+                source = "/dev/null" if "\nnew file mode " in header else f"a/{path_name}"
+                if not header.endswith(f"--- {source}\n+++ b/{path_name}\n"):
+                    target = None
             if not target or not hunks:
                 raise ValueError(f"Invalid unified diff in {patch.filename}")
             for hunk in hunks:

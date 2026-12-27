@@ -30,6 +30,7 @@ and platform rules as ``vllm-server``.
 from __future__ import annotations
 
 import dataclasses
+import json
 import typing
 from collections.abc import Mapping
 from pathlib import Path
@@ -47,6 +48,32 @@ FAKE_ROUTED_EXPERTS = (896, 2, 8)  # the fake engine's R3 shape when the spec on
 VLLM_PLATFORMS = ("cuda", "rocm", "npu")  # vllm_server.PLATFORMS (no import: adapters load lazily)
 VLLM_UPSTREAM_PLATFORMS = ("cuda", "rocm")  # vllm_server.UPSTREAM_PLATFORMS
 VLLM_ADAPTERS = ("vllm-server", "vllm-remote", "vllm-agent")  # the vLLM adapters (same options and rules)
+
+
+def deepseek_v41_b200(base_dir: str | Path, *, max_lora_rank: int = 64, nnodes: int = 1) -> dict[str, Any]:
+    """Engine section for eight BF16 B200s per node. The launcher supplies the rendezvous."""
+    from .sglang_server import DSV41_ALL_LINEAR, DSV41_ENV
+
+    if nnodes < 1:
+        raise ValueError("nnodes must be positive")
+    tp = 8 * nnodes
+    engram = {"placement": "cpu", "replication": "per_node" if nnodes == 1 else "none"}
+    return {
+        "factory": FACTORY, "adapter": "sglang-server",
+        "server": {"base_dir": str(base_dir), "device_family": "cuda", "card_model": "B200",
+                   "engine_version": "sglang@9ac3a64545", "precision": "bf16", "quant_scheme": "bf16",
+                   "topology": f"tp{tp}", "max_model_len": 262144, "extra_env": dict(DSV41_ENV)},
+        "options": {
+            "tp": tp, "nnodes": nnodes, "ep_size": tp, "attn_dp_size": 1 if nnodes == 1 else tp, "dtype": "bfloat16",
+            "attention_backend": "dsv4", "engram_config": json.dumps(engram),
+            "enable_return_routed_experts": True, "disable_decoder_swa_bounded_replay": True,
+            "enable_lora": True, "max_lora_rank": max_lora_rank, "max_device_loras": 4 if nnodes > 1 else 3,
+            "lora_backend": "triton", "lora_target_modules": DSV41_ALL_LINEAR,
+            "experts_shared_outer_loras": True, "lora_use_virtual_experts": True,
+            "kv_cache_dtype": "fp8_e4m3", "mem_fraction_static": 0.85,
+            "reasoning_parser": "deepseek-v41", "tool_call_parser": "deepseekv41",
+        },
+    }
 
 
 def rollout_fields(section: Mapping[str, Any] | None) -> dict[str, Any]:

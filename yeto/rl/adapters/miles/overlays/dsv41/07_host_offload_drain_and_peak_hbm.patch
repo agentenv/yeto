@@ -1,5 +1,5 @@
 diff --git a/miles/backends/megatron_utils/actor.py b/miles/backends/megatron_utils/actor.py
-index 546ff83..3048aea 100644
+index 546ff83..49e656a 100644
 --- a/miles/backends/megatron_utils/actor.py
 +++ b/miles/backends/megatron_utils/actor.py
 @@ -3,6 +3,7 @@ import gc
@@ -25,19 +25,7 @@ index 546ff83..3048aea 100644
  def _setup_disk_offload_reclaim(disk_dir: str) -> None:
      """Wipe this rank's train disk-offload dir on startup and re-arm the atexit wipe.
  
-@@ -133,6 +142,11 @@ def _setup_disk_offload_reclaim(disk_dir: str) -> None:
- 
- 
- class MegatronTrainRayActor(TrainRayActor):
-+    def run_plugin(self, fn_path: str, kwargs: dict | None = None):
-+        from miles.utils.function_registry import load_function
-+
-+        return load_function(fn_path, sync_required=True)(self, **(kwargs or {}))
-+
-     @property
-     def _trains_indexers(self) -> bool:
-         # Megatron leaves --dsa-indexer-loss-coeff None unless set, which like 0 means no indexer loss
-@@ -948,20 +962,29 @@ class MegatronTrainRayActor(TrainRayActor):
+@@ -948,20 +957,29 @@ class MegatronTrainRayActor(TrainRayActor):
              # Train
              num_rollouts = get_num_rollouts(self.args, rollout_data, num_optimizer_steps)
              self._set_replay_stage("replay_backward")
@@ -79,7 +67,7 @@ index 546ff83..3048aea 100644
  
              self.prof.step(rollout_id=rollout_id)
  
-@@ -1026,6 +1049,7 @@ class MegatronTrainRayActor(TrainRayActor):
+@@ -1026,6 +1044,7 @@ class MegatronTrainRayActor(TrainRayActor):
              return
  
          self._finalize_pending_async_save()
@@ -87,7 +75,7 @@ index 546ff83..3048aea 100644
  
          save_root = self._async_save_root = self._save_root(save_subdir)
          with _megatron_saving_into(self.args.backend, save_root):
-@@ -1071,6 +1095,7 @@ class MegatronTrainRayActor(TrainRayActor):
+@@ -1071,6 +1090,7 @@ class MegatronTrainRayActor(TrainRayActor):
              post_save_hook = load_function(x)
              fn_args = compute_custom_function_config(self.args, x)
              post_save_hook(fn_args, rollout_id, checkpoint_dir, hf_checkpoint_dir)
@@ -95,46 +83,6 @@ index 546ff83..3048aea 100644
  
      @with_logs
      @timer
-diff --git a/miles/ray/train/group.py b/miles/ray/train/group.py
-index 0705416..f612f6b 100644
---- a/miles/ray/train/group.py
-+++ b/miles/ray/train/group.py
-@@ -645,6 +645,13 @@ class TrainerController:
-         # Catch *without* retry: cells w/ exceptions are auto marked errored, and will not be used
-         await self._execute_all_alive_and_catch("clear_memory")
- 
-+    async def run_plugin(self, fn_path: str, kwargs: dict | None = None) -> list[Any]:
-+        """Run a Yeto state or metrics hook on every Megatron rank of the single trainer cell."""
-+        (cell,) = self._cells
-+        if not cell.is_alive:
-+            raise RuntimeError("Trainer cell is unavailable")
-+        return await cell.execute("run_plugin", fn_path=fn_path, kwargs=kwargs)
-+
-     async def offload_grad_buffer(self) -> None:
-         # Catch *without* retry: cells w/ exceptions are auto marked errored, and will not be used
-         await self._execute_all_alive_and_catch("offload_grad_buffer")
-diff --git a/miles/utils/args/configs/cluster.py b/miles/utils/args/configs/cluster.py
-index 33f3e4a..b5b2d92 100644
---- a/miles/utils/args/configs/cluster.py
-+++ b/miles/utils/args/configs/cluster.py
-@@ -1,11 +1,17 @@
- import argparse
- 
-+from pydantic import Field
-+
-+from miles.utils.args.enhanced_argparse_namespace import SerializableConfigDict
- from miles.utils.args.schema import A, Arg, BaseConfig
- from miles.utils.workers.types import ClusterBackend, DeployComponent, KubernetesColocateMode, WorkerCommBackend
- 
- 
- # Ray
- class ClusterConfig(BaseConfig):
-+    # Keep the adapter context when AllConfig is sliced for the Ray workers.
-+    yeto_ext: SerializableConfigDict = Field(default_factory=dict)
-+    worker_dynamic_port_start: A[int | None, Arg()] = None
-     starts_inference_engines: bool
-     rollout_external: bool
- 
 diff --git a/miles/utils/memory_utils.py b/miles/utils/memory_utils.py
 index 0fafd0d..fbef443 100644
 --- a/miles/utils/memory_utils.py

@@ -77,7 +77,8 @@ def use_proxy_compaction_timeouts(agent_config: Any) -> None:
         agent_config.kwargs.setdefault(HTTP_IDLE_TIMEOUT_KWARG, COMPACTION_HTTP_IDLE_TIMEOUT_S)
 
 
-def models_json(model: str, max_tokens: int, *, context_window: int = UNBOUNDED_CONTEXT_WINDOW) -> dict[str, Any]:
+def models_json(model: str, max_tokens: int, *, context_window: int = UNBOUNDED_CONTEXT_WINDOW,
+                reasoning: bool = True) -> dict[str, Any]:
     """``models.json`` with the ``yeto`` provider; ``baseUrl`` is a shell expansion (module doc)."""
     if int(max_tokens) <= 0:
         raise HarnessConfigError("pi max_tokens must be > 0")
@@ -87,7 +88,7 @@ def models_json(model: str, max_tokens: int, *, context_window: int = UNBOUNDED_
         "apiKey": "$OPENAI_API_KEY",
         "compat": {"supportsStore": False, "supportsDeveloperRole": False, "supportsReasoningEffort": False,
                    "maxTokensField": "max_tokens"},
-        "models": [{"id": model, "reasoning": False, "input": ["text"], "contextWindow": int(context_window),
+        "models": [{"id": model, "reasoning": reasoning, "input": ["text"], "contextWindow": int(context_window),
                     "maxTokens": int(max_tokens)}],
     }}}
 
@@ -103,14 +104,14 @@ def settings_json(*, http_idle_timeout_s: int = DEFAULT_HTTP_IDLE_TIMEOUT_S,
 
 def setup_command(model: str, max_tokens: int, *, context_window: int = UNBOUNDED_CONTEXT_WINDOW,
                   http_idle_timeout_s: int = DEFAULT_HTTP_IDLE_TIMEOUT_S,
-                  max_retries: int = DEFAULT_MAX_RETRIES) -> str:
+                  max_retries: int = DEFAULT_MAX_RETRIES, reasoning: bool = True) -> str:
     """Shell command that writes both files into pi's agent directory.
 
     ``models.json`` goes through an unquoted heredoc (``${OPENAI_BASE_URL}``
     expands; ``$OPENAI_API_KEY`` is escaped and stays literal for pi);
     ``settings.json`` through a quoted one.
     """
-    models = json.dumps(models_json(model, max_tokens, context_window=context_window), indent=1)
+    models = json.dumps(models_json(model, max_tokens, context_window=context_window, reasoning=reasoning), indent=1)
     if "`" in models or "\\" in models:
         raise HarnessConfigError(f"pi model name {model!r} cannot go into a shell heredoc")
     models = models.replace("$OPENAI_API_KEY", "\\$OPENAI_API_KEY")

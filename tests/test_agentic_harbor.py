@@ -419,7 +419,10 @@ def test_miles_train_args_match_the_example_except_the_yeto_hooks(monkeypatch):
     if not os.environ.get("YETO_MILES_SRC") or not path.exists():
         pytest.skip("Miles source not on this machine")
     creds = types.ModuleType("miles.rollout.agentic.credentials")
-    creds.PROVIDER_CREDENTIALS, creds.provision_provider = {}, None
+    creds.PROVIDER_CREDENTIALS, creds.provision_provider, creds.resolve_provider = {}, None, None
+    # The launcher imports these preflight checks even when only constructing trainer flags.
+    monkeypatch.setitem(sys.modules, "aenv_cli", SimpleNamespace(preflight_aenv=None))
+    monkeypatch.setitem(sys.modules, "harbor_agent_function", SimpleNamespace(task_dir_errors=None))
     for name in ("miles", "miles.rollout", "miles.rollout.agentic"):
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
     monkeypatch.setitem(sys.modules, "miles.rollout.agentic.credentials", creds)

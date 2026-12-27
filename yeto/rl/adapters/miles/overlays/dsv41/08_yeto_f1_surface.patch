@@ -1,0 +1,104 @@
+diff --git a/miles/ray/train/group.py b/miles/ray/train/group.py
+index 0705416..21377e3 100644
+--- a/miles/ray/train/group.py
++++ b/miles/ray/train/group.py
+@@ -645,6 +645,14 @@ class TrainerController:
+         # Catch *without* retry: cells w/ exceptions are auto marked errored, and will not be used
+         await self._execute_all_alive_and_catch("clear_memory")
+
++    async def run_plugin(self, fn_path: str, kwargs: dict[str, Any] | None = None) -> list[Any]:
++        """Return one result per rank in cell order. Never return a partial cut."""
++        _, results = await self._execute_all_alive_and_catch("run_plugin", fn_path=fn_path, kwargs=kwargs or {})
++        failure = _first_exception(results)
++        if failure is not None:
++            raise failure
++        return [value for cell in results for value in cell]
++
+     async def offload_grad_buffer(self) -> None:
+         # Catch *without* retry: cells w/ exceptions are auto marked errored, and will not be used
+         await self._execute_all_alive_and_catch("offload_grad_buffer")
+diff --git a/miles/ray/train_actor.py b/miles/ray/train_actor.py
+index 9edf74b..32c1259 100644
+--- a/miles/ray/train_actor.py
++++ b/miles/ray/train_actor.py
+@@ -1,12 +1,13 @@
+ import abc
+ import functools
++import importlib
+ import logging
+ import os
+ import random
+ from collections.abc import Callable
+ from dataclasses import dataclass
+ from datetime import timedelta
+-from typing import TYPE_CHECKING, Literal
++from typing import TYPE_CHECKING, Any, Literal
+
+ import torch
+ import torch.distributed as dist
+@@ -147,6 +148,10 @@ class TrainRayActor(NodeProbeMixin):
+         self.output_store = trainer_output_store(args)
+         observers.start_process("train", rank=rank, gpus=lambda: _held_gpu_ids(gpu_ids))
+
++    def run_plugin(self, fn_path: str, kwargs: dict[str, Any] | None = None) -> Any:
++        module_path, attr_name = fn_path.rsplit(".", 1)
++        return getattr(importlib.import_module(module_path), attr_name)(self, **(kwargs or {}))
++
+     @functools.cached_property
+     def _model_flops(self) -> ModelFlops | None:
+         """The FLOPs model of the trained HF config, for MFU; None when the config cannot be sized."""
+diff --git a/miles/rollout/rollout_runtime_stats.py b/miles/rollout/rollout_runtime_stats.py
+new file mode 100644
+index 0000000..d911931
+--- /dev/null
++++ b/miles/rollout/rollout_runtime_stats.py
+@@ -0,0 +1,15 @@
++from threading import Lock
++from typing import Any
++
++_lock = Lock()
++_stats: dict[str, Any] = {}
++
++
++def publish(kind: str, payload: Any) -> None:
++    with _lock:
++        _stats[kind] = payload
++
++
++def take(kind: str) -> Any:
++    with _lock:
++        return _stats.pop(kind, None)
+diff --git a/miles/utils/args/configs/cluster.py b/miles/utils/args/configs/cluster.py
+index 33f3e4a..d60abfb 100644
+--- a/miles/utils/args/configs/cluster.py
++++ b/miles/utils/args/configs/cluster.py
+@@ -1,11 +1,13 @@
+ import argparse
+
+-from miles.utils.args.schema import A, Arg, BaseConfig
++from miles.utils.args.configs.yeto_extension import YetoExtensionConfig
++from miles.utils.args.schema import A, Arg
+ from miles.utils.workers.types import ClusterBackend, DeployComponent, KubernetesColocateMode, WorkerCommBackend
+
+
+ # Ray
+-class ClusterConfig(BaseConfig):
++class ClusterConfig(YetoExtensionConfig):
++    worker_dynamic_port_start: A[int | None, Arg()] = None
+     starts_inference_engines: bool
+     rollout_external: bool
+
+diff --git a/miles/utils/args/configs/yeto_extension.py b/miles/utils/args/configs/yeto_extension.py
+new file mode 100644
+index 0000000..d19f21e
+--- /dev/null
++++ b/miles/utils/args/configs/yeto_extension.py
+@@ -0,0 +1,8 @@
++from pydantic import Field
++
++from miles.utils.args.enhanced_argparse_namespace import SerializableConfigDict
++from miles.utils.args.schema import BaseConfig
++
++
++class YetoExtensionConfig(BaseConfig):
++    yeto_ext: SerializableConfigDict = Field(default_factory=dict)

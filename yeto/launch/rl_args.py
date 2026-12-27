@@ -1053,6 +1053,21 @@ def _prepare_rl_args(
     allow_remote_model: bool = False,
 ) -> None:
     resolve_default_rl_image(args)
+    miles_rl = getattr(args, "training_mode", None) == "rl" and (getattr(args, "rl_backend", None) or "miles") == "miles"
+    initial_lora = getattr(args, "rl_initial_lora_path", None) is not None
+    if miles_rl and (initial_lora or getattr(args, "rl_model_recipe", None) == "deepseek_v41"):
+        from ..cli import _DefaultLoraAlpha
+
+        alpha = getattr(args, "lora_alpha", None)
+        if isinstance(alpha, _DefaultLoraAlpha):
+            args.lora_alpha = None
+        elif alpha is not None and alpha <= 0:
+            raise ValueError("--lora-alpha must be positive")
+    if initial_lora or getattr(args, "rl_resume_lora_optimizer", False):
+        if not miles_rl:
+            raise ValueError("--rl-initial-lora-path requires Miles RL training")
+        check = _rl_backend_module(args, "run_config_rules").initial_lora_path
+        args.rl_initial_lora_path = check(args, launcher=True)
     if getattr(args, "training_mode", "sft") != "rl":
         if getattr(args, "rl_initial_adapter", None) is not None or getattr(
             args, "rl_initial_adapter_sha256", None

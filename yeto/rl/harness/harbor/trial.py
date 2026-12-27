@@ -478,6 +478,8 @@ def build_trial_config(task: AgentTask, endpoint: str, settings: HarborSettings)
     elif task.agent == "pi":
         use_yeto_pi(agent, max_tokens=settings.turn_max_tokens)
     env_kwargs = dict(settings.provider_kwargs)
+    if import_path == CUSTOM_PROVIDERS["agentenv"] and task.agent_template is not None:
+        env_kwargs["agent_template"] = task.agent_template
     ttl_s = sandbox_ttl_s(task.provider, task.budget.wall_clock_s, settings)
     if ttl_s is not None and "ttl_s" not in env_kwargs:
         env_kwargs["ttl_s"] = ttl_s
@@ -494,7 +496,7 @@ def build_trial_config(task: AgentTask, endpoint: str, settings: HarborSettings)
         task=TaskConfig(path=path),
         agent=agent,
         environment=EnvironmentConfig(**env_target, delete=True, kwargs=env_kwargs),
-        verifier=VerifierConfig(env={"FLAG": flag}),
+        verifier=VerifierConfig(env={"FLAG": flag}, override_timeout_sec=task.budget.verifier_timeout_s),
         trials_dir=settings.trials_dir,
         timeout_multiplier=settings.timeout_multiplier,
     )
