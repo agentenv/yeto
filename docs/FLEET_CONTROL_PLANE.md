@@ -136,6 +136,20 @@ yeto run up --config run.json       # adopts every member under its shard; no sa
 With `rollout.drain_on_exit: false`, a process exit also detaches and releases the store
 locks, so the next `run up` does not wait for the lease to run out.
 
+### Recovery after a trainer failure
+
+A standalone scheduler-owned trainer writes a separate event file for each incarnation
+under the trainer run's `events/` directory. The launcher's idle guard reads completed
+rounds and checkpoints from these files even when the trainer is the only island.
+
+When the in-process monitor reports `run.trainer_exit` on the store control plane,
+it detaches the sampler pools on this failure path even with `drain_on_exit: true`.
+**Detached machines keep billing.** No controller replaces failed samplers or enforces
+the run budget until you restart the monitor. Run `yeto run up --config run.json`
+to adopt the pool and resume training, or `yeto run down --config run.json` to
+release it. The on-site control service retains its own shutdown policy. Normal exits,
+signals, budget limits and explicit shutdowns keep their configured behavior.
+
 ## Starting with the pools that pass
 
 A `samplers` entry may set `"required": false`. If such a pool fails its pool dry-run

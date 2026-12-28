@@ -959,3 +959,48 @@ def test_subprocess_run_up_refused_on_a_later_pool_restarts_and_spawns_no_pool(t
         run.pool()
     assert spawned == []
     assert all(run.pool_doc(i)["stopped"] for i in range(2))
+
+
+@pytest.mark.parametrize("outcome", ["trainer_failure", "success", "wall_clock"])
+def test_store_controller_retains_only_on_trainer_failure(tmp_path, monkeypatch, keep_sigterm, outcome):
+    """A failed trainer is resumable. The main finally block must honor the trainer-only stop."""
+    from tests.test_fleet_store_control import _objects
+    from yeto.launch.pool import controller as ctl, store_state
+
+    objects = _objects()
+    run, providers, args = _main_harness(tmp_path, monkeypatch, cfg_extra={
+        "rollout": {"control_plane": "store", "drain_on_exit": True},
+    })
+    monkeypatch.setattr(run, "_objects", lambda: objects)
+    monkeypatch.setattr(run, "_cmd", lambda *a, **kw: 0)
+    monkeypatch.setattr(up, "_alive", lambda pid: False)
+    monkeypatch.setattr(up, "_worker_alive", lambda name: False)
+
+    def monitor():
+        if outcome == "success":
+            return 0
+        if outcome == "wall_clock":
+            # A budget/clock decision still follows the configured exit policy.
+            run.on_breach("wall clock")
+            return 1
+        log = tmp_path / "trainer.log"
+        log.write_text("[yeto] run 'trainer' finished: FAILED (exit code 9)\n")
+        run.state["procs"] = {"trainer": {"pid": 100, "log": str(log)}}
+        why = run.breach()
+        assert why and run.state["breaker"]["stop_reason"] == "breaker:run.trainer_exit"
+        run.on_breach(why)
+        return 1
+
+    monkeypatch.setattr(run, "monitor", monitor)
+    assert up.main(args) == (0 if outcome == "success" else 1)
+    assert run.controller not in ctl.active()
+    ctl.drain_active("process exit")
+    for name, provider in providers.items():
+        assert provider.orders
+        assert store_state.StoreLock.holder_of(objects, store_state.lock_prefix(name)) is None
+        if outcome == "trainer_failure":
+            assert not provider.released
+            state = store_state.read_state(objects, name)
+            assert state["members"] and not state["stopped"]
+        else:
+            assert provider.released

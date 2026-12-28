@@ -4095,6 +4095,17 @@ class Run:
                  f"({self.pools_phrase()} included)")
             self.down()
             return
+        # Keep the trainer-only stop through main's finally block and atexit.
+        # Store-backed pools can detach, release their locks and be adopted by
+        # the next run up. The on-site service has its own shutdown contract.
+        trip = self.state.get("breaker") or {}
+        controller = getattr(self, "controller", None)
+        if (controller is not None and not getattr(self, "onsite_service", False)
+                and trip.get("why") == why and trip.get("stop_reason") == "breaker:run.trainer_exit"
+                and rollout_section(self.cfg).get("control_plane") == "store"):
+            controller.drain_on_exit = False
+            _log("trainer launcher exited: detaching the sampler pools on exit. They keep billing until "
+                 "`yeto run down`. Restart `yeto run up` with the same config to adopt them.")
         self.trainer_down(why)
 
     def rollout_stall_alert(self) -> str | None:
