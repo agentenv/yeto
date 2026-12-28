@@ -630,6 +630,20 @@ def render_spec(cfg: dict[str, Any], m: Member, shards: list[str]) -> dict[str, 
     provider = cfg.get("provider") or {}
     if provider.get("kind") == "together" and str(provider.get("store", "")).startswith("weka://"):
         spec["store"] = provider["store"]
+        if cfg.get("dynamic_shards") and (spec.get("agentic") or {}).get("miles_session_v2"):
+            # Each replacement has a new shard. Together assigns ports to physical
+            # slots, independently of the order in which the shard numbers were issued.
+            from urllib.parse import urlsplit  # noqa: PLC0415
+
+            from ..pool.together_provider import _slot_value  # noqa: PLC0415
+
+            slots, slot = slot_list(cfg), whole(m.account, "member.account")
+            if slot not in slots or not 0 <= slot <= 65535 - 30000:
+                raise ValueError("native SWE sampler requires a configured Together route slot")
+            public = (provider.get("env") or {}).get("YETO_RECORDS_PROXY_PUBLIC_BASE", "")
+            if urlsplit(_slot_value(public, slot)).port != 30000 + slot:
+                raise ValueError("native SWE public port must match Together slot_port:30000")
+            spec["agentic"] = dict(spec["agentic"], swe_route_slot=slot, swe_route_slots=slots)
     check_spec_engine(cfg, spec)
     if m.replaces_shard and m.predecessor_lost:
         spec["handoff_wait_s"] = float(cfg.get("elastic", {}).get("lost_handoff_wait_s", 60.0))
@@ -692,7 +706,7 @@ def pool_placeholder_refusal(cfg: dict[str, Any], command: str) -> str | None:
     return placeholder_problem(cfg.get("run") or cfg.get("shard_base"), "pool run tag", command)
 
 
-POOL_KEYS = frozenset({"shard_limit", "target", "accounts", "slots", "shard_base", "run", "route", "replace_lead_s", "end_margin_s",
+POOL_KEYS = frozenset({"shard_limit", "dynamic_shards", "target", "accounts", "slots", "shard_base", "run", "route", "replace_lead_s", "end_margin_s",
                        "replace_lead_auto", "offer_ledger",
                        "stop_below_ucr", "min_balance_to_order_ucr", "data_slots", "elastic", "event_command",
                        "machine_type", "model", "spec", "run_prefix", "r2_env_file", "bucket_env", "image",
@@ -1136,8 +1150,19 @@ def pool_config(cfg: dict[str, Any], *, allowed: set[int] | None = None, min_tar
     price = pool_price(cfg)[0]
     if price is not None and not (math.isfinite(price) and price >= 0):
         raise ValueError(f"pool config: provider price_usd_h {price!r} must be a finite number >= 0")
+    dynamic = cfg.get("dynamic_shards", False)
+    if type(dynamic) is not bool:
+        raise ValueError("pool config: dynamic_shards must be a boolean")
+    limit = pool_shard_limit(cfg)
+    if dynamic:
+        if (kind != "together" or not str(section.get("store", "")).startswith("weka://")
+                or cfg.get("data_path", "r2") != "r2" or cfg.get("role") == "engine"
+                or not cfg.get("spec") or not pool_dispense(cfg) or slots is not None):
+            raise ValueError("dynamic_shards needs Together, Weka, a sampler spec and a store dispenser")
+        if limit is not None:
+            raise ValueError("dynamic_shards cannot use a shard_limit or a per-shard reverse tunnel")
     return PoolConfig(target=target, accounts=accounts, shard_base=cfg["shard_base"],
-                      shard_limit=pool_shard_limit(cfg),
+                      shard_limit=limit, dynamic_shards=dynamic,
                       replace_lead_s=lead, end_margin_s=margin, replace_lead_auto=auto,
                       stop_below_ucr=int(cfg.get("stop_below_ucr", 20_000_000)),
                       min_balance_to_order_ucr=cfg.get("min_balance_to_order_ucr"),

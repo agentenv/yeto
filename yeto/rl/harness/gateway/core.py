@@ -159,6 +159,7 @@ class GatewayConfig:
     member: str | None = None  # admission key of the rollout member this gateway targets
     replay_retries: bool = False  # a resent request gets the reply it lost (module doc)
     session_compacted: Callable[[str], bool] | None = None  # backend session id -> has compacted (module doc)
+    clamp_request_tokens: bool = False  # remote clients may request fewer tokens as context fills
 
     @classmethod
     def from_codex_profile(cls, profile_name: str, signed_sampling: dict[str, Any], **overrides: Any) -> "GatewayConfig":
@@ -208,7 +209,7 @@ class Gateway:
         signed = self.config.signed_sampling
         sampling = dict(signed)
         for name in SAMPLING_FIELDS:
-            if sidecar and name in MAX_TOKENS_FIELDS and body.get(name) is not None:
+            if (sidecar or self.config.clamp_request_tokens) and name in MAX_TOKENS_FIELDS and body.get(name) is not None:
                 self._lower_max_tokens(sampling, name, body[name])
                 continue
             if name in body and name in signed and body[name] != signed[name]:
@@ -228,7 +229,7 @@ class Gateway:
             raise SamplingOverrideError(f"{name} may not be set by the harness")
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
             raise SamplingOverrideError(f"{name} must be a positive integer, got {value!r}")
-        if value > signed[key]:
+        if value > signed[key] and not self.config.clamp_request_tokens:
             raise SamplingOverrideError(f"{name} {value} is above the signed {key} {signed[key]}")
         sampling[key] = min(int(sampling[key]), value)
 

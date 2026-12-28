@@ -766,6 +766,14 @@ class Run:
             raise
         except ValueError as error:  # a samplers / pool section the rollout layer refuses
             raise PoolConfigError(str(error)) from None
+        self.dynamic_pools: set[str] = set()
+        for ref in self.pools:
+            try:
+                pool = ref.load()
+            except (OSError, ValueError):
+                continue  # the existing dry run reports unreadable pool files
+            if isinstance(pool, dict) and pool.get("dynamic_shards") is True:
+                self.dynamic_pools.add(ref.name)
         self.controller: Any = None  # controller: in_process -> the RolloutController of every pool
         # why run up refuses this config's breakers section (set by scale: a scale that adds nodes is refused)
         self.breakers_refusal: str | None = None
@@ -1377,6 +1385,10 @@ class Run:
                 self.mark("preflight", ok=False)
                 return False
             except Exception as error:  # noqa: BLE001 - the run config's pools are checked instead
+                if getattr(self, "dynamic_pools", None):
+                    _log(f"preflight: dynamic_shards could not verify the desired state ({type(error).__name__})")
+                    self.mark("preflight", ok=False)
+                    return False
                 _log(f"preflight: WARNING: the fleet's desired state was not read ({type(error).__name__}: {error}); "
                      "checking the run config's pools and trainer islands only (islands added at run time are "
                      "not checked for a price)")
@@ -2015,6 +2027,9 @@ class Run:
 
         slots = {}
         section = rollout_section(self.cfg)
+        for i, ref in enumerate(self.pools):
+            if ref.name in getattr(self, "dynamic_pools", {}) and (problem := self.shard_problem(i)):
+                raise RunUpRefused(problem)
         store_kw: dict[str, Any] = {}
         environ = self.pool_environ()  # one overlay for every pool of the run, added ones included
         if section.get("control_plane") == "store":
@@ -2036,6 +2051,8 @@ class Run:
                 self._restart_stopped_pool(ref.name, slots[ref.name].pool)
         except BaseException:
             for slot in slots.values():
+                if getattr(slot.pool, "control", None) is not None:
+                    slot.pool.control.close()
                 if slot.lock is not None:
                     slot.lock.close()
             raise
@@ -2510,12 +2527,34 @@ class Run:
 
     def _desired_cfg(self, doc: dict[str, Any]) -> dict[str, Any]:
         """The run config with the desired state's sampler pools as its ``samplers`` list."""
-        from yeto.launch.pool.desired import sampler_pools  # noqa: PLC0415
+        from yeto.launch.pool.desired import from_run_config, sampler_pools  # noqa: PLC0415
 
         cfg = {k: v for k, v in self.cfg.items() if k not in ("pool", "samplers")}
         cfg["samplers"] = [{**m.get("pool", {}), "name": name, "required": bool(m.get("required", True))}
                            for name, m in sampler_pools(doc).items()]
+        if getattr(self, "dynamic_pools", None):
+            # Targets belong to the store. A same-run relaunch selects its
+            # local sampler code and routes, even if the original config moved.
+            local = sampler_pools(from_run_config(self.cfg))
+            for index, entry in enumerate(cfg["samplers"]):
+                name = entry["name"]
+                if name in self.dynamic_pools:
+                    current = dict(local[name]["pool"], name=name, required=local[name].get("required", True))
+                    if entry.get("target") is not None:
+                        current["target"] = entry["target"]
+                    cfg["samplers"][index] = current
         return cfg
+
+    def _validate_dynamic_desired(self, doc: dict[str, Any]) -> None:
+        """Keep ownership of this run's pools independent of code and config paths."""
+        if not getattr(self, "dynamic_pools", None):
+            return
+        from yeto.launch.pool.desired import DesiredError, from_run_config, sampler_pools  # noqa: PLC0415
+
+        expected = sampler_pools(from_run_config(self.cfg))
+        actual = sampler_pools(doc)
+        if doc.get("run") != self.cfg["run"] or actual.keys() != expected.keys():
+            raise DesiredError("dynamic_shards desired state has a different run or pool identity")
 
     def adopt_desired(self, objects: Any = None, *, seed: bool = False) -> dict[str, Any] | None:
         """On the store control plane: the pools of the fleet's desired state replace the run
@@ -2528,6 +2567,8 @@ class Run:
 
         store = self.desired_store(objects)
         doc = store.read()
+        if doc is None and getattr(self, "dynamic_pools", None) and store.generation():
+            raise DesiredError("dynamic_shards cannot read the latest desired state")
         if doc is None and seed:
             try:
                 doc = store.apply(from_run_config(self.cfg), expect=0, note="seeded from the run config")
@@ -2537,6 +2578,7 @@ class Run:
                 doc = store.read()
         if doc is None:
             return None
+        self._validate_dynamic_desired(doc)
         self.desired_doc = doc
         names = list(sampler_pools(doc))
         if names != [ref.name for ref in self.pools]:
@@ -2545,6 +2587,8 @@ class Run:
         try:  # what the controller applied: pools it still drives or removes that the desired state dropped
             self.applied_desired = store.read_applied()
         except Exception as error:  # noqa: BLE001 - the desired state's pools only
+            if getattr(self, "dynamic_pools", None):
+                raise DesiredError("dynamic_shards cannot verify the applied fleet state") from error
             _log(f"fleet: the applied state was not read ({type(error).__name__}: {error})")
             self.applied_desired = None
         members = list(sampler_pools(doc).values())
@@ -2553,6 +2597,8 @@ class Run:
                                             *(self.applied_desired.get("removing") or ())]
                      if m.get("kind") == "sampler_pool" and m.get("name") not in sampler_pools(doc)}
             if extra:
+                if getattr(self, "dynamic_pools", None):
+                    raise DesiredError("dynamic_shards cannot take over an unrelated applied pool")
                 _log(f"fleet: pool(s) {sorted(extra)} are no longer desired but still applied (being removed): "
                      "driven until drained")
             members += list(extra.values())
@@ -2577,6 +2623,7 @@ class Run:
 
         def ref_of(name: str, member: dict[str, Any]) -> Any:
             current = store.read() or {"members": []}
+            self._validate_dynamic_desired(current)
             refs = resolve(self._desired_cfg(current), self.dir)
             return next(ref for ref in refs if ref.name == name)
 
@@ -2591,6 +2638,18 @@ class Run:
         def set_target(name: str, slot: Any, target: int, retire: list[str], mode: Any, *,
                        generation: int | None = None) -> None:
             ref = next((r for r in self.pools if r.name == name), None)
+            if ref is not None and name in getattr(self, "dynamic_pools", {}):
+                current = store.read() or {}
+                self._validate_dynamic_desired(current)
+                if generation != current.get("generation"):
+                    raise ValueError("the desired state advanced while applying the target")
+                slot.pool._guard_store()  # noqa: SLF001 - no stale controller can apply a scale
+                state = slot.pool.snapshot()
+                why = (self.shard_problem(self.pools.index(ref))
+                       or pool_run.scale_refusal(ref.load(), state, target, retire)
+                       or self.scale_refusal(target, self.pools.index(ref), state=state))
+                if why:
+                    raise ValueError(why)
             if ref is None or slot.pool.scale_path is None:
                 slot.pool.set_target(target, retire=retire, mode=mode, source="desired")
                 return
@@ -3269,6 +3328,15 @@ class Run:
 
     def pool_doc(self, i: int = 0) -> dict[str, Any] | None:
         """The state file of pool ``i`` (None: no readable state)."""
+        if getattr(self, "dynamic_pools", None) and self.pools[i].name in self.dynamic_pools:
+            from yeto.launch.nc.pool_run import foreign_owner  # noqa: PLC0415
+            from yeto.launch.pool.store_state import read_state  # noqa: PLC0415
+
+            authoritative = read_state(self._objects(), self.pools[i].name)
+            if authoritative is not None:
+                if foreign_owner(self.pools[i].load(), authoritative) is not None:
+                    raise ValueError("dynamic_shards found a foreign pool state")
+                return authoritative
         try:
             pool_cfg = _pool_of(self, i).load()
             path = self._nc_dir() / f"pool-{pool_cfg['shard_base']}.json"
@@ -3333,6 +3401,8 @@ class Run:
     def pool_target(self, doc: dict[str, Any] | None, i: int = 0) -> int:
         """Pool ``i``'s wanted sampler count: its scale file (this run's), else the state, else the config."""
         pool_cfg = _pool_of(self, i).load()
+        if pool_cfg.get("dynamic_shards"):
+            return int((doc or {}).get("target", pool_cfg["target"]))
         try:
             scale = json.loads((self._nc_dir() / f"pool-{pool_cfg['shard_base']}.scale.json").read_text())
             if isinstance(scale, dict) and scale.get("run") == pool_cfg.get("run") and "target" in scale:
@@ -3437,7 +3507,7 @@ class Run:
         usd = self.breaker_param("run.budget", "usd")
         if wall_h is not None and "t0" in self.state and self.wall_elapsed_s() > wall_h * 3600:
             why, tripped = "wall clock", ("run.wall_clock", self.wall_elapsed_s() / 3600, wall_h)
-        elif (spend := self.spend_usd()) > (up_consistency.NO_CAP_USD if usd is None else usd):
+        elif usd is not None and (spend := self.spend_usd()) > usd:
             why, tripped = f"budget ${spend:.2f}", ("run.budget", spend, usd)
         # the trainer: only its launcher's exit. An OOM or a fatal island error ends the
         # launcher; a hang is Miles' --rl-stall-timeout and the launcher's own business.
@@ -3526,6 +3596,14 @@ class Run:
             from yeto.rl import up_fleet  # noqa: PLC0415
 
             return up_fleet.shard_problem(plan, argv, self.pools[pool].name, self.pools[pool].load())
+        try:
+            pool_cfg = self.pools[pool].load()
+        except (OSError, ValueError):
+            pool_cfg = {}  # the pool dry run names unreadable files
+        if pool_cfg.get("dynamic_shards"):
+            if not self.in_process or rollout_section(self.cfg).get("control_plane") != "store":
+                return "dynamic_shards requires controller in_process and rollout.control_plane store"
+            return up_consistency.dynamic_shard_problem(self.cfg["store"], self.trainer_argv(), pool_cfg)
         named = None
         for i, a in enumerate(argv):
             if a == "--rl-buffer-shards" and i + 1 < len(argv):
@@ -4663,7 +4741,7 @@ class Run:
         release the pool (``pool-stop``). Returns when no member bills any more."""
         usd = self.breaker_param("run.budget", "usd")
         factor = self.breakers.get("run.budget.force_pools_ratio")
-        usd_cap = (up_consistency.NO_CAP_USD if usd is None else usd) * factor
+        usd_cap = float("inf") if usd is None else usd * factor
         wall_h = self.breaker_param("run.wall_clock", "hours")
         wall_cap = float("inf") if wall_h is None else wall_h * 3600 * factor
         forced: set[str] = set()
@@ -4988,9 +5066,9 @@ class Run:
                         "time_unix", "rollout_id", "selections", "unidentified_policy_groups_total")}
         return out
 
-    def scale_refusal(self, wanted: int, i: int = 0) -> str | None:
+    def scale_refusal(self, wanted: int, i: int = 0, *, state: dict[str, Any] | None = None) -> str | None:
         """Why ``run scale`` refuses a scale up of pool ``i`` to ``wanted`` before the pool's checks."""
-        doc = self.pool_doc(i) or {}
+        doc = state if state is not None else self.pool_doc(i) or {}
         members = [m for m in doc.get("members") or () if m.get("state") not in ("gone", "draining")
                    and m.get("retiring_since") is None]
         new = max(0, wanted - len(members))
@@ -5006,7 +5084,9 @@ class Run:
             return (f"the run's breaker fired ({breaker.get('why')} at {breaker.get('at')}): no node is added "
                     f"to a stopped run")
         usd = self.breaker_param("run.budget", "usd")
-        cap = up_consistency.NO_CAP_USD if usd is None else usd
+        if usd is None:
+            return None
+        cap = usd
         spent = self.spend_usd()
         add = new * self.node_usd_per_h(i)
         if spent + add > cap:
@@ -5045,6 +5125,9 @@ class Run:
                       remove: list[str] | None, mode: str | None, force_static: bool, dry_run: bool,
                       source: str) -> int:
         """:meth:`scale` of pool ``i`` under the run's ``scale.lock``."""
+        if getattr(self, "dynamic_pools", None) and self.pools[i].name in self.dynamic_pools:
+            return self._scale_dynamic(i, samplers, retire, add=add, remove=remove, mode=mode,
+                                       force_static=force_static, dry_run=dry_run)
         base = self._desired_target(i) if samplers is None else None
         if base is None and samplers is None:
             base = self.pool_target(self.pool_doc(i), i)
@@ -5087,6 +5170,57 @@ class Run:
             self.save()
         return rc
 
+    def _scale_dynamic(self, i: int, samplers: int | None, retire: list[str] | None, *, add: int,
+                       remove: list[str] | None, mode: str | None, force_static: bool, dry_run: bool) -> int:
+        """Validate a dynamic target against the store before writing any desired generation."""
+        from yeto.launch.nc import pool_run  # noqa: PLC0415
+        from yeto.launch.pool import desired, status, store_state  # noqa: PLC0415
+        from yeto.rl.engine import member_table  # noqa: PLC0415
+
+        ref = self.pools[i]
+        try:
+            cfg = ref.load()
+            if not cfg.get("dynamic_shards"):
+                raise ValueError("dynamic_shards setting changed")
+            if why := self.shard_problem(i):
+                raise ValueError(why)
+            objects = self._objects()
+            current = self.desired_store(objects).read()
+            if current is None:
+                raise ValueError("the dynamic pool has no desired state yet")
+            self._validate_dynamic_desired(current)
+            member = desired.sampler_pools(current)[ref.name]
+            base = desired.pool_target(member)
+            if base is None:
+                base = cfg["target"]
+            wanted = int(samplers) if samplers is not None else base + int(add) - len(remove or ())
+            tickets = list(retire or ()) + list(remove or ())
+            if mode is not None and mode not in status.SCALE_DOWN_MODES:
+                raise ValueError("unknown retirement mode")
+            if len(set(tickets)) != len(tickets):
+                raise ValueError("duplicate retirement tickets")
+            state = store_state.read_state(objects, ref.name)
+            if not state or state.get("owner") != pool_run.state_owner(cfg):
+                raise ValueError("dynamic pool state is missing or belongs to another run or allocation")
+            if state.get("stopped") or state.get("finished") or state.get("removing"):
+                raise ValueError("the dynamic pool is stopped, finished or being removed")
+            table = json.loads(objects.read(member_table.table_key(ref.name)) or b"{}")
+            assigned = {m["shard"] for m in state["members"] if m.get("shard")}
+            if (table.get("pool") != ref.name or table.get("schema") != member_table.SCHEMA
+                    or table.get("shard_base") != cfg["shard_base"] or set(table["shards"]) != assigned):
+                raise ValueError("dynamic membership is missing or not current")
+            why = (pool_run.scale_refusal(cfg, state, wanted, tickets, force_static=force_static)
+                   or self.scale_refusal(wanted, i, state=state))
+            if why:
+                raise ValueError(why)
+            if dry_run:
+                _log(f"scale: dynamic pool {ref.name} target {wanted} validated, dry run")
+                return 0
+            return self._scale_desired(i, wanted, tickets, mode, expected_generation=current["generation"])
+        except (OSError, TypeError, ValueError, KeyError, RuntimeError) as error:
+            _log(f"scale: refused, nothing changed: {error}")
+            return 2
+
     def _desired_target(self, i: int) -> int | None:
         """Pool ``i``'s target in the fleet's desired state (store control plane), None: off / not set."""
         if rollout_section(self.cfg).get("control_plane") != "store":
@@ -5099,7 +5233,8 @@ class Run:
             return None
         return None if member is None else pool_target(member)
 
-    def _scale_desired(self, i: int, wanted: int, retire: list[str], mode: str | None) -> int:
+    def _scale_desired(self, i: int, wanted: int, retire: list[str], mode: str | None, *,
+                       expected_generation: int | None = None) -> int:
         """``run scale`` on the store control plane: the pool's target in the fleet's desired
         state (a new generation; the controller applies it through ``pool-scale``)."""
         from yeto.launch.pool.desired import DesiredConflict, DesiredError, from_run_config  # noqa: PLC0415
@@ -5107,6 +5242,8 @@ class Run:
         name = self.pools[i].name
 
         def change(doc: dict[str, Any]) -> None:
+            if expected_generation is not None and doc.get("generation") != expected_generation:
+                raise DesiredError("the desired state changed during scale validation. Retry the scale")
             member = next((m for m in doc["members"] if m.get("kind") == "sampler_pool" and m["name"] == name), None)
             if member is None:
                 raise DesiredError(f"pool {name} is not in the fleet's desired state")
@@ -5369,7 +5506,12 @@ def _alive(pid: Any) -> bool:
         if done:
             return False
     except ChildProcessError:
-        pass  # not a child of this process (an adopted run): kill 0 below
+        # A restarted controller cannot reap zombie children of the old one.
+        try:
+            if Path(f"/proc/{int(pid)}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z":
+                return False
+        except (OSError, IndexError, UnicodeError):
+            pass  # no procfs or no access, fall back to kill 0
     except (ValueError, TypeError, OverflowError):
         return False
     try:

@@ -216,8 +216,8 @@ def test_build_lock_and_patch_bundle():
     subprocess.run([str(BUILD / "build.sh"), "--check"], cwd=ROOT, check=True)
     overlays.verify_patch_bundle()
     paths = overlays.patch_paths()
-    assert len(paths) == 7 and paths == tuple(sorted(paths[0].parent.glob("*.patch")))
-    assert [path.name[:2] for path in paths] == ["02", "03", "04", "05", "06", "07", "08"]
+    assert len(paths) == 8 and paths == tuple(sorted(paths[0].parent.glob("*.patch")))
+    assert [path.name[:2] for path in paths] == ["02", "03", "04", "05", "06", "07", "08", "09"]
     hunks = set()
     for patch, path in zip(overlays.DSV41_OVERLAY_PATCHES, paths, strict=True):
         assert patch.base_commit == MILES and patch.description
@@ -236,11 +236,11 @@ def test_build_lock_and_patch_bundle():
                 hunks.add(body)
     assert sum(p.read_text().count("or self.args.use_rollout_entropy") for p in paths) == 1
     assert "use_rollout_entropy" in paths[2].read_text()
-    assert "max_allocated_GB" in paths[-2].read_text() and "max_reserved_GB" in paths[-2].read_text()
+    assert "max_allocated_GB" in paths[5].read_text() and "max_reserved_GB" in paths[5].read_text()
 
 
 def _offload_hunks(path):
-    patch = overlays.patch_paths()[-2].read_text()
+    patch = overlays.patch_paths()[5].read_text()
     section = patch.split(f"+++ b/{path}\n", 1)[1].split("diff --git ", 1)[0]
     return ["\n".join(line[1:] for line in hunk.splitlines() if line.startswith("+"))
             for hunk in re.split(r"^@@ .+? @@.*\n", section, flags=re.M)[1:]]
@@ -508,7 +508,7 @@ def test_verl_refuses_deepseek_layout_and_replay(extra):
 def test_plugin_dispatch_and_statistics_channel():
     import textwrap
 
-    offload, surface = [p.read_text() for p in overlays.patch_paths()[-2:]]
+    offload, surface = [p.read_text() for p in overlays.patch_paths()[5:7]]
     assert "run_plugin" not in offload and "yeto_ext" not in offload
 
     def additions(target):

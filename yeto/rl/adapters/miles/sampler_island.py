@@ -864,6 +864,8 @@ class ReleasingPublisher:
         self.release_every = int(release_every)
         self.skip_busy = bool(skip_busy)
         self._pending: tuple[Any, float] | None = None
+        self.cut_after_version: int | None = None
+        self.waiting_for_cut: tuple[Any, float] | None = None
         if delta is not None and staging is None:
             raise ValueError("delta releases need staged releases")
         self.delta = delta
@@ -923,8 +925,27 @@ class ReleasingPublisher:
                       release_every=self.release_every)
             return result
         self._pending = None
-        self._release(state, publish_s)
+        if self.cut_after_version is not None and version > self.cut_after_version:
+            # The local driver's publication is complete. External samplers
+            # must continue using the last recoverable policy until the new
+            # optimizer, ledger and buffer watermark have reached the store.
+            if self.waiting_for_cut is not None:
+                raise RuntimeError("previous SWE release is still waiting for a checkpoint")
+            self.waiting_for_cut = (state, publish_s)
+        else:
+            self._release(state, publish_s)
         return result
+
+    def release_committed(self, info: Mapping[str, Any] | None) -> None:
+        if self.waiting_for_cut is None:
+            return
+        state, elapsed = self.waiting_for_cut
+        version = int(self.version_of(state))
+        if (not info or info.get("store_synced") is not True or info.get("policy_version") != version
+                or info.get("next_rollout_id") != version or info.get("policy_hash") != state.policy_tensor_hash()):
+            raise RuntimeError(f"SWE checkpoint for v{version} did not commit, withholding release")
+        self._release(state, elapsed)
+        self.waiting_for_cut = None
 
     def _cadence_skip(self, version: int) -> str | None:
         """Why ``version`` is not released now (None: release it)."""
@@ -1686,7 +1707,10 @@ def _resume_single_trainer(driver: Any, releases: PolicyReleaseStore,
     checks the loaded weights against it (:class:`LoadedReleaseCheck`; ``trainer_digest``:
     :func:`trainer_policy_digest`; ``hash_check``: ``--rl-init-from-release-hash-check``)."""
     limit = getattr(driver, "_max_policy_age", None)
-    resumed = resumed_releases(releases, int(limit()) if callable(limit) else 0)
+    sync = getattr(driver, "sync", None)
+    pointer = getattr(getattr(sync, "round_cuts", None), "pointer", None)
+    cut = pointer() if getattr(sync, "require_matching_release", False) and callable(pointer) else None
+    resumed = resumed_releases(releases, int(limit()) if callable(limit) else 0, pending_cut=cut)
     loaded: dict[str, Any] = {}
     if init_release is not None:
         from yeto.rl.engine.init_from_release import check_resumed

@@ -580,6 +580,35 @@ def started_on_release(releases: PolicyReleaseStore, base_version: int):
     return latest if latest is not None and int(latest.version) == int(base_version) else None
 
 
+def _start_live_lora(loader: PortReleaseLoader, releases: PolicyReleaseStore, base_dir: Path | None,
+                     seed: PolicyRelease, directory: Path) -> PolicyRelease:
+    """Refresh the resolved seed after the base load. A trainer may advance
+    several releases and prune the old shared directory while the server starts."""
+    from .policy_release import ReleaseIncomplete, check_release_files
+
+    try:
+        loader.engine.start(base_dir, 0)
+    except SamplerEngineError as error:
+        raise SamplerLoadFatal(f"live LoRA base startup failed: {error}") from error
+    latest = releases.latest()
+    if latest is not None and latest.seq > seed.seq:
+        if latest.weights != LORA:
+            raise SamplerLoadFatal("live LoRA requires the newest release to be an adapter")
+        try:
+            fresh = Path(releases.resolve(latest))
+        except ReleaseIncomplete:
+            # Keep the verified older adapter while publication completes.
+            # Re-resolve it because its files may have been pruned too.
+            directory = Path(releases.resolve(seed))
+        else:
+            seed, directory = latest, fresh
+    check_release_files(seed, directory)
+    # Base is already ready. Use the normal load hook for adapter checks and
+    # policy validation, without launching a second server.
+    loader(seed, directory)
+    return seed
+
+
 def build_engine_sampler(config: EngineSamplerConfig, *, engine: SamplerEngine,
                          releases: PolicyReleaseStore, buffer: Any, emit: Callable[..., None],
                          prompts: Callable[[int], Sequence[PromptItem]], reward: Reward,
@@ -634,8 +663,11 @@ def build_engine_sampler(config: EngineSamplerConfig, *, engine: SamplerEngine,
         try:
             if start_release is not None and start_release.weights == LORA:
                 directory = config.initial_lora_dir or Path(releases.resolve(start_release))
+                if getattr(engine, "requires_lora_seed", False) is True:
+                    start_release = _start_live_lora(loader, releases, config.base_dir, start_release, directory)
+                else:
+                    loader.start(directory, int(start_release.version), release=start_release)
                 start_version = int(start_release.version)
-                loader.start(directory, start_version, release=start_release)
             else:
                 loader.start(config.base_dir, start_version)
         except ReleaseNotLoaded as error:  # no served version to fall back to
@@ -695,6 +727,23 @@ def build_engine_sampler(config: EngineSamplerConfig, *, engine: SamplerEngine,
                        require_release=(getattr(engine, "supports_lora_hotload", False)
                                         if config.require_release is None else config.require_release),
                        ready=lambda: loader.ready, live_poll_s=config.live_poll_s, **extra)
+    if (isinstance(loader, PortReleaseLoader) and getattr(engine_round, "streams", False)
+            and engine_round.live):
+        engine_round.validation_pending = loader.validation_pending
+        engine_round.check_refresh = loop.check_refresh
+        # The group-level failure counter survives retries and round boundaries.
+        # A blanket round flag would also discard groups begun after recovery.
+        engine_round.unchecked_in_flight = lambda: False
+
+        def interrupt_validation() -> bool:
+            if not loader.validation_pending():
+                return False
+            engine.stop()
+            return True
+
+        loop.interrupt_validation = interrupt_validation
+        if getattr(engine, "requires_lora_seed", False) is True:
+            loop.stopped_before_end = should_stop
     if injected and callable(getattr(loader, "not_ready_reason", None)):
         loop.not_ready_reason = loader.not_ready_reason  # rl_sampler_waiting reason: engines
     if getattr(engine_round, "warmup_max_in_flight", None) is not None:  # agentic warm-up cap

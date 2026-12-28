@@ -41,6 +41,8 @@ from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from yeto.rl.version_spans import WeightVersionSpans, check_version_spans
+
 # finish_reason of a completion. ``loop_abort``: the island cut a repeating
 # completion (:mod:`.loop_guard`); the kept tokens are unchanged.
 FINISH_STOP = "stop"
@@ -234,8 +236,15 @@ class Completion:
     # response position, ``int32[T_resp, K]`` and ``float32[T_resp, K]``.
     top_logprobs_ids: Any = field(default=None, compare=False, repr=False)
     top_logprobs: Any = field(default=None, compare=False, repr=False)
+    # (start, end, version), half-open offsets within the sampled completion.
+    weight_version_spans: WeightVersionSpans = ()
 
     def __post_init__(self) -> None:
+        if self.weight_version_spans:
+            check_version_spans(self.weight_version_spans, len(self.token_ids), SamplerEngineError)
+            versions = [v for _, _, v in self.weight_version_spans]
+            object.__setattr__(self, "weight_version", min(versions))
+            object.__setattr__(self, "final_weight_version", max(versions))
         if len(self.token_ids) != len(self.logprobs):
             raise SamplerEngineError(f"completion has {len(self.token_ids)} tokens but "
                                      f"{len(self.logprobs)} log-probs")
@@ -259,6 +268,10 @@ class Completion:
         prompt too: ``len(prompt) + keep - 1`` rows stay when the prompt length is
         known, else the array is dropped (its row for the prompt is unknown)."""
         keep = int(keep)
+        end = len(self.token_ids[:keep])
+        spans = tuple((a, min(b, end), v) for a, b, v in self.weight_version_spans if a < end)
+        if not end and self.weight_version_spans:
+            spans = ((0, 0, self.weight_version_spans[0][2]),)
         experts = self.routed_experts
         if experts is not None:
             rows = len(self.prompt_token_ids) + keep - 1 if self.prompt_token_ids else None
@@ -267,6 +280,7 @@ class Completion:
             token_ids=self.token_ids[:keep], logprobs=self.logprobs[:keep], text=self.text,
             finish_reason=self.finish_reason, prompt_token_ids=self.prompt_token_ids,
             weight_version=self.weight_version, final_weight_version=self.final_weight_version,
+            weight_version_spans=spans,
             routed_experts=experts,
             top_logprobs_ids=None if self.top_logprobs_ids is None else self.top_logprobs_ids[:keep],
             top_logprobs=None if self.top_logprobs is None else self.top_logprobs[:keep])

@@ -62,6 +62,24 @@ def test_default_threshold_without_alpha():
     assert s.decide(_q(3), COLD) == Start()
 
 
+def test_resident_restarts_without_waiting_and_does_not_expire():
+    clock = _Clock()
+    s = S1Scheduler(S1Config(a_hard=4, start_seconds=1103, resident=True), clock=clock)
+    assert s.restore([{"kind": SCHEDULER_STATE_KIND, "state": {"idle_since": 1}}])
+    assert s.idle_since is None
+    assert s.q_on(1103) == 0
+    assert s.decide(EMPTY, COLD) == Start()
+    assert s.decide(BacklogStats(batches=10/16, samples=10), LifecycleState.STOPPED) == Start()
+    assert s.decide(EMPTY, TRAINING) == Hold()
+    clock.t += 10_000
+    assert s.decide(EMPTY, TRAINING) == Hold()
+    assert s.idle_since is None
+    ended = BacklogStats(batches=0.5, samples=2, data_ended=True)
+    assert s.decide(ended, TRAINING) == Stop(LeaveReason.FINISHED)
+    assert s.decide(ended, LifecycleState.STOPPED) == Stop(LeaveReason.FINISHED)
+    assert s.decide(BacklogStats(batches=1, samples=4, data_ended=True), COLD) == Start()
+
+
 def test_alpha_has_no_default_and_needs_batch_seconds():
     assert S1Config(a_hard=2, start_seconds=1.0).alpha is None
     with pytest.raises(ValueError, match="batch_seconds"):

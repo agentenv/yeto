@@ -426,7 +426,7 @@ async def test_remote_trials_call_distinct_proxy_sessions_with_one_group_agent(m
         if payload["task_id"] == "failed":
             return web.json_response({"eval_report": {"reward": 0.0}}, status=503)
         payloads.append(payload)
-        body = {"model": "ds41", "messages": [{"role": "user", "content": "task"}]}
+        body = {"model": "ds41", "max_tokens": 16, "messages": [{"role": "user", "content": "task"}]}
         async with ClientSession() as client:
             async with client.post(payload["base_url"] + "/chat/completions", json=body) as answer:
                 assert answer.status == 200, await answer.text()
@@ -462,6 +462,7 @@ async def test_remote_trials_call_distinct_proxy_sessions_with_one_group_agent(m
             for payload in payloads:
                 assert payload == {**extra, "instance_id": "task-123", "task_id": "task-123",
                                    "agent_name": "claude-code", "model": "openai/ds41", "base_url": payload["base_url"],
+                                   "sampling_params": {"max_tokens": 32, "temperature": 1.0, "top_p": 1.0},
                                    "agent_timeout_sec": 3600, "verifier_timeout_sec": 300,
                                    "agent_template": "custom", "max_seq_len": 262144}
             failed = await rnd.harness.run(AgentTask("failed", "pi", "docker"), "http://proxy/v1")

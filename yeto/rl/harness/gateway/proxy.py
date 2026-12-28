@@ -87,9 +87,9 @@ answered sooner answers its HTTP status (a client's recovery keys on it).
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import hmac
-import asyncio
 import ipaddress
 import json
 import secrets
@@ -101,11 +101,22 @@ from contextvars import ContextVar
 from typing import Any
 
 from yeto.rl.compaction import CompactionConfig
-from yeto.rl.engine.sampler_engine import SamplerEngineError, TokenSamplerEngine, supports_streaming
+from yeto.rl.engine.sampler_engine import (
+    SamplerEngineError,
+    TokenSamplerEngine,
+    supports_streaming,
+)
 from yeto.rl.harness.chat_templates import ChatTemplate, TemplateError
 
-from .core import (AdmissionClosed, Gateway, GatewayConfig, GatewayError, SamplingOverrideError, TrajectoryInvalid,
-                   sidecar_class)
+from .core import (
+    AdmissionClosed,
+    Gateway,
+    GatewayConfig,
+    GatewayError,
+    SamplingOverrideError,
+    TrajectoryInvalid,
+    sidecar_class,
+)
 from .records import ContextFull, RecordingBackend
 from .streaming import (
     STREAMING_BUFFERED,
@@ -209,7 +220,7 @@ class RecordsProxy:
                  harness_board: Any = None, member: str | None = None,
                  r3_response_len: int | None = None, engine_executor: Any = None,
                  render_executor: Any = None, streaming_mode: str = STREAMING_BUFFERED,
-                 wal: Any = None, progress_table: Any = None) -> None:
+                 wal: Any = None, progress_table: Any = None, clamp_request_tokens: bool = False) -> None:
         if streaming_mode not in STREAMING_MODES:
             raise ValueError(f"streaming_mode must be one of {STREAMING_MODES}, got {streaming_mode!r}")
         self.streaming_mode = streaming_mode
@@ -220,6 +231,7 @@ class RecordsProxy:
                                         render_executor=render_executor, wal=wal, progress_table=progress_table)
         self.gateway = Gateway(GatewayConfig(
             model=model, signed_sampling=dict(signed_sampling), max_chains=max_chains,
+            clamp_request_tokens=clamp_request_tokens,
             keeps_history_reasoning=template.spec.keeps_history_reasoning,
             harness_board=harness_board, member=member, replay_retries=compaction is not None,
             session_compacted=None if compaction is None else self._session_compacted), self.backend)
@@ -418,6 +430,8 @@ class RecordsProxy:
 
         def sse(entry: str, body: dict[str, Any], result: dict[str, Any]) -> bytes:
             self._responses += 1
+            if getattr(result, "sse", None) is not None:
+                return result.sse
             if entry == "messages":
                 return _messages_sse(result)
             return _responses_sse(body, result, self._responses) if entry == "responses" else _chat_sse(result)

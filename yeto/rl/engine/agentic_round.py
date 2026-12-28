@@ -166,6 +166,8 @@ from collections import Counter, deque
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from yeto.rl.version_spans import AGENTIC_WEIGHT_SPANS
+
 from .buffer_payload import (ENGINE_META, ROLLOUT_ROUTED_EXPERTS, ROLLOUT_TOP_LOGPROBS, ROLLOUT_TOP_LOGPROBS_IDS,
                              TOP_LOGPROBS_DTYPE, TOP_LOGPROBS_IDS_DTYPE, routed_experts_uint16)
 from .engine_sampler import (DEFAULT_RELOAD_MAX_DEFER_S, ROUND_EVENT, EngineRound, PromptItem, dispense_position,
@@ -329,6 +331,17 @@ def session_id(*parts: Any) -> str:
     return _UNSAFE.sub("_", "-".join(str(p) for p in parts))[:180]
 
 
+def _turn_versions(turns: Sequence[Any]) -> list[int]:
+    versions = []
+    for turn in turns:
+        spans = getattr(turn, "weight_version_spans", ())
+        if spans:
+            versions.extend(v for a, b, v in spans if a < b)
+        elif turn.policy_version is not None:
+            versions.append(int(turn.policy_version))
+    return versions
+
+
 def agentic_sample(item: PromptItem, finished: Any, *, version: int, provenance: Mapping[str, str],
                    group_index: int, index: int, versions: tuple[int, int] | None = None,
                    engine_meta: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -364,6 +377,19 @@ def agentic_sample(item: PromptItem, finished: Any, *, version: int, provenance:
                      **({} if versions is None else
                         {"final_weight_version": engine_weight_version(int(versions[1]))})},
     }
+    calls = getattr(seg, "weight_version_calls", ())
+    if calls:
+        # Only retained output tokens count. A trial may have queued before the
+        # first observed version, or a rebase / response cut may have removed calls.
+        retained = [v for call in calls for _, _, v in call]
+        record["metadata"].update(weight_version=engine_weight_version(min(retained)),
+                                  final_weight_version=engine_weight_version(max(retained)))
+        record["metadata"][AGENTIC_WEIGHT_SPANS] = True
+        record["weight_versions"] = [
+            {"spans": [{"version": engine_weight_version(v), "abs_start": a, "abs_end": b}
+                       for a, b, v in call],
+             "prefill_spans": [], "output_start": call[0][0], "prompt_tokens": call[0][0]}
+            for call in calls]
     # the rollout arrays under the single-turn sample's names and dtypes (sample_record)
     routed, top_ids = getattr(seg, "routed_experts", None), getattr(seg, "response_top_ids", None)
     if routed is not None:
@@ -418,7 +444,7 @@ def agentic_samples(item: PromptItem, finished: Any, *, version: int, provenance
     for number, part in enumerate(parts):
         lo = hi = int(version)
         if versions is not None:
-            seen = [int(t.policy_version) for t in part.turns if t.policy_version is not None]
+            seen = _turn_versions(part.turns)
             if number == 0 and start_version is not None:
                 seen.append(int(start_version))
             lo, hi = (min(seen), max(seen)) if seen else (int(versions[0]), int(versions[1]))
@@ -431,7 +457,8 @@ def agentic_samples(item: PromptItem, finished: Any, *, version: int, provenance
             # a summary cut at its max_tokens is still the segment's end, not a truncated trial:
             # the engine's finish reason of the summary turn moves to summary_finish_reason
             sample["status"] = "completed"
-            meta["summary_finish_reason"] = meta["finish_reason"]
+            reason_key = "branch_finish_reason" if hasattr(part, "node_id") else "summary_finish_reason"
+            meta[reason_key] = meta["finish_reason"]
             meta["finish_reason"] = FINISH_STOP
         elif _context_full(part.turns):  # full after the last compaction, or no room for a summary
             sample["status"], meta["finish_reason"] = "truncated", FINISH_LENGTH
@@ -441,6 +468,10 @@ def agentic_samples(item: PromptItem, finished: Any, *, version: int, provenance
                               "kept_steps": part.kept_steps, "segment_tokens": trained[number],
                               "tokens_after": sum(trained[number + 1:]),
                               "summary_tokens": int(part.summary_tokens), "retry_replays": part.retry_replays}
+        if hasattr(part, "node_id"):
+            meta["compaction"].update(branch_leaf=True, node_id=part.node_id,
+                                      path_node_ids=list(part.path_node_ids),
+                                      native_summary_nodes=list(part.native_summary_nodes))
         if max_model_len is not None:
             meta["compaction"]["max_model_len"] = int(max_model_len)
         for key in (*COMPACTION_SUMMARY_FLAGS, *COMPACTION_REBUILD_FLAGS):  # only from a records proxy that reports them
@@ -863,6 +894,8 @@ class AgenticRound(EngineRound):
         # ran across such a failure is not written: a forced or live load that failed part
         # way leaves served_version at the old version while the weights are neither release.
         self.weights_state: Callable[[], tuple[bool, int]] = lambda: (True, 0)
+        self.validation_pending: Callable[[], bool] = lambda: False
+        self.check_refresh: Callable[[], None] = lambda: None
         # the stream: the loop thread starts and ends trials, the calling thread settles groups
         self._gate: Any = None
         self._queue: deque[_Group] = deque()  # groups with trials not started yet
@@ -1703,6 +1736,9 @@ class AgenticRound(EngineRound):
         beat = self.clock()
         while True:
             self._wake.clear()
+            self.check_refresh()
+            if self.validation_pending() and (self._closed or self.reclaimed() or self.should_stop()):
+                return
             self._poll_warmup()
             while self._retry_events:
                 self.emit(RETRY_EVENT, **self._retry_events.popleft())
@@ -1716,9 +1752,15 @@ class AgenticRound(EngineRound):
                     self._end_drain()
                     return
             if self._finished:
-                self._settle(self._finished.popleft(), tally)
-                self._empty_draw = None  # a settled group frees its task's room: draw again
-                continue  # one group per pass
+                # Only test the barrier AFTER observing a finished group. A
+                # later update cannot affect its already-complete tokens. The
+                # failure counter is rechecked in _settle, even after restart.
+                # Leave the queue intact while validation runs so active trials
+                # keep sampling and a stop never waits on a validator lock.
+                if not self.validation_pending():
+                    self._settle(self._finished.popleft(), tally)
+                    self._empty_draw = None  # a settled group frees its task's room: draw again
+                    continue  # one group per pass
             self._raise()
             if self._paused:
                 if self.reclaimed():
@@ -1868,10 +1910,17 @@ class AgenticRound(EngineRound):
                 continue
             streams = [p.tokens for p in getattr(finished, "parts", ())] or [finished.segments]
             rebased += tally.calls.add_rebases(streams)
-            turns = [int(t.policy_version) for t in finished.turns if t.policy_version is not None]
+            turns = _turn_versions(finished.turns)
             start = group.start_versions[j]
             if self.loads_in_round:  # the oldest version of any turn: the trainer's age gate and TIS see it
-                seen = [v for v in (start, *turns) if v is not None]
+                # A queued version need not have produced a token. For fully
+                # attributed rows match the age gate and tape to the retained
+                # spans only, including after a rebase or a response cut.
+                calls = [getattr(stream, "weight_version_calls", ()) for stream in streams]
+                if calls and all(calls):
+                    seen = [v for stream in calls for call in stream for _, _, v in call]
+                else:
+                    seen = [v for v in (start, *turns) if v is not None]
                 if not seen:  # no version is known for any of its tokens
                     lost[LOST_VERSION] += 1
                     tally.compaction.lose(finished, LOST_VERSION)
@@ -2841,12 +2890,25 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
             proxy_executors["wal"] = wal
         if progress_table is not None:
             proxy_executors["progress_table"] = progress_table
-        proxy = RecordsProxy(proxy_engine, template, model=model, signed_sampling=signed,
+        native = section.get("miles_session_v2", False)
+        if type(native) is not bool:
+            raise HarnessConfigError("agentic.miles_session_v2 must be a boolean")
+        proxy_class, recorder_class = RecordsProxy, ProxyTokenRecorder
+        if native:
+            from yeto.rl.harness.gateway.miles_tree import MilesTreeProxy, MilesTreeRecorder, register_native_sampler
+
+            if not server_url or wal is not None or compaction is not None:
+                raise HarnessConfigError("Miles session v2 requires external Harbor without proxy compaction or WAL")
+            if max_response_len < int(engine.max_model_len):
+                raise HarnessConfigError("Miles session v2 must fit a full engine context in each training row")
+            proxy_class, recorder_class = MilesTreeProxy, MilesTreeRecorder
+        proxy = proxy_class(proxy_engine, template, model=model, signed_sampling=signed,
+                             clamp_request_tokens=bool(server_url),
                              sampler_id=str(spec.get("sampler_id", "records-proxy")),
                              compaction=compaction,  # None (no agentic.compaction): as before
                              r3_response_len=max_response_len,  # R3 rows cut to the training window
                              **proxy_executors)
-        recorder = ProxyTokenRecorder(proxy, host=str(proxy_cfg.get("host", "127.0.0.1")),
+        recorder = recorder_class(proxy, host=str(proxy_cfg.get("host", "127.0.0.1")),
                                       port=int(proxy_cfg.get("port", 0)), public_base=public_base,
                                       path_secret=path_secret,
                                       allow_compaction=True)  # one buffer sample per compaction segment
@@ -2854,7 +2916,7 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
         if server_url:
             from yeto.rl.harness.harbor import HarborAgentServerHarness
 
-            harness = HarborAgentServerHarness(server_url)
+            harness = HarborAgentServerHarness(server_url, sampling_params=signed)
             defaults.setdefault("provider", "agent-server")
         else:
             from yeto.rl.harness.harbor import HarborHarness, HarborSettings, build_trial_config
@@ -2920,6 +2982,8 @@ def round_factory(spec: Mapping[str, Any], engine: Any, environ: Mapping[str, st
         raise
 
     def make(engine_: Any, writer: Any, **kwargs: Any) -> AgenticRound:
+        if native:
+            register_native_sampler(spec, kwargs.get("incarnation"))
         return AgenticRound(engine_, writer, recorder=recorder, harness=harness, max_in_flight=max_in_flight,
                             max_response_len=max_response_len,
                             max_prompt_len=None if section.get("max_prompt_len") is None

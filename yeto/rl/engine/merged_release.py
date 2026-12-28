@@ -276,7 +276,8 @@ class ResumedReleases:
         return [(version, policy_hash) for version, policy_hash in self.releases]
 
 
-def resumed_releases(releases: Any, limit: int) -> ResumedReleases | None:
+def resumed_releases(releases: Any, limit: int, *, pending_cut: Mapping[str, Any] | None = None
+                     ) -> ResumedReleases | None:
     """:class:`ResumedReleases` of the releases in the store
     (``policy_release.PolicyReleaseStore``), or None when it holds none: a run
     that starts here, whose island counts its versions from 0 as before.
@@ -287,7 +288,20 @@ def resumed_releases(releases: Any, limit: int) -> ResumedReleases | None:
     newest (highest ``seq``) names that version."""
     found: dict[int, str] = {}
     trained: dict[int, int | None] = {}
-    for record in sorted(releases.records(), key=lambda r: int(r.seq)):
+    records = sorted(releases.records(), key=lambda r: int(r.seq))
+    if pending_cut and pending_cut.get("release_after_cut") is True:
+        # RELEASE.json can reach the store before LATEST. An interrupted
+        # export must be re-issued from the durable cut, even if all files
+        # were written. Do not skip a published version or a foreign writer.
+        latest = releases.latest()
+        if latest is not None and records and records[-1].seq > latest.seq:
+            last = records[-1]
+            if (last.seq != latest.seq + 1 or last.version != latest.version + 1
+                    or last.derived_from is not None or last.version != pending_cut["next_rollout_id"]
+                    or last.policy_hash != pending_cut["policy_hash"]):
+                raise RuntimeError("unannounced policy release does not match the committed checkpoint")
+            records.pop()
+    for record in records:
         if record.derived_from is None and record.policy_hash:
             found[int(record.version)] = str(record.policy_hash)
             position = getattr(record, "buffer_trained", None)

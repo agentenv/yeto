@@ -259,6 +259,8 @@ class PoolConfig:
     # what logs, events and status call a slot: "account" (National Compute: the slot is an
     # NC account) or "slot" (Modal / Daytona / sky: a plain index, not an account)
     slot_name: str = "account"
+    # Explicit store-backed allocation needs a trainer-visible member table before a sampler may start.
+    dynamic_shards: bool = False
 
     def hourly(self) -> float:
         return self.hourly_cost
@@ -730,6 +732,8 @@ class IslandPool(PoolMoves):
         return self._no_account
 
     def _order(self, replaces: Member | None = None) -> Member | None:
+        if self.config.dynamic_shards and getattr(self.control, "members", None) is None:
+            raise RuntimeError("dynamic_shards cannot order without the store allocator and member table")
         now = self.clock()
         balance = self.ops.balance()
         if balance is not None and balance < self.config.order_floor():
@@ -1175,8 +1179,8 @@ class IslandPool(PoolMoves):
         if self._save_failures:
             self._event("state_save_recovered", path=self.control.state.key, failures=self._save_failures)
             self._save_failures = 0
-        self._publish_members()
-        return True
+        published = self._publish_members()
+        return published or not self.config.dynamic_shards
 
     def member_shards(self) -> list[str]:
         """Every shard this pool assigned (a gone member's too: its groups may not be merged yet)."""
@@ -2576,6 +2580,10 @@ class IslandPool(PoolMoves):
                 m.alerted.remove("fence_wait")
                 m.created = now  # the start timeout counts from here, not from the wait
             if status.state == "active":  # a provider without leases (sky) has no lease_until
+                # A failed member-table write cannot leave a new sampler producing
+                # unconsumed groups. Retry the durable publication on the next tick.
+                if self.config.dynamic_shards and not self._save_now():
+                    return
                 m.start_retry_at = None
                 self._clear_stale_handoff(m)
                 m.state = STARTING

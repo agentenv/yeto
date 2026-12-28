@@ -136,6 +136,8 @@ class RoundCutHooks:
                     if final else self.round_cuts.save(driver, rollout_id=rollout_id))
         except Exception as error:  # noqa: BLE001
             driver.emit("rl_round_cut", rollout_id=rollout_id, ok=False, error=repr(error)[:2000])
+            if getattr(self, "require_matching_release", False):
+                raise
             return
         if info is not None:
             driver.emit("rl_round_cut", rollout_id=rollout_id, ok=True, **info)
@@ -145,6 +147,11 @@ class RoundCutHooks:
                                          "policy_hash", "store_synced", "latest_seq", "pruned",
                                          "incarnation_index", "final", "trainer_onloaded_for_cut",
                                          "store_commit", "prepared_before_offload")})
+
+        if getattr(self, "require_matching_release", False):
+            publish = getattr(getattr(driver, "publisher", None), "release_committed", None)
+            if callable(publish):
+                publish(info)
 
     def cut_due(self, rollout_id: int) -> bool:
         """A round cut is due at the safe point before ``rollout_id``."""
@@ -198,6 +205,9 @@ class LocalOnlySync(RoundCutHooks):
         # (:meth:`resume_at`) and no round cut was restored, so the island holds the
         # weights its process loaded and nothing an earlier launch trained.
         self.continues_releases_without_cut = False
+        # An imported native optimizer must never be advanced to a release by
+        # changing only its version number. Enabled by the SWE trainer at startup.
+        self.require_matching_release = False
 
     def resume_at(self, version: int, *, behind_round_cuts: bool = False) -> None:
         """Continue the version account at ``version`` K instead
@@ -220,8 +230,43 @@ class LocalOnlySync(RoundCutHooks):
                              "start round; this island has round cuts configured")
         self.resumed_at = int(version)
 
+    def _matching_release(self, driver: IslandDriver, cut: Mapping[str, Any] | None) -> str | None:
+        """Validate a native trainer's cut before restoring any buffer cursor."""
+        from .round_cut import RoundCutError
+
+        version = self.resumed_at
+        if cut is None:
+            if version:
+                raise RoundCutError(f"native trainer found release v{version} but no committed trainer cut")
+        else:
+            rid = int(cut["next_rollout_id"])
+            # A crash after committing the checkpoint but before publishing
+            # the corresponding LoRA. Only a cut explicitly written in this
+            # order may lead by one. The restored tensors must still match it.
+            if (rid == version + 1 and cut.get("release_after_cut") is True
+                    and cut.get("policy_version") == rid and cut.get("policy_hash")
+                    and callable(getattr(getattr(driver, "publisher", None), "release_committed", None))):
+                return cut["policy_hash"]
+            if rid != version or int(cut.get("policy_version", -1)) != version:
+                raise RoundCutError(f"native trainer cut at v{rid} does not match release v{version}")
+        history = getattr(driver, "published_policy_history", None)
+        records = list(history()) if callable(history) else []
+        if not records and not version and cut is None:
+            return None  # First launch. The trainer will publish its own v0.
+        hashes = {digest for v, digest in records if int(v) == version}
+        if len(hashes) != 1 or not next(iter(hashes)) or max(int(v) for v, _ in records) != version:
+            raise RoundCutError(f"native trainer requires an unambiguous policy hash for release v{version}")
+        digest = hashes.pop()
+        if cut is not None and cut.get("policy_hash") != digest:
+            raise RoundCutError(f"native trainer cut policy hash does not match release v{version}")
+        return digest
+
     def start(self, driver: IslandDriver) -> SyncStart:
+        pointer = getattr(self.round_cuts, "pointer", None)
+        if self.require_matching_release and (self.round_cuts is None or callable(pointer)):
+            self._matching_release(driver, pointer() if callable(pointer) else None)
         resumed = self.round_cuts.resume(driver) if self.round_cuts is not None else None
+        expected = self._matching_release(driver, resumed) if self.require_matching_release else None
         if self.round_cuts is None and callable(self.buffer_start_without_cuts):
             self.buffer_start_without_cuts()
         rollout_id = self.resumed_at if resumed is None else int(resumed["next_rollout_id"])
@@ -235,8 +280,18 @@ class LocalOnlySync(RoundCutHooks):
             driver.emit("rl_round_cut_behind_releases", cut_rollout_id=rollout_id,
                         latest_release_version=self.resumed_at)
             rollout_id = self.resumed_at
-        return SyncStart(_local_state(driver, rollout_id), rollout_id,
-                         finished=rollout_id >= self._end())
+        state = _local_state(driver, rollout_id)
+        if expected is not None and state.policy_tensor_hash() != expected:
+            from .round_cut import RoundCutError
+
+            origin = "imported v0 seed" if rollout_id == 0 else f"release v{rollout_id}"
+            raise RoundCutError(f"native trainer cannot verify {origin}: loaded policy tensor hash differs")
+        publisher = getattr(driver, "publisher", None)
+        if self.require_matching_release and callable(getattr(publisher, "release_committed", None)):
+            publisher.cut_after_version = rollout_id
+            if rollout_id > self.resumed_at:
+                driver.emit("rl_resume_pending_release", policy_version=rollout_id, policy_hash=expected)
+        return SyncStart(state, rollout_id, finished=rollout_id >= self._end())
 
     def resume_data_cursor(self) -> dict[str, int] | None:
         """The data cursor recorded by the round cut this run resumed from (None:

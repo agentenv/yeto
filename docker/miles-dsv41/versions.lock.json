@@ -11,7 +11,7 @@
     "miles": "693d7cb74c022d1805981407df33bc5cef7fc663",
     "sglang": "9ac3a64545c4061822c68b4c6fd29dd35c3f8c6a"
   },
-  "overlay_tree": "907ebeab190f73e85a2d9d13da2b902a01bc93f6",
+  "overlay_tree": "a473e64e58bef902c8abd866a2b69b9540d41403",
   "overlay_sha256": {
     "02_p0_2_indexer_compact_candidates.patch": "bf4343d383b1672c9a4075c15e475e830808140d4e29870f32690e472e7d9268",
     "03_p0_4_snapshot_preserve_engram.patch": "83067109a814a2905681839191ef4da7d8695fe227af3f8f7e0d99f7dce20352",
@@ -19,6 +19,7 @@
     "05_p0_9_omit_replay_from_debug_dumps.patch": "676466e1c6780529dd31251fa0ffd6673d55d5bcd666b6d5abd6f588920de1b9",
     "06_p0_6_dsv41_wraps_gpt_forward.patch": "e915c17ad40d2f92cbe6f85bd521ac21f87215037469ecb4378eb87f535ce29e",
     "07_host_offload_drain_and_peak_hbm.patch": "d194b2951eb7dfedd0c08297c6b08e6f63972f358a9175ff51c0a130c7342796",
-    "08_yeto_f1_surface.patch": "d3b489a3d3cb5147fdca7efc49434439d9bf3ccabef114d66612889b7521fdc0"
+    "08_yeto_f1_surface.patch": "d3b489a3d3cb5147fdca7efc49434439d9bf3ccabef114d66612889b7521fdc0",
+    "09_swe_cp_boundary_gather.patch": "44f61ce4b568ad0c5babd1b49a697377810a3730a0d1242e0894292c65bdcd18"
   }
 }

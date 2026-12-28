@@ -1178,7 +1178,12 @@ def translate_run_config(
         "--attention-backend", recipe.training_attention_backend,
         *(() if config.train_memory.gradient_accumulation_fusion else ("--no-gradient-accumulation-fusion",)),
         "--bf16",
-        *(() if resume_lora_optimizer else ("--no-load-optim", "--no-load-rng")),
+        # Megatron otherwise rejects an imported scheduler if the new job
+        # has a different training horizon (including the weight decay horizon).
+        # Attach Miles to Yeto's own buffer. Otherwise an imported LoRA
+        # iteration also requests the original Miles rollout checkpoint.
+        *(("--use-checkpoint-opt-param-scheduler", "--start-rollout-id", "0") if resume_lora_optimizer
+          else ("--no-load-optim", "--no-load-rng")),
         "--no-save-optim",
         "--no-save-rng",
         *(() if resume_lora_optimizer else ("--finetune",)),
@@ -1572,6 +1577,9 @@ def megatron_moe_layer_freq(layer_freq: Any) -> str:
 # none of them changes the parallel layout (TP/EP/PP/CP/DP).
 TRAIN_EXTRA_ENV = "YETO_MILES_TRAIN_EXTRA_ARGV"
 TRAIN_EXTRA_FLAGS = frozenset({
+    # Native Miles adapter checkpoints contain Adam moments and the scheduler.
+    # Beta values and per-group decay defaults still come from the trainer.
+    "--adam-beta1", "--adam-beta2", "--weight-decay",
     "--log-probs-backend", "--data-pad-size-multiplier", "--train-gc-freeze", "--manual-gc",
     "--train-memory-margin-bytes", "--no-skip-actor-forward-only", "--lora-adapter-path",
     "--recompute-granularity", "--recompute-modules", "--recompute-method",

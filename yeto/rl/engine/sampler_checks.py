@@ -48,6 +48,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -387,6 +388,9 @@ class PortReleaseLoader:
         self._base_dir = base_dir
         self._restart = False  # a failed load or check left the engine in an unknown state
         self.unchecked_loads = 0  # loads or checks that failed after touching the engine (lifetime)
+        # Only writers acquire the lock. A streaming round checks locked()
+        # without ever blocking its asyncio loop or an in-flight generation.
+        self._validation = threading.Lock()
         self.last_load: dict[str, Any] | None = None  # reload_mode, pause_s, checks
 
     @property
@@ -401,6 +405,8 @@ class PortReleaseLoader:
 
     def start(self, directory: Path | None, version: int, release: PolicyRelease | None = None) -> None:
         """Start the engine (base weights when ``directory`` is None) and check it."""
+        if getattr(self.engine, "requires_lora_seed", False) is True and getattr(release, "weights", None) != LORA:
+            raise SamplerLoadFatal("live LoRA startup requires a resolved initial adapter release")
         if getattr(release, "weights", None) == LORA:
             if directory is None:
                 raise ValueError("LoRA startup needs the resolved adapter directory")
@@ -508,6 +514,20 @@ class PortReleaseLoader:
                 check_release_scope(directory)
             except QuantScopeError as error:
                 self._refuse(version, "quant_scope", str(error))
+        # Mark validation pending *before* any engine mutation. The failure
+        # count and restart state must be published before it clears, including
+        # on unexpected exceptions outside the normal _fail() path.
+        with self._validation:
+            failures = self.unchecked_loads
+            try:
+                self._load_and_check(directory, version, first=first, native=native, expected=expected)
+            finally:
+                if not self.ready and self.unchecked_loads == failures:
+                    self._restart = True
+                    self.unchecked_loads += 1
+
+    def _load_and_check(self, directory: Path | None, version: int, *,
+                        first: bool, native: bool, expected: int | None) -> None:
         restart = first or self._restart  # after a failed load or check: restart, never patch in place
         was_ready = self.ready
         previous = self.engine.served_version() if was_ready and native else None
@@ -546,6 +566,15 @@ class PortReleaseLoader:
                           "load_and_check_s": round(self.clock() - started, 3),
                           "scheme": self.scheme, "checks": results, **dict(report.detail)}
         self.emit(LOAD_CHECKED_EVENT, policy_version=version, **self.last_load)
+
+    def validation_pending(self) -> bool:
+        """Defer committing completed groups until the engine's probe verdict."""
+        return self._validation.locked()
+
+    def can_adopt(self, version: int) -> bool:
+        """A failed live check invalidates the old release as well as the candidate."""
+        return (self.ready and not self._restart and not self.validation_pending()
+                and self.engine.served_version() == version)
 
     def weights_state(self) -> tuple[bool, int]:
         """(clean, ``unchecked_loads``): a streaming round drops a group whose trials

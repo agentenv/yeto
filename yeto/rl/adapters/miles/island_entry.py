@@ -2387,6 +2387,7 @@ def run_miles(
     miles_args.yeto_rl_expert_selection = getattr(args, "rl_expert_selection", None) or None
     # --rl-init-from-release: the loaded release (sampler_island._resume_single_trainer)
     miles_args.yeto_rl_init_release = getattr(args, "rl_init_release", None)
+    miles_args.yeto_rl_resume_lora_optimizer = bool(getattr(args, "rl_resume_lora_optimizer", False))
     miles_args.yeto_rl_init_from_release_dir = getattr(args, "rl_init_from_release_dir", None)
     # what a lossless release whose hash differs from the loaded weights' does (LoadedReleaseCheck)
     miles_args.yeto_rl_init_from_release_hash_check = getattr(args, "rl_init_from_release_hash_check", None)

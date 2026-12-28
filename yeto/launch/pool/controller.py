@@ -890,6 +890,8 @@ def _nc_pool(cfg: dict[str, Any], config_path: str, *, ops: Any, lock: bool, con
     # desired state): the pool is adopted and orders nothing; a pool loop of its own keeps >= 1
     pc = cli.pool_config(cfg, allowed=None if external else cli.allowed_accounts(),
                          min_target=0 if control_objects is not None else 1)
+    if pc.dynamic_shards and control_objects is None:
+        raise ValueError("dynamic_shards requires the store control plane")
     if cfg.get("route", "ssh") == "ssh":
         pool_run.check_sampler_spec(cfg, pc)
     pool_run.refuse_provider_start(cfg)  # a sky pool's start checks, as `pool --config` runs them
@@ -916,8 +918,11 @@ def _nc_pool(cfg: dict[str, Any], config_path: str, *, ops: Any, lock: bool, con
         pool = _store_pool(cfg, pc, pool_ops, control_objects, name or str(cfg["shard_base"]), state, events,
                            held, lock_ttl_s)
     pool.owner = pool_run.state_owner(cfg)  # this run's from now on (a file with no owner is stamped)
-    pool.scale_path, pool.scale_run = pool_run.scale_path(cfg), cli.run_id(cfg)
-    pool.apply_scale()
+    if not pc.dynamic_shards:
+        pool.scale_path, pool.scale_run = pool_run.scale_path(cfg), cli.run_id(cfg)
+        pool.apply_scale()
+    # Dynamic members take the desired target through the reconciler. A scale
+    # file from the old local controller is never authoritative in this mode.
     pool_run.attach_offer_ledger(cfg, pool)  # every pool feeds the offer ledger (leads from it: replace_lead_auto)
     pool_run._write_pid(cfg, config_path)  # noqa: SLF001 - pool-status / pool-scale see a live loop
     pool_run._remove(pool_run.stop_path(cfg))  # noqa: SLF001
@@ -965,6 +970,57 @@ def _member_table(ops: Any, name: str, shard_base: str) -> Any:
     return MemberTableWriter(objects, name, shard_base)
 
 
+def _check_dynamic_state(cfg: dict[str, Any], control: Any, state: Path) -> None:
+    """Verify the existing store state or a one-time local import before writing either."""
+    from yeto.rl.engine import member_table, sample_buffer  # noqa: PLC0415
+
+    from ..nc import pool_run  # noqa: PLC0415
+
+    if control.members is None:
+        raise ValueError("dynamic_shards requires a writable member table on the trainer store")
+    objects = control.state.objects
+    writer = control.members
+    if objects is not writer.objects and (not getattr(objects, "root", None)
+                                          or objects.root != getattr(writer.objects, "root", None)):
+        raise ValueError("dynamic_shards member table and control state must use the same Weka store")
+    raw = objects.read(control.state.key)
+    if raw is None and state.exists():
+        raw = state.read_bytes()
+    table = objects.read(writer.key)
+    if raw is None:
+        if (table is not None or control.allocator.high() >= 0
+                or objects.list(f"{sample_buffer.BUFFER_DIR}/{sample_buffer.SHARD_NAMES}/")
+                or objects.list(f"{sample_buffer.BUFFER_DIR}/{sample_buffer.SHARDS}/")):
+            raise ValueError("dynamic_shards found earlier shards without pool state. Restore the pool state first")
+        return
+    doc = json.loads(raw)
+    expected = pool_run.state_owner(cfg)
+    owner = doc.get("owner") if isinstance(doc, dict) else None
+    if (not isinstance(owner, dict) or any(owner.get(k) != v for k, v in expected.items() if k != "allocation")
+            or not isinstance(doc.get("members"), list) or type(doc.get("next_shard")) is not int
+            or doc["next_shard"] < 0):
+        raise ValueError("dynamic_shards cannot adopt an unreadable or foreign pool state")
+    if "allocation" in owner and owner["allocation"] != expected["allocation"]:
+        raise ValueError("dynamic_shards cannot adopt another Together allocation")
+    shards = {m["shard"] for m in doc["members"] if m.get("shard")}
+    if any(member_table.shard_base(s) != writer.shard_base or not s.rpartition("-")[2].isdigit()
+           or int(s.rpartition("-")[2]) >= doc["next_shard"] for s in shards):
+        raise ValueError("dynamic_shards pool history conflicts with its shard allocator")
+    if any(m["account"] not in cfg["slots"] for m in doc["members"] if m["state"] != "gone"):
+        raise ValueError("dynamic_shards configuration must retain every live Together slot")
+    known = shards | set(doc.get("retired_shards", ()))
+    if any(member_table.shard_base(s) == writer.shard_base and s not in known and control.allocator.ended(s) is None
+           for s in sample_buffer.shard_names(objects)):
+        raise ValueError("dynamic_shards buffer holds shards absent from the saved pool history")
+    if table is not None:
+        existing = json.loads(table)
+        if (existing.get("schema") != member_table.SCHEMA or existing.get("pool") != writer.pool
+                or existing.get("shard_base") != writer.shard_base
+                or not set(existing["shards"]) <= shards
+                or not set(existing.get("retired", ())) <= set(doc.get("retired_shards", ()))):
+            raise ValueError("dynamic_shards member table conflicts with the saved pool history")
+
+
 def _store_pool(cfg: dict[str, Any], pc: Any, ops: Any, objects: Any, name: str, state: Path, events: Any,
                 held: Any, ttl_s: float | None) -> IslandPool:
     """:func:`nc_pool`'s pool on the store control plane (its ``control_objects``)."""
@@ -982,8 +1038,10 @@ def _store_pool(cfg: dict[str, Any], pc: Any, ops: Any, objects: Any, name: str,
         attach = getattr(ops, "attach_control", None)
         # the provider's own record (an ssh pool's holds) into the store, before any tick
         provider_origin = attach(control) if callable(attach) else None
-        doc = control.state.load(legacy=state)
         control.members = _member_table(ops, name, str(cfg["shard_base"]))
+        if pc.dynamic_shards:
+            _check_dynamic_state(cfg, control, state)
+        doc = control.state.load(legacy=state)
         if pc.index_limit is None:
             # the allocator replaces next_shard. With the member table the trainer follows every
             # shard the pool publishes: only the tunnel ports bound the index; without one the
@@ -992,6 +1050,12 @@ def _store_pool(cfg: dict[str, Any], pc: Any, ops: Any, objects: Any, name: str,
                               else pc.shard_limit)
         pool = IslandPool.from_doc(doc, pc, ops, control=control, where=control.state.key,
                                    log=cli._log, events=events)  # noqa: SLF001
+        if pc.dynamic_shards:
+            from ..nc import pool_run  # noqa: PLC0415
+
+            pool.owner = pool_run.state_owner(cfg)
+            if not pool._save_store():  # noqa: SLF001 - publish earlier shards before the first order
+                raise ValueError("dynamic_shards could not publish its pool state and member table")
     except BaseException:
         control.close()
         if held is not None:

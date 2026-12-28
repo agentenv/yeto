@@ -173,6 +173,8 @@ class SamplerLoop:
         self._adopted_reported: int | None = None  # seq of the last rl_sampler_policy_adopted
         self.live_poll_s = self.poll_s if live_poll_s is None else float(live_poll_s)
         self.unchecked_in_flight = False  # this round generated on weights that failed a check
+        self._refresh_error: BaseException | None = None
+        self.interrupt_validation: Callable[[], bool] | None = None
         # a session host stopped by a signal (engine_sampler_entry.HostStopSignals): a loop that ran
         # its last round neither flushes nor writes the data end; its owner settles the started
         # groups, and the next incarnation ends the data
@@ -349,22 +351,28 @@ class SamplerLoop:
                          else {"deferred_s": self.follower.last_deferred_s}),
                       **self.loaded_fields())
 
+    def check_refresh(self) -> None:
+        """Surface a fatal load even if a paused server cannot finish its calls."""
+        error = self._refresh_error
+        if error is not None:
+            raise error
+
     @contextmanager
     def _live_refresh(self) -> Iterator[None]:
         """Load new releases while the round generates (module doc)."""
         self.unchecked_in_flight = False
+        self._refresh_error = None
         if not self.follower.live_update:
             yield
             return
         done = threading.Event()
-        errors: list[BaseException] = []
 
         def poll() -> None:
             while not done.wait(self.live_poll_s):
                 try:
                     self._load_newest(in_flight=True)
                 except BaseException as error:  # noqa: BLE001 - re-raised on the loop thread
-                    errors.append(error)
+                    self._refresh_error = error
                     return
                 if not self.ready():
                     self.unchecked_in_flight = True
@@ -375,9 +383,19 @@ class SamplerLoop:
             yield
         finally:
             done.set()
-            thread.join()
-        if errors:
-            raise errors[0]
+            try:
+                # A probe may be blocked in the server we normally tear down
+                # AFTER joining this thread. During shutdown only, stop that
+                # server first so the HTTP probe can return. Never detach a
+                # writer that could race another load or store teardown.
+                if self.interrupt_validation is not None:
+                    while thread.is_alive():
+                        thread.join(0.2)
+                        if thread.is_alive() and self.should_stop() and self.interrupt_validation():
+                            break
+            finally:
+                thread.join()
+        self.check_refresh()
 
     def _admit(self, rollout_id: int) -> bool:
         """True when the round may start; False when asked to stop while waiting."""

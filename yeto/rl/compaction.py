@@ -147,7 +147,7 @@ class CompactionConfig:
     context_budget: int  # C (paper: 64k GLM-4.7-Flash, 80k GLM-4.5-Air-SFT)
     t_comp: int = T_COMP
     keep_recent_steps: int = KEEP_RECENT_STEPS
-    max_compactions: int = MAX_COMPACTIONS
+    max_compactions: int | None = MAX_COMPACTIONS  # "unlimited" in a sampler spec
     max_turns: int = 250  # evaluation turn cap (sec. 5.1); training value not given
     summary_max_tokens: int | None = None
     summary_prompt: str = SUMMARY_PROMPT
@@ -159,7 +159,7 @@ class CompactionConfig:
     def __post_init__(self) -> None:
         if self.context_budget <= self.t_comp:
             raise ValueError("context_budget must exceed t_comp")
-        if self.keep_recent_steps < 0 or self.max_compactions < 0 or self.max_turns < 1:
+        if self.keep_recent_steps < 0 or (self.max_compactions is not None and self.max_compactions < 0) or self.max_turns < 1:
             raise ValueError("keep_recent_steps/max_compactions must be >= 0, max_turns >= 1")
         if not isinstance(self.summary_prompt, str) or not self.summary_prompt.strip():
             raise ValueError("summary_prompt must be a non-empty string")
@@ -461,7 +461,7 @@ def run_episode(policy: Callable[[list[Message]], str], env: Environment,
         used = context_tokens(ctx, count)
         if not should_compact(used, cfg):
             continue
-        if compactions >= cfg.max_compactions:
+        if cfg.max_compactions is not None and compactions >= cfg.max_compactions:
             if used >= cfg.context_budget:
                 truncated = True
                 break
@@ -680,6 +680,8 @@ def config_from_spec(spec: Mapping[str, Any], *, max_model_len: int | None = Non
 
     Only ``context_budget`` is required; the other keys default to the paper's
     values (:data:`T_COMP`, :data:`KEEP_RECENT_STEPS`, :data:`MAX_COMPACTIONS`).
+    Set ``max_compactions`` to ``"unlimited"`` to use only the trial budget and
+    per-window limits. Zero still disables compaction.
     Refused (ValueError), so that ``pool --dry-run`` and the sampler's start stop it:
 
     * unknown keys (:data:`SPEC_KEYS`), non-integers, ``t_comp < 1``,
@@ -706,7 +708,9 @@ def config_from_spec(spec: Mapping[str, Any], *, max_model_len: int | None = Non
     if "context_budget" not in raw:
         raise ValueError("agentic.compaction.context_budget is required (the context size C that triggers "
                          "a compaction)")
-    values = {key: _spec_int(key, raw[key], minimum=least) for key, least in _INT_MINIMUM.items() if key in raw}
+    values = {key: (None if key == "max_compactions" and raw[key] == "unlimited"
+                    else _spec_int(key, raw[key], minimum=least))
+              for key, least in _INT_MINIMUM.items() if key in raw}
     values.update({key: value for key, value in raw.items() if key not in _INT_MINIMUM})
     budget, t_comp = values["context_budget"], values.get("t_comp", T_COMP)
     if budget <= t_comp:
@@ -776,8 +780,9 @@ def spec_summary_length_note(spec: Mapping[str, Any], cfg: CompactionConfig) -> 
 def describe(cfg: CompactionConfig) -> str:
     """One line of the dry runs: the effective values of the section."""
     line = (f"on: context_budget {cfg.context_budget}, t_comp {cfg.t_comp} (compacts once fewer than "
-            f"{cfg.t_comp} tokens remain), keep_recent_steps {cfg.keep_recent_steps}, max_compactions "
-            f"{cfg.max_compactions} (at most {cfg.max_compactions + 1} segments per trial)")
+            f"{cfg.t_comp} tokens remain), keep_recent_steps {cfg.keep_recent_steps}, max_compactions ")
+    line += ("unlimited" if cfg.max_compactions is None else
+             f"{cfg.max_compactions} (at most {cfg.max_compactions + 1} segments per trial)")
     if cfg.summary_max_tokens is not None:
         line += f", summary_max_tokens {cfg.summary_max_tokens}"
     else:

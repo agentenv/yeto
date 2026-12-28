@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -1524,7 +1525,16 @@ def _train_memory(args) -> TrainMemoryConfig:
     max_tokens = getattr(args, "rl_max_tokens_per_gpu", None)
     cp = int(getattr(args, "context_parallel", 1) or 1)
     seq_len = int(args.seq_len)
-    if max_tokens is not None and int(max_tokens) * cp < seq_len:
+    # The Miles CUDA dynamic batcher starts a separate bin for an oversized
+    # sequence. Retain the 262k context while matching the SWE step-17
+    # packing target. The target limits co-packing, not single-sample size.
+    swe_packing = (
+        os.environ.get("YETO_SWE_DYNAMIC_PACKING") == "1"
+        and getattr(args, "rl_model_recipe", None) == RECIPE_DEEPSEEK_V41
+        and getattr(args, "rl_qkv_format", None) == "thd"
+        and (cp, seq_len, max_tokens) == (8, 262144, 20480)
+    )
+    if max_tokens is not None and int(max_tokens) * cp < seq_len and not swe_packing:
         # a sample longer than the budget would not fit in any micro batch
         # (Miles packs max_tokens_per_gpu * CP tokens per micro batch: dp_schedule.py)
         raise ConfigError(

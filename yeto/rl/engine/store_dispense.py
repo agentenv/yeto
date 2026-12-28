@@ -192,6 +192,7 @@ DEFAULT_MAX_SCAN_S = 120.0
 #: Every key :meth:`StoreDispensedPrompts.open` and the pool read of a store
 #: dispenser config (``prompts.dispense`` with ``backend: store``).
 STORE_CONFIG_KEYS = frozenset({
+    "swe_additions",
     "backend", "namespace", "store", "seed", "passes", "lease_s", "max_redo", "holdout", "holdout_ids",
     "require_holdout", "mix", "by_label", "labels", "scan_s", "max_scan_s", "full_scan"})
 
@@ -243,6 +244,12 @@ def check_store_config(config: Any) -> None:
     if not isinstance(config, Mapping):
         raise DispenseError(f"prompts.dispense must be an object, not {type(config).__name__}")
     unknown = set(config) - STORE_CONFIG_KEYS
+    if "swe_additions" in config:
+        path = config["swe_additions"]
+        if not isinstance(path, str) or not os.path.isabs(path):
+            raise DispenseError("swe_additions must be an absolute path to a shared SWE harness plan")
+        if any(config.get(k) for k in ("mix", "by_label", "labels")):
+            raise DispenseError("swe_additions requires a single unlabelled stream")
     if unknown:
         raise DispenseError(f"prompts.dispense (backend store): unknown keys {sorted(unknown)} "
                             f"(known: {sorted(STORE_CONFIG_KEYS)})")
@@ -422,6 +429,7 @@ class SlotMap:
         self.passes = int(passes)
         self.table = table
         self.positions = PositionMap(rows, seed=seed) if table is None else PositionMap(seed=seed, table=table)
+        self.extra_rows = 0
         if table is None:
             self._slots: list[int] | None = None
             self.size = int(rows) * self.passes
@@ -445,6 +453,8 @@ class SlotMap:
         return int(slot) if self._slots is None else self._slots[int(slot)]
 
     def row(self, slot: int) -> int:
+        if self.size <= slot < self.size + self.extra_rows:
+            return self.rows + slot - self.size
         return self.positions.row(self.position(slot))
 
     def stream(self, slot: int) -> int:
@@ -763,7 +773,7 @@ class StoreLedger:
 
     def plan(self) -> dict[str, Any]:
         return {"version": PLAN_VERSION, "rows": self.rows, "fingerprint": self.fingerprint.hex(),
-                "seed": self.seed, "passes": self.passes, "slots": self.limit, "streams": self.slots.decl(),
+                "seed": self.seed, "passes": self.passes, "slots": self.slots.size, "streams": self.slots.decl(),
                 "max_redo": self.max_redo, "lease_s": self.lease_s, "holdout_sha256": self.holdout_sha256}
 
     def _create(self, key: str, body: bytes) -> bool:
@@ -1056,6 +1066,7 @@ class StoreDispensedPrompts:
         self._unreachable: dict[int, tuple[int, float]] = {}
         self._no_ready: tuple[Any, float] | None = None  # (reasons alerted, when): _check_ready
         self._task_slots: dict[str, list[int]] | None = None
+        self._swe_additions = None
         self._waiting_capacity = False
         self._drain_seen: str | None = None  # the drain request already reported / answered
         self._drain_answered: str | None = None
@@ -1176,6 +1187,16 @@ class StoreDispensedPrompts:
                       render=render, task_key=task_key, rows=rows, accept_streams=accept,
                       scan_s=float(config.get("scan_s", DEFAULT_SCAN_S)),
                       max_scan_s=float(config.get("max_scan_s", DEFAULT_MAX_SCAN_S)), gate=gate, **kwargs)
+        if config.get("swe_additions"):
+            from .swe_additions import Additions  # noqa: PLC0415
+
+            try:
+                prompts._swe_additions = Additions(
+                    Path(config["swe_additions"]), prompts, ids if holdout_sha is not None else set())
+                prompts._swe_additions.refresh()
+            except Exception:
+                prompts.close()
+                raise
         prompts._announce_lease()
         return prompts
 
@@ -1420,6 +1441,8 @@ class StoreDispensedPrompts:
         self.starved = False
         try:
             states, now = self.ledger.scan()
+            if self._swe_additions is not None:
+                self._swe_additions.refresh()
         except DispenseError:
             raise
         except Exception as error:  # noqa: BLE001 - a failed listing costs this scan, not the sampler
@@ -1480,6 +1503,11 @@ class StoreDispensedPrompts:
             self._scan_failed(error)
             return [], False
         self.starved = not candidates
+        if self._swe_additions is not None:
+            # Preserve retries first. A new SWE row gets a single slot beyond
+            # the immutable original passes and precedes unseen base work.
+            base = self._swe_additions.base_slots
+            candidates.sort(key=lambda pair: 0 if pair[1] else 1 if pair[0] >= base else 2)
         if view is not None and view.host is not None:  # affinity: tasks ready on this sampler's host first
             candidates.sort(key=lambda c: not view.classify(
                 row_task_id(self.rows[self.slots.row(c[0])], self.task_key))[2])
@@ -2157,7 +2185,7 @@ def _json(objects: Any, key: str) -> dict[str, Any]:
 
 
 def status(objects: Any, namespace: str = DEFAULT_NAMESPACE, *, details: bool = True,
-           settled: bool = True) -> dict[str, Any]:
+           settled: bool = True, swe_additions: str | Path | None = None) -> dict[str, Any]:
     """The ledger as a per-task table plus totals. Every task's latest claim body is
     read (task id, row, holder, incarnation: the table's columns); ``details`` also
     reads the failure and settlement bodies (elapsed time, failure reasons).
@@ -2213,10 +2241,22 @@ def status(objects: Any, namespace: str = DEFAULT_NAMESPACE, *, details: bool = 
             row.update(elapsed_s=done.get("elapsed_s"), reason=done.get("reason"), failure_reasons=reasons)
         tasks.append(row)
     limit = int(plan.get("slots") or int(plan.get("rows", 0)) * int(plan.get("passes", 1)))
+    # Preserve the immutable base plan (and hence its ID). Read the published
+    # assignment map after the ledger scan, including before workers refresh.
+    raw = None
+    if plan and swe_additions is not None:
+        raw = Path(swe_additions).read_bytes()
+    elif plan and ns == DEFAULT_NAMESPACE and isinstance(objects, DirectoryObjectStore):
+        raw = objects.read("harness-switch/plan.json")
+    if raw is not None:
+        from .swe_additions import effective_slots  # noqa: PLC0415
+
+        limit = effective_slots(raw, plan, limit)
     touched = sum(1 for s in states.values() if s.claims or s.done is not None)
     totals["unclaimed"] = max(0, limit - touched)
     totals["slots"] = limit
-    totals["ended"] = sum(totals[k] for k in DONE_KINDS) >= limit > 0
+    totals["ended"] = (sum(totals[k] for k in DONE_KINDS) == limit > 0
+                       and all(0 <= slot < limit for slot in states))
     return {"namespace": ns, "plan": plan, "server_time": now, "totals": totals, "tasks": tasks}
 
 

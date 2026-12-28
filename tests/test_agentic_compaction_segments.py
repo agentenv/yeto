@@ -560,9 +560,33 @@ def test_finish_sample_joins_each_segment_and_refuses_a_cut_before_the_last(capl
     assert unsegmented.trajectory.reason.startswith("token_alignment")
 
 
+@pytest.mark.parametrize("segmented,budget,reason", [
+    (False, None, "no_trained_tokens"),
+    (True, None, "no_trained_tokens"),
+    (True, 262144, "compaction_no_trained_tokens"),
+])
+def test_finish_sample_rejects_only_masked_context_after_rebase(segmented, budget, reason):
+    turns = _turns([1, 2], [[3]]) + _turns([1, 2, 4, 5, 6], [[7]])
+    recorder = _Segments([CompactionSegment(turns=turns, context_budget=budget)])
+    trajectory = _trajectory("t-0", TrialVerdict(rewards={"reward": 1.0}))
+    metrics = HarnessMetrics()
+    metrics.record_outcome(trajectory.outcome)
+    cut = asyncio.run(finish_sample(trajectory, recorder, "t-0", metrics, segmented=segmented, max_response_len=3))
+    assert cut.segments is None and not cut.parts
+    assert cut.trajectory.outcome is Outcome.ABORTED and cut.trajectory.reward == 0.0
+    assert cut.trajectory.reason == reason
+    assert metrics.outcomes[Outcome.OK.value] == 0 and metrics.outcomes[Outcome.ABORTED.value] == 1
+    kept = asyncio.run(finish_sample(trajectory, recorder, "t-0", HarnessMetrics(), segmented=segmented,
+                                     max_response_len=4))
+    assert kept.trajectory.outcome is Outcome.OK and kept.trajectory.reward == 1.0
+    assert kept.segments.response_mask == (0, 0, 0, 1)
+
+
 def test_a_segment_without_a_trained_token_is_left_out_and_one_left_keeps_its_metadata():
     calls = _turns([1, 2], [[3, 4]])
     empty = (TokenTurn(prompt_ids=(1, 5), completion_ids=(), completion_logprobs=()),)
+    single = _finish([CompactionSegment(turns=empty)], max_response_len=8)
+    assert single.segments is None and single.trajectory.reason == "no_trained_tokens"
     done = _finish([CompactionSegment(turns=calls), CompactionSegment(turns=empty, kept_steps=0)],
                    max_response_len=8)
     assert len(done.parts) == 1 and done.turns == [*calls, *empty]  # every call still counts (versions)

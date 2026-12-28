@@ -66,6 +66,35 @@ def _is_expert_tensor(name: str) -> bool:
     """A routed-expert tensor (Megatron ``mlp.experts.*``; not ``shared_experts``)."""
     return ".mlp.experts." in name
 
+def _native_rank_layout(results: list[dict[str, Any]], workers: int) -> dict[str, dict[str, Any]]:
+    """Require full parameter coverage across the ranks that share each LoRA parameter."""
+    if len(results) != workers or {r.get("coord", {}).get("global_rank") for r in results} != set(range(workers)):
+        raise TrainStepError("native optimizer requires one ownership report per trainer rank")
+    by_rank = {}
+    coverage = {}
+    for report in results:
+        coord = report["coord"]
+        ranges = report.get("owned_ranges")
+        if ranges is None or not report.get("adapter_names"):
+            raise TrainStepError("native optimizer missing owned-range evidence")
+        by_rank[report["path"]] = ranges
+        for name in report["adapter_names"]:
+            key = (coord["tp"], coord["pp"], coord.get("ep", 0) if _is_expert_tensor(name) else None, name)
+            spans = coverage.setdefault(key, set())
+            if name in ranges:
+                spans.add(tuple(ranges[name]))
+    for key, spans in coverage.items():
+        cursor = 0
+        sizes = {size for _, _, size in spans}
+        for start, end, size in sorted(spans):
+            if start > cursor or not 0 <= start < end <= size:
+                raise TrainStepError(f"native optimizer has a gap in the owned ranges for {key[-1]}")
+            cursor = max(cursor, end)  # replicas may own the same complete range
+        if sizes != {cursor}:
+            raise TrainStepError(f"native optimizer lacks complete ownership of {key[-1]}")
+    return by_rank
+
+
 def optimizer_coverage_problems(summaries: list[dict[str, Any]]) -> list[str]:
     """Check that every adapter tensor has optimizer state on at least one rank of
     the group that shards it (DistOpt ranges); marks ``has_optimizer_state`` False on
@@ -350,6 +379,8 @@ class MilesTrainerGroup:
         # (``last_step_losses`` stays gated on the mechanisms that consume it).
         self.last_round_step_losses: list[dict[str, Any]] | None = None
         self.optimizer_steps_total = 0
+        self._native_seed_samples: int | None = None
+        self._native_layout: dict[str, dict[str, Any]] | None = None
         # the restored cut's resume manifest until the first step after it is checked
         self._resume_reference: Any = None
         # ... and whether the data cursor the driver restored was compared with it
@@ -509,6 +540,8 @@ class MilesTrainerGroup:
                 self._release(self._args, batch.payload)
         steps = int(self._args.num_steps_per_rollout) if succeeded else 0
         self.optimizer_steps_total += steps
+        if steps:
+            self._native_seed_samples = None
         if succeeded and self._resume_reference is not None:
             self._check_first_step_after_resume(steps)
         return LocalStepReceipt(
@@ -534,6 +567,69 @@ class MilesTrainerGroup:
             raise CutError(f"{what}: rank could not report its optimizer state: " + "; ".join(refused))
         return {str(r["path"]): OptimizerResumeState.from_dict(r["resume"]) for r in results}
 
+    def native_lora_progress(self) -> int:
+        """Read the Adam and scheduler counters that Miles loaded before Yeto starts.
+
+        An iteration directory names a zero-based rollout. Read actual optimizer
+        state on every rank, since the source could use multiple steps per rollout.
+        """
+        from yeto.rl.engine.resume_manifest import ResumeManifest, require_saveable
+        from .cut_plugin import RESUME_STATE
+
+        from .native_seed import native_seed
+
+        expected = native_seed()
+        options = {} if expected is None else {"required_adam_step": expected[0]}
+        results = list(self._run(self._actor.run_plugin(RESUME_STATE, options)))
+        ranks = self._rank_resume_states(results, "native LoRA optimizer")
+        if len(ranks) != trainer_workers(self._args):
+            raise TrainStepError("missing or duplicate ranks reporting native LoRA optimizer progress")
+        samples = {state.scheduler_progress for state in ranks.values()}
+        batch = int(self._args.global_batch_size)
+        if len(samples) != 1 or batch <= 0:
+            raise TrainStepError(f"invalid native LoRA scheduler counters {sorted(samples)} or batch {batch}")
+        progress = samples.pop()
+        steps, remainder = divmod(progress, batch)
+        if steps <= 0 or remainder:
+            raise TrainStepError(f"native LoRA scheduler at {progress} samples is incompatible with batch {batch}")
+        if expected is not None:
+            if (steps, progress) != expected or int(self._args.num_steps_per_rollout) != 1:
+                raise TrainStepError(f"native LoRA seed requires Adam step {expected[0]}, scheduler at "
+                                     f"{expected[1]} samples and one update per rollout, got {steps} and {progress}")
+            self._native_layout = _native_rank_layout(results, trainer_workers(self._args))
+        seed = ResumeManifest(steps, 0, batch, ranks)
+        require_saveable(seed)
+        for name, state in ranks.items():
+            if state.moments and (not state.adam_steps or any(g.min != steps for g in state.adam_steps.values())):
+                raise TrainStepError(f"{name}: native LoRA Adam step disagrees with scheduler step {steps}")
+        self.optimizer_steps_total = steps
+        self._native_seed_samples = progress
+        self._resume_reference = seed
+        return steps
+
+    def _prepare_native_restore(self, manifest: Any) -> None:
+        """Replace a freshly imported Miles seed with a newer Yeto cut.
+
+        Megatron adds the saved sample count. Only a verified, unstepped
+        seed can be rewound here. The normal cut checks still run on every rank.
+        """
+        from .cut_plugin import REWIND_SCHEDULER
+
+        samples = getattr(self, "_native_seed_samples", None)
+        if samples is None:
+            return
+        if manifest.progress.scheduler_samples < samples:
+            raise TrainStepError("the Yeto cut predates the native LoRA optimizer seed")
+        if getattr(self, "_native_layout", None) is not None:
+            batch = int(self._args.global_batch_size)
+            expected = samples // batch + int(manifest.progress.next_rollout_id)
+            if (int(manifest.progress.local_step) != expected
+                    or int(manifest.progress.global_batch_size) != batch
+                    or int(manifest.progress.scheduler_samples) != expected * batch):
+                raise TrainStepError("native LoRA cut optimizer clock disagrees with seed and rollout")
+        self._run(self._actor.run_plugin(REWIND_SCHEDULER, {"expected_samples": samples}))
+        self._native_seed_samples = None
+
     def _check_first_step_after_resume(self, steps: int) -> None:
         """The first round after ``restore_cut`` advanced every rank's Adam step and the
         LR scheduler by exactly ``steps`` optimizer steps."""
@@ -545,14 +641,21 @@ class MilesTrainerGroup:
                 "first step after resume, but the restored data cursor was never compared with the cut's "
                 "data watermark (confirm_resumed_data_cursor not called); refusing to continue")
         saved, self._resume_reference = self._resume_reference, None
-        results = [dict(r) for r in self._run(self._actor.run_plugin(RESUME_STATE, {}))]
+        layout = getattr(self, "_native_layout", None)
+        options = {} if layout is None else {"required_adam_step": saved.global_step + steps}
+        results = [dict(r) for r in self._run(self._actor.run_plugin(RESUME_STATE, options))]
         now = ResumeManifest(
             global_step=saved.global_step + steps,  # the driver owns the global counter
             data_watermark=saved.data_watermark,
             scheduler_increment=saved.scheduler_increment,
             ranks=self._rank_resume_states(results, "first step after resume"),
         )
-        require_first_step(saved, now, steps=steps)
+        unowned = frozenset()
+        if layout is not None:
+            if steps != 1 or _native_rank_layout(results, trainer_workers(self._args)) != layout:
+                raise TrainStepError("native LoRA first step changed the optimizer ownership or update count")
+            unowned = frozenset(path for path, entries in layout.items() if not entries)
+        require_first_step(saved, now, steps=steps, unowned_ranks=unowned)
 
     def confirm_resumed_data_cursor(self, cursor: Mapping[str, int]) -> None:
         """Compare the data cursor the run actually resumed from with the restored
@@ -1086,6 +1189,7 @@ class MilesTrainerGroup:
         if not shared_filesystem and manifest.runtime.get("distributed_optimizer") and actual["dp"] > 1:
             # A DistOpt rank merges every DP shard of its (tp, pp): they must all be readable here.
             raise CutError("DistributedOptimizer with DP>1 needs a shared cut filesystem")
+        self._prepare_native_restore(manifest)
         files = [f.to_dict() for f in manifest.files]
         results = [
             dict(r) for r in self._run(
@@ -1121,6 +1225,7 @@ class MilesTrainerGroup:
                                    f"differing components ({len(differ)}): {differ[:40]}")
         require(resume_problems, "restored optimizer does not continue the cut; refusing to resume")
         self._restore_critic_cut(cut_dir(root, cut_id) / "critic", manifest)
+        self.optimizer_steps_total = int(manifest.progress.local_step)
         self._resume_reference = reference
         self._resume_cursor_confirmed = False
         return manifest
@@ -1200,6 +1305,7 @@ class MilesTrainerGroup:
         if actual != dict(plan.target):
             raise CutError(f"running trainer layout {actual} != planned target {dict(plan.target)}")
         mapping = rng_mapping(plan, coords, self._args)
+        self._prepare_native_restore(manifest)
         files = [f.to_dict() for f in manifest.files]
         results = [
             dict(r) for r in self._run(
@@ -1230,6 +1336,7 @@ class MilesTrainerGroup:
                 raise CutError(f"rank {c}: RNG {r['rng']} does not follow the recorded mapping")
         reference = self._resharded_resume(manifest, expect, results)
         self._reshard_plan = plan  # every later batch is guarded (batch_guard_problems)
+        self.optimizer_steps_total = int(manifest.progress.local_step)
         self._resume_reference = reference
         self._resume_cursor_confirmed = False
         return {"manifest": manifest, "plan": plan.to_dict(), "rng_mapping": mapping,

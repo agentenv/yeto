@@ -593,6 +593,19 @@ def test_train_memory_defaults_keep_argv_and_flags_translate():
     assert "--use-dynamic-batch-size --max-tokens-per-gpu 32768" in joined
 
 
+def test_swe_dynamic_packing_is_opt_in_and_layout_specific(monkeypatch):
+    args = SimpleNamespace(seq_len=262144, context_parallel=8, rl_qkv_format="thd",
+                           rl_model_recipe="deepseek_v41", rl_max_tokens_per_gpu=20480)
+    monkeypatch.delenv("YETO_SWE_DYNAMIC_PACKING", raising=False)
+    with pytest.raises(ValueError, match="below --seq-len"):
+        rc._train_memory(args)
+    monkeypatch.setenv("YETO_SWE_DYNAMIC_PACKING", "1")
+    assert rc._train_memory(args).max_tokens_per_gpu == 20480
+    args.context_parallel = 4
+    with pytest.raises(ValueError, match="below --seq-len"):
+        rc._train_memory(args)
+
+
 def test_train_memory_from_args_refuses_a_budget_below_seq_len():
     args = SimpleNamespace(seq_len=32768, rl_activation_recompute=True, rl_max_tokens_per_gpu=16384)
     with pytest.raises(ValueError, match="below --seq-len"):

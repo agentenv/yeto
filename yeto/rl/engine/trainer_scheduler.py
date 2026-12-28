@@ -1,4 +1,7 @@
-"""Ski-rental scheduler: start on backlog, stop by ski rental.
+"""Trainer scheduler for elastic and resident islands.
+
+Resident mode starts cold and stopped trainers immediately and never stops for
+idle time. Both modes require a full batch to train and honor data end.
 
 * Start when the backlog ``Q`` (in batches) reaches ``Q_on``. Default
   ``Q_on = A_hard + 1``. With the optional ``alpha`` (allowed start-cost share)
@@ -63,6 +66,7 @@ class S1Config:
     alpha: float | None = None
     batch_seconds: float | None = None
     fixed_start_seconds: bool = False
+    resident: bool = False
 
     def __post_init__(self) -> None:
         if self.a_hard < 0:
@@ -102,6 +106,8 @@ class S1Scheduler:
         return self.config.start_seconds if measured is None else measured
 
     def q_on(self, start_seconds: float) -> float:
+        if self.config.resident:
+            return 0
         cap = self.config.a_hard + 1
         if self.config.alpha is None:
             return cap
@@ -136,7 +142,7 @@ class S1Scheduler:
             return Hold()
         if state is not LifecycleState.TRAINING:
             return Hold()
-        if backlog.batches >= 1:
+        if self.config.resident or backlog.batches >= 1:
             self.idle_since = None
             return Hold()
         # below one batch the trainer cannot train: it is idle
@@ -159,6 +165,7 @@ class S1Scheduler:
                              "batches": backlog.batches, "samples": backlog.samples,
                              "data_ended": backlog.data_ended,
                              "start_seconds": t_s, "q_on": q_on,
+                     **({"resident": True} if self.config.resident else {}),
                      **({"measured_start_seconds": self.measured_start_seconds()}
                         if self.config.fixed_start_seconds else {})},
                      decision=_decision_dict(decision))
@@ -171,7 +178,7 @@ class S1Scheduler:
                 last = r
         if last is None:
             return False
-        self.idle_since = last["state"].get("idle_since")
+        self.idle_since = None if self.config.resident else last["state"].get("idle_since")
         return True
 
 

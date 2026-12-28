@@ -857,6 +857,7 @@ def compose_island(
     from .publish import MilesPublisher
     from .rollout import MilesRolloutPool
     from .trainer import MilesTrainerGroup
+    from .native_seed import SEED_ENV, native_seed
 
     holder: dict[str, IslandDriver] = {}
     # rl-resume-from-checkpoint: round cuts without --rl-elastic (single island, no sync)
@@ -947,6 +948,18 @@ def compose_island(
         ),
         **({"evaluate_start": evaluate_start} if evaluate_start is not None else {}),
     )
+    if native_seed() is not None:
+        from yeto.rl.engine.bridges import LocalOnlySync
+
+        if not getattr(miles_args, "yeto_rl_resume_lora_optimizer", False) or not isinstance(sync, LocalOnlySync):
+            raise MilesConfigError(f"{SEED_ENV} requires a single-island native LoRA optimizer resume")
+        sync.require_matching_release = True
+    if getattr(miles_args, "yeto_rl_resume_lora_optimizer", False):
+        # The new rollout stream starts at v0. Only the optimization clock
+        # carries over. A later Yeto cut supplies its own absolute local_step.
+        driver.local_step = driver.trainer.native_lora_progress()
+        driver.emit("rl_native_lora_optimizer_loaded", adam_step=driver.local_step,
+                    scheduler_samples=driver.local_step * int(miles_args.global_batch_size))
     driver.round_phases = True  # per-round time breakdown (rl_round_phases) for MFU
     driver.ledger_set_aside_before = getattr(miles_args, "yeto_rl_ledger_set_aside_before", None)
     # publication checks on every round (default: cut, first and every-K rounds)
@@ -1555,8 +1568,9 @@ def connect_island_ray(*, environ=None, ray_module=None, miles_args=None) -> str
     from yeto.rl.engine.resume import STORE_ENV_PREFIX, STORE_IMPL_ENV
 
     from .buffer_rollout import ISLAND_ENVS as SAMPLE_BUFFER_ENVS
+    from .native_seed import SEED_ENV
 
-    for key in (*SAMPLE_BUFFER_ENVS, STORE_IMPL_ENV):  # the buffer rollout functions
+    for key in (*SAMPLE_BUFFER_ENVS, STORE_IMPL_ENV, SEED_ENV):  # the buffer rollout functions
         if environ.get(key):  # open the store inside the rollout executor actor
             env_vars[key] = environ[key]
     for key in environ:  # the store's own settings (yeto.cloud.*: Volume name, s3 URI/credentials)
