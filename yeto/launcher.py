@@ -1065,7 +1065,10 @@ def run(args, on_clusters=None, local_syncer=None, on_instance_ids=None) -> int:
         name for name, spec in zip(learner_cluster_names(args.cluster_prefix, specs), specs)
         if _echoes_events(args, spec) and name != held_name
     }
-    events_dir = _no_sync_events_dir(args) if echo_names else None
+    # The scheduler collects its own incarnation tapes. In a standalone trainer
+    # launch there are no ordinary collectors, but the idle guard still needs
+    # the trainer's round and checkpoint events in the run events directory.
+    events_dir = _no_sync_events_dir(args) if echo_names or held_name is not None else None
     prefix = args.cluster_prefix
     from .rl.engine.sample_roles import FLEET_ROLE_ISLAND, FLEET_ROLE_SYNCER, fleet_role
 
@@ -1121,7 +1124,7 @@ def run(args, on_clusters=None, local_syncer=None, on_instance_ids=None) -> int:
                   file=sys.stderr)
             return ISLAND_RECORDS_UNKNOWN_EXIT
     adopted_names = {name for name, a in adoption.items() if a.adopt}
-    if echo_names:
+    if events_dir is not None:
         # Refuse to mix runs in one tape, before anything is provisioned. An adopted island's
         # tape is continued (its trainer keeps running): it stays in place.
         existing = sorted(str(p) for p in events_dir.glob("*.jsonl*")

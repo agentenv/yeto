@@ -482,3 +482,52 @@ def test_held_together_runs_without_a_fleet_controller(tmp_path, monkeypatch, ou
     assert ticks
     if outcome == "exhausted":
         assert len(ticks) >= 2
+
+
+def test_only_scheduled_trainer_reports_real_progress_to_idle_guard(tmp_path, monkeypatch):
+    """One scheduler-owned trainer has no ordinary fleet collector."""
+    from yeto.cost.guard import CostGuard
+    from yeto.launch import trainer_island, trainer_loop
+    from yeto.rl.event_echo import format_record
+
+    _setup(monkeypatch, tmp_path, failing=set(), clock=Clock(), record=[])
+    args = _launcher_args("ports", ("--controller", "local", "--rl-single-island-no-sync",
+                                    "--rl-trainer-scheduler", "resident", "--rl-trainer-island", "0",
+                                    "--rl-code-pack", "off", "--rl-checkpoint-store", f"weka://{tmp_path}/run"),
+                          gpu="together:8xB200")
+    args.rl_together_config = {"cluster_id": "test", "image": "trainer"}
+    args.keep, args.recover_timeout, args.controller_poll = False, 0.0, 30.0
+    # Drive the real guard with a fake clock, with no background thread or billing API.
+    guards, stops = [], []
+
+    def capture(guard):
+        guard.billing = None
+        guard.graceful_stop = stops.append
+        guards.append(guard)
+        return guard
+
+    monkeypatch.setattr(CostGuard, "start", capture)
+
+    def simulate(args, run, *, island, **kw):
+        assert island.cloud == "together"
+        path = trainer_island.incarnation_tape(island.events_dir, island.name, 2)
+        events = trainer_island.IslandEvents(path)
+        guard, = guards
+        limit = guard.config.idle.idle_after_s + guard.config.idle.stop_after_s
+        for interval in range(1, 4):
+            now = guard.start_ts + interval * limit
+            line = format_record({"event": "rl_round_trained", "time_unix": now, "island_id": 0})
+            events.feed(line)
+            events.feed(line)
+            guard.clock = lambda: now
+            guard.tick()
+            assert guard.idle.last_progress == now
+            assert not stops
+        guard.clock = lambda: now + limit + 1
+        guard.tick()
+        assert len(stops) == 1 and "no progress" in stops[0]
+        raise StopIteration("tested progress")
+
+    monkeypatch.setattr(trainer_loop, "run_with_trainer_loop", simulate)
+    with pytest.raises(StopIteration, match="tested progress"):
+        launcher.run(args)
