@@ -42,38 +42,15 @@ from .translate import (
 
 
 def _hooks():
-    from miles.rollout.session.v2.picker_hub import drop_same_prompt_retries
-    from miles.rollout.session.v2.postprocessor_hub import default_postprocess
-    from miles.rollout.session.v2.tree_trajectory import SessionTree
-    from miles.utils.chat_template_utils.message_matcher_hub import (
-        loose_tool_call_message_matches,
-    )
+    from .miles_wire import hooks
 
-    return SimpleNamespace(tree=SessionTree, pick=drop_same_prompt_retries, post=default_postprocess,
-                           match=loose_tool_call_message_matches)
+    return hooks()
 
 
 def _tito(template):
-    """Use Miles' incremental renderer even for a tokenizer-only SWE directory."""
-    from miles.utils.chat_template_utils.deepseek import V41
-    from miles.utils.chat_template_utils.template import normalize_tool_arguments
-    from miles.utils.chat_template_utils.tito_tokenizer.deepseek import (
-        DeepSeekV41TITOTokenizer,
-    )
+    from .miles_wire import tito
 
-    class SweTito(DeepSeekV41TITOTokenizer):
-        def apply_chat_template(self, messages, *, add_generation_prompt, tokenize=False, template_args=None):
-            # Miles normally dispatches by config.json. Our staged tokenizer
-            # directory need not include the model's architecture config.
-            args = dict(self.chat_template_kwargs if template_args is None else template_args)
-            return V41.apply_chat_template(
-                normalize_tool_arguments(messages, "json"), self.tokenizer,
-                tools=args.pop("tools", None), tokenize=tokenize,
-                add_generation_prompt=add_generation_prompt, **args)
-
-    kwargs = template.spec.template_kwargs
-    return SweTito(template.tokenizer, chat_template_kwargs={
-        "thinking": kwargs["thinking"], "reasoning_effort": kwargs["reasoning_effort"]})
+    return tito(template)
 
 
 def register_native_sampler(spec, incarnation):

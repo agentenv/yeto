@@ -47,6 +47,36 @@ def _reader(monkeypatch, groups, *, actions=None, positions=None):
     return plugin, reader
 
 
+@pytest.mark.parametrize("mixed", [False, True])
+def test_reader_exports_only_nonzero_version_counts(monkeypatch, mixed):
+    from yeto.rl.adapters.miles.full_parameter import evidence
+
+    groups = [(i, _group(i, (1, 0, 0, 1))) for i in range(3)]
+    for _, group in groups:
+        for sample_row in group:
+            sample_row.pop("weight_versions")  # Recover spans from the two metadata versions.
+            sample_row["metadata"]["weight_version"] = "4"
+    if mixed:
+        # Two samples cross a release. Two other groups fail different version checks.
+        for sample_row in groups[0][1][:2]:
+            sample_row["metadata"]["final_weight_version"] = "6"
+        groups[1][1][0]["metadata"]["final_weight_version"] = "yeto:x"
+        groups[2][1][0]["metadata"]["weight_version"] = "5"
+    plugin, reader = _reader(monkeypatch, groups)
+    monkeypatch.setattr(evidence, "evidence_enabled", lambda args: True)
+    monkeypatch.setattr(plugin, "merged_release_mode", lambda: False)
+    monkeypatch.setattr(reader, "_published_versions", lambda: [4, 6])
+    monkeypatch.setattr(br.trainer_breakers, "trip", lambda *a, **kw: None)
+    metrics = reader(SimpleNamespace(evaluation=False, rollout_id=2, weight_version=6))["metrics"]
+    expected = {"sample_buffer/cross_version_samples": 2.0,
+                "sample_buffer/unknown_version_groups": 1.0,
+                "sample_buffer/unpublished_version_groups": 1.0}
+    if mixed:
+        assert {key: metrics[key] for key in expected} == expected
+    else:
+        assert expected.keys().isdisjoint(metrics)
+
+
 def _centered(rewards):
     mean = sum(rewards) / len(rewards)
     return [r - mean for r in rewards]

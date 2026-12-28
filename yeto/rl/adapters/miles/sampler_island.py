@@ -1710,7 +1710,9 @@ def _resume_single_trainer(driver: Any, releases: PolicyReleaseStore,
     sync = getattr(driver, "sync", None)
     pointer = getattr(getattr(sync, "round_cuts", None), "pointer", None)
     cut = pointer() if getattr(sync, "require_matching_release", False) and callable(pointer) else None
-    resumed = resumed_releases(releases, int(limit()) if callable(limit) else 0, pending_cut=cut)
+    age = int(limit()) if callable(limit) else 0
+    resumed = (resumed_releases(releases, age) if cut is None
+               else resumed_releases(releases, age, pending_cut=cut))
     loaded: dict[str, Any] = {}
     if init_release is not None:
         from yeto.rl.engine.init_from_release import check_resumed

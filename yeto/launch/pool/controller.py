@@ -890,11 +890,11 @@ def _nc_pool(cfg: dict[str, Any], config_path: str, *, ops: Any, lock: bool, con
     # desired state): the pool is adopted and orders nothing; a pool loop of its own keeps >= 1
     pc = cli.pool_config(cfg, allowed=None if external else cli.allowed_accounts(),
                          min_target=0 if control_objects is not None else 1)
-    if pc.dynamic_shards and control_objects is None:
-        raise ValueError("dynamic_shards requires the store control plane")
     if cfg.get("route", "ssh") == "ssh":
         pool_run.check_sampler_spec(cfg, pc)
     pool_run.refuse_provider_start(cfg)  # a sky pool's start checks, as `pool --config` runs them
+    if pc.dynamic_shards and control_objects is None:
+        raise ValueError("dynamic_shards requires the store control plane")
     held = None
     if lock:
         held = pool_run.acquire_lock(pool_run.lock_path(cfg), run=cli.run_id(cfg), role="controller")
