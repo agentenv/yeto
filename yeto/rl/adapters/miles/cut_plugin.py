@@ -705,7 +705,32 @@ def resume_rank_state(actor: Any, optimizer_named: Any, *, lrs: list[float] | No
     ).to_dict()
 
 
-def resume_state(actor: Any) -> dict[str, Any]:
+def _native_owned_ranges(actor: Any, named: list, exported: Any, step: int) -> dict[str, tuple[int, int, int]]:
+    """Check every locally owned Adam range before reducing the state to sampled fingerprints."""
+    from .dp_invariant_state import optimizer_slots
+    from yeto.rl.engine.resume_manifest import MOMENT_KEYS, _as_int_step
+
+    owned = {s.name: (int(s.start), int(s.end), int(s.model_param.numel()))
+             for s in optimizer_slots(actor.optimizer, named) if s.end > s.start}
+    entries = (exported or {}).get("entries", {})
+    if set(owned) != set(entries):
+        raise CutPluginError(f"native Adam entries differ from local optimizer slots: {sorted(set(owned) ^ set(entries))[:4]}")
+    for name, (start, end, size) in owned.items():
+        e = entries[name]
+        if (e.get("start", 0), e.get("end", size), e.get("numel", size)) != (start, end, size):
+            raise CutPluginError(f"{name}: native Adam range differs from the local optimizer slot")
+        value = _entry_step(e)
+        if value is None or _as_int_step(value) != step:
+            raise CutPluginError(f"{name}: missing or inconsistent native Adam step, expected {step}")
+        moments = _entry_moments(e)
+        for key in ("param", *MOMENT_KEYS):
+            tensor = moments.get(key, e.get("param") if key == "param" else None)
+            if tensor is None or tensor.numel() != end - start:
+                raise CutPluginError(f"{name}: missing or incomplete native Adam {key} for [{start}, {end})")
+    return owned
+
+
+def resume_state(actor: Any, *, required_adam_step: int | None = None) -> dict[str, Any]:
     """Plugin: ``{"path": shard name, "resume": rank state}`` of the live trainer (first-step check)."""
     import torch
 
@@ -716,7 +741,11 @@ def resume_state(actor: Any) -> dict[str, Any]:
             named = _adapters(actor, backend)
             with torch.no_grad():
                 exported = backend.export_optimizer(actor.optimizer, named)
-            return {"path": shard_name(coord), "resume": resume_rank_state(actor, exported)}
+            result = {"path": shard_name(coord), "resume": resume_rank_state(actor, exported)}
+            if required_adam_step is not None:
+                result.update(coord=dict(coord), adapter_names=[n for n, _ in named],
+                              owned_ranges=_native_owned_ranges(actor, named, exported, required_adam_step))
+            return result
     except Exception as error:  # noqa: BLE001 -- returned, not raised (see save_cut_shard)
         return {REFUSED: f"{type(error).__name__}: {error}", REFUSAL_KIND: "failed_before_write"}
 
@@ -1458,7 +1487,7 @@ def _peer_entries(files: list[Mapping[str, Any]], coord: Mapping[str, int]) -> l
 REWIND_SCHEDULER = f"{_MODULE}.rewind_scheduler"
 
 
-def rewind_scheduler(actor: Any) -> dict[str, Any]:
+def rewind_scheduler(actor: Any, *, expected_samples: int | None = None) -> dict[str, Any]:
     """Set the LR scheduler progress back to 0 before a cut restore into a trainer
     that trained before in this process: a convertible node that converts again
     (its earlier stint stepped the scheduler; :func:`check_scheduler` refuses a
@@ -1467,6 +1496,8 @@ def rewind_scheduler(actor: Any) -> dict[str, Any]:
     adapter, optimizer, scheduler and counters with the cut."""
     scheduler = actor.opt_param_scheduler
     before = int(scheduler.num_steps)
+    if expected_samples is not None and before != expected_samples:
+        raise CutPluginError(f"native LoRA scheduler advanced from {expected_samples} to {before} before restore")
     scheduler.num_steps = 0
     return {"rewound_from": before}
 

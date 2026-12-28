@@ -79,6 +79,7 @@ from typing import Any
 
 from yeto.rl.agentic import HarnessConfigError, SessionAlreadyOpen, TokenAlignmentError, TokenTurn
 from yeto.rl.agentic.finish import CompactionSegment
+from yeto.rl.agentic.types import PromptPrefix
 
 from .proxy import RecordsProxy
 from . import records_env
@@ -117,13 +118,13 @@ def call_accounting(gateway: Mapping[str, Any]) -> dict[str, dict[str, int]]:
             **{key: {str(k): int(v) for k, v in (gateway.get(key) or {}).items()} for key in SIDECAR_KEYS}}
 
 
-def _sample_turns(sample: Mapping[str, Any]) -> list[TokenTurn]:
+def _sample_turns(sample: Mapping[str, Any], *, share_prefixes: bool = False) -> list[TokenTurn]:
     """The model calls of one records sample (one segment of one session) in call order.
 
     Each recorded turn's prompt is the segment stream before its completion,
     so :func:`~yeto.rl.agentic.join_turns` sees what the engine saw."""
     turns: list[TokenTurn] = []
-    ids, mask = list(sample["token_ids"]), list(sample["loss_mask"])
+    ids, mask = tuple(sample["token_ids"]), sample["loss_mask"]
     cursor, pending_stop = 0, 0
     for turn in sample["turns"]:
         cursor += pending_stop + len(turn["prompt_added"])
@@ -131,9 +132,12 @@ def _sample_turns(sample: Mapping[str, Any]) -> list[TokenTurn]:
         end = cursor + len(completion)
         if tuple(ids[cursor:end]) != completion or any(m != 1 for m in mask[cursor:end]):
             raise TokenAlignmentError(f"records turn {turn['turn']} does not sit in its segment stream")
-        turns.append(TokenTurn(prompt_ids=tuple(ids[:cursor]), completion_ids=completion,
+        prompt = PromptPrefix(ids, cursor) if share_prefixes else ids[:cursor]
+        turns.append(TokenTurn(prompt_ids=prompt, completion_ids=completion,
                                completion_logprobs=tuple(float(x) for x in turn["logprobs"]),
                                policy_version=turn.get("policy_version"),
+                               weight_version_spans=tuple(tuple(span) for span in
+                                                          (turn.get("weight_version_spans") or ())),
                                provenance=turn.get("provenance"),
                                finish_reason=turn.get("finish_reason"),
                                policy_error=turn.get("parse_error"),

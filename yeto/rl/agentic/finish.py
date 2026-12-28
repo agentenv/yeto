@@ -12,7 +12,8 @@ sample the same way:
 3. join the calls into prompt / response / mask / log-probs (``join_turns``
    with ``rebase``: a call that re-rendered the history restarts the stream;
    one that does not even repeat the first prompt is ABORTED);
-4. a prompt longer than the trainer's prompt width is ABORTED.
+4. a prompt longer than the trainer's prompt width or a trial with no
+   trained tokens after joining and truncation is ABORTED.
 
 Every reclassification is also recorded in the gate's metrics, so the
 outcome counters match the samples.  A ``token_alignment`` abort carries a
@@ -187,6 +188,10 @@ async def _finish(trajectory: AgentTrajectory, recorder: TokenRecorder, session:
     if segments is not None and max_prompt_len is not None and len(segments.prompt_ids) > max_prompt_len:
         trajectory, segments = abort(trajectory, "prompt_exceeds_prompt_length", metrics), None
     compacting = any(part.context_budget is not None for part in recorded)
+    # A rebase can leave only masked context inside the response width.
+    if segments is not None and not any(segments.response_mask):
+        reason = "compaction_no_trained_tokens" if compacting else "no_trained_tokens"
+        trajectory, segments = abort(trajectory, reason, metrics), None
     return FinishedSample(trajectory, segments, turns, loss, compacting=compacting)
 
 

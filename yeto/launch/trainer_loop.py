@@ -1,7 +1,8 @@
 """Trainer scheduler loop on the head.
 
-``--rl-trainer-scheduler s1`` runs :class:`~yeto.rl.engine.trainer_loop.TrainerLoop`
-on its own thread next to the fleet controller's poll loop. Off (the default), the
+Both ``s1`` and ``resident`` run :class:`~yeto.rl.engine.trainer_loop.TrainerLoop`
+on its own thread next to the fleet controller's poll loop. Resident mode starts
+immediately and keeps the trainer through gaps between batches. Off (the default), the
 launcher behaves as before: :func:`run_with_trainer_loop` only calls ``run``.
 
 Inputs and outputs of the loop on the head:
@@ -56,7 +57,8 @@ from .trainer_island import CloudTrainerBinding, TrainerIsland
 
 OFF = "off"
 BACKLOG = "s1"
-MODES = (OFF, BACKLOG)
+RESIDENT = "resident"
+MODES = (OFF, BACKLOG, RESIDENT)
 DEFAULT_INTERVAL_S = 30.0
 DEFAULT_START_SECONDS = 600.0
 DEFAULT_DRAIN_SECONDS = 3600.0
@@ -91,8 +93,8 @@ binding_factory: Callable[[Any, TrainerIsland | None], CloudTrainerBinding] | No
 def add_arguments(group) -> None:
     group.add_argument(
         "--rl-trainer-scheduler", choices=MODES, default=OFF,
-        help="start and stop the trainer island by the backlog scheduler ('s1') from the sample-buffer "
-        "backlog; off (default) keeps the trainer up for the run")
+        help="s1 starts and stops the trainer island based on backlog. resident starts it immediately "
+        "and keeps it allocated between batches. off (default) leaves the trainer to the fleet.")
     group.add_argument(
         "--rl-trainer-scheduler-interval", type=float, default=DEFAULT_INTERVAL_S,
         help="seconds between two scheduler decisions on the head")
@@ -188,7 +190,7 @@ def enabled(args) -> bool:
 
 
 def scheduler_mode(args) -> str:
-    """The scheduler that decides (the backlog scheduler is the only one; a convertible pool uses it)."""
+    """A convertible pool defaults to the backlog scheduler."""
     mode = getattr(args, "rl_trainer_scheduler", OFF) or OFF
     return BACKLOG if mode == OFF and convertible_pool(args) else mode
 
@@ -343,6 +345,7 @@ def build(args, binding: CloudTrainerBinding, journal: Journal, *,
     scheduler = S1Scheduler(
         S1Config(a_hard=int(getattr(args, "rl_max_policy_age", 0) or 0),
                  start_seconds=start_seconds(args),
+                 resident=scheduler_mode(args) == RESIDENT,
                  fixed_start_seconds=bool(getattr(args, "rl_trainer_start_seconds_fixed", False))),
         start_events=binding.start_events, record=append)
     if binding.wrap_scheduler is not None:

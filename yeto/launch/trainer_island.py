@@ -938,7 +938,10 @@ def _binding(args: Any, files: StoreFiles, islands: Any, *, journal_dir: Path,
         lifecycle=lifecycle, buffer=CommittedBacklog(buffer, watermark, unmerged=unmerged,
                                                   max_policy_age=_trainable_age(args)), cuts=cuts,
         release_orphan=islands.release_incarnation, start_events=islands.start_events,
-        needs_first_policy=first_policy_probe(files) if samplers_wait_for_a_policy(args) else None)
+        needs_first_policy=first_policy_probe(
+            files, warm_seed=bool(getattr(args, "rl_initial_lora_path", None))
+            and os.environ.get("YETO_SWE_WARM_SEED") == "1"
+        ) if samplers_wait_for_a_policy(args) else None)
 
 
 def samplers_wait_for_a_policy(args: Any) -> bool:
@@ -947,7 +950,7 @@ def samplers_wait_for_a_policy(args: Any) -> bool:
     return getattr(args, "tuning", "lora") == "lora"
 
 
-def first_policy_probe(files: StoreFiles) -> Callable[[], bool]:
+def first_policy_probe(files: StoreFiles, *, warm_seed: bool = False) -> Callable[[], bool]:
     """True while the store has no policy release (``policy-releases/LATEST.json``);
     once one is there it stays False without reading the store again."""
     seen = False
@@ -955,7 +958,15 @@ def first_policy_probe(files: StoreFiles) -> Callable[[], bool]:
     def needs_first_policy() -> bool:
         nonlocal seen
         if not seen:
-            seen = files.read(f"{RELEASE_DIR}/{RELEASE_LATEST}") is not None
+            latest = files.read(f"{RELEASE_DIR}/{RELEASE_LATEST}")
+            if warm_seed and latest:
+                import json
+
+                release = json.loads(latest)
+                # An imported adapter lets the samplers start while the first trainer warms up.
+                if release.get("version") == 0 and (release.get("origin") or {}).get("seeded_from"):
+                    return True
+            seen = latest is not None
         return not seen
 
     return needs_first_policy

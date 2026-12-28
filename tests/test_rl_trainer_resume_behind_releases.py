@@ -150,7 +150,7 @@ class _UploadDuringNextRound:
 
 def _launch(tmp_path, name, samplers, *, age, every, rounds=64, state_dir=None,
             kill_in_round=None, kill_before_safe_point=None, set_aside_before=None,
-            store=None, staged=False, init_release=None, keep=2):
+            store=None, staged=False, init_release=None, keep=2, native=False):
     """One trainer launch over the run's store. ``kill_in_round`` /
     ``kill_before_safe_point``: where this process dies. ``store``: this host's
     store (default: the shared directory ``tmp_path / "store"``). ``staged``: the
@@ -189,6 +189,7 @@ def _launch(tmp_path, name, samplers, *, age, every, rounds=64, state_dir=None,
     checkpoint.buffer_watermark = reader.watermark_before  # buffer_rollout.wire_sample_buffer
     checkpoint.buffer_resume = reader.reset
     releases = PolicyReleaseStore(store, keep=keep)
+    driver.sync.require_matching_release = native
     resumed = si._resume_single_trainer(driver, releases, init_release=init_release)
     # ``rounds``: the rounds this launch runs past the version account it continues
     # (--total-steps counts the run's rounds, LocalOnlySync._end)

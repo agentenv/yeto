@@ -752,6 +752,7 @@ class CompactionTally:
             reward = _reward(sample)
             trial = self._trials.setdefault(key, {
                 "segments": 0, "num_segments": 1, "last": -1, "status": "", "compactions": 0,
+                "branch_leaf": False, "native_summaries": set(),
                 "summaries": 0, "summary_ok": 0, "summary_truncated": None, "trainable": 0, "summary_tokens": None,
                 "context_full": None, "reward": reward, "replays": None})
             self._samples += 1
@@ -768,15 +769,25 @@ class CompactionTally:
             if comp is not None:
                 index = _int_field(comp.get("segment_index")) or 0
                 trial["num_segments"] = max(trial["num_segments"], _int_field(comp.get("num_segments")) or 1)
-                if isinstance(comp.get("summary_ok"), bool):
+                # Tree leaves share the segment envelope for training. A branch
+                # does not issue a summary request or spend a compaction slot.
+                trial["branch_leaf"] = trial["branch_leaf"] or comp.get("branch_leaf") is True
+                # Count only explicit client summary calls retained by the
+                # picker. A fork or retry alone is not a compaction.
+                if trial["branch_leaf"]:
+                    native = comp.get("native_summary_nodes")
+                    if isinstance(native, (tuple, list)):
+                        trial["native_summaries"].update(n for n in native if type(n) is int and n >= 0)
+                summary = {} if trial["branch_leaf"] else comp
+                if isinstance(summary.get("summary_ok"), bool):
                     trial["summaries"] += 1
-                    trial["summary_ok"] += int(comp["summary_ok"])
-                if isinstance(comp.get("summary_truncated"), bool):
-                    trial["summary_truncated"] = (trial["summary_truncated"] or 0) + int(comp["summary_truncated"])
-                n = _int_field(comp.get("summary_tokens"))
+                    trial["summary_ok"] += int(summary["summary_ok"])
+                if isinstance(summary.get("summary_truncated"), bool):
+                    trial["summary_truncated"] = (trial["summary_truncated"] or 0) + int(summary["summary_truncated"])
+                n = _int_field(summary.get("summary_tokens"))
                 if n is not None:
                     trial["summary_tokens"] = (trial["summary_tokens"] or 0) + n
-                n = _int_field(comp.get("compactions"))
+                n = _int_field(summary.get("compactions"))
                 if n is not None:
                     trial["compactions"] = max(trial["compactions"], n)
                 if isinstance(comp.get("context_full"), (bool, int)):
@@ -788,7 +799,8 @@ class CompactionTally:
                 trial["last"], trial["status"] = index, _status_text(sample)
             counted = (counters or {}).get(str(tid)) if tid else None
             if counted:
-                trial["compactions"] = max(trial["compactions"], _int_field(counted.get("compactions")) or 0)
+                if not trial["branch_leaf"]:
+                    trial["compactions"] = max(trial["compactions"], _int_field(counted.get("compactions")) or 0)
                 if counted.get("context_full") is not None:
                     trial["context_full"] = bool(trial["context_full"]) or bool(counted.get("context_full"))
                 if _int_field(counted.get("retry_replays")) is not None:
@@ -839,11 +851,14 @@ class CompactionTally:
         summary_tokens = full = replays = cut = None
         trial_rewards: list[float] = []
         trial_tokens: list[float] = []
+        maxes = []
         for trial in self._trials.values():
-            compactions = max(trial["compactions"], trial["num_segments"] - 1)
+            compactions = (len(trial["native_summaries"]) if trial["branch_leaf"]
+                           else max(trial["compactions"], trial["num_segments"] - 1))
+            maxes.append(compactions)
             compacted = compactions > 0
             truncated = trial["status"] == "truncated"
-            exhausted = max_compactions is not None and compactions >= int(max_compactions)
+            exhausted = not trial["branch_leaf"] and max_compactions is not None and compactions >= int(max_compactions)
             hist[trial["num_segments"]] = hist.get(trial["num_segments"], 0) + 1
             bucket = segment_bucket(trial["num_segments"])
             written[bucket] = written.get(bucket, 0) + 1
@@ -880,7 +895,6 @@ class CompactionTally:
         counts["compaction_exposed_trials"] = counts["compacted_trials"] + self._fork_lost
         if max_compactions is None:
             counts["exhausted_trials"] = counts["exhausted_truncated_trials"] = None
-        maxes = [max(t["compactions"], t["num_segments"] - 1) for t in self._trials.values()]
         return {"schema": COMPACTION_STATS_SCHEMA, **counts, **derive_compaction_ratios(counts),
                 "compactions_max": max(maxes) if maxes else None,
                 "segments_hist": {str(k): hist[k] for k in sorted(hist)},

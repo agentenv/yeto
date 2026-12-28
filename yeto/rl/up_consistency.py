@@ -531,6 +531,9 @@ def payload_size_warning(pool_cfg: dict[str, Any], trainer_argv: list[str] | Non
     if not trials or not tokens:
         return None
     compactions = 0 if cfg is None else cfg.max_compactions
+    if compactions is None:
+        return ("agentic.compaction.max_compactions unlimited. Group size depends on the full trial. "
+                "Use multipart writes on stores with a single-object PUT limit and monitor host memory.")
     env_name = buffer_payload.PAYLOAD_CODEC_ENV
     codec = str((environ or {}).get(env_name) or "json").strip().lower()
     r3 = _r3_bytes_per_token(args)
@@ -695,6 +698,33 @@ def island_auto_backlog(trainer_argv: list[str], pool_docs: list[dict[str, Any]]
     return _auto_of(cadence, samplers)
 
 
+def dynamic_shard_problem(run_store: str, argv: list[str], pool_cfg: dict[str, Any]) -> str | None:
+    """A Together/Weka trainer follows new shard numbers through its store's member table."""
+    from yeto.launch.nc.cli import pool_config  # noqa: PLC0415
+    from yeto.rl.engine.member_table import MEMBER_LANES_ENV, MEMBER_TABLE_ENV, in_lanes, lanes_from  # noqa: PLC0415
+
+    try:
+        pc = pool_config(pool_cfg, min_target=0)
+    except (ValueError, TypeError, KeyError) as exc:
+        return f"dynamic_shards invalid pool configuration: {exc}"
+    args = trainer_args(argv)
+    if (args is None or args.rl_backend != "miles" or args.rl_sample_role != "trainer"
+            or args.rl_sample_relay or not args.rl_buffer_shards):
+        return "dynamic_shards requires a Miles sample-buffer trainer with initial --rl-buffer-shards"
+    if not (_norm_store(run_store) == pool_store(pool_cfg) == _norm_store(args.rl_checkpoint_store or "")):
+        return "dynamic_shards needs the same Weka store for the run, trainer and pool"
+    env = {}
+    for item in args.island_env or ():
+        key, _, value = item.partition("=")
+        if key in (MEMBER_LANES_ENV, MEMBER_TABLE_ENV):
+            if key in env and env[key] != value:
+                return f"dynamic_shards conflicting --island-env values for {key}"
+            env[key] = value
+    if env.get(MEMBER_TABLE_ENV) != "1" or not in_lanes(pc.shard_base, lanes_from(env, args.rl_buffer_shards)):
+        return "dynamic_shards requires a trainer following the member table of this pool's lane"
+    return None
+
+
 def store_problems(run_store: str, args: Any, pool_cfg: dict[str, Any], *, data_path: str = "r2") -> list[str]:
     problems = []
     run = _norm_store(run_store)
@@ -823,6 +853,17 @@ def problems(run_store: str, trainer_argv: list[str], pool_cfg: dict[str, Any], 
         return out
     out += [p for p in (group_problem(args, spec), r3_problem(args, spec), selection_problem(args, spec),
                         release_dir_problem(spec), compaction_problem(args, spec)) if p]
+    if (spec.get("agentic") or {}).get("miles_session_v2"):
+        section = spec["agentic"]
+        if section.get("compaction") is not None or spec.get("session_host") or not section.get("agent_server_url"):
+            out.append("native Miles sessions require the external agent server without proxy compaction")
+        split = segment_schedule_problems(args, trainer_argv)
+        if split:
+            out.append("native Miles sessions require a segmented trainer schedule: " + ", ".join(split))
+        width = spec_max_model_len_of(spec) or 0
+        if min(int(section.get("max_response_len") or 0), int(args.seq_len or 0),
+               int(args.rollout_max_response_len or 0)) < width:
+            out.append("native Miles sessions require a complete engine context in each training row")
     out += length_problems(args, spec)
     return out
 

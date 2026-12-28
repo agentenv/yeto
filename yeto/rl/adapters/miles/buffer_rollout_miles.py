@@ -51,6 +51,7 @@ from .buffer_rollout import (
     SampleBufferRolloutError,
     SamplerRoundWriter,
     apply_data_slot,
+    check_final_swe_masks,
     check_segmented_round,
     stale_segment_buckets,
     trainer_read_heartbeat,
@@ -62,6 +63,7 @@ from .buffer_rollout import (
     open_buffer,
     open_lane_log,
     padding_samples,
+    prune_empty_swe_trials,
     r3_layer_layout,
     r3_num_experts,
     reader_positions,
@@ -264,6 +266,8 @@ class _BufferRound:
 
     def __call__(self, input: RolloutFnInput) -> RolloutFnTrainOutput:
         from .full_parameter.evidence import evidence_enabled
+        from .native_seed import native_seed
+        from .rollout_meta_hook import _load_miles_tokenizer
 
         if input.evaluation:
             raise SampleBufferRolloutError("the sample buffer reader does not evaluate; "
@@ -275,6 +279,7 @@ class _BufferRound:
         duplicates: list[dict[str, Any]] = []
         stats: dict[str, int] = {}
         evidence = evidence_enabled(self.args)
+        check_swe = native_seed() is not None
         # the evidence names each trajectory by a version the driver published (not an
         # external merged cut): a group of a version it never published is left out
         by_published = evidence and getattr(self, "relay_pump", None) is None and not merged_release_mode()
@@ -289,6 +294,12 @@ class _BufferRound:
             duplicates += list(getattr(report, "duplicate_tasks", None) or ())
             groups = [(position, [complete_prompt_tokens(d, self._tokenize) for d in group])
                       for position, group in groups]
+            if check_swe:
+                groups = prune_empty_swe_trials(groups, args=self.args, tokenizer_loader=_load_miles_tokenizer,
+                                                stats=stats)
+                if not groups:
+                    unconvertible.append("no SWE group retained enough trainable trials and reward variance")
+                    continue
             # a full-parameter island binds every trained token to its behavior policy
             # (full_parameter.evidence): a group of unknown-version tokens is left out
             converted, problems = miles_groups(groups, samples_per_group=self.samples_per_group,
@@ -387,6 +398,8 @@ class _BufferRound:
         if compacted:  # the round's trial composition (absent without compaction)
             print(compaction_batch_line(int(input.rollout_id), [group for _, group in converted]), flush=True)
         self._run_round_hooks(samples)
+        if check_swe:
+            check_final_swe_masks(samples)
         if missing > 0:  # after the hooks: the round's yeto metadata counts real samples only
             pads = padding_samples([group for _, group in groups], missing,
                                    samples_per_group=self.samples_per_group)
@@ -399,7 +412,8 @@ class _BufferRound:
             # cross-version samples (named by their oldest version) and the groups left out for
             # tokens of unknown version: only once there are some (the metric set stays otherwise)
             **{f"sample_buffer/{key}": float(stats[key])
-               for key in ("cross_version_samples", "unknown_version_groups", "unpublished_version_groups")
+               for key in ("cross_version_samples", "unknown_version_groups", "unpublished_version_groups",
+                           "empty_mask_trials", "empty_mask_groups")
                if stats.get(key)},
             **flat_metrics(source)})
 

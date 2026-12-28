@@ -17,6 +17,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
+from yeto.rl.version_spans import WeightVersionSpans, check_version_spans
+
 _SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,255}\Z")
 
 
@@ -193,6 +195,36 @@ class TrialVerdict:
     trial_dir: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class PromptPrefix(Sequence[int]):
+    """Read-only view of one prompt in a recorder's immutable token stream."""
+
+    source: tuple[int, ...] = field(repr=False)
+    end: int
+
+    def __post_init__(self):
+        if not isinstance(self.source, tuple) or not 0 <= self.end <= len(self.source):
+            raise ValueError("prompt prefix is outside its token stream")
+
+    def __len__(self):
+        return self.end
+
+    def __iter__(self):
+        from itertools import islice
+        return islice(self.source, self.end)
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            start, stop, step = key.indices(self.end)
+            if step < 0:
+                return self.source[:self.end][key]
+            return self.source[start:stop:step]
+        pos = key if key >= 0 else self.end + key
+        if not 0 <= pos < self.end:
+            raise IndexError(key)
+        return self.source[pos]
+
+
 @dataclass(frozen=True)
 class TokenTurn:
     """One model call as the token recorder saw it (prompt rendered by the sampler).
@@ -207,7 +239,7 @@ class TokenTurn:
     The tokens were sampled and are kept; the agent got an error.
     """
 
-    prompt_ids: tuple[int, ...]
+    prompt_ids: tuple[int, ...] | PromptPrefix
     completion_ids: tuple[int, ...]
     completion_logprobs: tuple[float, ...]
     policy_version: int | None = None
@@ -226,8 +258,11 @@ class TokenTurn:
     routed_experts_cut: bool = field(default=False, compare=False)
     # generated (loss_mask == 1) tokens inside the template's reasoning block (0 for non-thinking models)
     thinking_tokens: int = 0
+    weight_version_spans: WeightVersionSpans = ()
 
     def __post_init__(self) -> None:
+        if self.weight_version_spans:
+            check_version_spans(self.weight_version_spans, len(self.completion_ids), TokenAlignmentError)
         if isinstance(self.thinking_tokens, bool) or self.thinking_tokens < 0:
             raise TokenAlignmentError(f"thinking_tokens must be a non-negative integer, got {self.thinking_tokens!r}")
         if (self.completion_top_ids is None) != (self.completion_top_logprobs is None):
@@ -295,6 +330,8 @@ class TokenSegments:
     rebased_turns: int = field(default=0, compare=False)
     # mask-1 tokens those restarts turned into context (their gradient is lost)
     rebase_dropped_tokens: int = field(default=0, compare=False)
+    # One list of exact (absolute start, absolute end, version) spans per retained call.
+    weight_version_calls: tuple[WeightVersionSpans, ...] = field(default=(), compare=False)
 
     def __post_init__(self) -> None:
         n = len(self.response_ids)

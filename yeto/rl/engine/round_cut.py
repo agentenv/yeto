@@ -697,7 +697,7 @@ class RoundCutCheckpoint:
         self.join_commit(driver, wait=final)  # the final cut leaves nothing running
         started = time.monotonic()
         context = self.source.context(self._cut_id(rollout_id))
-        defer = self._defer(final)
+        defer = self._defer(final) and not getattr(getattr(driver, "sync", None), "require_matching_release", False)
         used_prepared = prepared is not None and prepared.matches(int(rollout_id), context)
         if used_prepared:
             guard = prepared.guard
@@ -764,6 +764,8 @@ class RoundCutCheckpoint:
             "outer_version": getattr(getattr(driver, "sync", None), "outer_version", None),
             "final": bool(final),
         }
+        if getattr(getattr(driver, "publisher", None), "waiting_for_cut", None) is not None:
+            info["release_after_cut"] = True
         cut = ConsistentCut(
             checkpoint_id=cut_id, trigger=(trigger or MANUAL) if final else PERIODIC,
             outer_step=info["outer_version"], island_steps={ISLAND: info["local_step"]},

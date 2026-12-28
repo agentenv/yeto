@@ -103,9 +103,11 @@ def verdict_from_response(data: Any) -> TrialVerdict:
 class HarborAgentServerHarness:
     """One HTTP request per sandbox trial. The sampler still enforces its wall-clock cap."""
 
-    def __init__(self, agent_server_url: str, *, timeout_s: float = 600.0):
+    def __init__(self, agent_server_url: str, *, timeout_s: float = 600.0,
+                 sampling_params: Mapping[str, Any] | None = None):
         self.agent_server_url = agent_server_url.rstrip("/")
         self.timeout_s = timeout_s
+        self.sampling_params = dict(sampling_params or {})
 
     async def run(self, task: AgentTask, endpoint: str) -> TrialVerdict:
         import httpx
@@ -120,6 +122,8 @@ class HarborAgentServerHarness:
             "agent_timeout_sec": task.budget.agent_timeout_s,
             "verifier_timeout_sec": task.budget.verifier_timeout_s,
         }
+        if self.sampling_params:
+            payload["sampling_params"] = dict(self.sampling_params)
         if task.budget.max_seq_len is not None:
             payload["max_seq_len"] = task.budget.max_seq_len
         if task.agent_template is not None:

@@ -43,6 +43,8 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from yeto.rl.version_spans import generated_versions
+
 from .policy_versions import engine_version_number
 from .trainer_lifecycle import SampleIndexEntry
 
@@ -650,7 +652,7 @@ def unknown_version_tokens(sample: Mapping[str, Any]) -> int:
     """Response tokens of ``sample`` (a :func:`miles_sample_dict`) that no
     ``weight_versions`` span names a numeric version for: the tokens the
     full-parameter trajectory evidence would find of unknown policy version."""
-    versions = _response_token_versions(sample)
+    versions = generated_versions(_response_token_versions(sample), sample.get("metadata"), sample.get("loss_mask"))
     return sum(1 for version in versions if version is None)
 
 

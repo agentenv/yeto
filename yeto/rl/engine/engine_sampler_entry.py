@@ -514,6 +514,41 @@ def host_agent_secret(host: Any, environ: Mapping[str, str] | None = None) -> st
     return value
 
 
+def wait_for_lora_seed(config: EngineSamplerConfig, releases: Any, emit: Callable[..., None],
+                       should_stop: Callable[[], bool], *, sleep: Callable[[float], None] = time.sleep,
+                       ) -> EngineSamplerConfig | None:
+    """Bind an immutable seed before launching the server or the agentic loop.
+
+    A cold store may acquire its first release after start_on_latest took its
+    snapshot. Preserve any previously resolved adapter, including version zero.
+    """
+    from .policy_release import LORA, ReleaseIncomplete
+
+    waiting = False
+    while not should_stop():
+        seed = config.initial_lora_release or releases.latest()
+        if seed is not None:
+            if seed.weights != LORA:
+                raise SamplerSpecError("live LoRA requires a LoRA seed, got a full release")
+            try:
+                directory = (config.initial_lora_dir if config.initial_lora_release is not None else None)
+                directory = directory or Path(releases.resolve(seed))
+            except ReleaseIncomplete:
+                pass
+            else:
+                if should_stop():
+                    return None
+                if waiting:
+                    emit("rl_sampler_policy_ready", rollout_id=0, policy_version=seed.version)
+                return dataclasses.replace(config, initial_lora_release=seed, initial_lora_dir=directory,
+                                           require_release=True)
+        if not waiting:
+            emit("rl_sampler_waiting_policy", rollout_id=0, reason="initial_lora_release")
+            waiting = True
+        sleep(max(0.05, min(config.poll_s, 1.0)))
+    return None
+
+
 def host_start_on_latest(releases: Any, config: Any, emit: Callable[..., None]) -> Any:
     """``start_on_latest`` on a session host: ``config`` with the newest release's
     version as its base version (the follower then serves that release,
@@ -1761,7 +1796,7 @@ def continue_predecessor(data_path: Any, spec: Mapping[str, Any], prompts: Any, 
     the predecessor's orphan trial containers.
 
     On a data path whose member store every host shares (r2) the handoff waits for
-    the predecessor's LEAVE (``sampler_resume.handoff_start``). On one whose member
+    the predecessor's LEAVE unless the pool has retired or fenced it. On one whose member
     store is the host's own (syncer) there is no record to wait on: the syncer's
     member table fences the predecessor, the task dispenser hands out the rows, and
     sample ids carry the incarnation, so the replacement starts at round 0 at once.
@@ -1772,9 +1807,15 @@ def continue_predecessor(data_path: Any, spec: Mapping[str, Any], prompts: Any, 
     member_store = data_path.member_store
     retired = bool(spec.get(PREDECESSOR_RETIRED))
     if getattr(data_path, "shares_member_store", True):
+        # A retired or fenced member may never publish LEAVE. Still request
+        # handoff and use handoff_start's conservative cursor for an unclean exit.
+        configured_wait = spec.get("handoff_wait_s")
+        wait_s = 900.0 if configured_wait is None else float(configured_wait)
+        if retired or predecessor_fenced(member_store, predecessor):
+            wait_s = 0.0
         start, detail = handoff_start(member_store, predecessor, successor,
                                       lambda: predecessor_entries_of(data_path.samples, predecessor),
-                                      wait_s=float(spec.get("handoff_wait_s") or 900.0))
+                                      wait_s=wait_s)
     else:
         start, detail = None, {"predecessor": predecessor, "predecessor_left": retired,
                                "start_rollout_id": None, "data_path": str(data_path.kind)}
@@ -1875,10 +1916,17 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
     elif spec.get("start_on_latest"):
         # a restarted sampler starts its engine on the newest release (no first round
         # on the base weights; the follower then never reloads it)
+        from .policy_release import ReleaseIncomplete  # noqa: PLC0415
         from .role_switch import sampler_spec_on_release  # noqa: PLC0415
 
         if not latest_resolved:
-            spec = sampler_spec_on_release(spec, releases)
+            try:
+                spec = sampler_spec_on_release(spec, releases)
+            except ReleaseIncomplete:
+                # The live adapter waits below, once reclaim and stop watchers
+                # are active. Other engines retain their startup behavior.
+                if not ((spec.get("engine") or {}).get("options") or {}).get("miles_live_lora"):
+                    raise
             config = island_config(spec)
         initial = config.initial_lora_release
         emit("rl_sampler_start_on_latest", base_version=config.base_version,
@@ -2052,6 +2100,20 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
         except Exception as error:  # noqa: BLE001 - observation only
             print(f"[engine-sampler] tape upload off: {type(error).__name__}: {error}", flush=True)
     try:
+        island_stop = lambda: (reclaimed() or fenced() or handed_off() or trainers_ended()  # noqa: E731
+                               or (stop is not None and stop()))
+        if getattr(engine, "requires_lora_seed", False) is True:
+            # join_check later adjudicates a predecessor's stale handoff.
+            seeded = wait_for_lora_seed(config, releases, emit,
+                                        lambda: reclaimed() or fenced() or trainers_ended() or stop())
+            if seeded is None:
+                preempted = reclaimed()
+                node_exit[0] = RECLAIM_EXIT_CODE if preempted else 0
+                return host_stopped_leave(HostStopped("stopped before the initial LoRA release"),
+                                          reclaimed=preempted, fenced=fenced(), lease=lease,
+                                          stop_reason=stop_reason, until=until, trainers_ended=trainers_ended,
+                                          leave=leave, emit=emit)
+            config = seeded
         make_round = None
         if spec.get("agentic"):  # Harbor trials through the records proxy
             from .agentic_round import round_factory  # noqa: PLC0415
@@ -2067,8 +2129,6 @@ def _run_on(data_path: Any, spec: Mapping[str, Any], env: Any, config: Any, inca
                 reclaim_deadline.add_cleanup("boat_sandboxes", close_pools_now)
         store, local_store = store_identity(spec, data_path)
         config = dataclasses.replace(config, store=store, local_store=local_store)
-        island_stop = lambda: (reclaimed() or fenced() or handed_off() or trainers_ended()  # noqa: E731
-                               or (stop is not None and stop()))
         island_releases, loader = releases, None
         if host is not None:  # the engines' agents fetch and load the releases (host_loader)
             from .host_loader import AgentResolvingReleases, PoolReleaseLoader  # noqa: PLC0415

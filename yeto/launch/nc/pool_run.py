@@ -201,6 +201,13 @@ def state_owner(cfg: dict[str, Any]) -> dict[str, Any]:
     owner: dict[str, Any] = {"run": cli.run_id(cfg)}
     if cfg.get("run_prefix"):
         owner["run_prefix"] = str(cfg["run_prefix"]).strip("/")
+    if cfg.get("dynamic_shards"):
+        # A replacement may use a new source path. Bind only the physical
+        # allocation and the store, so another cluster's tickets cannot be adopted.
+        provider = cfg.get("provider") or {}
+        owner["allocation"] = {key: provider.get(key) for key in (
+            "kind", "cluster_id", "namespace", "gpu_pool", "nodes_per_member", "gpus_per_node",
+            "scale_up_cluster", "scale_down_cluster", "store")}
     return owner
 
 
@@ -280,6 +287,8 @@ def claim_state(cfg: dict[str, Any], *, now: float | None = None) -> Path | None
 def read_scale(cfg: dict[str, Any]) -> dict[str, Any] | None:
     """The scale file of this run; one another run (same shard_base) left behind, or one
     without a run id, is ignored."""
+    if cfg.get("dynamic_shards"):
+        return None
     try:
         doc = json.loads(scale_path(cfg).read_text())
     except (OSError, ValueError):
@@ -322,7 +331,9 @@ def check_sampler_spec(cfg: dict[str, Any], pc=None) -> dict[str, Any]:
         from yeto.launch.agentic_setup import strip  # noqa: PLC0415
 
         spec = checked = None
-        for i in range(max(1, pc.target)):  # each member's own spec: its shard, its data slot
+        # A scale-up may put a replacement on a spare slot that was empty at startup.
+        count = len(pc.accounts) if pc.dynamic_shards else max(1, pc.target)
+        for i in range(count):  # each member's own spec: its shard, its data slot
             member = Member(pc.accounts[i % len(pc.accounts)], "<ticket>", f"{pc.shard_base}-{i}",
                             data_slot=f"{i}/{pc.data_slots}" if pc.data_slots else None)
             mine = cli.render_spec(cfg, member, shards)
@@ -657,7 +668,8 @@ def dry_run(cfg: dict[str, Any], config_path: str, *, restart: bool = False) -> 
     external = not is_national_compute(cfg)
     problems: list[str] = []
     try:
-        pc = cli.pool_config(cfg, allowed=None if external else cli.allowed_accounts())
+        pc = cli.pool_config(cfg, allowed=None if external else cli.allowed_accounts(),
+                             min_target=0 if cfg.get("dynamic_shards") else 1)
     except (ValueError, TypeError) as error:
         print(f"pool --dry-run: INVALID: {error}")
         return 2
@@ -892,6 +904,8 @@ def refuse_provider_start(cfg: dict[str, Any]) -> None:
 def run_pool(cfg: dict[str, Any], config_path: str, *, interval: float, pool: IslandPool | None = None,
              signals: _Signals | None = None) -> int:
     """The foreground control loop of a pool (``pool --config F``)."""
+    if cfg.get("dynamic_shards"):
+        raise ValueError("dynamic_shards requires run up with an in-process store controller")
     external = not is_national_compute(cfg)
     pc = cli.pool_config(cfg, allowed=None if external else cli.allowed_accounts())
     from yeto.breakers.rules import format_finding  # noqa: PLC0415
@@ -1327,6 +1341,8 @@ def scale_pool(cfg: dict[str, Any], config_path: str, target: int | None = None,
             refusal.append(why)
         return 2
 
+    if cfg.get("dynamic_shards"):
+        return refused("dynamic_shards uses the store control plane. Use yeto run scale", unchanged=True)
     check_state_file(cfg)
     retire = list(retire or []) + list(remove or [])
     if mode is not None and mode not in island_status.SCALE_DOWN_MODES:

@@ -1,0 +1,63 @@
+diff --git a/miles_plugins/models/deepseek_v4/ops/thd_utils.py b/miles_plugins/models/deepseek_v4/ops/thd_utils.py
+index 3244c30..4788107 100644
+--- a/miles_plugins/models/deepseek_v4/ops/thd_utils.py
++++ b/miles_plugins/models/deepseek_v4/ops/thd_utils.py
+@@ -351,44 +351,25 @@ class _LeftBoundaryExchange(torch.autograd.Function):
+                 f"DSv4 CP boundary exchange needs at least {d_comp} local rows, " f"got {tensor.size(0)}"
+             )
+         ctx.input_shape, ctx.d_comp, ctx.cp_group = tensor.shape, d_comp, cp_group
+-        boundary = tensor.new_zeros((d_comp,) + tuple(tensor.shape[1:]))
+-        ops = []
+-        if cp_rank > 0:
+-            ops.append(dist.P2POp(dist.irecv, boundary, dist.get_global_rank(cp_group, cp_rank - 1), cp_group))
+-        if cp_rank + 1 < cp_size:
+-            ops.append(
+-                dist.P2POp(
+-                    dist.isend,
+-                    tensor[-d_comp:].contiguous(),
+-                    dist.get_global_rank(cp_group, cp_rank + 1),
+-                    cp_group,
+-                )
+-            )
+-        for req in dist.batch_isend_irecv(ops):
+-            req.wait()
+-        return boundary
++        # Each V4.1 rank contributes just two rows. A collective keeps the
++        # forward and reverse paths on the existing CP communicator, avoiding
++        # first-use peer setup in the middle of checkpoint recomputation.
++        rows = tensor[-d_comp:].contiguous()
++        gathered = rows.new_empty((cp_size * d_comp, *rows.shape[1:]))
++        dist.all_gather_into_tensor(gathered, rows, group=cp_group)
++        if cp_rank == 0:
++            return torch.zeros_like(rows)
++        return gathered.narrow(0, (cp_rank - 1) * d_comp, d_comp).clone()
+
+     @staticmethod
+     def backward(ctx, grad_boundary: Tensor):
+         cp_group = ctx.cp_group
+         cp_size, cp_rank = cp_group.size(), cp_group.rank()
++        d_comp = ctx.d_comp
++        received = grad_boundary.new_empty((cp_size * d_comp, *grad_boundary.shape[1:]))
++        dist.all_gather_into_tensor(received, grad_boundary.contiguous(), group=cp_group)
+         grad_input = grad_boundary.new_zeros(ctx.input_shape)
+-        # The rows were read from the left neighbour, so their gradient goes back the same way.
+-        received = grad_boundary.new_zeros((ctx.d_comp,) + tuple(ctx.input_shape[1:]))
+-        ops = []
+-        if cp_rank + 1 < cp_size:
+-            ops.append(dist.P2POp(dist.irecv, received, dist.get_global_rank(cp_group, cp_rank + 1), cp_group))
+-        if cp_rank > 0:
+-            ops.append(
+-                dist.P2POp(
+-                    dist.isend,
+-                    grad_boundary.contiguous(),
+-                    dist.get_global_rank(cp_group, cp_rank - 1),
+-                    cp_group,
+-                )
+-            )
+-        for req in dist.batch_isend_irecv(ops):
+-            req.wait()
++        # Only the right neighbour consumed our tail. The last rank has none.
+         if cp_rank + 1 < cp_size:
+-            grad_input[-ctx.d_comp :] = received
++            grad_input[-d_comp:] = received.narrow(0, (cp_rank + 1) * d_comp, d_comp)
+         return grad_input, None, None

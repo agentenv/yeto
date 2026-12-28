@@ -119,6 +119,7 @@ import os
 import re
 import struct
 import threading
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -206,6 +207,7 @@ def run_help_probe(argv: Sequence[str], timeout_s: float = HELP_PROBE_TIMEOUT_S)
 
 
 SERVER_INFO_KEYS = ("version", "attn_dp_size", "dp_size", "enable_dp_attention", "enable_return_routed_experts",
+                    "pp_size", "nnodes", "tokenizer_worker_num", "disable_radix_cache", "enable_lora",
                     "enable_return_indexer_topk", "enable_fp32_lm_head", "moe_runner_backend", "quantization",
                     "load_format", "tp_size", "model_path", "routed_experts_encoding",
                     # the K3.1 inference knobs of upstream main (resolved values; absent on older servers)
@@ -342,6 +344,11 @@ class SGLangOptions:
     node_rank: int = 0
     dist_init_addr: str | None = None
     nccl_port: int | None = None
+    # Pinned SGLang: keep one LoRA identity and the running requests across an upsert.
+    miles_live_lora: bool = False
+    # Shared budget for pause, upsert, version stamp and resume. Long model
+    # generations may have a much larger request_timeout_s.
+    miles_lora_control_timeout_s: float = 90.0
 
 
 SGLangServerOptions = SGLangOptions
@@ -748,6 +755,61 @@ def _completion_versions(meta: dict[str, Any], sent: int, started: int) -> dict[
     return {"weight_version": sent, "final_weight_version": number(meta.get("weight_version"), sent)}
 
 
+def _lora_version(value: Any) -> int:
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}", value):
+        value = int(value)
+    if type(value) is not int or value < 0:
+        raise SamplerEngineError("sglang live LoRA requires a numeric weight version")
+    return value
+
+
+def _lora_completion_versions(meta: dict[str, Any], tokens: int) -> dict[str, Any]:
+    """Require exact, half-open token coverage from the pinned scheduler, even
+    if a request queued at the switch emitted all tokens on the new version."""
+    raw = meta.get("weight_versions")
+    if not isinstance(raw, list) or not raw:
+        raise SamplerEngineError("sglang live LoRA missing weight_versions")
+    spans: list[tuple[int, int, int]] = []
+    offset = 0
+    for span in raw:
+        if not isinstance(span, dict):
+            raise SamplerEngineError("sglang invalid weight_versions entry")
+        start, end = span.get("start"), span.get("end")
+        if (type(start) is not int or type(end) is not int or start != offset or end > tokens
+                or (end <= start and not (tokens == 0 and len(raw) == 1 and end == 0))):
+            raise SamplerEngineError("sglang invalid weight_versions token offsets")
+        spans.append((start, end, _lora_version(span.get("version"))))
+        offset = end
+    if offset != tokens:
+        raise SamplerEngineError("sglang weight_versions do not cover all completion tokens")
+    if "weight_version" in meta and _lora_version(meta["weight_version"]) != spans[-1][2]:
+        raise SamplerEngineError("sglang final weight_version disagrees with weight_versions")
+    return {"weight_version": spans[0][2], "final_weight_version": spans[-1][2],
+            "weight_version_spans": tuple(spans)}
+
+
+_LIVE_LORA_LAYOUT = {"tp_size": 8, "pp_size": 1, "dp_size": 1, "attn_dp_size": 1, "nnodes": 1,
+                     "tokenizer_worker_num": 1, "enable_lora": True, "disable_radix_cache": False}
+
+
+def _check_live_lora_config(config: ServerConfig, options: SGLangOptions) -> None:
+    timeout = options.miles_lora_control_timeout_s
+    if type(timeout) not in (int, float) or not 0 < timeout < float("inf"):
+        raise SamplerEngineError("miles_lora_control_timeout_s must be a positive finite number")
+    if not (options.enable_lora and options.live_update and options.live_prefix_cache):
+        raise SamplerEngineError("miles_live_lora requires enable_lora, live_update and live_prefix_cache")
+    # Check both the launch arguments and the resolved settings returned by /server_info.
+    overrides = {"--tp", "--tp-size", "--tensor-parallel-size", "--dp", "--dp-size", "--data-parallel-size",
+                 "--pp", "--pp-size", "--pipeline-parallel-size", "--attn-dp-size", "--attention-data-parallel-size",
+                 "--enable-dp-attention", "--nnodes", "--tokenizer-worker-num", "--disable-radix-cache",
+                 "--lora-paths", "--speculative-algorithm"}
+    if (options.tp != 8 or config.topology != TOPOLOGY_TP8 or options.nnodes != 1
+            or options.attn_dp_size not in (None, 1) or options.nextn or options.warmup_batch_sizes
+            or any(str(a).partition("=")[0].replace("_", "-") in overrides for a in config.extra_args)):
+        raise SamplerEngineError("miles_live_lora requires one TP8 DP1 PP1 server with one tokenizer, "
+                                 "no topology overrides, preloaded adapters, NEXTN or base-only warmup")
+
+
 class SGLangServerEngine(ServerEngine):
     ENGINE = "sglang"
     HANG_HINT = "Check the PCCL/ACCL-P collective setup of the PPU image."
@@ -775,13 +837,19 @@ class SGLangServerEngine(ServerEngine):
         if isinstance(o.lora_target_modules, str):
             raise SamplerEngineError("lora_target_modules must be a list of module names")
         min_slots = 4 if ((o.attn_dp_size or 1) > 1 or is_dp_attention(config.topology)) else 3
-        if o.enable_lora and (o.max_device_loras < min_slots or o.live_update):
+        if o.miles_live_lora:
+            _check_live_lora_config(config, o)
+        if o.enable_lora and (o.max_device_loras < min_slots or (o.live_update and not o.miles_live_lora)):
             raise SamplerEngineError(
-                f"atomic LoRA switching needs {min_slots} device slots and live_update disabled"
+                f"atomic LoRA switching needs {min_slots} device slots and live_update disabled unless miles_live_lora"
             )
         if not 0 < o.lora_flush_timeout_s < float("inf"):
             raise SamplerEngineError("lora_flush_timeout_s must be positive and finite")
         self._active_lora: str | None = None
+        self._live_lora_failed = False
+        self._lora_generation = 0
+        self._server_generation = 0
+        self._trajectory_keys: OrderedDict[str, str] = OrderedDict()
         self._pending_unloads: set[str] = set()
         # Start can call stop or kill. Writers take this lock before the request condition.
         self._lora_writer = threading.RLock()
@@ -1005,6 +1073,11 @@ class SGLangServerEngine(ServerEngine):
     def _check_server_features(self, summary: dict[str, Any]) -> None:
         """A feature the island relies on that the server resolved off is a start
         failure: with it silently off the samples would lack the field."""
+        if self.options.miles_live_lora:
+            invalid = [key for key, value in _LIVE_LORA_LAYOUT.items()
+                       if summary.get(key) != value or type(summary.get(key)) is not type(value)]
+            if invalid:
+                raise SamplerEngineError(f"sglang live LoRA unsupported or unknown server settings: {invalid}")
         wants = {"enable_return_routed_experts": (self.options.return_routed_experts
                                                   or self.options.enable_return_routed_experts),
                  "enable_return_indexer_topk": self.options.return_indexer_topk,
@@ -1125,6 +1198,11 @@ class SGLangServerEngine(ServerEngine):
     def supports_lora_hotload(self) -> bool:
         return bool(getattr(self, "options", None) and self.options.enable_lora)
 
+    @property
+    def requires_lora_seed(self) -> bool:
+        """Initial probes must run on the seed adapter, never the base alone."""
+        return self.options.miles_live_lora
+
     def _uses_dp_attention(self) -> bool:
         return (self.options.attn_dp_size or 1) > 1 or is_dp_attention(self.config.topology)
 
@@ -1162,10 +1240,12 @@ class SGLangServerEngine(ServerEngine):
             self._pending_unloads.discard(name)
 
     def load_lora_adapter(self, adapter_dir: Path, policy_version: int) -> LoadReport:
-        """Stage while the old adapter serves, then drain requests and invalidate prefix KV."""
+        """Default to a drained switch. Only the explicit Miles mode keeps active requests."""
         if not self.supports_lora_hotload:
             raise SamplerEngineError("LoRA serving is disabled")
         with self._lora_writer:
+            if self.options.miles_live_lora:
+                return self._switch_live_lora(adapter_dir, _lora_version(policy_version))
             for pending in sorted(self._pending_unloads):
                 self._unload_adapter(pending)
             previous = self._active_lora
@@ -1197,16 +1277,101 @@ class SGLangServerEngine(ServerEngine):
                 self._unload_adapter(previous)
             return LoadReport(RELOAD_IN_PLACE, paused, {"lora_name": name, "lora_path": str(adapter_dir)})
 
+    def _check_live_lora_health(self) -> None:
+        if self._live_lora_failed:
+            raise SamplerEngineError("sglang live LoRA switch failed, restart the server before reuse")
+
+    def _switch_live_lora(self, directory: Path, version: int) -> LoadReport:
+        """Called under _lora_writer. Keep the registry id, active references and
+        prefix KV. SGLang has no rollback for a partially applied rank update."""
+        name = "yeto_live"
+        path = str(directory)
+        began = self._clock()
+        deadline = began + self.options.miles_lora_control_timeout_s
+        with self._requests:
+            self._check_live_lora_health()
+            self._switching = True
+        committed = False
+        try:
+            # No unload or drain: the server processes control messages while
+            # paused. Unloading would wait on references held by paused requests.
+            for endpoint, payload, required in (
+                ("/pause_generation", {"mode": "in_place"}, {"status": "ok"}),
+                ("/load_lora_adapter", {"lora_name": name, "lora_path": path, "upsert": True}, {"success": True}),
+                ("/update_weight_version", {"new_version": str(version), "abort_all_requests": False},
+                 {"success": True, "new_version": str(version)}),
+                ("/continue_generation", {}, {"status": "ok"}),
+            ):
+                remaining = deadline - self._clock()
+                if remaining <= 0:
+                    raise SamplerEngineError(f"sglang live LoRA control timeout before {endpoint}")
+                body = self.call("POST", endpoint, payload,
+                                 timeout_s=min(remaining, self.config.request_timeout_s))
+                if self._clock() > deadline:
+                    raise SamplerEngineError(f"sglang live LoRA control timeout at {endpoint}")
+                if (not isinstance(body, dict) or body.get("success", True) is not True
+                        or any(body.get(k) != v for k, v in required.items())):
+                    raise SamplerEngineError(f"sglang live LoRA {endpoint} not acknowledged")
+            committed = True
+        except SamplerEngineError:
+            raise
+        except Exception as error:
+            raise SamplerEngineError(f"sglang live LoRA {endpoint} failed, restart required") from error
+        finally:
+            with self._requests:
+                if committed:
+                    self._active_lora = name
+                    self._version = version
+                    self._lora_generation += 1
+                else:
+                    # CheckedLoader must see an unknown served_version so it
+                    # restarts instead of accepting the last adapter as clean.
+                    self._live_lora_failed = True
+                    self._version = None
+                self._switching = False
+                self._requests.notify_all()
+        return LoadReport(RELOAD_IN_PLACE, self._clock() - began,
+                          {"live": True, "lora_name": name, "lora_path": path, "pause_mode": "in_place"})
+
+    def _live_lora_cache_key(self) -> str:
+        """Under _requests, share a prefix namespace for trials starting on the
+        same adapter. Keep it through later switches, including lineage resets."""
+        from yeto.rl.harness.gateway.proxy import CURRENT_TRAJECTORY
+
+        trajectory = CURRENT_TRAJECTORY.get()
+        key = f"train:-:{self._version}:{self._lora_generation}"
+        if not trajectory:
+            return key
+        key = self._trajectory_keys.setdefault(trajectory, key)
+        self._trajectory_keys.move_to_end(trajectory)
+        # The records proxy has no engine callback for closed trajectories.
+        # Eviction at this bound only causes a cache miss on the next turn.
+        if len(self._trajectory_keys) > 65536:
+            self._trajectory_keys.popitem(last=False)
+        return key
+
     def _generate_request(self, payload: dict[str, Any]) -> Any:
         if not self.supports_lora_hotload:
             return self.call("POST", "/generate", payload)
         with self._requests:
             self._requests.wait_for(lambda: not self._switching)
+            if self.options.miles_live_lora:
+                self._check_live_lora_health()
+                if self._active_lora is None or self._version is None:
+                    raise SamplerEngineError("sglang live LoRA needs its first adapter before generation")
+                generation = self._server_generation
+                payload["extra_key"] = self._live_lora_cache_key()
             self._in_flight += 1
             if self._active_lora:
                 payload["lora_path"] = self._active_lora
         try:
-            return self.call("POST", "/generate", payload)
+            result = self.call("POST", "/generate", payload)
+            if self.options.miles_live_lora:
+                with self._requests:
+                    self._check_live_lora_health()
+                    if generation != self._server_generation:
+                        raise SamplerEngineError("sglang live LoRA response from a stopped server")
+            return result
         finally:
             with self._requests:
                 self._in_flight -= 1
@@ -1215,7 +1380,7 @@ class SGLangServerEngine(ServerEngine):
 
     def load(self, release_dir: Path, version: int):
         with self._lora_writer:
-            if self._active_lora or self.options.nnodes > 1:
+            if self.options.miles_live_lora or self._active_lora or self.options.nnodes > 1:
                 raise SamplerEngineError("a full checkpoint replacement requires restarting the sampler member")
             if self.config.in_place_reload and self.in_place_reload_off is not None:
                 return self.start(release_dir, version)  # the platform rule: restart on the release
@@ -1261,6 +1426,8 @@ class SGLangServerEngine(ServerEngine):
         if self.metrics_off is not None:  # on the tape (rl_sampler_load_checked): the pool's probe reads it
             detail["metrics_off"] = self.metrics_off
         summary = self._read_server_info()
+        if self.options.miles_live_lora and not summary:
+            raise SamplerEngineError("sglang live LoRA requires the resolved topology from /server_info")
         build = self._build_facts()
         if summary or build:
             learned = dp_flag_from_server_info(summary)
@@ -1686,7 +1853,10 @@ class SGLangServerEngine(ServerEngine):
 
     def _reset_server_state(self) -> None:
         with self._requests:
+            self._server_generation += 1
             self._active_lora = None
+            self._live_lora_failed = False
+            self._trajectory_keys.clear()
             self._pending_unloads.clear()
         self._remove_sparse_dir()
 
@@ -1756,6 +1926,7 @@ class SGLangServerEngine(ServerEngine):
         sent = self._sent_version()
         return self._completions(self._generate_raw(texts, sampling.replace(n=1)), len(prompts), n,
                                  sent_version=sent, started_version=self._started_version,
+                                 require_version_spans=self.options.miles_live_lora,
                                  moe_layers=self._moe_layers, dense_layers=self._dense_layers,
                                  routed_top_k=self._routed_top_k, top_k=self.top_logprobs_num)
 
@@ -1775,6 +1946,7 @@ class SGLangServerEngine(ServerEngine):
             raise SamplerEngineError(f"sglang returned {len(items)} outputs for {len(inputs)} inputs")
         completions = self._completions(items, len(prompts), n, sent_version=sent,
                                         started_version=self._started_version,
+                                        require_version_spans=self.options.miles_live_lora,
                                         prompt_lengths=[len(p) for p in inputs], moe_layers=self._moe_layers,
                                         dense_layers=self._dense_layers, routed_top_k=self._routed_top_k,
                                         top_k=self.top_logprobs_num)
@@ -1784,6 +1956,7 @@ class SGLangServerEngine(ServerEngine):
     @staticmethod
     def _completions(items: Sequence[dict[str, Any]], prompts: int, n: int, *,
                      sent_version: int | None = None, started_version: int = 0,
+                     require_version_spans: bool = False,
                      prompt_lengths: Sequence[int] | None = None,
                      moe_layers: int | None = None, dense_layers: int = 0,
                      routed_top_k: int | None = None, top_k: int = 0) -> list[list[Completion]]:
@@ -1796,8 +1969,11 @@ class SGLangServerEngine(ServerEngine):
             for j, item in enumerate(items[i * n:(i + 1) * n]):
                 meta = item.get("meta_info") or {}
                 tokens = meta.get("output_token_logprobs") or []
-                versions = ({} if sent_version is None else
-                            _completion_versions(meta, sent_version, started_version))
+                if require_version_spans:
+                    versions = _lora_completion_versions(meta, len(tokens))
+                else:
+                    versions = ({} if sent_version is None else
+                                _completion_versions(meta, sent_version, started_version))
                 prompt_tokens = (prompt_lengths[i * n + j] if prompt_lengths is not None
                                  else int(meta.get("prompt_tokens") or 0))
                 experts = decode_routed_experts(meta, prompt_tokens=prompt_tokens, completion_tokens=len(tokens),

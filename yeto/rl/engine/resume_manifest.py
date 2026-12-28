@@ -343,6 +343,7 @@ def run_wide_reference(saved: ResumeManifest, labels: Iterable[str]) -> ResumeMa
 
 def first_step_problems(saved: ResumeManifest, now: ResumeManifest, *, steps: int = 1,
                         optimizer_steps: int | None = None,
+                        unowned_ranks: frozenset[str] = frozenset(),
                         expected_lrs: Mapping[str, Sequence[float]] | None = None) -> list[str]:
     """After ``steps`` run steps on the restored state: the global step advanced by
     ``steps``, the LR scheduler by ``steps * scheduler_increment`` and every Adam step
@@ -355,7 +356,13 @@ def first_step_problems(saved: ResumeManifest, now: ResumeManifest, *, steps: in
     problems, pairs = _rank_pairs(saved, now)
     out += problems
     for rank, s, n in pairs:
-        out += _step_problems(rank, s.adam_steps, n.adam_steps, adam_advance)
+        # A proven empty distributed rank still advances its LR scheduler.
+        # No local Adam step exists on either side of the update.
+        if rank in unowned_ranks:
+            if s.moments or n.moments or any(g.min or g.max for state in (s, n) for g in state.adam_steps.values()):
+                out.append(f"{rank}: an unowned rank reported Adam state")
+        else:
+            out += _step_problems(rank, s.adam_steps, n.adam_steps, adam_advance)
         want = s.scheduler_progress + steps * saved.scheduler_increment
         if n.scheduler_progress != want:
             out.append(f"{rank}: scheduler progress {n.scheduler_progress} != expected {want}")
@@ -384,9 +391,10 @@ def require_data_watermark(saved: ResumeManifest, restored_offset: int) -> None:
 
 def require_first_step(saved: ResumeManifest, now: ResumeManifest, *, steps: int = 1,
                        optimizer_steps: int | None = None,
+                       unowned_ranks: frozenset[str] = frozenset(),
                        expected_lrs: Mapping[str, Sequence[float]] | None = None) -> None:
     require(first_step_problems(saved, now, steps=steps, optimizer_steps=optimizer_steps,
-                                expected_lrs=expected_lrs),
+                                expected_lrs=expected_lrs, unowned_ranks=unowned_ranks),
             "first step after resume did not advance the optimizer by exactly the steps taken")
 
 

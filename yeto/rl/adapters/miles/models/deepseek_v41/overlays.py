@@ -42,10 +42,13 @@ DSV41_OVERLAY_PATCHES = (
     OverlayPatch("08_yeto_f1_surface.patch",
                  "Expose rank plugins, sliced extension config and rollout statistics.",
                  "d3b489a3d3cb5147fdca7efc49434439d9bf3ccabef114d66612889b7521fdc0"),
+    OverlayPatch("09_swe_cp_boundary_gather.patch",
+                 "Gather the packed CP boundary and its gradient on the existing group.",
+                 "44f61ce4b568ad0c5babd1b49a697377810a3730a0d1242e0894292c65bdcd18"),
 )
-# git write-tree after applying the seven patches with --index. HEAD stays
+# git write-tree after applying the eight patches with --index. HEAD stays
 # upstream, while the tree binds every file, including untouched sources.
-DSV41_OVERLAY_TREE = "907ebeab190f73e85a2d9d13da2b902a01bc93f6"
+DSV41_OVERLAY_TREE = "a473e64e58bef902c8abd866a2b69b9540d41403"
 
 
 def patch_paths() -> tuple[Path, ...]:

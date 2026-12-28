@@ -25,7 +25,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from .types import TokenAlignmentError, TokenSegments, TokenTurn
+from .types import PromptPrefix, TokenAlignmentError, TokenSegments, TokenTurn
 
 
 def join_turns(turns: Sequence[TokenTurn], *, max_response_len: int | None = None,
@@ -49,6 +49,8 @@ def join_turns(turns: Sequence[TokenTurn], *, max_response_len: int | None = Non
     ids: list[int] = []
     mask: list[int] = []
     logprobs: list[float] = []
+    with_versions = any(getattr(t, "weight_version_spans", ()) for t in turns)
+    version_calls = []
     with_top = turns[0].completion_top_ids is not None
     if any((t.completion_top_ids is not None) != with_top for t in turns):
         raise TokenAlignmentError("some turns carry top-K log-probs and others do not")
@@ -58,7 +60,17 @@ def join_turns(turns: Sequence[TokenTurn], *, max_response_len: int | None = Non
     top_vals: list = []
     rebased = dropped = 0
     for number, turn in enumerate(turns):
-        if tuple(turn.prompt_ids[: len(stream)]) != tuple(stream):
+        # Consecutive recorder prompts can share an immutable source. We
+        # already verified the previous prefix. Check only its completion
+        # against the next view. Other recorders keep the full comparison.
+        previous = turns[number - 1] if number else None
+        current = turn.prompt_ids
+        shared = (previous is not None and isinstance(current, PromptPrefix)
+                  and isinstance(previous.prompt_ids, PromptPrefix)
+                  and current.source is previous.prompt_ids.source
+                  and len(current) >= len(stream) == len(previous.prompt_ids) + len(previous.completion_ids)
+                  and current[len(previous.prompt_ids):len(stream)] == previous.completion_ids)
+        if number and not shared and tuple(current[: len(stream)]) != tuple(stream):
             at = _first_difference(stream, turn.prompt_ids)
             if not (rebase and number > 0 and tuple(turn.prompt_ids[:len(prompt)]) == tuple(prompt)):
                 raise TokenAlignmentError(
@@ -70,12 +82,25 @@ def join_turns(turns: Sequence[TokenTurn], *, max_response_len: int | None = Non
             dropped += sum(mask)
             stream = list(prompt)
             ids.clear(), mask.clear(), logprobs.clear(), top_ids.clear(), top_vals.clear()
+            version_calls.clear()
         appended = turn.prompt_ids[len(stream):]
         if number > 0 and not appended and not turn.completion_ids:
             raise TokenAlignmentError(f"turn {number} adds no tokens")
         ids.extend(appended)
         mask.extend([0] * len(appended))
         logprobs.extend([0.0] * len(appended))
+        if with_versions and turn.completion_ids:
+            # Keep absolute generated positions. Replayed observations and synthetic stops
+            # have no generating policy. The training cut may bisect the final span.
+            base = len(turn.prompt_ids)
+            limit = len(turn.completion_ids) if max_response_len is None else max_response_len - len(ids)
+            if limit > 0:
+                spans = getattr(turn, "weight_version_spans", ())
+                if not spans:
+                    if turn.policy_version is None:
+                        raise TokenAlignmentError(f"turn {number} is missing its completion version")
+                    spans = ((0, len(turn.completion_ids), int(turn.policy_version)),)
+                version_calls.append(tuple((base + a, base + min(b, limit), v) for a, b, v in spans if a < limit))
         ids.extend(turn.completion_ids)
         mask.extend([1] * len(turn.completion_ids))
         logprobs.extend(turn.completion_logprobs)
@@ -121,6 +146,7 @@ def join_turns(turns: Sequence[TokenTurn], *, max_response_len: int | None = Non
         routed_experts=routed,
         rebased_turns=rebased,
         rebase_dropped_tokens=dropped,
+        weight_version_calls=tuple(version_calls),
     )
 
 

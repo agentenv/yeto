@@ -291,7 +291,8 @@ def test_round_factory_without_the_section_builds_as_before(monkeypatch):
     for agentic in ({}, {"compaction": None}):
         kwargs, build = _round(monkeypatch, agentic)
         assert kwargs == {"model": "model", "signed_sampling": {"max_tokens": 8, "temperature": 1.0, "top_p": 1.0},
-                          "sampler_id": "records-proxy", "compaction": None, "r3_response_len": 16}
+                          "sampler_id": "records-proxy", "compaction": None, "r3_response_len": 16,
+                          "clamp_request_tokens": False}
         assert isinstance(build, partial) and build.func is build_trial_config
 
 

@@ -78,6 +78,7 @@ import copy
 import functools
 import inspect
 import itertools
+import json
 import threading
 import time
 from collections import Counter
@@ -94,6 +95,7 @@ from yeto.rl.compaction import (
     should_compact,
     truncate_middle,
 )
+from yeto.rl.engine.engine_provenance import TURN_ENGINE_ID, TURN_MIGRATED
 from yeto.rl.engine.sampler_engine import (
     FINISH_LENGTH,
     Completion,
@@ -106,9 +108,9 @@ from yeto.rl.engine.sampler_engine import (
     supports_streaming,
     updates_during_generation,
 )
-from yeto.rl.engine.engine_provenance import TURN_ENGINE_ID, TURN_MIGRATED
 from yeto.rl.engine.turn_switch import turn_switched
 from yeto.rl.harness.chat_templates import ChatTemplate, TemplateError, first_difference
+from yeto.rl.version_spans import WeightVersionSpans
 
 from .core import GatewayError, TrajectoryEnded
 
@@ -116,6 +118,8 @@ Message = dict[str, Any]
 
 KIND_ACTION = "action"
 KIND_SUMMARY = "summary"
+# Keep optional offsets in the existing WAL JSON column, outside the public provenance.
+_WAL_VERSION_SPANS = "_yeto_weight_version_spans"
 # Stands in for the newest messages in a summary request they leave no room in (RecordingBackend._compact).
 OMITTED_FROM_SUMMARY = "[output left out: too long for the summary request]"
 # counter, and the parse_error after ``context_full: ``, of a summary request that did not fit
@@ -183,6 +187,8 @@ def _no_healthy_engine(error: BaseException) -> bool:
 
 def _turn_record(turn: TurnRecord) -> dict[str, Any]:
     record = vars(turn).copy()
+    if not turn.weight_version_spans:
+        record.pop("weight_version_spans", None)
     if record.get("served_at") is None:  # an engine without routing: the records as before
         record.pop("served_at", None)
     return record
@@ -242,6 +248,7 @@ class TurnRecord:
     served_at: float | None = None
     # generated (loss_mask == 1) tokens inside the template's reasoning block (0 for non-thinking models)
     thinking_tokens: int = 0
+    weight_version_spans: WeightVersionSpans = ()
 
 
 @dataclass
@@ -405,6 +412,8 @@ class RecordingBackend:
     wal: Any = None  # optional SessionWAL (None: pure in-memory mode)
     progress_table: Any = None  # optional GroupProgressTable (None: fast lane disabled)
 
+    miles_tito: Any = None  # only the SWE Miles session-v2 proxy installs this
+
     def __init__(self, engine: TokenSamplerEngine, template: ChatTemplate, *, sampler_id: str = "records-proxy",
                  compaction: CompactionConfig | None = None, check_render: bool = True,
                  r3_response_len: int | None = None, executor: Any = None,
@@ -492,14 +501,20 @@ class RecordingBackend:
                 context = segment.head + list(messages[segment.base:])
                 pending = await self._run_render(self._prompt, session, segment, context)
                 self._check_alive(session)
-            elif segment.last_finish == FINISH_LENGTH:
+            elif segment.last_finish == FINISH_LENGTH and self.miles_tito is None:
                 raise RecordsMismatch("cannot continue a stream after a length-truncated turn without compaction")
             completion = await self._sample(session, segment, pending, params, kind=KIND_ACTION,
                                             stream_sink=stream_sink)
             segment.n_context = len(context) + 1
             prompt_tokens = len(segment.token_ids) - len(completion.token_ids)
         try:
-            message = await self._run_render(self._parse, completion)
+            if self.miles_tito is None:
+                message = await self._run_render(self._parse, completion)
+            else:
+                from .miles_wire import parse_output
+
+                message = await self._run_render(parse_output, self.miles_tito, completion,
+                                                 self.tools.get(session.trajectory_id))
         except TemplateError as exc:  # malformed model output: the policy's failure
             segment.turns[-1].parse_error = str(exc)[:500]
             self._counters(session)["policy_output_errors"] += 1
@@ -509,6 +524,8 @@ class RecordingBackend:
     def _render_sidecar_prompt(self, messages: list[Message], tools: list[Message]) -> list[int]:
         """Render and encode a sidecar prompt in one worker call (segment_encoding
         requires render and encode to run on the same thread)."""
+        if self.miles_tito is not None:
+            return list(self._tito_prompt(None, messages, tools).tail)
         text = self.template.render(messages, tools=tools, add_generation_prompt=True)
         return list(self.template.encode(text))
 
@@ -525,7 +542,12 @@ class RecordingBackend:
         params = params.replace(max_tokens=min(params.max_tokens, room))
         (group,), _ = await self._generate(prompt, params)
         completion = group[0]
-        message = await self._run_render(self._parse, completion)
+        if self.miles_tito is None:
+            message = await self._run_render(self._parse, completion)
+        else:
+            from .miles_wire import parse_output
+
+            message = await self._run_render(parse_output, self.miles_tito, completion, tools)
         return self._chat_response(f"sidecar-{trajectory_id}", message, completion, prompt_tokens=len(prompt))
 
     async def _generate(self, prompt: list[int], params: SamplingParams, *,
@@ -723,7 +745,8 @@ class RecordingBackend:
                         logprobs=turn.logprobs,
                         finish_reason=turn.finish_reason,
                         policy_version=turn.policy_version,
-                        provenance=turn.provenance,
+                        provenance=({**turn.provenance, _WAL_VERSION_SPANS: json.dumps(turn.weight_version_spans)}
+                                    if turn.weight_version_spans else turn.provenance),
                         render_diff=turn.render_diff,
                         parse_error=turn.parse_error,
                         top_ids=turn.top_ids,
@@ -808,6 +831,8 @@ class RecordingBackend:
                 completion = tuple(int(x) for x in (_get(t_row, "completion") or ()))
                 logprobs = tuple(float(x) for x in (_get(t_row, "logprobs") or ()))
                 prov = {str(k): str(v) for k, v in (_get(t_row, "provenance") or {}).items()}
+                spans = json.loads(prov.pop(_WAL_VERSION_SPANS)) if _WAL_VERSION_SPANS in prov else (
+                    _get(t_row, "weight_version_spans") or ())
                 rec = TurnRecord(
                     turn=t_idx,
                     kind=str(_get(t_row, "kind", KIND_ACTION)),
@@ -816,6 +841,7 @@ class RecordingBackend:
                     logprobs=logprobs,
                     finish_reason=str(_get(t_row, "finish_reason", "stop")),
                     policy_version=_get(t_row, "policy_version"),
+                    weight_version_spans=tuple(tuple(span) for span in spans),
                     provenance=prov,
                     stop_added=stop_added,
                     render_diff=_get(t_row, "render_diff"),
@@ -871,9 +897,43 @@ class RecordingBackend:
         self._check_alive(session)
         return self.counters[session.trajectory_id]
 
+    def _tito_prompt(self, segment: Segment | None, context: list[Message], tools: list[Message] | None) -> _Prompt:
+        from miles.rollout.session.errors import SessionError
+        from miles.rollout.session.linear_trajectory import (
+            assert_continuation_roles,
+            assert_no_server_message_keys,
+        )
+
+        tito = self.miles_tito
+        args = dict(tito.chat_template_kwargs, tools=tools or None)
+        try:
+            if segment is None or not segment.turns:
+                assert_no_server_message_keys(context, tito)
+                ids = tito.apply_chat_template(context, tokenize=True, add_generation_prompt=True, template_args=args)
+                return _Prompt(stop=(), tail=tuple(ids))
+            n = segment.n_context
+            if len(context) <= n:
+                raise RecordsMismatch("no new messages on a continued Miles turn")
+            assert_no_server_message_keys(context[n:], tito)
+            assert_continuation_roles(context, appended_from=n, fixed_template=tito.FIXED_TEMPLATE)
+            # Miles merge_tokens for this family is prefix + additional IDs.
+            # Keep the existing prefix in the recorder instead of copying it.
+            # Any closer belongs to the NEXT prompt (mask 0), never to the
+            # sampled completion. A fork before the cut must not inherit it.
+            closer = ()
+            if segment.last_finish == FINISH_LENGTH:
+                start = len(segment.token_ids) - len(segment.turns[-1].completion)
+                closer = tuple(tito.close_truncated_turn(segment.token_ids, start))
+            tail = tito.tokenize_additional_messages(context[:n], context, template_args=args)
+            return _Prompt(stop=closer, tail=tuple(tail))
+        except (SessionError, ValueError, TypeError, KeyError, AssertionError) as exc:
+            raise RecordsMismatch(f"Miles TITO rejected the prompt: {exc}") from exc
+
     def _prompt(self, session: _Session, segment: Segment, context: list[Message]) -> _Prompt:
         """What to append before the next sample (the whole prompt on a segment's first turn)."""
         tools = self.tools.get(session.trajectory_id)
+        if self.miles_tito is not None:
+            return self._tito_prompt(segment, context, tools)
         memo = session.render_memo
         if memo is not None and not memo.leads(context, tools):
             memo = None  # another history (a new segment, a summary request, an edited history)
@@ -948,7 +1008,7 @@ class RecordingBackend:
         if not should_compact(used, cfg):
             return False
         opened_over = segment.index > 0 and should_compact(len(segment.turns[0].prompt_added), cfg)
-        if len(session.segments) <= cfg.max_compactions and not opened_over:
+        if not opened_over and (cfg.max_compactions is None or len(session.segments) <= cfg.max_compactions):
             return True
         if used >= cfg.context_budget:
             left = "no compaction is left" if not opened_over else "the segment started over the compaction trigger"
@@ -1118,12 +1178,21 @@ class RecordingBackend:
 
     @staticmethod
     def _task_message(session: _Session, segment: Segment, context: list[Message]) -> Message | None:
-        """The session's task message (its first segment's first user message, before any
-        assistant message): a private copy taken at the first compaction (None: none)."""
+        """Keep the initial user instructions together across segment rebuilds."""
         if session.task_message is None and segment.index == 0:
             task = first_task_message(context)
             if task is not None:
                 session.task_message = copy.deepcopy(task)
+                # Codex sends environment context before the actual user task.
+                # Merge only the initial text messages in the rebuilt context.
+                initial = []
+                for message in context:
+                    if message.get("role") == "assistant":
+                        break
+                    if message.get("role") == "user":
+                        initial.append(message.get("content"))
+                if len(initial) > 1 and all(isinstance(text, str) for text in initial):
+                    session.task_message["content"] = "\n\n".join(initial)
         return session.task_message
 
     def _cut_message(self, message: Message, max_tokens: int) -> tuple[Message, bool]:
@@ -1214,6 +1283,7 @@ class RecordingBackend:
             turn=session.turns, kind=kind, prompt_added=pending.tail, completion=tuple(completion.token_ids),
             logprobs=tuple(completion.logprobs), finish_reason=completion.finish_reason,
             policy_version=version, provenance=provenance, render_diff=pending.render_diff,
+            weight_version_spans=getattr(completion, "weight_version_spans", ()),
             served_at=served_at, thinking_tokens=thinking_tokens))
         self._cut_routed_experts(session, segment, segment.turns[-1])
         session.turns += 1

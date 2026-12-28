@@ -168,12 +168,24 @@ class FleetReconciler:
         for name in sorted(set(old) - set(new)):
             self._remove(controller, name, old[name], gen)
         for name in sorted(set(new) & set(old)):
-            if dz.pool_shape(new[name]) != dz.pool_shape(old[name]):
+            slot = controller.slots.get(name)
+            dynamic = bool(slot and getattr(getattr(slot.pool, "config", None), "dynamic_shards", False))
+            # A dynamic pool takes its provider and route config from the run
+            # that started it. Moving the local config never rolls healthy tickets.
+            if not dynamic and dz.pool_shape(new[name]) != dz.pool_shape(old[name]):
                 self._reconfigure(controller, name, new[name], gen)
             target = dz.pool_target(new[name])
             if target is not None and (target != dz.pool_target(old[name]) or new[name].get("retire")):
-                self._set_target(controller, name, target, new[name].get("retire") or (), new[name].get("mode"),
-                                 gen)
+                if dynamic and not slot.tick_lock.acquire(blocking=False):
+                    return  # the worker is mid-tick. Keep the old generation and retry on the next pass.
+                try:
+                    ok = self._set_target(controller, name, target, new[name].get("retire") or (),
+                                          new[name].get("mode"), gen)
+                    if dynamic and not ok:
+                        return
+                finally:
+                    if dynamic:
+                        slot.tick_lock.release()
         self.applied, self.applied_pools = gen, new
         self._dirty = True
         self._persist()
@@ -217,10 +229,10 @@ class FleetReconciler:
         slot.pool._event("pool_added", generation=gen)  # noqa: SLF001
         self.log(f"fleet: pool {name} added (generation {gen})")
 
-    def _set_target(self, controller: Any, name: str, target: int, retire: Any, mode: Any, gen: int) -> None:
+    def _set_target(self, controller: Any, name: str, target: int, retire: Any, mode: Any, gen: int) -> bool:
         slot = controller.slots.get(name)
         if slot is None:
-            return
+            return False
         try:
             if self.hooks.set_target is not None:
                 self.hooks.set_target(name, slot, target, list(retire), mode, generation=gen)
@@ -229,7 +241,10 @@ class FleetReconciler:
         except Exception as error:  # noqa: BLE001
             self.log(f"fleet: pool {name}: target {target} (generation {gen}) not applied: {error!r}")
             controller.note(name, "target_not_applied", generation=gen, target=target, error=repr(error)[:300])
+            controller.wake()
+            return False
         controller.wake()
+        return True
 
     def _reconfigure(self, controller: Any, name: str, member: dict[str, Any], gen: int) -> None:
         """The new config and ops are swapped in under the pool's tick lock (never while a tick

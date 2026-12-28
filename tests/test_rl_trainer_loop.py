@@ -304,8 +304,44 @@ def test_switch_on_runs_the_loop_beside_the_controller(tmp_path, monkeypatch):
     journal.close()
 
 
-def test_scheduler_owned_trainer_stops_at_the_requested_version(tmp_path, monkeypatch):
+def test_resident_adopts_stopped_s1_and_waits_for_one_full_batch(tmp_path, monkeypatch):
     args = _args(tmp_path, monkeypatch, "s1")
+    cloud = _FakeCloud(tmp_path)
+    cloud.new_buffer()
+    binding = launch_loop.CloudTrainerBinding(
+        lifecycle=lambda first: DriverLifecycle(cloud.build, membership=cloud.membership,
+                                                cuts=cloud.cuts, release=cloud.release,
+                                                first_incarnation=first),
+        buffer=cloud.buffer, cuts=cloud.cuts)
+    sampler = FakeSampler(cloud.buffer, cloud.published)
+    sampler.produce(2 * BATCH)
+    with Journal(launch_loop.journal_dir(args)) as journal:
+        elastic = launch_loop.build(args, binding, journal)
+        assert _ticks(elastic, 4) == [Start, Hold, Hold, Stop]
+        assert cloud.cuts.latest().policy_version == 2
+    sampler.load()
+    sampler.produce(BATCH - 1)
+    args.rl_max_policy_age = 4
+    args.rl_trainer_scheduler = "resident"
+    with Journal(launch_loop.journal_dir(args)) as journal:
+        resident = launch_loop.build(args, binding, journal)
+        assert resident.state is LifecycleState.STOPPED
+        try:
+            assert _ticks(resident, 3) == [Start, Hold, Hold]
+            assert resident.handle.start_version == 2 and resident.handle.rounds == 0
+            assert cloud.released == [0]
+            sampler.produce(1)
+            assert _ticks(resident, 3) == [Hold, Hold, Hold]
+            assert resident.handle.rounds == 1 and resident.handle.trained_version == 3
+            assert cloud.acquired == [0, 1] and cloud.released == [0]
+        finally:
+            resident.close()
+        assert cloud.cuts.latest().watermark == 3 * BATCH
+
+
+@pytest.mark.parametrize("mode", ["s1", "resident"])
+def test_scheduler_owned_trainer_stops_at_the_requested_version(tmp_path, monkeypatch, mode):
+    args = _args(tmp_path, monkeypatch, mode)
     args.total_steps = 2
     cloud = _FakeCloud(tmp_path)
     cloud.new_buffer()

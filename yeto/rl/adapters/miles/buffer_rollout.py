@@ -146,6 +146,7 @@ from yeto.rl.engine.batch_reader import (  # noqa: F401
     BatchReader,
 )
 from yeto.rl.engine.batch_reader import unconvertible_round as _unconvertible_round
+from yeto.rl.engine.member_table import MEMBER_LANES_ENV, MEMBER_TABLE_ENV
 from yeto.rl.engine.merged_release import LANE_ENV, BufferLane  # noqa: F401
 from yeto.rl.engine.data_split import DATA_ROW_KEY, DataSlot  # noqa: F401 - DATA_ROW_KEY re-exported
 from yeto.rl.engine import trainer_breakers  # noqa: F401
@@ -160,6 +161,7 @@ INCARNATION_ENV = "YETO_SAMPLER_INCARNATION"  # set by the sampler island before
 # connect_island_ray forwards these to every worker
 ISLAND_ENVS = (BUFFER_ROOT_ENV, SAMPLER_ID_ENV, WAIT_ENV, POLL_ENV, MAX_POLICY_AGE_ENV, HEARTBEAT_ENV, SHARD_ENV,
                SHARDS_ENV, INCARNATION_ENV, LANE_ENV, DATA_SLOT_ENV, ISLAND_ID_ENV,
+               MEMBER_TABLE_ENV, MEMBER_LANES_ENV,
                # the trainer's relay pump (yeto.rl.spot_rollout.relay_buffer.RELAY_ENVS)
                "YETO_SAMPLE_RELAY_ADDR", "YETO_SAMPLE_RELAY_CHANNEL", "YETO_SAMPLE_RELAY_PREFETCH",
                # the pump's boat orphan watchdog (yeto.rl.harness.harbor.boat_labels)
@@ -335,6 +337,52 @@ def check_version_fields(group: Sequence[Mapping[str, Any]], sampling: Mapping[s
                 "trains on the sampler's log-probs as the behavior distribution of the trainer's sampling; "
                 "fix the sampler spec's sampling")
     return stamped
+
+
+def prune_empty_swe_trials(groups, *, args: Any, tokenizer_loader: Callable, stats: dict[str, int]):
+    """Check the final stop mask before assigning rollout IDs, rewards and padding.
+
+    Leave real masks for the ordinary training hook so its token counters stay
+    accurate. A nonzero log-prob at any trained position proves that a trial
+    survives the stop mask, without a tokenizer load or a copy of its arrays.
+    """
+    from types import SimpleNamespace
+
+    from yeto.rl.harness.placeholder_logprob_mask import apply_to_groups
+
+    def survives(row):
+        mask, logprobs = row.get("loss_mask"), row.get("rollout_log_probs")
+        if mask is None or logprobs is None or len(mask) != len(logprobs):
+            raise SampleBufferRolloutError("SWE sample is missing aligned loss mask or rollout log-probs")
+        if any(m and float(p) != 0.0 for m, p in zip(mask, logprobs)):
+            return True
+        view = SimpleNamespace(**row)
+        view.metadata = dict(row.get("metadata") or {})
+        apply_to_groups([view], tokenizer_loader=tokenizer_loader, args=args)
+        return any(view.loss_mask)
+
+    kept = []
+    for position, group in groups:
+        trials = trial_rows(group)
+        valid = [trial for trial in trials if any(survives(group[i]) for i in trial)]
+        if len(valid) == len(trials):
+            kept.append((position, group))
+            continue
+        stats["empty_mask_trials"] = stats.get("empty_mask_trials", 0) + len(trials) - len(valid)
+        if len(valid) < MIN_GROUP_SAMPLES or len({float(group[t[0]]["reward"]) for t in valid}) < 2:
+            stats["empty_mask_groups"] = stats.get("empty_mask_groups", 0) + 1
+            continue
+        keep = {i for t in valid for i in t}
+        kept.append((position, [row for i, row in enumerate(group) if i in keep]))
+    return kept
+
+
+def check_final_swe_masks(groups) -> None:
+    """Final defense after trainer-side masks and before loss-free padding."""
+    for group in groups:
+        for trial in trial_rows(group):
+            if not any(any(group[i].loss_mask) for i in trial):
+                raise SampleBufferRolloutError("SWE trial lost its last trained token in a training hook")
 
 
 def miles_groups(groups: Sequence[tuple[int, Sequence[dict[str, Any]]]], *, samples_per_group: int,

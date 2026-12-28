@@ -300,6 +300,19 @@ def test_loop_starts_a_trainer_for_the_samplers_first_policy(tmp_path, monkeypat
     journal.close()
 
 
+def test_first_policy_probe_can_warm_an_imported_adapter():
+    from types import SimpleNamespace
+    from yeto.launch.trainer_island import first_policy_probe
+
+    record = b'{"version":0,"origin":{"seeded_from":"step17"}}'
+    files = SimpleNamespace(read=lambda key: record)
+    assert not first_policy_probe(files)()
+    probe = first_policy_probe(files, warm_seed=True)
+    assert probe()
+    record = b'{"version":1}'
+    assert not probe()
+
+
 def test_first_policy_probe_reads_the_release_store_until_one_is_there():
     from yeto.launch.trainer_island import first_policy_probe
 

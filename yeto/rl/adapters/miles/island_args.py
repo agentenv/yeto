@@ -78,6 +78,7 @@ DRIVER_KEYS: frozenset[str] = frozenset({
     "rl_resource_sample_interval_s",
     "rl_resume",
     "rl_resume_every",
+    "rl_resume_lora_optimizer",
     "rl_rollout_model_revision",
     "rl_round_cuts",
     "rl_sample_buffer",

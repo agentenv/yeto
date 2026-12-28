@@ -3052,12 +3052,19 @@ class IslandDriver:
                     self._maybe_eval(rollout_id, force=boundary.stop, defer=not boundary.stop)
                     finished = boundary.stop
                 self.refuse_reconfiguration_for_finalization(rollout_id)
+                # A native trainer's last update still needs its cut before
+                # closing the buffer reader or draining the release writer.
+                cut_first = (getattr(self.sync, "require_matching_release", False)
+                             and getattr(self.publisher, "waiting_for_cut", None) is not None)
+                if cut_first:
+                    self.sync.finish(self)
                 self._drain_releases()  # the last trained policy reaches the store (a final release)
                 self._close_rollout_data(rollout_id)
                 self._emit_run_end(rollout_id, data_end)
                 self.phase("finish", rollout_id=rollout_id)
                 self._close_span()
-                self.sync.finish(self)
+                if not cut_first:
+                    self.sync.finish(self)
                 return state
             except StrictRlInvariantError as error:
                 trainer_breakers.trip(trainer_breakers.strict_breaker(error.metric), self.emit,

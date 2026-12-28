@@ -1948,6 +1948,11 @@ class PolicyFollower:
         """``release`` holds the weights the engines serve now (class doc)."""
         if int(release.version) != int(self.version):
             return False
+        # The last accepted record survives a failed hotload. A later rollback
+        # to that same hash still needs a real restart if the engine is unchecked.
+        can_adopt = getattr(self._load, "can_adopt", None)
+        if callable(can_adopt) and not can_adopt(self.version):
+            return False
         served = self.release
         if served is None:  # the base checkpoint the engines started on: the trainer's claim, checked
             return (self.base_fingerprint is not None and is_base_checkpoint_release(release)
