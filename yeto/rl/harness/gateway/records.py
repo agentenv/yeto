@@ -898,11 +898,9 @@ class RecordingBackend:
         return self.counters[session.trajectory_id]
 
     def _tito_prompt(self, segment: Segment | None, context: list[Message], tools: list[Message] | None) -> _Prompt:
-        from miles.rollout.session.errors import SessionError
-        from miles.rollout.session.linear_trajectory import (
-            assert_continuation_roles,
-            assert_no_server_message_keys,
-        )
+        from .miles_wire import session_checks
+
+        SessionError, assert_continuation_roles, assert_no_server_message_keys = session_checks()
 
         tito = self.miles_tito
         args = dict(tito.chat_template_kwargs, tools=tools or None)

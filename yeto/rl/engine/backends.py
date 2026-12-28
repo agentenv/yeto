@@ -84,6 +84,7 @@ _REGISTRY: dict[str, BackendEntry] = {
         "binding": f"{_MILES}.binding",
         "identity": f"{_MILES}.identity",
         "policy_age": f"{_MILES}.policy_age",
+        "swe_session": f"{_MILES}.swe_session",
         "offpolicy_correction": f"{_MILES}.offpolicy_correction",
         "expert_selection": f"{_MILES}.models.partial_experts.selection",
         "pins": f"{_MILES}.pins",
